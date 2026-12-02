@@ -19,7 +19,8 @@ license = "MIT"
 
 [workspace.dependencies]
 # Pick only the chaOS OS features needed by this appliance (ipv6 = OFF).
-chaos = { git = "https://github.com/sub-net/chaOS", default-features = false, features = ["serial", "acpi", "idt", "pci", "dma", "esp-fs", "ivshmem", "gpu-gb202"] }
+# Boot protocol (`esp-fs` for UEFI vs `pvh` for direct `-kernel` ELF) is chosen in `crates/unikernel/Cargo.toml`.
+chaos = { git = "https://github.com/sub-net/chaOS", default-features = false, features = ["serial", "acpi", "idt", "pci", "dma", "ivshmem", "gpu-gb202"] }
 chaos-ipc = { git = "https://github.com/sub-net/chaOS" }
 chaos-drv-gb202 = { git = "https://github.com/sub-net/chaOS" }
 libc = "0.2"

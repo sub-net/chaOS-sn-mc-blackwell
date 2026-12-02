@@ -23,10 +23,10 @@ jobs:
           git clone --depth=1 --branch "${GITHUB_REF_NAME}" "https://github.com/${GITHUB_REPOSITORY}.git" .
           git checkout --detach "${GITHUB_SHA}"
 
-      - name: Install Rust stable + UEFI and static musl targets
+      - name: Install Rust stable + UEFI, PVH bare-metal, and static musl targets
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-unknown-uefi,x86_64-unknown-linux-musl
+          targets: x86_64-unknown-uefi,x86_64-unknown-none,x86_64-unknown-linux-musl
 
       - name: Install QEMU, OVMF, mtools, fdisk, and musl-tools
         run: |
@@ -39,15 +39,22 @@ jobs:
       - name: Run live QEMU + OVMF ivshmem smoke test
         run: ./scripts/run-qemu.sh
 
-      - name: Build release BOOTX64.EFI, 68 MiB GPT ESP image, and static host-proxy
+      - name: Run live QEMU PVH direct-boot ivshmem smoke test (~50 ms cold boot)
+        run: ./scripts/run-qemu-pvh.sh
+
+      - name: Build release BOOTX64.EFI, PVH ELF, 68 MiB GPT ESP image, and static host-proxy
         run: |
           mkdir -p dist
           ./scripts/make-esp-image.sh --out dist/chaos-sn-mc-blackwell-esp.img
+          RUSTFLAGS="-C link-arg=-Tcrates/unikernel/pvh.ld -C relocation-model=static -C code-model=small" \
+            cargo build --release --locked -p chaos-sn-mc-blackwell \
+              --target x86_64-unknown-none --no-default-features --features pvh
           cargo build --release --locked -p host-proxy --target x86_64-unknown-linux-musl
           TARGET_DIR="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import sys,json; print(json.load(sys.stdin)["target_directory"])')"
           cp "$TARGET_DIR/x86_64-unknown-uefi/release/BOOTX64.efi" dist/BOOTX64.EFI
+          cp "$TARGET_DIR/x86_64-unknown-none/release/BOOTX64" dist/chaos-sn-mc-blackwell-pvh.elf
           cp "$TARGET_DIR/x86_64-unknown-linux-musl/release/host-proxy" dist/host-proxy-linux-x86_64
-          (cd dist && sha256sum BOOTX64.EFI chaos-sn-mc-blackwell-esp.img host-proxy-linux-x86_64 > SHA256SUMS)
+          (cd dist && sha256sum BOOTX64.EFI chaos-sn-mc-blackwell-pvh.elf chaos-sn-mc-blackwell-esp.img host-proxy-linux-x86_64 > SHA256SUMS)
           ls -lh dist/
           cat dist/SHA256SUMS
 

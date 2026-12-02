@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Local PVH direct-boot smoke test + cold-boot latency benchmark (NO OVMF!):
+# 1. Build chaos-sn-mc-blackwell (x86_64-unknown-none, PVH ELF) and host-proxy
+# 2. Boot directly via QEMU q35 + SeaBIOS PVH (`-kernel`, 1 GiB huge pages) with ivshmem-plain
+# 3. Measure cold-boot time and run host-proxy ping-pong + clean shutdown over /dev/shm
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TARGET_DIR="${CARGO_TARGET_DIR:-$(cargo metadata --manifest-path "$ROOT_DIR/Cargo.toml" --format-version 1 --no-deps | python3 -c 'import sys,json; print(json.load(sys.stdin)["target_directory"])')}"
+
+WORK_DIR="$(mktemp -d /tmp/chaos-blackwell-pvh.XXXXXX)"
+SHM_PATH="/dev/shm/chaos-blackwell-pvh-ipc-$$"
+SERIAL_LOG="$WORK_DIR/serial.log"
+QEMU_PID=""
+
+cleanup() {
+    if [[ -n "$QEMU_PID" ]] && kill -0 "$QEMU_PID" 2>/dev/null; then
+        kill "$QEMU_PID" 2>/dev/null || true
+        wait "$QEMU_PID" 2>/dev/null || true
+    fi
+    rm -rf "$WORK_DIR" "$SHM_PATH"
+}
+trap cleanup EXIT
+
+echo "[1/4] Building chaos-sn-mc-blackwell (release, x86_64-unknown-none, PVH ELF) and host-proxy..."
+RUSTC_WRAPPER="" RUSTFLAGS="-C link-arg=-T${ROOT_DIR}/crates/unikernel/pvh.ld -C relocation-model=static -C code-model=small" \
+    cargo build \
+        --release \
+        --manifest-path "$ROOT_DIR/Cargo.toml" \
+        -p chaos-sn-mc-blackwell \
+        --target x86_64-unknown-none \
+        --no-default-features \
+        --features pvh
+cargo build --release --manifest-path "$ROOT_DIR/Cargo.toml" -p host-proxy
+
+ELF_BIN="$TARGET_DIR/x86_64-unknown-none/release/BOOTX64"
+HOST_PROXY="$TARGET_DIR/release/host-proxy"
+ls -lh "$ELF_BIN"
+
+echo "[2/4] Preparing 16 MiB ivshmem backing file..."
+truncate -s 16M "$SHM_PATH"
+
+ACCEL_ARGS=()
+if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+    ACCEL_ARGS=(-enable-kvm -cpu "host,host-phys-bits=true,+invtsc")
+else
+    ACCEL_ARGS=(-cpu qemu64)
+fi
+
+echo "[3/4] Launching QEMU q35 + SeaBIOS PVH (direct -kernel, no OVMF)..."
+T0_NS="$(date +%s%N)"
+qemu-system-x86_64 \
+    -nodefaults \
+    -machine q35,sata=off,hpet=off,graphics=off \
+    "${ACCEL_ARGS[@]}" \
+    -m 512M \
+    -display none \
+    -monitor none \
+    -serial "file:$SERIAL_LOG" \
+    -kernel "$ELF_BIN" \
+    -object "memory-backend-file,id=ivshm0,share=on,mem-path=$SHM_PATH,size=16M" \
+    -device "ivshmem-plain,memdev=ivshm0" \
+    -no-reboot &
+QEMU_PID=$!
+
+echo "[4/4] Running host-proxy ping-pong over $SHM_PATH..."
+"$HOST_PROXY" ping --shm "$SHM_PATH" --count 5 --timeout-ms 15000
+T_PING_NS="$(date +%s%N)"
+"$HOST_PROXY" shutdown --shm "$SHM_PATH" --timeout-ms 5000
+
+BOOT_PLUS_5PINGS_MS="$(python3 -c "print(f'{($T_PING_NS - $T0_NS)/1e6:.1f}')")"
+echo "[bench] cold QEMU exec -> PVH Ring-0 READY -> 5x ivshmem ping-pong = ${BOOT_PLUS_5PINGS_MS} ms"
+
+sleep 0.1
+echo "--- COM1 serial log ---"
+cat "$SERIAL_LOG"
+echo "--- end COM1 serial log ---"

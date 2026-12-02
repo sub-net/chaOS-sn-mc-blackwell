@@ -9,5 +9,10 @@ description = "chaOS inference module for NVIDIA Blackwell GB202 (RTX 5090 / RTX
 name = "BOOTX64"
 path = "src/main.rs"
 
+[features]
+default = ["uefi"]
+uefi = ["chaos/esp-fs"]
+pvh = ["chaos/pvh"]
+
 [dependencies]
 chaos.workspace = true

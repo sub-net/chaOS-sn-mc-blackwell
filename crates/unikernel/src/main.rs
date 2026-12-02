@@ -19,20 +19,92 @@ use chaos::pci::pci::{
 };
 use chaos::{BootContext, Module, kprintln};
 
+#[cfg(feature = "uefi")]
 const FW_FMC_BIN: &str = "\\EFI\\NVIDIA\\fmc.bin";
+#[cfg(feature = "uefi")]
 const FW_FMC_AUTH: &str = "\\EFI\\NVIDIA\\fmc.auth";
+#[cfg(feature = "uefi")]
 const FW_GSP_BIN: &str = "\\EFI\\NVIDIA\\gsp.bin";
 
 struct BlackwellModule;
 
+/// Zero-copy POSIX `ustar` tar lookup for PVH `-initrd` multi-file firmware bundles
+/// (`tar -cf blackwell-fw.tar fmc.bin fmc.auth gsp.bin`).
+#[cfg(feature = "pvh")]
+fn find_tar_entry<'a>(archive: &'a [u8], wanted: &str) -> Option<&'a [u8]> {
+    let mut off = 0usize;
+    while off + 512 <= archive.len() {
+        let hdr = &archive[off..off + 512];
+        if hdr.iter().all(|&b| b == 0) {
+            break;
+        }
+        let name_end = hdr[..100].iter().position(|&b| b == 0).unwrap_or(100);
+        let raw_name = core::str::from_utf8(&hdr[..name_end]).ok()?;
+        let base_name = raw_name.rsplit('/').next().unwrap_or(raw_name);
+
+        let mut size = 0usize;
+        for &b in &hdr[124..136] {
+            if b == 0 || b == b' ' {
+                continue;
+            }
+            if !(b'0'..=b'7').contains(&b) {
+                return None;
+            }
+            size = size.checked_mul(8)?.checked_add((b - b'0') as usize)?;
+        }
+
+        let data_start = off + 512;
+        let data_end = data_start.checked_add(size)?;
+        if data_end > archive.len() {
+            return None;
+        }
+        if base_name == wanted {
+            return Some(&archive[data_start..data_end]);
+        }
+        off = data_start + ((size + 511) & !511);
+    }
+    None
+}
+
+fn load_nvidia_firmware(
+    ctx: &BootContext,
+) -> Option<(&'static [u8], &'static [u8], &'static [u8])> {
+    #[cfg(feature = "uefi")]
+    if let (Some(fmc), Some(auth), Some(gsp)) = (
+        ctx.staged_file(FW_FMC_BIN),
+        ctx.staged_file(FW_FMC_AUTH),
+        ctx.staged_file(FW_GSP_BIN),
+    ) {
+        return Some((fmc, auth, gsp));
+    }
+    #[cfg(feature = "pvh")]
+    if let Some(archive) = ctx.initrd
+        && let (Some(fmc), Some(auth), Some(gsp)) = (
+            find_tar_entry(archive, "fmc.bin"),
+            find_tar_entry(archive, "fmc.auth"),
+            find_tar_entry(archive, "gsp.bin"),
+        )
+    {
+        return Some((fmc, auth, gsp));
+    }
+    let _ = ctx;
+    None
+}
+
 impl Module for BlackwellModule {
     const NAME: &'static str = "chaOS-sn-mc-blackwell";
     const VERSION: &'static str = "0.1.0-m2";
+    #[cfg(feature = "uefi")]
     const STAGED_FILES: &'static [&'static str] = &[FW_FMC_BIN, FW_FMC_AUTH, FW_GSP_BIN];
 
     fn run(ctx: &mut BootContext) -> ! {
         let dma_mib = (ctx.dma.total_bytes() / (1024 * 1024)) as u32;
-        if ctx.staged_file_count() == 0 {
+        if load_nvidia_firmware(ctx).is_none() {
+            #[cfg(feature = "pvh")]
+            kprintln!(
+                "[fw]   no NVIDIA firmware bundle passed via -initrd (tar with fmc.bin/fmc.auth/gsp.bin)"
+            );
+            #[cfg(all(feature = "uefi", not(feature = "pvh")))]
             kprintln!("[fw]   no NVIDIA firmware staged on ESP (\\EFI\\NVIDIA\\)");
         }
 
@@ -133,12 +205,8 @@ impl Module for BlackwellModule {
 }
 
 fn try_boot_gsp(ctx: &mut BootContext, bar0: &MmioRegion, gpu: &ProbedGpu) -> (GspState, u64) {
-    let (Some(fmc_image), Some(fmc_auth_raw), Some(gsp_bin)) = (
-        ctx.staged_file(FW_FMC_BIN),
-        ctx.staged_file(FW_FMC_AUTH),
-        ctx.staged_file(FW_GSP_BIN),
-    ) else {
-        kprintln!("[gsp]  skipping FSP->GSP-RM boot (stage \\EFI\\NVIDIA\\ files on ESP)");
+    let Some((fmc_image, fmc_auth_raw, gsp_bin)) = load_nvidia_firmware(ctx) else {
+        kprintln!("[gsp]  skipping FSP->GSP-RM boot (provide NVIDIA firmware via ESP or -initrd tar)");
         return (GspState::Skipped, 0);
     };
 
