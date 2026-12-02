@@ -1,0 +1,8 @@
+[package]
+name = "inference"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "no_std Qwen 4 / Qwen 3.8 inference graph scaffold (Milestone 4)"
+
+[dependencies]

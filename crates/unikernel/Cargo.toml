@@ -1,0 +1,13 @@
+[package]
+name = "sn-mc-unikernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "chaOS inference module for NVIDIA Blackwell GB202 (RTX 5090 / RTX PRO 6000)"
+
+[[bin]]
+name = "BOOTX64"
+path = "src/main.rs"
+
+[dependencies]
+chaos.workspace = true

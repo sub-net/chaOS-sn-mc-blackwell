@@ -1,0 +1,11 @@
+[package]
+name = "host-proxy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Proxmox host shared-memory IPC client and proxy for sn-mc-6000"
+
+[dependencies]
+chaos-drv-gb202.workspace = true
+chaos-ipc.workspace = true
+libc.workspace = true

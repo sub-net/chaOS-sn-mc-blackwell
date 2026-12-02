@@ -1,0 +1,239 @@
+#![no_std]
+#![no_main]
+
+//! `sn-mc-6000` inference module compiled on top of `chaOS`.
+//!
+//! `chaOS` supplies UEFI boot, COM1 serial, ACPI MCFG, PCIe ECAM, physical DMA,
+//! ESP file staging, `ivshmem-plain` IPC, and the optional `gpu-gb202` driver
+//! (`ipv6` is disabled at compile time for a zero-network attack surface).
+
+use chaos::gb202::firmware::{Elf64View, FmcAuth};
+use chaos::gb202::fsp;
+use chaos::gb202::gpu::{self, ProbedGpu};
+use chaos::gb202::gsp::{self, StagedFirmware};
+use chaos::ipc::{GspState, GuestState, Message, MsgType, ShmLayout};
+use chaos::pci::MmioRegion;
+use chaos::pci::pci::{
+    PCI_DEVICE_RTX_5090, PCI_DEVICE_RTX_PRO_6000_SERVER, PCI_DEVICE_RTX_PRO_6000_WS,
+    PCI_DEVICE_RTX_PRO_6000_WS_ALT, PCI_DEVICE_RTX_PRO_6000D_MAXQ, PciDevice,
+};
+use chaos::{BootContext, Module, kprintln};
+
+const FW_FMC_BIN: &str = "\\EFI\\NVIDIA\\fmc.bin";
+const FW_FMC_AUTH: &str = "\\EFI\\NVIDIA\\fmc.auth";
+const FW_GSP_BIN: &str = "\\EFI\\NVIDIA\\gsp.bin";
+
+struct SnMc6000Module;
+
+impl Module for SnMc6000Module {
+    const NAME: &'static str = "sn-mc-6000";
+    const VERSION: &'static str = "0.1.0-m2";
+    const STAGED_FILES: &'static [&'static str] = &[FW_FMC_BIN, FW_FMC_AUTH, FW_GSP_BIN];
+
+    fn run(ctx: &mut BootContext) -> ! {
+        let dma_mib = (ctx.dma.total_bytes() / (1024 * 1024)) as u32;
+        if ctx.staged_file_count() == 0 {
+            kprintln!("[fw]   no NVIDIA firmware staged on ESP (\\EFI\\NVIDIA\\)");
+        }
+
+        // Locate the first NVIDIA display controller on PCIe ECAM.
+        let mut nvidia_dev: Option<PciDevice> = None;
+        if let Some(ecam) = ctx.ecam {
+            ecam.for_each_device(|dev| {
+                if dev.is_nvidia_gpu() && nvidia_dev.is_none() {
+                    nvidia_dev = Some(dev);
+                }
+            });
+        }
+
+        let mut gsp_state = GspState::Skipped;
+        let mut gpu_vram_bytes = 0u64;
+
+        let probed_gpu: Option<ProbedGpu> = if let (Some(ecam), Some(dev)) = (ctx.ecam, nvidia_dev)
+        {
+            kprintln!(
+                "[gpu]  found {:04x}:{:04x} ({})",
+                dev.vendor_id,
+                dev.device_id,
+                gpu::card_name(dev.device_id)
+            );
+            match unsafe { gpu::probe_nvidia_gpu(&ecam, dev) } {
+                Ok(g) => {
+                    kprintln!(
+                        "[gpu]  BAR0={:#018x} ({} MiB)  BAR1={:#018x} ({} MiB)",
+                        g.bar0.addr,
+                        g.bar0.size / (1024 * 1024),
+                        g.bar1.map_or(0, |b| b.addr),
+                        g.bar1.map_or(0, |b| b.size / (1024 * 1024))
+                    );
+                    kprintln!(
+                        "[gpu]  NV_PMC_BOOT_0={:#010x}  NV_PMC_BOOT_42={:#010x}",
+                        g.chip.raw_boot_0,
+                        g.chip.raw_boot_42
+                    );
+                    kprintln!(
+                        "[gpu]  arch={:#04x} impl={:#04x} rev={:x}.{:x}  gb202={}",
+                        g.chip.arch,
+                        g.chip.implementation,
+                        g.chip.major_rev,
+                        g.chip.minor_rev,
+                        g.chip.is_gb202()
+                    );
+
+                    let bar0 =
+                        unsafe { MmioRegion::new(g.bar0.addr as usize, g.bar0.size as usize) };
+                    let diag = fsp::read_diagnostics(&bar0);
+                    kprintln!(
+                        "[fsp]  status={:#010x} ucode=v{}.{} scratch2={:#x?}",
+                        diag.boot_status,
+                        diag.ucode_major,
+                        diag.ucode_minor,
+                        diag.scratch2
+                    );
+
+                    if g.chip.is_gb202() {
+                        (gsp_state, gpu_vram_bytes) = try_boot_gsp(ctx, &bar0, &g);
+                    }
+                    Some(g)
+                }
+                Err(err) => {
+                    kprintln!("[gpu]  probe failed: {:?}", err);
+                    None
+                }
+            }
+        } else {
+            kprintln!("[gpu]  no NVIDIA GPU attached (local QEMU test mode)");
+            None
+        };
+
+        let Some(shm) = ctx.ivshmem else {
+            kprintln!("[ipc]  no ivshmem-plain device mapped; halting.");
+            chaos::halt();
+        };
+
+        shm.init_guest();
+        shm.record_dma_pool_mib(dma_mib);
+        shm.record_gsp_state(gsp_state, gpu_vram_bytes);
+        if let Some(g) = probed_gpu {
+            shm.record_gpu_info(
+                g.pci.vendor_id,
+                g.pci.device_id,
+                g.chip.raw_boot_0,
+                g.chip.raw_boot_42,
+                g.bar0.addr,
+                g.bar1.map_or(0, |b| b.addr),
+                g.bar1.map_or(0, |b| b.size),
+            );
+        }
+        shm.set_guest_state(GuestState::Ready);
+        kprintln!("[ipc]  ShmLayout initialized (READY). Entering poll loop.");
+
+        ipc_poll_loop(shm)
+    }
+}
+
+fn try_boot_gsp(ctx: &mut BootContext, bar0: &MmioRegion, gpu: &ProbedGpu) -> (GspState, u64) {
+    let (Some(fmc_image), Some(fmc_auth_raw), Some(gsp_bin)) = (
+        ctx.staged_file(FW_FMC_BIN),
+        ctx.staged_file(FW_FMC_AUTH),
+        ctx.staged_file(FW_GSP_BIN),
+    ) else {
+        kprintln!("[gsp]  skipping FSP->GSP-RM boot (stage \\EFI\\NVIDIA\\ files on ESP)");
+        return (GspState::Skipped, 0);
+    };
+
+    let Some(fmc_auth) = FmcAuth::from_bytes(fmc_auth_raw) else {
+        kprintln!("[fw]   fmc.auth invalid length ({} bytes)", fmc_auth_raw.len());
+        return (GspState::Failed, 0);
+    };
+
+    let elf = match Elf64View::parse(gsp_bin) {
+        Ok(e) => e,
+        Err(err) => {
+            kprintln!("[fw]   invalid gsp.bin ELF64: {:?}", err);
+            return (GspState::Failed, 0);
+        }
+    };
+
+    let Ok(gsp_elf_image) = elf.section(".fwimage") else {
+        kprintln!("[fw]   missing .fwimage section in gsp.bin");
+        return (GspState::Failed, 0);
+    };
+    let Ok(gsp_signature) = elf
+        .section(".fwsignature_gb20x")
+        .or_else(|_| elf.section(".fwsignature_gb202"))
+    else {
+        kprintln!("[fw]   missing .fwsignature_gb20x section in gsp.bin");
+        return (GspState::Failed, 0);
+    };
+
+    let fb_size_bytes = infer_vram_bytes(gpu);
+    let staged = StagedFirmware {
+        fmc_image,
+        fmc_auth,
+        gsp_elf_image,
+        gsp_signature,
+        fb_size_bytes,
+    };
+    let mut sink = ctx.log_writer();
+    match gsp::boot_gsp_rm(bar0, &mut ctx.dma, &staged, &mut sink, 50_000_000) {
+        Ok(session) => (GspState::Ready, session.fb_size_bytes),
+        Err(err) => {
+            kprintln!("[gsp]  boot failed: {:?}", err);
+            (GspState::Failed, 0)
+        }
+    }
+}
+
+fn infer_vram_bytes(gpu: &ProbedGpu) -> u64 {
+    if let Some(bar1) = gpu.bar1 {
+        if bar1.size >= 16 * 1024 * 1024 * 1024 {
+            return bar1.size;
+        }
+    }
+    match gpu.pci.device_id {
+        PCI_DEVICE_RTX_5090 => 32 * 1024 * 1024 * 1024,
+        PCI_DEVICE_RTX_PRO_6000_WS
+        | PCI_DEVICE_RTX_PRO_6000_WS_ALT
+        | PCI_DEVICE_RTX_PRO_6000D_MAXQ
+        | PCI_DEVICE_RTX_PRO_6000_SERVER => 96 * 1024 * 1024 * 1024,
+        _ => 32 * 1024 * 1024 * 1024,
+    }
+}
+
+fn ipc_poll_loop(shm: &ShmLayout) -> ! {
+    loop {
+        if let Some(msg) = shm.h2g.try_pop() {
+            match msg.kind() {
+                MsgType::Ping => {
+                    kprintln!("[ipc]  rx Ping seq={} len={}", msg.seq, msg.flags);
+                    let reply = Message::new(MsgType::Pong, msg.seq, msg.payload_slice());
+                    while shm.g2h.try_push(reply).is_err() {
+                        core::hint::spin_loop();
+                    }
+                }
+                MsgType::InfoRequest => {
+                    kprintln!("[ipc]  rx InfoRequest seq={}", msg.seq);
+                    let reply = Message::new(MsgType::InfoResponse, msg.seq, b"chaOS+sn-mc-6000");
+                    while shm.g2h.try_push(reply).is_err() {
+                        core::hint::spin_loop();
+                    }
+                }
+                MsgType::Shutdown => {
+                    kprintln!("[ipc]  rx Shutdown seq={} -> halting guest", msg.seq);
+                    let reply = Message::new(MsgType::Pong, msg.seq, b"bye");
+                    let _ = shm.g2h.try_push(reply);
+                    shm.set_guest_state(GuestState::Offline);
+                    chaos::halt();
+                }
+                other => {
+                    kprintln!("[ipc]  rx unhandled msg {:?} seq={}", other, msg.seq);
+                }
+            }
+        } else {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+chaos::entry!(SnMc6000Module);

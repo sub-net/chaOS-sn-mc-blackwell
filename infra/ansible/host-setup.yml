@@ -1,0 +1,60 @@
+---
+# Sanitized example Ansible playbook for a Proxmox VE host running sn-mc-6000.
+# Zero tasks touch the unikernel VM. Keep real inventories and host variables in
+# a private internal infrastructure repository.
+- name: Prepare Proxmox host for sn-mc-6000 Blackwell VFIO and ivshmem IPC
+  hosts: proxmox_gpu_hosts
+  become: true
+
+  vars:
+    # RTX 5090 = 10de:2b85, RTX PRO 6000 Workstation = 10de:2bb1, Server = 10de:2bb5
+    vfio_pci_ids: "10de:2b85,10de:22e8"
+    ivshmem_path: "/dev/shm/sn-mc-6000-ipc"
+    ivshmem_size_bytes: 16777216
+
+  tasks:
+    - name: Bind target GPU PCI IDs to vfio-pci early at boot
+      ansible.builtin.copy:
+        dest: /etc/modprobe.d/sn-mc-6000-vfio.conf
+        mode: "0644"
+        content: |
+          options vfio-pci ids={{ vfio_pci_ids }}
+          softdep nouveau pre: vfio-pci
+          softdep nvidia pre: vfio-pci
+      notify: Update initramfs
+
+    - name: Ensure VFIO kernel modules load in initramfs
+      ansible.builtin.lineinfile:
+        path: /etc/initramfs-tools/modules
+        line: "{{ item }}"
+        create: true
+        mode: "0644"
+      loop:
+        - vfio
+        - vfio_iommu_type1
+        - vfio_pci
+      notify: Update initramfs
+
+    - name: Create tmpfiles rule for ivshmem-plain shared-memory backing file
+      ansible.builtin.copy:
+        dest: /etc/tmpfiles.d/sn-mc-6000-ipc.conf
+        mode: "0644"
+        content: |
+          f {{ ivshmem_path }} 0660 root kvm -
+      notify: Apply tmpfiles
+
+    - name: Size ivshmem-plain backing file to 16 MiB
+      ansible.builtin.command:
+        cmd: "truncate -s {{ ivshmem_size_bytes }} {{ ivshmem_path }}"
+      changed_when: false
+
+  handlers:
+    - name: Update initramfs
+      ansible.builtin.command:
+        cmd: update-initramfs -u -k all
+      changed_when: true
+
+    - name: Apply tmpfiles
+      ansible.builtin.command:
+        cmd: systemd-tmpfiles --create /etc/tmpfiles.d/sn-mc-6000-ipc.conf
+      changed_when: true
