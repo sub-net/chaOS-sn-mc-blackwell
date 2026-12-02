@@ -1,0 +1,65 @@
+name: CI and Release Artifacts
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test-package:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable + UEFI and static musl targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-uefi,x86_64-unknown-linux-musl
+
+      - name: Install QEMU, OVMF, mtools, fdisk, and musl-tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf mtools fdisk musl-tools
+
+      - name: Run host crate tests
+        run: cargo test --locked
+
+      - name: Run live QEMU + OVMF ivshmem smoke test
+        run: ./scripts/run-qemu.sh
+
+      - name: Build release BOOTX64.EFI, 68 MiB GPT ESP image, and static host-proxy
+        run: |
+          mkdir -p dist
+          ./scripts/make-esp-image.sh --out dist/chaos-sn-mc-blackwell-esp.img
+          cargo build --release --locked -p host-proxy --target x86_64-unknown-linux-musl
+          TARGET_DIR="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import sys,json; print(json.load(sys.stdin)["target_directory"])')"
+          cp "$TARGET_DIR/x86_64-unknown-uefi/release/BOOTX64.efi" dist/BOOTX64.EFI
+          cp "$TARGET_DIR/x86_64-unknown-linux-musl/release/host-proxy" dist/host-proxy-linux-x86_64
+          (cd dist && sha256sum BOOTX64.EFI chaos-sn-mc-blackwell-esp.img host-proxy-linux-x86_64 > SHA256SUMS)
+          ls -lh dist/
+          cat dist/SHA256SUMS
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: chaOS-sn-mc-blackwell-${{ github.sha }}
+          path: dist/
+
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "chaOS-sn-mc-blackwell $GITHUB_REF_NAME" \
+            --generate-notes
