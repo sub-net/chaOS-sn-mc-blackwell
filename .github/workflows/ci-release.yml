@@ -18,8 +18,10 @@ jobs:
   build-test-package:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Checkout (SHA-256 git object format)
+        run: |
+          git clone --depth=1 --branch "${GITHUB_REF_NAME}" "https://github.com/${GITHUB_REPOSITORY}.git" .
+          git checkout --detach "${GITHUB_SHA}"
 
       - name: Install Rust stable + UEFI and static musl targets
         uses: dtolnay/rust-toolchain@stable
