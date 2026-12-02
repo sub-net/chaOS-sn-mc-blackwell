@@ -15,11 +15,11 @@ provider "proxmox" {
   insecure  = var.proxmox_insecure
 }
 
-resource "proxmox_virtual_environment_vm" "sn_mc_6000" {
+resource "proxmox_virtual_environment_vm" "chaos_blackwell" {
   name        = var.vm_name
   node_name   = var.proxmox_node
   vm_id       = var.vm_id
-  description = "sn-mc-6000 bare-metal Blackwell inference unikernel"
+  description = "chaOS-sn-mc-blackwell bare-metal Blackwell inference unikernel"
 
   machine = "q35"
   bios    = "ovmf"

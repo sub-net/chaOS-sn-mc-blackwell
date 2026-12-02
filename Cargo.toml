@@ -6,7 +6,7 @@ members = [
     "crates/host-proxy",
 ]
 # `unikernel` targets `x86_64-unknown-uefi` and is built explicitly with
-# `cargo build -p sn-mc-unikernel --target x86_64-unknown-uefi`.
+# `cargo build -p chaos-sn-mc-blackwell --target x86_64-unknown-uefi`.
 default-members = [
     "crates/inference",
     "crates/host-proxy",

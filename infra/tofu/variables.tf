@@ -29,7 +29,7 @@ variable "vm_id" {
 variable "vm_name" {
   description = "Proxmox VM name"
   type        = string
-  default     = "sn-mc-6000"
+  default     = "chaos-blackwell"
 }
 
 variable "vm_started" {
@@ -69,7 +69,7 @@ variable "gpu_pci_address" {
 variable "ivshmem_path" {
   description = "Host shared-memory file backing ivshmem-plain"
   type        = string
-  default     = "/dev/shm/sn-mc-6000-ipc"
+  default     = "/dev/shm/chaos-blackwell-ipc"
 }
 
 variable "ivshmem_size_mib" {

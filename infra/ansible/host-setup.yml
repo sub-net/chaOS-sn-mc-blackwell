@@ -1,21 +1,21 @@
 ---
-# Sanitized example Ansible playbook for a Proxmox VE host running sn-mc-6000.
+# Sanitized example Ansible playbook for a Proxmox VE host running chaOS-sn-mc-blackwell.
 # Zero tasks touch the unikernel VM. Keep real inventories and host variables in
 # a private internal infrastructure repository.
-- name: Prepare Proxmox host for sn-mc-6000 Blackwell VFIO and ivshmem IPC
+- name: Prepare Proxmox host for chaOS-sn-mc-blackwell VFIO and ivshmem IPC
   hosts: proxmox_gpu_hosts
   become: true
 
   vars:
     # RTX 5090 = 10de:2b85, RTX PRO 6000 Workstation = 10de:2bb1, Server = 10de:2bb5
     vfio_pci_ids: "10de:2b85,10de:22e8"
-    ivshmem_path: "/dev/shm/sn-mc-6000-ipc"
+    ivshmem_path: "/dev/shm/chaos-blackwell-ipc"
     ivshmem_size_bytes: 16777216
 
   tasks:
     - name: Bind target GPU PCI IDs to vfio-pci early at boot
       ansible.builtin.copy:
-        dest: /etc/modprobe.d/sn-mc-6000-vfio.conf
+        dest: /etc/modprobe.d/chaos-blackwell-vfio.conf
         mode: "0644"
         content: |
           options vfio-pci ids={{ vfio_pci_ids }}
@@ -37,7 +37,7 @@
 
     - name: Create tmpfiles rule for ivshmem-plain shared-memory backing file
       ansible.builtin.copy:
-        dest: /etc/tmpfiles.d/sn-mc-6000-ipc.conf
+        dest: /etc/tmpfiles.d/chaos-blackwell-ipc.conf
         mode: "0644"
         content: |
           f {{ ivshmem_path }} 0660 root kvm -
@@ -56,5 +56,5 @@
 
     - name: Apply tmpfiles
       ansible.builtin.command:
-        cmd: systemd-tmpfiles --create /etc/tmpfiles.d/sn-mc-6000-ipc.conf
+        cmd: systemd-tmpfiles --create /etc/tmpfiles.d/chaos-blackwell-ipc.conf
       changed_when: true

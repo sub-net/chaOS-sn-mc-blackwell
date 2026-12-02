@@ -1,7 +1,7 @@
-//! Proxmox host shared-memory IPC client for `sn-mc-6000`.
+//! Proxmox host shared-memory IPC client for `chaOS-sn-mc-blackwell`.
 //!
 //! Milestone 1 implements `ping`, `status`, and `shutdown` over the
-//! `ivshmem-plain` backing file (default `/dev/shm/sn-mc-6000-ipc`).
+//! `ivshmem-plain` backing file (default `/dev/shm/chaos-blackwell-ipc`).
 //! Milestone 4 layers the OpenAI-compatible HTTP/SSE proxy and tokenizer on top.
 
 use std::env;
@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use chaos_drv_gb202::gpu::{ChipId, card_name};
 use chaos_ipc::{GuestState, HostState, MIN_SHM_SIZE, Message, MsgType, ShmLayout};
 
-const DEFAULT_SHM_PATH: &str = "/dev/shm/sn-mc-6000-ipc";
+const DEFAULT_SHM_PATH: &str = "/dev/shm/chaos-blackwell-ipc";
 
 struct MappedShm {
     ptr: *mut u8,

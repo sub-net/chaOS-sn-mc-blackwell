@@ -39,6 +39,13 @@ version = "0.1.0"
 source = "git+https://github.com/sub-net/chaOS#fb2401cb377bc759d2f5946163a4d0ead5973f53"
 
 [[package]]
+name = "chaos-sn-mc-blackwell"
+version = "0.1.0"
+dependencies = [
+ "chaos",
+]
+
+[[package]]
 name = "host-proxy"
 version = "0.1.0"
 dependencies = [
@@ -62,10 +69,3 @@ name = "r-efi"
 version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
-
-[[package]]
-name = "sn-mc-unikernel"
-version = "0.1.0"
-dependencies = [
- "chaos",
-]

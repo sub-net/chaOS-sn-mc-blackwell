@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Local Milestone 1 smoke test:
-# 1. Build sn-mc-unikernel (x86_64-unknown-uefi) and host-proxy
+# 1. Build chaos-sn-mc-blackwell (x86_64-unknown-uefi) and host-proxy
 # 2. Boot BOOTX64.EFI in QEMU q35 + OVMF with ivshmem-plain (16 MiB)
 # 3. Run host-proxy ping-pong over /dev/shm and verify clean shutdown
 
@@ -11,8 +11,8 @@ TARGET_DIR="${CARGO_TARGET_DIR:-$(cargo metadata --manifest-path "$ROOT_DIR/Carg
 
 OVMF_CODE="${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}"
 OVMF_VARS_SRC="${OVMF_VARS_SRC:-/usr/share/OVMF/OVMF_VARS_4M.fd}"
-WORK_DIR="$(mktemp -d /tmp/sn-mc-6000-qemu.XXXXXX)"
-SHM_PATH="/dev/shm/sn-mc-6000-ipc-$$"
+WORK_DIR="$(mktemp -d /tmp/chaos-blackwell-qemu.XXXXXX)"
+SHM_PATH="/dev/shm/chaos-blackwell-ipc-$$"
 SERIAL_LOG="$WORK_DIR/serial.log"
 QEMU_PID=""
 
@@ -25,8 +25,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "[1/4] Building unikernel (x86_64-unknown-uefi) and host-proxy..."
-RUSTC_WRAPPER="" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p sn-mc-unikernel --target x86_64-unknown-uefi
+echo "[1/4] Building chaos-sn-mc-blackwell (x86_64-unknown-uefi) and host-proxy..."
+RUSTC_WRAPPER="" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p chaos-sn-mc-blackwell --target x86_64-unknown-uefi
 cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p host-proxy
 
 EFI_BIN="$TARGET_DIR/x86_64-unknown-uefi/debug/BOOTX64.efi"

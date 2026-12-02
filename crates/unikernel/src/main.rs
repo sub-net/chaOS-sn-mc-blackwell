@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-//! `sn-mc-6000` inference module compiled on top of `chaOS`.
+//! `chaOS-sn-mc-blackwell` inference module compiled on top of `chaOS`.
 //!
 //! `chaOS` supplies UEFI boot, COM1 serial, ACPI MCFG, PCIe ECAM, physical DMA,
 //! ESP file staging, `ivshmem-plain` IPC, and the optional `gpu-gb202` driver
@@ -23,10 +23,10 @@ const FW_FMC_BIN: &str = "\\EFI\\NVIDIA\\fmc.bin";
 const FW_FMC_AUTH: &str = "\\EFI\\NVIDIA\\fmc.auth";
 const FW_GSP_BIN: &str = "\\EFI\\NVIDIA\\gsp.bin";
 
-struct SnMc6000Module;
+struct BlackwellModule;
 
-impl Module for SnMc6000Module {
-    const NAME: &'static str = "sn-mc-6000";
+impl Module for BlackwellModule {
+    const NAME: &'static str = "chaOS-sn-mc-blackwell";
     const VERSION: &'static str = "0.1.0-m2";
     const STAGED_FILES: &'static [&'static str] = &[FW_FMC_BIN, FW_FMC_AUTH, FW_GSP_BIN];
 
@@ -214,7 +214,7 @@ fn ipc_poll_loop(shm: &ShmLayout) -> ! {
                 }
                 MsgType::InfoRequest => {
                     kprintln!("[ipc]  rx InfoRequest seq={}", msg.seq);
-                    let reply = Message::new(MsgType::InfoResponse, msg.seq, b"chaOS+sn-mc-6000");
+                    let reply = Message::new(MsgType::InfoResponse, msg.seq, b"chaOS-sn-mc-blackwell");
                     while shm.g2h.try_push(reply).is_err() {
                         core::hint::spin_loop();
                     }
@@ -236,4 +236,4 @@ fn ipc_poll_loop(shm: &ShmLayout) -> ! {
     }
 }
 
-chaos::entry!(SnMc6000Module);
+chaos::entry!(BlackwellModule);
