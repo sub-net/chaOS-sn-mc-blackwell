@@ -10,7 +10,7 @@
 use chaos::gb202::firmware::{Elf64View, FmcAuth};
 use chaos::gb202::fsp;
 use chaos::gb202::gpu::{self, ProbedGpu};
-use chaos::gb202::gsp::{self, StagedFirmware};
+use chaos::gb202::gsp::{self, GspAbiVersion, GspSession, GspSystemInfo, StagedFirmware};
 use chaos::ipc::{GspState, GuestState, Message, MsgType, ShmLayout};
 use chaos::pci::MmioRegion;
 use chaos::pci::pci::{
@@ -120,6 +120,7 @@ impl Module for BlackwellModule {
 
         let mut gsp_state = GspState::Skipped;
         let mut gpu_vram_bytes = 0u64;
+        let mut active_gsp: Option<(GspSession, MmioRegion)> = None;
 
         let probed_gpu: Option<ProbedGpu> = if let (Some(ecam), Some(dev)) = (ctx.ecam, nvidia_dev)
         {
@@ -164,7 +165,12 @@ impl Module for BlackwellModule {
                     );
 
                     if g.chip.is_gb202() {
-                        (gsp_state, gpu_vram_bytes) = try_boot_gsp(ctx, &bar0, &g);
+                        let (st, vram, sess) = try_boot_gsp(ctx, &bar0, &g);
+                        gsp_state = st;
+                        gpu_vram_bytes = vram;
+                        if let Some(s) = sess {
+                            active_gsp = Some((s, bar0));
+                        }
                     }
                     Some(g)
                 }
@@ -200,55 +206,84 @@ impl Module for BlackwellModule {
         shm.set_guest_state(GuestState::Ready);
         kprintln!("[ipc]  ShmLayout initialized (READY). Entering poll loop.");
 
-        ipc_poll_loop(shm)
+        ipc_poll_loop(shm, active_gsp)
     }
 }
 
-fn try_boot_gsp(ctx: &mut BootContext, bar0: &MmioRegion, gpu: &ProbedGpu) -> (GspState, u64) {
+fn detect_gsp_abi(elf: &Elf64View<'_>) -> GspAbiVersion {
+    if let Ok(ver) = elf.section(".fwversion")
+        && ver.starts_with(b"580.")
+    {
+        return GspAbiVersion::R580;
+    }
+    GspAbiVersion::R620
+}
+
+fn try_boot_gsp(
+    ctx: &mut BootContext,
+    bar0: &MmioRegion,
+    gpu: &ProbedGpu,
+) -> (GspState, u64, Option<GspSession>) {
     let Some((fmc_image, fmc_auth_raw, gsp_bin)) = load_nvidia_firmware(ctx) else {
         kprintln!("[gsp]  skipping FSP->GSP-RM boot (provide NVIDIA firmware via ESP or -initrd tar)");
-        return (GspState::Skipped, 0);
+        return (GspState::Skipped, 0, None);
     };
 
     let Some(fmc_auth) = FmcAuth::from_bytes(fmc_auth_raw) else {
         kprintln!("[fw]   fmc.auth invalid length ({} bytes)", fmc_auth_raw.len());
-        return (GspState::Failed, 0);
+        return (GspState::Failed, 0, None);
     };
 
     let elf = match Elf64View::parse(gsp_bin) {
         Ok(e) => e,
         Err(err) => {
             kprintln!("[fw]   invalid gsp.bin ELF64: {:?}", err);
-            return (GspState::Failed, 0);
+            return (GspState::Failed, 0, None);
         }
     };
 
     let Ok(gsp_elf_image) = elf.section(".fwimage") else {
         kprintln!("[fw]   missing .fwimage section in gsp.bin");
-        return (GspState::Failed, 0);
+        return (GspState::Failed, 0, None);
     };
     let Ok(gsp_signature) = elf
         .section(".fwsignature_gb20x")
         .or_else(|_| elf.section(".fwsignature_gb202"))
     else {
         kprintln!("[fw]   missing .fwsignature_gb20x section in gsp.bin");
-        return (GspState::Failed, 0);
+        return (GspState::Failed, 0, None);
     };
 
-    let fb_size_bytes = infer_vram_bytes(gpu);
+    let abi = detect_gsp_abi(&elf);
+    let fb_size_bytes = gpu::read_usable_vram_bytes(bar0).unwrap_or_else(|| infer_vram_bytes(gpu));
+    let sys_info = GspSystemInfo::from_pci(
+        gpu.bar0.addr,
+        gpu.bar1.map_or(0, |b| b.addr),
+        gpu.pci.addr.bus,
+        gpu.pci.addr.dev,
+        gpu.pci.addr.func,
+        gpu.pci.vendor_id,
+        gpu.pci.device_id,
+        true,
+    );
     let staged = StagedFirmware {
         fmc_image,
         fmc_auth,
         gsp_elf_image,
         gsp_signature,
         fb_size_bytes,
+        sys_info,
+        abi,
     };
     let mut sink = ctx.log_writer();
     match gsp::boot_gsp_rm(bar0, &mut ctx.dma, &staged, &mut sink, 50_000_000) {
-        Ok(session) => (GspState::Ready, session.fb_size_bytes),
+        Ok(session) => {
+            let vram = session.fb_size_bytes;
+            (GspState::Ready, vram, Some(session))
+        }
         Err(err) => {
             kprintln!("[gsp]  boot failed: {:?}", err);
-            (GspState::Failed, 0)
+            (GspState::Failed, 0, None)
         }
     }
 }
@@ -269,7 +304,7 @@ fn infer_vram_bytes(gpu: &ProbedGpu) -> u64 {
     }
 }
 
-fn ipc_poll_loop(shm: &ShmLayout) -> ! {
+fn ipc_poll_loop(shm: &ShmLayout, mut active_gsp: Option<(GspSession, MmioRegion)>) -> ! {
     loop {
         if let Some(msg) = shm.h2g.try_pop() {
             match msg.kind() {
@@ -289,6 +324,10 @@ fn ipc_poll_loop(shm: &ShmLayout) -> ! {
                 }
                 MsgType::Shutdown => {
                     kprintln!("[ipc]  rx Shutdown seq={} -> halting guest", msg.seq);
+                    if let Some((ref mut session, ref bar0)) = active_gsp {
+                        kprintln!("[gsp]  unloading GSP-RM driver cleanly...");
+                        let _ = session.unload_driver(bar0, 5_000_000);
+                    }
                     let reply = Message::new(MsgType::Pong, msg.seq, b"bye");
                     let _ = shm.g2h.try_push(reply);
                     shm.set_guest_state(GuestState::Offline);
