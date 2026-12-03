@@ -46,7 +46,7 @@ jobs:
         run: |
           mkdir -p dist
           ./scripts/make-esp-image.sh --out dist/chaos-sn-mc-blackwell-esp.img
-          RUSTFLAGS="-C link-arg=-Tcrates/unikernel/pvh.ld -C relocation-model=static -C code-model=small" \
+          RUSTFLAGS="-C link-arg=-Tcrates/unikernel/pvh.ld -C relocation-model=static -C llvm-args=-align-all-functions=5" \
             cargo build --release --locked -p chaos-sn-mc-blackwell \
               --target x86_64-unknown-none --no-default-features --features pvh
           cargo build --release --locked -p host-proxy --target x86_64-unknown-linux-musl

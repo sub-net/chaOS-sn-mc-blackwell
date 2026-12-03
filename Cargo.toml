@@ -24,3 +24,9 @@ chaos = { git = "https://github.com/sub-net/chaOS", default-features = false, fe
 chaos-ipc = { git = "https://github.com/sub-net/chaOS" }
 chaos-drv-gb202 = { git = "https://github.com/sub-net/chaOS" }
 libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

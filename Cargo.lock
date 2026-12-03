@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "chaos"
 version = "0.1.0"
-source = "git+https://github.com/sub-net/chaOS#f2476c3c06e56711c875cbf03ad1ad3740e812c6"
+source = "git+https://github.com/sub-net/chaOS#a5a3f45c631ab1b0d784f2c87a3a6e64f721669f"
 dependencies = [
  "chaos-dma",
  "chaos-drv-gb202",
@@ -17,12 +17,12 @@ dependencies = [
 [[package]]
 name = "chaos-dma"
 version = "0.1.0"
-source = "git+https://github.com/sub-net/chaOS#f2476c3c06e56711c875cbf03ad1ad3740e812c6"
+source = "git+https://github.com/sub-net/chaOS#a5a3f45c631ab1b0d784f2c87a3a6e64f721669f"
 
 [[package]]
 name = "chaos-drv-gb202"
 version = "0.1.0"
-source = "git+https://github.com/sub-net/chaOS#f2476c3c06e56711c875cbf03ad1ad3740e812c6"
+source = "git+https://github.com/sub-net/chaOS#a5a3f45c631ab1b0d784f2c87a3a6e64f721669f"
 dependencies = [
  "chaos-dma",
  "chaos-pci",
@@ -31,12 +31,12 @@ dependencies = [
 [[package]]
 name = "chaos-ipc"
 version = "0.1.0"
-source = "git+https://github.com/sub-net/chaOS#f2476c3c06e56711c875cbf03ad1ad3740e812c6"
+source = "git+https://github.com/sub-net/chaOS#a5a3f45c631ab1b0d784f2c87a3a6e64f721669f"
 
 [[package]]
 name = "chaos-pci"
 version = "0.1.0"
-source = "git+https://github.com/sub-net/chaOS#f2476c3c06e56711c875cbf03ad1ad3740e812c6"
+source = "git+https://github.com/sub-net/chaOS#a5a3f45c631ab1b0d784f2c87a3a6e64f721669f"
 
 [[package]]
 name = "chaos-sn-mc-blackwell"

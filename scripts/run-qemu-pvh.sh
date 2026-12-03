@@ -24,7 +24,7 @@ cleanup() {
 trap cleanup EXIT
 
 echo "[1/4] Building chaos-sn-mc-blackwell (release, x86_64-unknown-none, PVH ELF) and host-proxy..."
-RUSTC_WRAPPER="" RUSTFLAGS="-C link-arg=-T${ROOT_DIR}/crates/unikernel/pvh.ld -C relocation-model=static -C code-model=small" \
+RUSTC_WRAPPER="" RUSTFLAGS="-C link-arg=-T${ROOT_DIR}/crates/unikernel/pvh.ld -C relocation-model=static -C llvm-args=-align-all-functions=5" \
     cargo build \
         --release \
         --manifest-path "$ROOT_DIR/Cargo.toml" \
