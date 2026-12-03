@@ -46,14 +46,14 @@ source = "git+https://github.com/sub-net/chaOS#db28ecdad89b9585cd7fe064352dfdd56
 
 [[package]]
 name = "chaos-sn-mc-blackwell"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chaos",
 ]
 
 [[package]]
 name = "host-proxy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chaos-drv-gb202",
  "chaos-ipc",
@@ -62,7 +62,7 @@ dependencies = [
 
 [[package]]
 name = "inference"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "libc"

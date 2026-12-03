@@ -93,7 +93,7 @@ fn load_nvidia_firmware(
 
 impl Module for BlackwellModule {
     const NAME: &'static str = "chaOS-sn-mc-blackwell";
-    const VERSION: &'static str = "0.1.0-m2";
+    const VERSION: &'static str = env!("CARGO_PKG_VERSION");
     #[cfg(feature = "uefi")]
     const STAGED_FILES: &'static [&'static str] = &[FW_FMC_BIN, FW_FMC_AUTH, FW_GSP_BIN];
 
