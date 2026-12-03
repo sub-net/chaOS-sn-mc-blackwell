@@ -305,8 +305,10 @@ fn infer_vram_bytes(gpu: &ProbedGpu) -> u64 {
 }
 
 fn ipc_poll_loop(shm: &ShmLayout, mut active_gsp: Option<(GspSession, MmioRegion)>) -> ! {
+    let mut idle_spins: u32 = 0;
     loop {
         if let Some(msg) = shm.h2g.try_pop() {
+            idle_spins = 0;
             match msg.kind() {
                 MsgType::Ping => {
                     kprintln!("[ipc]  rx Ping seq={} len={}", msg.seq, msg.flags);
@@ -337,8 +339,12 @@ fn ipc_poll_loop(shm: &ShmLayout, mut active_gsp: Option<(GspSession, MmioRegion
                     kprintln!("[ipc]  rx unhandled msg {:?} seq={}", other, msg.seq);
                 }
             }
-        } else {
+        } else if idle_spins < 4_096 {
+            idle_spins += 1;
             core::hint::spin_loop();
+        } else {
+            // Sleep in Ring-0 HLT via LAPIC one-shot timer (10 ms) for sub-1% idle host CPU.
+            let _ = chaos::idle_us(10_000);
         }
     }
 }
