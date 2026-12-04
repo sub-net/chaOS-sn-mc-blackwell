@@ -93,6 +93,17 @@ fn load_nvidia_firmware(
     None
 }
 
+fn load_compute_shader(ctx: &BootContext) -> Option<&'static [u8]> {
+    #[cfg(feature = "pvh")]
+    if let Some(archive) = ctx.initrd
+        && let Some(shader) = find_tar_entry(archive, "vecadd.bin")
+    {
+        return Some(shader);
+    }
+    let _ = ctx;
+    None
+}
+
 impl Module for BlackwellModule {
     const NAME: &'static str = "chaOS-sn-mc-blackwell";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
@@ -195,6 +206,26 @@ impl Module for BlackwellModule {
                                     rep.gpu_elapsed_ns
                                 ),
                                 Err(err) => kprintln!("[ce]   hardware proof failed: {:?}", err),
+                            }
+                            if let Some(shader) = load_compute_shader(ctx) {
+                                let mut csink = ctx.log_writer();
+                                match chaos::gb202::exec::run_compute_smoke_test(
+                                    &bar0,
+                                    bar1_region.as_ref(),
+                                    &mut s,
+                                    &mut ctx.dma,
+                                    shader,
+                                    &mut csink,
+                                ) {
+                                    Ok(rep) => kprintln!(
+                                        "[gr]   compute proof ok: rl={} chid={} elems={} dt={}ns",
+                                        rep.runlist_id,
+                                        rep.chid,
+                                        rep.elements_verified,
+                                        rep.gpu_elapsed_ns
+                                    ),
+                                    Err(err) => kprintln!("[gr]   compute proof failed: {:?}", err),
+                                }
                             }
                             active_gsp = Some((s, bar0));
                         }
