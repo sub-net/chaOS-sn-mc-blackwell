@@ -288,7 +288,7 @@ fn try_boot_gsp(
 
     let abi = detect_gsp_abi(&elf);
     let fb_size_bytes = gpu::read_usable_vram_bytes(bar0).unwrap_or_else(|| infer_vram_bytes(gpu));
-    let sys_info = GspSystemInfo::from_pci(
+    let mut sys_info = GspSystemInfo::from_pci(
         gpu.bar0.addr,
         gpu.bar1.map_or(0, |b| b.addr),
         gpu.pci.addr.bus,
@@ -297,6 +297,14 @@ fn try_boot_gsp(
         gpu.pci.vendor_id,
         gpu.pci.device_id,
         true,
+    );
+    sys_info.gpu_phys_inst_addr = gpu.bar2.map_or(0, |b| b.addr);
+    sys_info.pci_sub_id = gpu.subsystem_id;
+    kprintln!(
+        "[gpu]  BAR2/INST={:#018x} ({} MiB)  subsys={:#010x}",
+        sys_info.gpu_phys_inst_addr,
+        gpu.bar2.map_or(0, |b| b.size / (1024 * 1024)),
+        sys_info.pci_sub_id
     );
     let bootloader = load_bootloader(ctx);
     if let Some(bl) = bootloader {
@@ -308,12 +316,20 @@ fn try_boot_gsp(
             bl.manifest_offset
         );
     }
+    #[cfg(feature = "pvh")]
+    let external_bindata = ctx
+        .initrd
+        .and_then(|archive| find_tar_entry(archive, "ucodes.bin"));
+    #[cfg(not(feature = "pvh"))]
+    let external_bindata: Option<&[u8]> = None;
+
     let staged = StagedFirmware {
         fmc_image,
         fmc_auth,
         gsp_elf_image,
         gsp_signature,
         bootloader,
+        external_bindata,
         fb_size_bytes,
         sys_info,
         abi,
