@@ -1,12 +1,11 @@
 #![no_std]
 
-//! Bare-metal inference runtime scaffold.
-//!
-//! Populated in Milestone 4 with the `virtio-pmem` weight mapper, KV cache,
-//! RAM-resident PLE embedding lookup tables, and precompiled `sm_120a` kernel
-//! dispatch graph.
+//! Bare-metal inference runtime for `Qwen4-35B-A3B-NVFP4` on Blackwell (`sm_120a`).
 
-/// Target model family metadata for future weight-file header validation.
+pub mod format;
+pub mod kernels;
+
+/// Target model family metadata for weight-file header validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelProfile {
     /// Early bring-up preview architecture.

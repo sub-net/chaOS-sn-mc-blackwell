@@ -16,3 +16,4 @@ pvh = ["chaos/pvh"]
 
 [dependencies]
 chaos.workspace = true
+inference = { path = "../inference" }

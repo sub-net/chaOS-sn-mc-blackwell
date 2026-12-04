@@ -1,0 +1,574 @@
+//! Minimal zero-dependency OpenAI-compatible HTTP/1.1 + SSE server for `host-proxy`.
+//!
+//! Endpoints:
+//! - `GET  /health`
+//! - `GET  /v1/models`
+//! - `POST /v1/chat/completions` (streaming SSE & non-streaming JSON, Qwen4 `<think>` split)
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::model_store::{MappedModel, ShmClient};
+use crate::tokenizer::{Qwen4Tokenizer, StreamDecoder, TOK_ENDOFTEXT, TOK_THINK_END, TOK_THINK_START};
+
+pub struct ServerState {
+    pub model_name: String,
+    pub vram_mib: u64,
+    pub model: MappedModel,
+    pub tokenizer: Qwen4Tokenizer,
+    pub client: Mutex<ShmClient>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatRequest {
+    #[serde(default)]
+    model: Option<String>,
+    messages: Vec<ChatMessage>,
+    #[serde(default)]
+    max_tokens: Option<u32>,
+    #[serde(default)]
+    max_completion_tokens: Option<u32>,
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
+    stream: Option<bool>,
+    #[serde(default)]
+    stream_options: Option<StreamOptions>,
+    #[serde(default)]
+    chat_template_kwargs: Option<Value>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    tools: Option<Vec<Value>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamOptions {
+    #[serde(default)]
+    include_usage: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatMessage {
+    role: String,
+    #[serde(default)]
+    content: Value,
+}
+
+fn extract_content_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Array(arr) => {
+            let mut out = String::new();
+            for item in arr {
+                if let Some(t) = item.get("text").and_then(|x| x.as_str()) {
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(t);
+                }
+            }
+            out
+        }
+        _ => String::new(),
+    }
+}
+
+fn unix_ts() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn write_json_response(stream: &mut TcpStream, status: &str, body: &Value) {
+    let payload = body.to_string();
+    let hdr = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    let _ = stream.write_all(hdr.as_bytes());
+    let _ = stream.write_all(payload.as_bytes());
+    let _ = stream.flush();
+}
+
+fn write_sse_chunk(stream: &mut TcpStream, body: &Value) -> std::io::Result<()> {
+    let line = format!("data: {}\n\n", body);
+    stream.write_all(line.as_bytes())?;
+    stream.flush()
+}
+
+pub fn run_http_server(listen: &str, state: Arc<ServerState>) -> Result<(), String> {
+    let listener =
+        TcpListener::bind(listen).map_err(|e| format!("bind {listen} failed: {e}"))?;
+    eprintln!(
+        "[http] listening on http://{listen}  model={}  (OpenAI /v1/chat/completions + SSE)",
+        state.model_name
+    );
+
+    for incoming in listener.incoming() {
+        let Ok(stream) = incoming else {
+            continue;
+        };
+        let _ = stream.set_nodelay(true);
+        let st = Arc::clone(&state);
+        std::thread::spawn(move || {
+            handle_connection(stream, &st);
+        });
+    }
+    Ok(())
+}
+
+fn handle_connection(mut stream: TcpStream, state: &ServerState) {
+    let mut reader = match stream.try_clone() {
+        Ok(s) => BufReader::new(s),
+        Err(_) => return,
+    };
+
+    let mut req_line = String::new();
+    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+        return;
+    }
+    let parts: Vec<&str> = req_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        return;
+    }
+    let method = parts[0];
+    let path = parts[1].split('?').next().unwrap_or(parts[1]);
+
+    let mut content_length = 0usize;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            return;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+
+    let mut body = vec![0u8; content_length.min(4 * 1024 * 1024)];
+    if !body.is_empty() && reader.read_exact(&mut body).is_err() {
+        return;
+    }
+
+    match (method, path) {
+        ("GET", "/health") => {
+            write_json_response(
+                &mut stream,
+                "200 OK",
+                &json!({
+                    "status": "ok",
+                    "model": state.model_name,
+                    "backend": "chaOS-Ring0-GB202",
+                    "vram_mib": state.vram_mib,
+                }),
+            );
+        }
+        ("GET", "/v1/models") => {
+            write_json_response(
+                &mut stream,
+                "200 OK",
+                &json!({
+                    "object": "list",
+                    "data": [{
+                        "id": state.model_name,
+                        "object": "model",
+                        "created": unix_ts(),
+                        "owned_by": "chaOS",
+                    }]
+                }),
+            );
+        }
+        ("POST", "/v1/chat/completions") => {
+            handle_chat_completions(&mut stream, state, &body);
+        }
+        _ => {
+            write_json_response(
+                &mut stream,
+                "404 Not Found",
+                &json!({"error": {"message": format!("unknown endpoint {method} {path}")}}),
+            );
+        }
+    }
+}
+
+fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[u8]) {
+    let req: ChatRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => {
+            write_json_response(
+                stream,
+                "400 Bad Request",
+                &json!({"error": {"message": format!("invalid JSON: {e}")}}),
+            );
+            return;
+        }
+    };
+
+    let msgs: Vec<(String, String)> = req
+        .messages
+        .iter()
+        .map(|m| (m.role.clone(), extract_content_text(&m.content)))
+        .collect();
+    if msgs.is_empty() {
+        write_json_response(
+            stream,
+            "400 Bad Request",
+            &json!({"error": {"message": "messages must be non-empty"}}),
+        );
+        return;
+    }
+
+    let mut enable_thinking = true;
+    if let Some(ref eff) = req.reasoning_effort {
+        if eff.eq_ignore_ascii_case("off") || eff.eq_ignore_ascii_case("none") {
+            enable_thinking = false;
+        }
+    }
+    if let Some(ref kwargs) = req.chat_template_kwargs {
+        if let Some(b) = kwargs.get("enable_thinking").and_then(|v| v.as_bool()) {
+            enable_thinking = b;
+        }
+    }
+
+    let tools_json: Vec<String> = req
+        .tools
+        .as_ref()
+        .map(|ts| ts.iter().map(|t| t.to_string()).collect())
+        .unwrap_or_default();
+
+    let prompt = state
+        .tokenizer
+        .format_chat_prompt(&msgs, enable_thinking, &tools_json);
+    let prompt_tokens = state.tokenizer.encode(&prompt);
+    let prompt_len = prompt_tokens.len();
+    let max_tokens = req
+        .max_completion_tokens
+        .or(req.max_tokens)
+        .unwrap_or(512)
+        .clamp(1, 8192);
+    let temperature = req.temperature.unwrap_or(0.0);
+    let seed = req.seed.unwrap_or_else(unix_ts);
+    let is_stream = req.stream.unwrap_or(false);
+    let include_usage = req
+        .stream_options
+        .as_ref()
+        .is_some_and(|o| o.include_usage);
+    let model_id = req.model.unwrap_or_else(|| state.model_name.clone());
+    let req_id = format!("chatcmpl-chaos-{}", unix_ts());
+    let created = unix_ts();
+    let eos_id = state
+        .model
+        .header()
+        .map(|h| h.ple_eos_token_id)
+        .unwrap_or(TOK_ENDOFTEXT);
+
+    let mut client = state.client.lock().unwrap();
+    let wall_t0 = Instant::now();
+    if let Err(e) = client.reset_session(temperature, seed) {
+        write_json_response(
+            stream,
+            "500 Internal Server Error",
+            &json!({"error": {"message": e}}),
+        );
+        return;
+    }
+
+    let (first_tok, prefill_gpu_ns, mut prev2, mut prev1) =
+        match client.prefill(&state.model, &prompt_tokens, eos_id) {
+            Ok(v) => v,
+            Err(e) => {
+                write_json_response(
+                    stream,
+                    "500 Internal Server Error",
+                    &json!({"error": {"message": e}}),
+                );
+                return;
+            }
+        };
+    let ttft_ms = wall_t0.elapsed().as_secs_f64() * 1e3;
+
+    if is_stream {
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+        if stream.write_all(hdr.as_bytes()).is_err() {
+            return;
+        }
+    }
+
+    let mut in_think = enable_thinking;
+    let mut in_tool_call = false;
+    let mut tool_call_buf = String::new();
+    let mut streamed_tool_calls = 0usize;
+    let mut dec_think = StreamDecoder::new();
+    let mut dec_content = StreamDecoder::new();
+    let mut full_think = String::new();
+    let mut full_content = String::new();
+    let mut comp_tokens = 0u32;
+    let mut decode_gpu_ns = 0u64;
+    let mut cur_tok = first_tok;
+    let mut finish_reason = "length";
+
+    let decode_t0 = Instant::now();
+    for step in 0..max_tokens {
+        if state.tokenizer.is_stop_token(cur_tok) {
+            finish_reason = "stop";
+            break;
+        }
+        comp_tokens += 1;
+
+        if cur_tok == TOK_THINK_END {
+            in_think = false;
+        } else if cur_tok == TOK_THINK_START {
+            in_think = true;
+        } else {
+            let bytes = state.tokenizer.token_bytes(cur_tok);
+            let piece = if in_think {
+                let s = dec_think.push(bytes);
+                full_think.push_str(&s);
+                s
+            } else {
+                let s = dec_content.push(bytes);
+                full_content.push_str(&s);
+                s
+            };
+            if is_stream && !piece.is_empty() {
+                if in_think {
+                    let chunk = json!({
+                        "id": req_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_id,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {"reasoning_content": piece},
+                            "finish_reason": Value::Null,
+                        }]
+                    });
+                    if write_sse_chunk(stream, &chunk).is_err() {
+                        return;
+                    }
+                } else if in_tool_call || piece.contains("<tool_call>") {
+                    in_tool_call = true;
+                    tool_call_buf.push_str(&piece);
+                    if tool_call_buf.contains("</tool_call>") {
+                        let (_, parsed) = parse_qwen4_tool_calls(&tool_call_buf);
+                        for mut tc in parsed {
+                            tc["index"] = json!(streamed_tool_calls);
+                            streamed_tool_calls += 1;
+                            let chunk = json!({
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_id,
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {"tool_calls": [tc]},
+                                    "finish_reason": Value::Null,
+                                }]
+                            });
+                            if write_sse_chunk(stream, &chunk).is_err() {
+                                return;
+                            }
+                        }
+                        tool_call_buf.clear();
+                        in_tool_call = false;
+                    }
+                } else {
+                    let chunk = json!({
+                        "id": req_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_id,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {"content": piece},
+                            "finish_reason": Value::Null,
+                        }]
+                    });
+                    if write_sse_chunk(stream, &chunk).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+
+        if step + 1 >= max_tokens {
+            break;
+        }
+        match client.decode_one(&state.model, prev2, prev1, cur_tok, eos_id) {
+            Ok((next_tok, dt_ns, np2, np1)) => {
+                cur_tok = next_tok;
+                decode_gpu_ns = decode_gpu_ns.saturating_add(dt_ns);
+                prev2 = np2;
+                prev1 = np1;
+            }
+            Err(e) => {
+                eprintln!("[http] decode error: {e}");
+                break;
+            }
+        }
+    }
+
+    let tail_t = dec_think.flush();
+    let tail_c = dec_content.flush();
+    full_think.push_str(&tail_t);
+    full_content.push_str(&tail_c);
+
+    let decode_sec = decode_t0.elapsed().as_secs_f64().max(1e-6);
+    let decode_tps = (comp_tokens as f64) / decode_sec;
+    let total_tokens = prompt_len + (comp_tokens as usize);
+    eprintln!(
+        "[req]  prompt={} tok ({:.1}ms TTFT)  gen={} tok ({:.1} tok/s wall, {:.1} tok/s GPU)  finish={}",
+        prompt_len,
+        ttft_ms,
+        comp_tokens,
+        decode_tps,
+        if decode_gpu_ns > 0 {
+            ((comp_tokens.saturating_sub(1)) as f64) / ((decode_gpu_ns as f64) * 1e-9)
+        } else {
+            0.0
+        },
+        finish_reason
+    );
+
+    if is_stream {
+        let final_finish = if streamed_tool_calls > 0 && finish_reason == "stop" {
+            "tool_calls"
+        } else {
+            finish_reason
+        };
+        let fin = json!({
+            "id": req_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model_id,
+            "choices": [{
+                "index": 0,
+                "delta": {},
+                "finish_reason": final_finish,
+            }],
+            "usage": if include_usage {
+                json!({
+                    "prompt_tokens": prompt_len,
+                    "completion_tokens": comp_tokens,
+                    "total_tokens": total_tokens,
+                })
+            } else {
+                Value::Null
+            }
+        });
+        let _ = write_sse_chunk(stream, &fin);
+        let _ = stream.write_all(b"data: [DONE]\n\n");
+        let _ = stream.flush();
+    } else {
+        let (clean_content, tool_calls) = parse_qwen4_tool_calls(&full_content);
+        let final_finish = if !tool_calls.is_empty() && finish_reason == "stop" {
+            "tool_calls"
+        } else {
+            finish_reason
+        };
+        let mut msg = json!({
+            "role": "assistant",
+            "content": if clean_content.is_empty() && !tool_calls.is_empty() { Value::Null } else { json!(clean_content) },
+        });
+        if !tool_calls.is_empty() {
+            msg["tool_calls"] = json!(tool_calls);
+        }
+        if !full_think.is_empty() {
+            msg["reasoning_content"] = json!(full_think);
+        }
+        let resp = json!({
+            "id": req_id,
+            "object": "chat.completion",
+            "created": created,
+            "model": model_id,
+            "choices": [{
+                "index": 0,
+                "message": msg,
+                "finish_reason": final_finish,
+            }],
+            "usage": {
+                "prompt_tokens": prompt_len,
+                "completion_tokens": comp_tokens,
+                "total_tokens": total_tokens,
+            },
+            "timings": {
+                "ttft_ms": ttft_ms,
+                "prefill_gpu_ms": (prefill_gpu_ns as f64) * 1e-6,
+                "decode_gpu_ms": (decode_gpu_ns as f64) * 1e-6,
+                "decode_tok_per_s": decode_tps,
+            }
+        });
+        write_json_response(stream, "200 OK", &resp);
+    }
+}
+
+/// Parse Qwen4 `<tool_call>\n<function=NAME>\n<parameter=K>\nV\n</parameter>\n</function>\n</tool_call>`
+/// blocks into standard OpenAI `tool_calls` objects.
+fn parse_qwen4_tool_calls(text: &str) -> (String, Vec<Value>) {
+    let mut calls = Vec::new();
+    let mut clean = String::new();
+    let mut rest = text;
+    let mut idx = 0usize;
+
+    while let Some(start) = rest.find("<tool_call>") {
+        clean.push_str(&rest[..start]);
+        let after = &rest[start + "<tool_call>".len()..];
+        let Some(end) = after.find("</tool_call>") else {
+            clean.push_str(&rest[start..]);
+            return (clean.trim().to_string(), calls);
+        };
+        let block = &after[..end];
+        rest = &after[end + "</tool_call>".len()..];
+
+        if let Some(f_start) = block.find("<function=") {
+            let f_after = &block[f_start + "<function=".len()..];
+            if let Some(gt) = f_after.find('>') {
+                let fn_name = f_after[..gt].trim();
+                let mut params_area = &f_after[gt + 1..];
+                if let Some(f_end) = params_area.find("</function>") {
+                    params_area = &params_area[..f_end];
+                }
+                let mut args_map = serde_json::Map::new();
+                let mut p_rest = params_area;
+                while let Some(p_start) = p_rest.find("<parameter=") {
+                    let p_after = &p_rest[p_start + "<parameter=".len()..];
+                    let Some(p_gt) = p_after.find('>') else { break };
+                    let p_name = p_after[..p_gt].trim();
+                    let v_after = &p_after[p_gt + 1..];
+                    let Some(p_end) = v_after.find("</parameter>") else { break };
+                    let raw_val = v_after[..p_end].trim();
+                    let parsed_val: Value = serde_json::from_str(raw_val)
+                        .unwrap_or_else(|_| Value::String(raw_val.to_string()));
+                    args_map.insert(p_name.to_string(), parsed_val);
+                    p_rest = &v_after[p_end + "</parameter>".len()..];
+                }
+                calls.push(json!({
+                    "id": format!("call_chaos_{idx}"),
+                    "type": "function",
+                    "function": {
+                        "name": fn_name,
+                        "arguments": Value::Object(args_map).to_string(),
+                    }
+                }));
+                idx += 1;
+            }
+        }
+    }
+    clean.push_str(rest);
+    (clean.trim().to_string(), calls)
+}

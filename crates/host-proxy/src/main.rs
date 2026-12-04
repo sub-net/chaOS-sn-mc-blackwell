@@ -1,8 +1,9 @@
-//! Proxmox host shared-memory IPC client for `chaOS-sn-mc-blackwell`.
-//!
-//! Milestone 1 implements `ping`, `status`, and `shutdown` over the
-//! `ivshmem-plain` backing file (default `/dev/shm/chaos-blackwell-ipc`).
-//! Milestone 4 layers the OpenAI-compatible HTTP/SSE proxy and tokenizer on top.
+//! Host shared-memory IPC client, `.chaosbin` zero-pin loader, Qwen4 tokenizer,
+//! and OpenAI-compatible HTTP/SSE server for `chaOS-sn-mc-blackwell`.
+
+mod model_store;
+mod server;
+mod tokenizer;
 
 use std::env;
 use std::fs::OpenOptions;
@@ -10,13 +11,20 @@ use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use chaos_drv_gb202::gpu::{ChipId, card_name};
 use chaos_ipc::{GuestState, HostState, MIN_SHM_SIZE, Message, MsgType, ShmLayout};
 
+use crate::model_store::{MappedModel, ShmClient};
+use crate::server::{ServerState, run_http_server};
+use crate::tokenizer::{Qwen4Tokenizer, StreamDecoder, TOK_ENDOFTEXT};
+
 const DEFAULT_SHM_PATH: &str = "/dev/shm/chaos-blackwell-ipc";
+const DEFAULT_LISTEN: &str = "[::]:8004";
+const DEFAULT_MODEL_NAME: &str = "local-qwen4-38b";
 
 struct MappedShm {
     ptr: *mut u8,
@@ -169,6 +177,8 @@ fn usage() {
     eprintln!("  host-proxy status   [--shm PATH]");
     eprintln!("  host-proxy ping     [--shm PATH] [--count N] [--timeout-ms MS]");
     eprintln!("  host-proxy shutdown [--shm PATH] [--timeout-ms MS]");
+    eprintln!("  host-proxy serve    --model-bin PATH --tokenizer PATH [--shm PATH] [--listen ADDR] [--model NAME] [--max-seq N] [--skip-load]");
+    eprintln!("  host-proxy generate --model-bin PATH --tokenizer PATH --prompt TEXT [--shm PATH] [--max-tokens N] [--temp F] [--no-think] [--skip-load]");
 }
 
 fn main() -> ExitCode {
@@ -181,7 +191,17 @@ fn main() -> ExitCode {
     let cmd = args[0].as_str();
     let mut shm_path = PathBuf::from(DEFAULT_SHM_PATH);
     let mut count: u64 = 5;
-    let mut timeout_ms: u64 = 5000;
+    let mut timeout_ms: u64 = 15_000;
+    let mut model_bin: Option<PathBuf> = None;
+    let mut tokenizer_path: Option<PathBuf> = None;
+    let mut listen = DEFAULT_LISTEN.to_string();
+    let mut model_name = DEFAULT_MODEL_NAME.to_string();
+    let mut max_seq: u32 = 16_384;
+    let mut skip_load = false;
+    let mut prompt = String::from("What is 2 + 2? Answer with just the number.");
+    let mut max_tokens: u32 = 128;
+    let mut temp: f32 = 0.0;
+    let mut enable_thinking = true;
 
     let mut i = 1;
     while i < args.len() {
@@ -196,31 +216,55 @@ fn main() -> ExitCode {
             }
             "--count" => {
                 i += 1;
-                if i >= args.len() {
-                    eprintln!("--count requires a number");
-                    return ExitCode::from(2);
-                }
-                match args[i].parse() {
-                    Ok(v) => count = v,
-                    Err(e) => {
-                        eprintln!("invalid --count: {e}");
-                        return ExitCode::from(2);
-                    }
-                }
+                count = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(5);
             }
             "--timeout-ms" => {
                 i += 1;
-                if i >= args.len() {
-                    eprintln!("--timeout-ms requires a number");
-                    return ExitCode::from(2);
+                timeout_ms = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(15_000);
+            }
+            "--model-bin" => {
+                i += 1;
+                model_bin = args.get(i).map(PathBuf::from);
+            }
+            "--tokenizer" => {
+                i += 1;
+                tokenizer_path = args.get(i).map(PathBuf::from);
+            }
+            "--listen" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    listen = v.clone();
                 }
-                match args[i].parse() {
-                    Ok(v) => timeout_ms = v,
-                    Err(e) => {
-                        eprintln!("invalid --timeout-ms: {e}");
-                        return ExitCode::from(2);
-                    }
+            }
+            "--model" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    model_name = v.clone();
                 }
+            }
+            "--max-seq" => {
+                i += 1;
+                max_seq = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(16_384);
+            }
+            "--skip-load" => {
+                skip_load = true;
+            }
+            "--prompt" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    prompt = v.clone();
+                }
+            }
+            "--max-tokens" => {
+                i += 1;
+                max_tokens = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(128);
+            }
+            "--temp" => {
+                i += 1;
+                temp = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+            }
+            "--no-think" => {
+                enable_thinking = false;
             }
             other => {
                 eprintln!("unknown argument: {other}");
@@ -245,7 +289,6 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-
     let timeout = Duration::from_millis(timeout_ms);
 
     match cmd {
@@ -263,7 +306,6 @@ fn main() -> ExitCode {
                 .store(HostState::Ready as u32, Ordering::Release);
             print_status(shm);
 
-            // Query unikernel build tag first.
             let info_req = Message::new(MsgType::InfoRequest, 0, b"");
             match round_trip(shm, info_req, timeout) {
                 Ok((resp, rtt)) => {
@@ -284,7 +326,6 @@ fn main() -> ExitCode {
             let mut min_us = f64::INFINITY;
             let mut max_us = 0.0f64;
             let mut sum_us = 0.0f64;
-
             for seq in 1..=count {
                 let payload = format!("ping-{seq}");
                 let req = Message::new(MsgType::Ping, seq, payload.as_bytes());
@@ -313,7 +354,6 @@ fn main() -> ExitCode {
                     }
                 }
             }
-
             if count > 0 {
                 println!(
                     "summary         : {count}/{count} OK  min={min_us:.2} us  avg={:.2} us  max={max_us:.2} us",
@@ -342,6 +382,142 @@ fn main() -> ExitCode {
                     eprintln!("error: {e}");
                     return ExitCode::FAILURE;
                 }
+            }
+        }
+        "serve" | "generate" => {
+            let Some(mpath) = model_bin else {
+                eprintln!("--model-bin PATH is required for {cmd}");
+                return ExitCode::from(2);
+            };
+            let Some(tpath) = tokenizer_path else {
+                eprintln!("--tokenizer PATH is required for {cmd}");
+                return ExitCode::from(2);
+            };
+            if let Err(e) = wait_guest_ready(shm, timeout) {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+            shm.header
+                .host_state
+                .store(HostState::Ready as u32, Ordering::Release);
+            let vram_mib = shm.header.gpu_vram_bytes.load(Ordering::Acquire) / (1024 * 1024);
+
+            let t_tok = Instant::now();
+            let tokenizer = match Qwen4Tokenizer::from_tiktoken_file(&tpath) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("tokenizer load failed: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            eprintln!("[tok]  loaded {} in {:.2}s", tpath.display(), t_tok.elapsed().as_secs_f64());
+
+            let model = match MappedModel::open(&mpath) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("model open failed: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let mut client = match ShmClient::new(mapped.ptr, mapped.len) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("shm client init failed: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if !skip_load {
+                if let Err(e) = client.load_model(&model, max_seq) {
+                    eprintln!("model load failed: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+
+            if cmd == "serve" {
+                let state = Arc::new(ServerState {
+                    model_name,
+                    vram_mib,
+                    model,
+                    tokenizer,
+                    client: Mutex::new(client),
+                });
+                if let Err(e) = run_http_server(&listen, state) {
+                    eprintln!("http server error: {e}");
+                    return ExitCode::FAILURE;
+                }
+                ExitCode::SUCCESS
+            } else {
+                let formatted = tokenizer.format_chat_prompt(
+                    &[("user".to_string(), prompt.clone())],
+                    enable_thinking,
+                    &[],
+                );
+                let toks = tokenizer.encode(&formatted);
+                eprintln!("[gen]  prompt tokens ({}): {:?}", toks.len(), &toks);
+                let eos_id = model
+                    .header()
+                    .map(|h| h.ple_eos_token_id)
+                    .unwrap_or(TOK_ENDOFTEXT);
+                if let Err(e) = client.reset_session(temp, 42) {
+                    eprintln!("reset failed: {e}");
+                    return ExitCode::FAILURE;
+                }
+                let t0 = Instant::now();
+                let (mut cur, prefill_ns, mut p2, mut p1) =
+                    match client.prefill(&model, &toks, eos_id) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!("prefill failed: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                let ttft_ms = t0.elapsed().as_secs_f64() * 1e3;
+                let mut dec = StreamDecoder::new();
+                let mut gen_cnt = 0u32;
+                let mut dec_ns = 0u64;
+                let dec_t0 = Instant::now();
+                let mut gen_ids = Vec::new();
+                for step in 0..max_tokens {
+                    if tokenizer.is_stop_token(cur) {
+                        break;
+                    }
+                    gen_cnt += 1;
+                    gen_ids.push(cur);
+                    print!("{}", dec.push(tokenizer.token_bytes(cur)));
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                    if step + 1 >= max_tokens {
+                        break;
+                    }
+                    match client.decode_one(&model, p2, p1, cur, eos_id) {
+                        Ok((nx, ns, np2, np1)) => {
+                            cur = nx;
+                            dec_ns += ns;
+                            p2 = np2;
+                            p1 = np1;
+                        }
+                        Err(e) => {
+                            eprintln!("\ndecode error: {e}");
+                            break;
+                        }
+                    }
+                }
+                println!("{}", dec.flush());
+                let dec_s = dec_t0.elapsed().as_secs_f64().max(1e-6);
+                eprintln!(
+                    "[gen]  prompt={} tok (TTFT {:.1} ms, GPU {:.1} ms) | gen={} tok ({:.1} tok/s wall, {:.1} tok/s GPU) | ids={:?}",
+                    toks.len(),
+                    ttft_ms,
+                    (prefill_ns as f64) * 1e-6,
+                    gen_cnt,
+                    (gen_cnt as f64) / dec_s,
+                    if dec_ns > 0 {
+                        (gen_cnt.saturating_sub(1) as f64) / ((dec_ns as f64) * 1e-9)
+                    } else {
+                        0.0
+                    },
+                    &gen_ids[..gen_ids.len().min(16)]
+                );
+                ExitCode::SUCCESS
             }
         }
         _ => {

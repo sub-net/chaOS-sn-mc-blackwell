@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Compile clean-room Qwen4 sm_120a CUDA kernels into a Ring-0 chaOS kernel bundle.
+
+Produces `qwen4_kernels.bin` (magic `CHQ4KERN`) containing aligned SASS `.text.*`
+blobs + exact register counts, static shared-memory bytes, and barrier counts
+parsed directly from the `nvcc -arch=sm_120a -cubin` ELF64 output.
+
+Usage:
+    python3 build_kernels.py --src kernels/qwen4_sm120a.cu --out qwen4_kernels.bin
+"""
+
+import argparse
+import os
+import re
+import struct
+import subprocess
+import tempfile
+
+MAGIC = b"CHQ4KERN"
+VERSION = 1
+
+# Canonical kernel order — MUST match `KernelId` enum in `crates/inference/src/kernels.rs`.
+KERNEL_NAMES = [
+    "k_init_res_hc",
+    "k_bf16_to_f32",
+    "k_hc_norm",
+    "k_bf16_matvec",
+    "k_hc_up_mix",
+    "k_bf16_matvec_hc_combine",
+    "k_ple_fused",
+    "k_gdn_conv_silu",
+    "k_gdn_delta_rule",
+    "k_qsa_qk_rope_cache",
+    "k_qsa_gqa_decode",
+    "k_moe_router_topk8",
+    "k_moe_nvfp4_gate_up",
+    "k_moe_nvfp4_down",
+    "k_shared_gate_up_silu",
+    "k_add_scaled_hc_combine",
+    "k_sample_stage1",
+    "k_sample_stage2",
+]
+
+
+def parse_elf64_sections(elf: bytes) -> dict[str, tuple[int, int, int, int]]:
+    """Return {section_name: (sh_offset, sh_size, sh_info, sh_flags)}."""
+    e_shoff = struct.unpack_from("<Q", elf, 40)[0]
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", elf, 58)
+    str_off = e_shoff + e_shstrndx * e_shentsize
+    shstr_off, shstr_sz = struct.unpack_from("<QQ", elf, str_off + 24)
+    shstr = elf[shstr_off : shstr_off + shstr_sz]
+
+    out = {}
+    for i in range(e_shnum):
+        ent = e_shoff + i * e_shentsize
+        sh_name, sh_type, sh_flags, _sh_addr, sh_offset, sh_size, _sh_link, sh_info = (
+            struct.unpack_from("<IIQQQQII", elf, ent)
+        )
+        end = shstr.index(b"\0", sh_name)
+        name = shstr[sh_name:end].decode("ascii", errors="replace")
+        out[name] = (sh_offset, sh_size, sh_info, sh_flags)
+    return out
+
+
+def inspect_metadata(ptxas_log: str, cuobjdump: str, cubin_path: str) -> dict[str, dict]:
+    """Parse ptxas -v output + cuobjdump -sass to verify zero relocations/calls/cmem."""
+    sass_out = subprocess.check_output(
+        [cuobjdump, "-sass", cubin_path], text=True, stderr=subprocess.STDOUT
+    )
+
+    meta: dict[str, dict] = {
+        k: {"regs": 0, "smem": 0, "barriers": 0, "stack": 0, "has_call": False, "bad_cmem": []}
+        for k in KERNEL_NAMES
+    }
+
+    # Check global gmem usage (must be 0 bytes so no ELF relocations are needed)
+    for line in ptxas_log.splitlines():
+        gm = re.search(r"(\d+)\s+bytes gmem", line)
+        if gm and int(gm.group(1)) != 0:
+            raise RuntimeError(f"Unrelocated gmem detected in ptxas output: {line}")
+
+    cur_fn = None
+    for line in ptxas_log.splitlines():
+        m = re.search(r"Compiling entry function '(\w+)'", line)
+        if m:
+            cur_fn = m.group(1) if m.group(1) in meta else None
+            continue
+        if cur_fn:
+            sm = re.search(r"(\d+)\s+bytes stack frame", line)
+            if sm:
+                meta[cur_fn]["stack"] = int(sm.group(1))
+            rm = re.search(r"Used\s+(\d+)\s+registers", line)
+            if rm:
+                meta[cur_fn]["regs"] = int(rm.group(1))
+            bm = re.search(r"used\s+(\d+)\s+barriers", line)
+            if bm:
+                meta[cur_fn]["barriers"] = int(bm.group(1))
+            sh = re.search(r"(\d+)\s+bytes smem", line)
+            if sh:
+                meta[cur_fn]["smem"] = int(sh.group(1))
+
+    cur_fn = None
+    for line in sass_out.splitlines():
+        m = re.search(r"Function\s*:\s*(\w+)", line)
+        if m:
+            cur_fn = m.group(1) if m.group(1) in meta else None
+            continue
+        if cur_fn:
+            if re.search(r"\bCALL\.ABS\b", line):
+                meta[cur_fn]["has_call"] = True
+            for cm in re.findall(r"c\[0x([1-9a-fA-F][0-9a-fA-F]*)\]", line):
+                meta[cur_fn]["bad_cmem"].append(cm)
+    return meta
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--src", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--nvcc", default="/usr/local/cuda-13.5/bin/nvcc")
+    ap.add_argument("--cuobjdump", default="/usr/local/cuda-13.5/bin/cuobjdump")
+    args = ap.parse_args()
+
+    with tempfile.TemporaryDirectory() as td:
+        cubin = os.path.join(td, "qwen4.cubin")
+        cmd = [
+            args.nvcc,
+            "-arch=sm_120a",
+            "-cubin",
+            "-O3",
+            "--ptxas-options=-v",
+            args.src,
+            "-o",
+            cubin,
+        ]
+        print("[build]", " ".join(cmd))
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.stdout:
+            print(proc.stdout)
+        if proc.stderr:
+            print(proc.stderr)
+        if proc.returncode != 0:
+            raise SystemExit(proc.returncode)
+
+        elf = open(cubin, "rb").read()
+        sections = parse_elf64_sections(elf)
+        meta = inspect_metadata((proc.stdout or "") + "\n" + (proc.stderr or ""), args.cuobjdump, cubin)
+
+        # Header layout (256-byte aligned blobs):
+        #   magic[8] = "CHQ4KERN"
+        #   version: u32 = 1
+        #   count: u32 = len(KERNEL_NAMES)
+        #   entries[count]: (code_offset: u32, code_size: u32, regs: u16, barriers: u8, pad: u8, smem_bytes: u32) = 16 B each
+        hdr_size = 16 + len(KERNEL_NAMES) * 16
+        code_cursor = (hdr_size + 255) & ~255
+        entries = []
+        blobs = []
+
+        for name in KERNEL_NAMES:
+            sec_name = f".text.{name}"
+            if sec_name not in sections:
+                raise RuntimeError(f"Missing section {sec_name} in cubin!")
+            sh_off, sh_sz, sh_info, _ = sections[sec_name]
+            code = elf[sh_off : sh_off + sh_sz]
+
+            # Fallback regcount from ELF section sh_info high byte (NVIDIA cubin convention)
+            elf_regs = (sh_info >> 24) & 0xFF
+            regs = meta[name]["regs"] or elf_regs or 32
+            smem = meta[name]["smem"]
+            # Check `.nv.shared.<name>` as fallback for static shared memory
+            sh_smem_name = f".nv.shared.{name}"
+            if smem == 0 and sh_smem_name in sections:
+                smem = sections[sh_smem_name][1]
+            barriers = meta[name]["barriers"]
+            if meta[name]["has_call"]:
+                raise RuntimeError(f"Kernel {name} emitted external CALL instruction — must be fully inlined!")
+            if meta[name]["bad_cmem"]:
+                raise RuntimeError(f"Kernel {name} references non-zero constant bank(s): {set(meta[name]['bad_cmem'])}")
+            if meta[name]["stack"] != 0:
+                raise RuntimeError(f"Kernel {name} uses {meta[name]['stack']} B stack frame!")
+
+            # Also warn if any constant bank other than c[0x0] is referenced
+            entries.append((code_cursor, len(code), regs, barriers, smem))
+            blobs.append((code_cursor, code))
+            print(
+                f"  [{len(entries)-1:2d}] {name:22s} off={code_cursor:#07x} sz={len(code):5d} B  "
+                f"regs={regs:3d}  smem={smem:4d} B  bar={barriers}"
+            )
+            code_cursor = (code_cursor + len(code) + 255) & ~255
+
+        buf = bytearray(code_cursor)
+        struct.pack_into("<8sII", buf, 0, MAGIC, VERSION, len(KERNEL_NAMES))
+        for i, (off, sz, regs, bar, smem) in enumerate(entries):
+            struct.pack_into("<IIHBxI", buf, 16 + i * 16, off, sz, regs, bar, smem)
+        for off, code in blobs:
+            buf[off : off + len(code)] = code
+
+        with open(args.out, "wb") as f:
+            f.write(buf)
+        print(f"[build] WROTE {args.out} ({len(buf)} bytes, {len(KERNEL_NAMES)} kernels)")
+
+
+if __name__ == "__main__":
+    main()

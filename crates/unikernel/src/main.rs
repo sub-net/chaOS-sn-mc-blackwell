@@ -7,13 +7,16 @@
 //! ESP file staging, `ivshmem-plain` IPC, and the optional `gpu-gb202` driver
 //! (`ipv6` is disabled at compile time for a zero-network attack surface).
 
+mod qwen4;
+
 use chaos::gb202::firmware::{Elf64View, FmcAuth};
 use chaos::gb202::fsp;
 use chaos::gb202::gpu::{self, ProbedGpu};
 use chaos::gb202::gsp::{
     self, GspAbiVersion, GspSession, GspSystemInfo, StagedBootloader, StagedFirmware,
 };
-use chaos::ipc::{GspState, GuestState, Message, MsgType, ShmLayout};
+use chaos::gb202::runtime::BlackwellRuntime;
+use chaos::ipc::{BULK_CHUNK_MAX, BULK_OFFSET, GspState, GuestState, Message, MsgType, ShmLayout};
 use chaos::pci::MmioRegion;
 use chaos::pci::pci::{
     PCI_DEVICE_RTX_5090, PCI_DEVICE_RTX_PRO_6000_SERVER, PCI_DEVICE_RTX_PRO_6000_WS,
@@ -93,6 +96,17 @@ fn load_nvidia_firmware(
     None
 }
 
+fn load_qwen4_kernels(ctx: &BootContext) -> Option<&'static [u8]> {
+    #[cfg(feature = "pvh")]
+    if let Some(archive) = ctx.initrd
+        && let Some(bundle) = find_tar_entry(archive, "qwen4_kernels.bin")
+    {
+        return Some(bundle);
+    }
+    let _ = ctx;
+    None
+}
+
 fn load_compute_shader(ctx: &BootContext) -> Option<&'static [u8]> {
     #[cfg(feature = "pvh")]
     if let Some(archive) = ctx.initrd
@@ -133,7 +147,8 @@ impl Module for BlackwellModule {
 
         let mut gsp_state = GspState::Skipped;
         let mut gpu_vram_bytes = 0u64;
-        let mut active_gsp: Option<(GspSession, MmioRegion)> = None;
+        let mut active_gsp: Option<(GspSession, MmioRegion, Option<MmioRegion>)> = None;
+        let mut qwen4_engine: Option<qwen4::Qwen4Engine> = None;
 
         let probed_gpu: Option<ProbedGpu> = if let (Some(ecam), Some(dev)) = (ctx.ecam, nvidia_dev)
         {
@@ -189,45 +204,77 @@ impl Module for BlackwellModule {
                                 }
                                 unsafe { MmioRegion::new(b1.addr as usize, 0x20_0000) }
                             });
-                            let mut sink = ctx.log_writer();
-                            match chaos::gb202::exec::run_ce_dma_smoke_test(
-                                &bar0,
-                                bar1_region.as_ref(),
-                                &mut s,
-                                &mut ctx.dma,
-                                &mut sink,
-                            ) {
-                                Ok(rep) => kprintln!(
-                                    "[ce]   hardware proof ok: engine={:#x} rl={} chid={} bytes={} dt={}ns",
-                                    rep.engine_type,
-                                    rep.runlist_id,
-                                    rep.chid,
-                                    rep.bytes_copied,
-                                    rep.gpu_elapsed_ns
-                                ),
-                                Err(err) => kprintln!("[ce]   hardware proof failed: {:?}", err),
-                            }
-                            if let Some(shader) = load_compute_shader(ctx) {
-                                let mut csink = ctx.log_writer();
-                                match chaos::gb202::exec::run_compute_smoke_test(
+                            if let Some(kb) = load_qwen4_kernels(ctx) {
+                                let mut rsink = ctx.log_writer();
+                                match BlackwellRuntime::init(
                                     &bar0,
                                     bar1_region.as_ref(),
                                     &mut s,
                                     &mut ctx.dma,
-                                    shader,
-                                    &mut csink,
+                                    vram,
+                                    &mut rsink,
+                                ) {
+                                    Ok(rt) => {
+                                        match qwen4::Qwen4Engine::new(
+                                            rt,
+                                            &bar0,
+                                            bar1_region.as_ref(),
+                                            kb,
+                                        ) {
+                                            Ok(eng) => qwen4_engine = Some(eng),
+                                            Err(err) => {
+                                                let mut lsink = ctx.log_writer();
+                                                s.log_rm.drain_to(&mut lsink);
+                                                s.log_intr.drain_to(&mut lsink);
+                                                kprintln!("[q4]   engine init failed: {:?}", err)
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        kprintln!("[rt]   BlackwellRuntime init failed: {:?}", err)
+                                    }
+                                }
+                            } else {
+                                let mut sink = ctx.log_writer();
+                                match chaos::gb202::exec::run_ce_dma_smoke_test(
+                                    &bar0,
+                                    bar1_region.as_ref(),
+                                    &mut s,
+                                    &mut ctx.dma,
+                                    &mut sink,
                                 ) {
                                     Ok(rep) => kprintln!(
-                                        "[gr]   compute proof ok: rl={} chid={} elems={} dt={}ns",
+                                        "[ce]   hardware proof ok: engine={:#x} rl={} chid={} bytes={} dt={}ns",
+                                        rep.engine_type,
                                         rep.runlist_id,
                                         rep.chid,
-                                        rep.elements_verified,
+                                        rep.bytes_copied,
                                         rep.gpu_elapsed_ns
                                     ),
-                                    Err(err) => kprintln!("[gr]   compute proof failed: {:?}", err),
+                                    Err(err) => kprintln!("[ce]   hardware proof failed: {:?}", err),
+                                }
+                                if let Some(shader) = load_compute_shader(ctx) {
+                                    let mut csink = ctx.log_writer();
+                                    match chaos::gb202::exec::run_compute_smoke_test(
+                                        &bar0,
+                                        bar1_region.as_ref(),
+                                        &mut s,
+                                        &mut ctx.dma,
+                                        shader,
+                                        &mut csink,
+                                    ) {
+                                        Ok(rep) => kprintln!(
+                                            "[gr]   compute proof ok: rl={} chid={} elems={} dt={}ns",
+                                            rep.runlist_id,
+                                            rep.chid,
+                                            rep.elements_verified,
+                                            rep.gpu_elapsed_ns
+                                        ),
+                                        Err(err) => kprintln!("[gr]   compute proof failed: {:?}", err),
+                                    }
                                 }
                             }
-                            active_gsp = Some((s, bar0));
+                            active_gsp = Some((s, bar0, bar1_region));
                         }
                     }
                     Some(g)
@@ -264,7 +311,7 @@ impl Module for BlackwellModule {
         shm.set_guest_state(GuestState::Ready);
         kprintln!("[ipc]  ShmLayout initialized (READY). Entering poll loop.");
 
-        ipc_poll_loop(shm, active_gsp)
+        ipc_poll_loop(shm, active_gsp, qwen4_engine)
     }
 }
 
@@ -419,7 +466,31 @@ fn infer_vram_bytes(gpu: &ProbedGpu) -> u64 {
     }
 }
 
-fn ipc_poll_loop(shm: &ShmLayout, mut active_gsp: Option<(GspSession, MmioRegion)>) -> ! {
+fn push_reply(shm: &ShmLayout, msg: Message) {
+    while shm.g2h.try_push(msg).is_err() {
+        core::hint::spin_loop();
+    }
+}
+
+fn send_error(shm: &ShmLayout, seq: u64, code: u32) {
+    let reply = Message::new(MsgType::ErrorResponse, seq, &code.to_le_bytes());
+    push_reply(shm, reply);
+}
+
+fn shm_bulk_slice(shm: &ShmLayout, len: usize) -> Option<&'static [u8]> {
+    if len > BULK_CHUNK_MAX + 4 * 1024 * 1024 {
+        return None;
+    }
+    let base = (shm as *const ShmLayout as *const u8).wrapping_add(BULK_OFFSET);
+    // SAFETY: `ivshmem-plain` BAR2 is 16 MiB and identity-mapped at boot; `BULK_OFFSET` = 1 MiB.
+    Some(unsafe { core::slice::from_raw_parts(base, len) })
+}
+
+fn ipc_poll_loop(
+    shm: &ShmLayout,
+    mut active_gsp: Option<(GspSession, MmioRegion, Option<MmioRegion>)>,
+    mut qwen4_engine: Option<qwen4::Qwen4Engine>,
+) -> ! {
     let mut idle_spins: u32 = 0;
     loop {
         if let Some(msg) = shm.h2g.try_pop() {
@@ -427,21 +498,169 @@ fn ipc_poll_loop(shm: &ShmLayout, mut active_gsp: Option<(GspSession, MmioRegion
             match msg.kind() {
                 MsgType::Ping => {
                     kprintln!("[ipc]  rx Ping seq={} len={}", msg.seq, msg.flags);
-                    let reply = Message::new(MsgType::Pong, msg.seq, msg.payload_slice());
-                    while shm.g2h.try_push(reply).is_err() {
-                        core::hint::spin_loop();
-                    }
+                    push_reply(shm, Message::new(MsgType::Pong, msg.seq, msg.payload_slice()));
                 }
                 MsgType::InfoRequest => {
                     kprintln!("[ipc]  rx InfoRequest seq={}", msg.seq);
-                    let reply = Message::new(MsgType::InfoResponse, msg.seq, b"chaOS-sn-mc-blackwell");
-                    while shm.g2h.try_push(reply).is_err() {
-                        core::hint::spin_loop();
+                    push_reply(
+                        shm,
+                        Message::new(MsgType::InfoResponse, msg.seq, b"chaOS-sn-mc-blackwell"),
+                    );
+                }
+                MsgType::ModelInit => {
+                    let p = msg.payload_slice();
+                    let hdr_len = if p.len() >= 4 {
+                        u32::from_le_bytes(p[0..4].try_into().unwrap()) as usize
+                    } else {
+                        0
+                    };
+                    let max_seq = if p.len() >= 8 {
+                        u32::from_le_bytes(p[4..8].try_into().unwrap())
+                    } else {
+                        qwen4::DEFAULT_MAX_SEQ_LEN
+                    };
+                    if let (Some(eng), Some((_, bar0, bar1)), Some(bulk)) = (
+                        qwen4_engine.as_mut(),
+                        active_gsp.as_ref(),
+                        shm_bulk_slice(shm, hdr_len),
+                    ) {
+                        match eng.init_model(bar0, bar1.as_ref(), bulk, max_seq) {
+                            Ok(()) => {
+                                push_reply(shm, Message::new(MsgType::ModelAck, msg.seq, &[]));
+                            }
+                            Err(err) => {
+                                kprintln!("[q4]   ModelInit failed: {:?}", err);
+                                send_error(shm, msg.seq, 1);
+                            }
+                        }
+                    } else {
+                        send_error(shm, msg.seq, 2);
+                    }
+                }
+                MsgType::ModelChunk => {
+                    let p = msg.payload_slice();
+                    if p.len() >= 12
+                        && let (Some(eng), Some((_, bar0, bar1))) =
+                            (qwen4_engine.as_mut(), active_gsp.as_ref())
+                    {
+                        let vram_off = u64::from_le_bytes(p[0..8].try_into().unwrap());
+                        let len = u32::from_le_bytes(p[8..12].try_into().unwrap()) as usize;
+                        if let Some(bulk) = shm_bulk_slice(shm, len) {
+                            match eng.upload_weight_chunk(bar0, bar1.as_ref(), vram_off, bulk) {
+                                Ok(()) => {
+                                    push_reply(shm, Message::new(MsgType::ModelAck, msg.seq, &[]));
+                                }
+                                Err(err) => {
+                                    kprintln!("[q4]   ModelChunk@{:#x} failed: {:?}", vram_off, err);
+                                    send_error(shm, msg.seq, 3);
+                                }
+                            }
+                        } else {
+                            send_error(shm, msg.seq, 4);
+                        }
+                    } else {
+                        send_error(shm, msg.seq, 5);
+                    }
+                }
+                MsgType::ModelFinalize => {
+                    if let Some(eng) = qwen4_engine.as_mut() {
+                        match eng.finalize_graph() {
+                            Ok(n_qmds) => {
+                                push_reply(
+                                    shm,
+                                    Message::new(
+                                        MsgType::ModelAck,
+                                        msg.seq,
+                                        &(n_qmds as u32).to_le_bytes(),
+                                    ),
+                                );
+                            }
+                            Err(err) => {
+                                kprintln!("[q4]   ModelFinalize failed: {:?}", err);
+                                send_error(shm, msg.seq, 6);
+                            }
+                        }
+                    } else {
+                        send_error(shm, msg.seq, 7);
+                    }
+                }
+                MsgType::SessionReset => {
+                    let p = msg.payload_slice();
+                    let temp = if p.len() >= 4 {
+                        f32::from_le_bytes(p[0..4].try_into().unwrap())
+                    } else {
+                        0.0
+                    };
+                    let seed = if p.len() >= 12 {
+                        u64::from_le_bytes(p[4..12].try_into().unwrap())
+                    } else {
+                        1
+                    };
+                    if let (Some(eng), Some((_, bar0, bar1))) =
+                        (qwen4_engine.as_mut(), active_gsp.as_ref())
+                    {
+                        match eng.reset_session(bar0, bar1.as_ref(), temp, seed) {
+                            Ok(()) => {
+                                push_reply(shm, Message::new(MsgType::ModelAck, msg.seq, &[]));
+                            }
+                            Err(err) => {
+                                kprintln!("[q4]   SessionReset failed: {:?}", err);
+                                send_error(shm, msg.seq, 8);
+                            }
+                        }
+                    } else {
+                        send_error(shm, msg.seq, 9);
+                    }
+                }
+                MsgType::TokenStep => {
+                    let p = msg.payload_slice();
+                    if p.len() >= 8
+                        && let (Some(eng), Some((session, bar0, bar1))) =
+                            (qwen4_engine.as_mut(), active_gsp.as_mut())
+                    {
+                        let tok_count = u32::from_le_bytes(p[0..4].try_into().unwrap());
+                        let want_sample = u32::from_le_bytes(p[4..8].try_into().unwrap()) != 0;
+                        let byte_len = (tok_count as usize).saturating_mul(8192);
+                        if let Some(bulk) = shm_bulk_slice(shm, byte_len) {
+                            match eng.step_tokens(bar0, bar1.as_ref(), bulk, tok_count, want_sample)
+                            {
+                                Ok((tok_id, gpu_ns)) => {
+                                    let mut out = [0u8; 12];
+                                    out[0..4].copy_from_slice(&tok_id.to_le_bytes());
+                                    out[4..12].copy_from_slice(&gpu_ns.to_le_bytes());
+                                    let kind = if want_sample {
+                                        MsgType::OutputToken
+                                    } else {
+                                        MsgType::ModelAck
+                                    };
+                                    push_reply(shm, Message::new(kind, msg.seq, &out));
+                                }
+                                Err(err) => {
+                                    let (gg, gp, pb, qm) = eng.rt.debug_gr_state(bar0);
+                                    kprintln!(
+                                        "[q4]   TokenStep failed: {:?} (GP_GET={} GP_PUT={} pb={}B qmds={})",
+                                        err, gg, gp, pb, qm
+                                    );
+                                    let mut lsink = chaos::serial::LogWriter;
+                                    session.log_rm.drain_to(&mut lsink);
+                                    session.log_intr.drain_to(&mut lsink);
+                                    send_error(shm, msg.seq, 10);
+                                }
+                            }
+                        } else {
+                            send_error(shm, msg.seq, 11);
+                        }
+                    } else {
+                        send_error(shm, msg.seq, 12);
                     }
                 }
                 MsgType::Shutdown => {
                     kprintln!("[ipc]  rx Shutdown seq={} -> halting guest", msg.seq);
-                    if let Some((ref mut session, ref bar0)) = active_gsp {
+                    if let Some((ref mut session, ref bar0, _)) = active_gsp {
+                        if let Some(eng) = qwen4_engine.take() {
+                            kprintln!("[rt]   freeing BlackwellRuntime channels...");
+                            eng.shutdown(bar0, session);
+                        }
                         kprintln!("[gsp]  unloading GSP-RM driver cleanly...");
                         let _ = session.unload_driver(bar0, 5_000_000);
                     }
@@ -454,7 +673,7 @@ fn ipc_poll_loop(shm: &ShmLayout, mut active_gsp: Option<(GspSession, MmioRegion
                     kprintln!("[ipc]  rx unhandled msg {:?} seq={}", other, msg.seq);
                 }
             }
-        } else if idle_spins < 4_096 {
+        } else if idle_spins < 200_000 {
             idle_spins += 1;
             core::hint::spin_loop();
         } else {
