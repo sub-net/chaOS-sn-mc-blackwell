@@ -563,8 +563,10 @@ fn ipc_poll_loop(
                     }
                 }
                 MsgType::ModelFinalize => {
-                    if let Some(eng) = qwen4_engine.as_mut() {
-                        match eng.finalize_graph() {
+                    if let (Some(eng), Some((_, bar0, bar1))) =
+                        (qwen4_engine.as_mut(), active_gsp.as_ref())
+                    {
+                        match eng.finalize_graph(bar0, bar1.as_ref()) {
                             Ok(n_qmds) => {
                                 push_reply(
                                     shm,
