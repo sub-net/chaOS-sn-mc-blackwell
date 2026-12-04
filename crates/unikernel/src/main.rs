@@ -170,7 +170,32 @@ impl Module for BlackwellModule {
                         let (st, vram, sess) = try_boot_gsp(ctx, &bar0, &g);
                         gsp_state = st;
                         gpu_vram_bytes = vram;
-                        if let Some(s) = sess {
+                        if let Some(mut s) = sess {
+                            let bar1_region = g.bar1.map(|b1| {
+                                #[cfg(feature = "pvh")]
+                                unsafe {
+                                    let _ = chaos::paging::ensure_identity_mapped(b1.addr, 0x20_0000);
+                                }
+                                unsafe { MmioRegion::new(b1.addr as usize, 0x20_0000) }
+                            });
+                            let mut sink = ctx.log_writer();
+                            match chaos::gb202::exec::run_ce_dma_smoke_test(
+                                &bar0,
+                                bar1_region.as_ref(),
+                                &mut s,
+                                &mut ctx.dma,
+                                &mut sink,
+                            ) {
+                                Ok(rep) => kprintln!(
+                                    "[ce]   hardware proof ok: engine={:#x} rl={} chid={} bytes={} dt={}ns",
+                                    rep.engine_type,
+                                    rep.runlist_id,
+                                    rep.chid,
+                                    rep.bytes_copied,
+                                    rep.gpu_elapsed_ns
+                                ),
+                                Err(err) => kprintln!("[ce]   hardware proof failed: {:?}", err),
+                            }
                             active_gsp = Some((s, bar0));
                         }
                     }
