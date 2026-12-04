@@ -10,7 +10,9 @@
 use chaos::gb202::firmware::{Elf64View, FmcAuth};
 use chaos::gb202::fsp;
 use chaos::gb202::gpu::{self, ProbedGpu};
-use chaos::gb202::gsp::{self, GspAbiVersion, GspSession, GspSystemInfo, StagedFirmware};
+use chaos::gb202::gsp::{
+    self, GspAbiVersion, GspSession, GspSystemInfo, StagedBootloader, StagedFirmware,
+};
 use chaos::ipc::{GspState, GuestState, Message, MsgType, ShmLayout};
 use chaos::pci::MmioRegion;
 use chaos::pci::pci::{
@@ -219,6 +221,36 @@ fn detect_gsp_abi(elf: &Elf64View<'_>) -> GspAbiVersion {
     GspAbiVersion::R620
 }
 
+fn load_bootloader(ctx: &BootContext) -> Option<StagedBootloader<'static>> {
+    #[cfg(feature = "pvh")]
+    if let Some(archive) = ctx.initrd
+        && let (Some(img), Some(desc)) = (
+            find_tar_entry(archive, "bootloader.bin"),
+            find_tar_entry(archive, "bootloader.desc"),
+        )
+        && desc.len() >= 0x34
+    {
+        let ver = u32::from_le_bytes(desc[0..4].try_into().ok()?);
+        let (code_offset, data_offset, manifest_offset) = if ver >= 5 {
+            (
+                u32::from_le_bytes(desc[0x30..0x34].try_into().ok()?) as u64,
+                u32::from_le_bytes(desc[0x28..0x2c].try_into().ok()?) as u64,
+                u32::from_le_bytes(desc[0x20..0x24].try_into().ok()?) as u64,
+            )
+        } else {
+            (0, 0, 0)
+        };
+        return Some(StagedBootloader {
+            image: img,
+            code_offset,
+            data_offset,
+            manifest_offset,
+        });
+    }
+    let _ = ctx;
+    None
+}
+
 fn try_boot_gsp(
     ctx: &mut BootContext,
     bar0: &MmioRegion,
@@ -266,11 +298,22 @@ fn try_boot_gsp(
         gpu.pci.device_id,
         true,
     );
+    let bootloader = load_bootloader(ctx);
+    if let Some(bl) = bootloader {
+        kprintln!(
+            "[fw]   staged GB202 bootloader ({} B, code={:#x} data={:#x} manifest={:#x})",
+            bl.image.len(),
+            bl.code_offset,
+            bl.data_offset,
+            bl.manifest_offset
+        );
+    }
     let staged = StagedFirmware {
         fmc_image,
         fmc_auth,
         gsp_elf_image,
         gsp_signature,
+        bootloader,
         fb_size_bytes,
         sys_info,
         abi,
