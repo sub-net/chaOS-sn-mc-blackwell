@@ -18,6 +18,11 @@ pub const DF2_NUM_TAPS: usize = 5;
 pub const DF2_WINDOW: u32 = 2048;
 pub const DF2_RING_CAP: u32 = 2112;
 pub const DF2_MASK_TOKEN_ID: u32 = 248_077;
+/// `DFlash2Offsets.flags` bit 0: draft block attention is bidirectional (`is_causal: false`).
+pub const DF2_FLAG_NON_CAUSAL: u32 = 1 << 0;
+/// `DFlash2Offsets.flags` bit 1: tap 4-stream HC mean at end of completed layer `li == tl`
+/// (otherwise tap post-HC-mix `CUR` at start of layer `li == tl + 1`).
+pub const DF2_FLAG_TAP_HC_MEAN: u32 = 1 << 1;
 
 /// Offsets (relative to GPU `vram_base_va`) for one DFlash2 sliding-window drafter layer.
 #[repr(C)]
@@ -53,7 +58,7 @@ pub struct DFlash2Offsets {
     pub head_dim: u32,
     pub rope_theta: f32,
     pub target_layers: [u32; DF2_NUM_TAPS],
-    pub _pad: u32,
+    pub flags: u32,
     pub fc: u64,
     pub hidden_norm: u64,
     pub norm: u64,

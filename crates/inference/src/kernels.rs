@@ -5,7 +5,7 @@ use core::mem::size_of;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHQ4KERN";
 pub const KERNEL_VERSION: u32 = 1;
-pub const NUM_KERNELS: usize = 72;
+pub const NUM_KERNELS: usize = 90;
 pub const PREFILL_MAX_BATCH: usize = 16;
 pub const MAX_BATCH_SLOTS: usize = 4;
 
@@ -21,6 +21,11 @@ pub const STEP_MODE_CACHE_INFO: u32 = 7;
 pub const STEP_MODE_SLOT_RESET: u32 = 8;
 pub const STEP_MODE_SLOT_CACHE_RESTORE: u32 = 9;
 pub const STEP_MODE_MB_STEP: u32 = 10;
+pub const STEP_MODE_MB_DF_DRAFT: u32 = 11;
+pub const STEP_MODE_MB_DF_VERIFY: u32 = 12;
+pub const STEP_MODE_SLOT_PREFILL: u32 = 13;
+pub const STEP_MODE_PF_STAGE: u32 = 14;
+pub const STEP_MODE_PF_EXEC: u32 = 15;
 
 /// Canonical kernel indices matching `tools/build_kernels.py` `KERNEL_NAMES`.
 #[repr(usize)]
@@ -98,6 +103,24 @@ pub enum KernelId {
     MbQsaQkRopeCache = 69,
     MbQsaGqaDecode = 70,
     MbArgmaxS1 = 71,
+    MbGdnCommitConvAll = 72,
+    MbGdnCommitSAll = 73,
+    MbPleCommitConv = 74,
+    MbDfInitBlock = 75,
+    MbDfQkRopeRing = 76,
+    MbDfWindowGqa = 77,
+    MbDfSelectPath = 78,
+    TcI8Gemm = 79,
+    TcBf16Gemm = 80,
+    PHcMixQuant = 81,
+    PMoeGroupCsr = 82,
+    PMoeNvfp4GateUp = 83,
+    PMoeNvfp4DownAcc = 84,
+    PMoeAddHc = 85,
+    PQsaGqaPrefill = 86,
+    PGdnChunk64Prep = 87,
+    PGdnChunk64Recur = 88,
+    PGdnChunk64Out = 89,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -275,51 +298,51 @@ pub mod scratch {
 /// `K_RING` starts at `RING_BASE` (`0x02A0_0000`); `V_RING` follows immediately at
 /// `RING_BASE + align_up(5 * hdr.df2_ring_layer_stride(), 1 MiB)`.
 pub mod df {
-    pub const RING_BASE: u64 = 0x02A0_0000;
+    pub const RING_BASE: u64 = 0x0520_0000;
 
     pub const GDN_PARAM_PTRS: u64 = 0x0000_0000;   // 2 KiB  [<=64, 2] U64 (T=3 / active)
     pub const GDN_PARAM_PTRS_T1: u64 = 0x0000_0800;// 2 KiB  [<=64, 2] U64 (T=1)
     pub const MASK_BF16: u64 = 0x0000_1000;        // 8 KiB  [<=2560] BF16
-    pub const ANCHOR_BF16: u64 = 0x0000_3000;      // 8 KiB  [<=2560] BF16
-    pub const OUT_ARGMAX: u64 = 0x0000_5000;       // 4 KiB  [8] U32
-    pub const DRAFT_IDS: u64 = 0x0000_6000;        // 4 KiB  [8] U32
-    pub const CAND_VALS: u64 = 0x0000_7000;        // 4 KiB  [8, 16] F32
-    pub const CAND_IDS: u64 = 0x0000_8000;         // 4 KiB  [8, 16] U32
-    pub const SEL_G: u64 = 0x0000_9000;            // 8 KiB  [8, 256] F32
-    pub const PART_VALS: u64 = 0x0001_0000;        // 32 KiB [8, 64, 16] F32
-    pub const PART_IDS: u64 = 0x0001_8000;         // 32 KiB [8, 64, 16] U32
+    pub const ANCHOR_BF16: u64 = 0x0000_3000;      // 32 KiB [4, <=2560] BF16 (up to 4 anchors for MB-DF2)
+    pub const OUT_ARGMAX: u64 = 0x0000_B000;       // 4 KiB  [16] U32
+    pub const DRAFT_IDS: u64 = 0x0000_C000;        // 4 KiB  [4, 8] U32
+    pub const CAND_VALS: u64 = 0x0000_D000;        // 4 KiB  [16, 16] F32
+    pub const CAND_IDS: u64 = 0x0000_E000;         // 4 KiB  [16, 16] U32
+    pub const SEL_G: u64 = 0x0001_0000;            // 16 KiB [16, 256] F32
+    pub const PART_VALS: u64 = 0x0002_0000;        // 64 KiB [16, 64, 16] F32
+    pub const PART_IDS: u64 = 0x0003_0000;         // 64 KiB [16, 64, 16] U32
 
-    pub const TAPS: u64 = 0x0002_0000;             // 896 KiB [16, <=12800] F32
-    pub const TAPS_I8: u64 = 0x0010_0000;          // 256 KiB [16, <=12800] S8
-    pub const TAPS_SC: u64 = 0x0014_0000;          // 4 KiB   [16] F32
-    pub const CTX_F32: u64 = 0x0015_0000;          // 256 KiB [16, <=2560] F32
-    pub const CTX_I8: u64 = 0x0019_0000;           // 64 KiB  [16, <=2560] S8
-    pub const CTX_SC: u64 = 0x001A_0000;           // 4 KiB   [16] F32
+    pub const TAPS: u64 = 0x0004_0000;             // 896 KiB [16, <=12800] F32
+    pub const TAPS_I8: u64 = 0x0012_0000;          // 256 KiB [16, <=12800] S8
+    pub const TAPS_SC: u64 = 0x0016_0000;          // 4 KiB   [16] F32
+    pub const CTX_F32: u64 = 0x0017_0000;          // 256 KiB [16, <=2560] F32
+    pub const CTX_I8: u64 = 0x001B_0000;           // 64 KiB  [16, <=2560] S8
+    pub const CTX_SC: u64 = 0x001C_0000;           // 4 KiB   [16] F32
 
-    pub const X: u64 = 0x001B_0000;                // 128 KiB [8, <=2560] F32
-    pub const XN: u64 = 0x001D_0000;               // 128 KiB [8, <=2560] F32
-    pub const XN_I8: u64 = 0x001F_0000;            // 32 KiB  [8, <=2560] S8
-    pub const XN_SC: u64 = 0x001F_8000;            // 4 KiB   [8] F32
-    pub const DYN: u64 = 0x0020_0000;              // 32 KiB  [8, <=640] F32
-    pub const CONV_I8: u64 = 0x0020_8000;          // 32 KiB  [8, <=2560] S8
-    pub const CONV_SC: u64 = 0x0021_0000;          // 4 KiB   [8] F32
-    pub const Q_RAW: u64 = 0x0022_0000;            // 128 KiB [8, <=4096] F32
-    pub const Q_ROT: u64 = 0x0024_0000;            // 128 KiB [8, <=4096] F32
-    pub const K_RAW: u64 = 0x0026_0000;            // 64 KiB  [16, <=1024] F32
-    pub const V_RAW: u64 = 0x0027_0000;            // 64 KiB  [16, <=1024] F32
-    pub const ATTN_OUT: u64 = 0x0028_0000;         // 128 KiB [8, <=4096] F32
-    pub const TMP: u64 = 0x002A_0000;              // 128 KiB [8, <=2560] F32
-    pub const GATE: u64 = 0x002C_0000;             // 256 KiB [8, <=7680] F32
-    pub const UP: u64 = 0x0030_0000;               // 256 KiB [8, <=7680] F32
-    pub const H_I8: u64 = 0x0034_0000;             // 64 KiB  [8, <=7680] S8
-    pub const H_SC: u64 = 0x0035_0000;             // 4 KiB   [8] F32
+    pub const X: u64 = 0x001D_0000;                // 256 KiB [16, <=2560] F32
+    pub const XN: u64 = 0x0021_0000;               // 256 KiB [16, <=2560] F32
+    pub const XN_I8: u64 = 0x0025_0000;            // 64 KiB  [16, <=2560] S8
+    pub const XN_SC: u64 = 0x0026_0000;            // 4 KiB   [16] F32
+    pub const DYN: u64 = 0x0027_0000;              // 64 KiB  [16, <=640] F32
+    pub const CONV_I8: u64 = 0x0028_0000;          // 64 KiB  [16, <=4096] S8
+    pub const CONV_SC: u64 = 0x0029_0000;          // 4 KiB   [16] F32
+    pub const Q_RAW: u64 = 0x002A_0000;            // 256 KiB [16, <=4096] F32
+    pub const Q_ROT: u64 = 0x002E_0000;            // 256 KiB [16, <=4096] F32
+    pub const K_RAW: u64 = 0x0032_0000;            // 64 KiB  [16, <=1024] F32
+    pub const V_RAW: u64 = 0x0033_0000;            // 64 KiB  [16, <=1024] F32
+    pub const ATTN_OUT: u64 = 0x0034_0000;         // 256 KiB [16, <=4096] F32
+    pub const TMP: u64 = 0x0038_0000;              // 256 KiB [16, <=2560] F32
+    pub const GATE: u64 = 0x003C_0000;             // 512 KiB [16, <=7680] F32
+    pub const UP: u64 = 0x0044_0000;               // 512 KiB [16, <=7680] F32
+    pub const H_I8: u64 = 0x004C_0000;             // 128 KiB [16, <=7680] S8
+    pub const H_SC: u64 = 0x004E_0000;             // 4 KiB   [16] F32
 
-    pub const PLE_BACKUP: u64 = 0x0036_0000;       // 384 KiB [9, <=10240] F32
-    pub const PLE_GVN_SAVE: u64 = 0x003C_0000;     // 384 KiB [8, <=10240] F32
-    pub const GDN_SAVE_AB: u64 = 0x0042_0000;      // 256 KiB [<=54, 8, <=96] F32
-    pub const GDN_SAVE_CONV_IN: u64 = 0x0046_0000; // 14 MiB  [<=54, 8, <=10240] F32
-    pub const GDN_SAVE_QKV: u64 = 0x0126_0000;     // 14 MiB  [<=54, 8, <=10240] F32
-    pub const LOGITS_B8: u64 = 0x0206_0000;        // 8 MiB   [8, 248320] F32
+    pub const PLE_BACKUP: u64 = 0x0050_0000;       // 1.5 MiB [4, 9, <=10240] F32
+    pub const PLE_GVN_SAVE: u64 = 0x0068_0000;     // 768 KiB [16, <=10240] F32
+    pub const GDN_SAVE_AB: u64 = 0x0074_0000;      // 512 KiB [<=54, 16, <=96] F32
+    pub const GDN_SAVE_CONV_IN: u64 = 0x007C_0000; // 28 MiB  [<=54, 16, <=10240] F32
+    pub const GDN_SAVE_QKV: u64 = 0x023C_0000;     // 28 MiB  [<=54, 16, <=10240] F32
+    pub const LOGITS_B8: u64 = 0x03FC_0000;        // 16 MiB  [16, 248320] F32
 }
 
 #[inline]
@@ -942,10 +965,11 @@ pub struct PBQuantI8 {
 #[derive(Clone, Copy)]
 pub struct PBTapCopy {
     pub df_taps: u64,
-    pub cur: u64,
+    pub src: u64,
     pub slot: u32,
     pub hidden_size: u32,
     pub batch_ptr: u64,
+    pub tap_hc_mean: u32,
 }
 
 #[repr(C)]
@@ -1012,6 +1036,8 @@ pub struct PDfConv2PreQuant {
     pub dyn_in: u64,
     pub base_k: u64,
     pub hidden_size: u32,
+    pub block_size: u32,
+    pub batch_ptr: u64,
 }
 
 #[repr(C)]
@@ -1022,6 +1048,8 @@ pub struct PDfConv2PostAdd {
     pub dyn_in: u64,
     pub base_k: u64,
     pub hidden_size: u32,
+    pub block_size: u32,
+    pub batch_ptr: u64,
 }
 
 #[repr(C)]
@@ -1053,6 +1081,8 @@ pub struct PDfWindowGqa {
     pub pos_ptr: u64,
     pub df_q_heads: u32,
     pub df_kv_heads: u32,
+    pub is_causal: u32,
+    pub block_size: u32,
 }
 
 #[repr(C)]
@@ -1063,6 +1093,8 @@ pub struct PDfSwigluQuant {
     pub gate: u64,
     pub up: u64,
     pub df_inter: u32,
+    pub _pad: u32,
+    pub batch_ptr: u64,
 }
 
 #[repr(C)]
@@ -1176,14 +1208,18 @@ pub struct PLoopMixerFinish {
     pub hidden_size: u32,
 }
 
-/// Multi-slot continuous batch descriptor placed at `scratch::MB_DESC` (248 B).
+/// Multi-slot continuous batch + DFlash2 descriptor placed at `scratch::MB_DESC` (352 B).
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct MbBatchDesc {
     pub batch_size: u32,
+    pub tokens_per_lane: u32,
+    pub verify_mode: u32,
     pub _pad0: u32,
     pub pos: [u32; MAX_BATCH_SLOTS],
     pub kv_max_seq: [u32; MAX_BATCH_SLOTS],
+    pub accept_len: [u32; MAX_BATCH_SLOTS],
+    pub anchor_id: [u32; MAX_BATCH_SLOTS],
     pub inv_temp: [f32; MAX_BATCH_SLOTS],
     pub seed: [u64; MAX_BATCH_SLOTS],
     pub gdn_s_base: [u64; MAX_BATCH_SLOTS],
@@ -1191,10 +1227,12 @@ pub struct MbBatchDesc {
     pub ple_conv_base: [u64; MAX_BATCH_SLOTS],
     pub k_cache_base: [u64; MAX_BATCH_SLOTS],
     pub v_cache_base: [u64; MAX_BATCH_SLOTS],
+    pub df_k_ring_base: [u64; MAX_BATCH_SLOTS],
+    pub df_v_ring_base: [u64; MAX_BATCH_SLOTS],
 }
 
 const _: () = {
-    assert!(size_of::<MbBatchDesc>() == 248);
+    assert!(size_of::<MbBatchDesc>() == 352);
 };
 
 #[repr(C)]
@@ -1208,6 +1246,8 @@ pub struct PMbPleFused {
     pub norm_conv: u64,
     pub conv_w: u64,
     pub desc: u64,
+    pub conv_backup: u64,
+    pub ple_gvn_save: u64,
     pub hidden_size: u32,
     pub inv_sqrt_h: f32,
 }
@@ -1218,6 +1258,8 @@ pub struct PMbGdnConvSilu {
     pub qkv: u64,
     pub conv_w: u64,
     pub desc: u64,
+    pub save_conv_in: u64,
+    pub save_qkv: u64,
     pub gdn_idx: u32,
     pub gdn_qkv: u32,
 }
@@ -1235,6 +1277,7 @@ pub struct PMbGdnDeltaRule {
     pub dt_bias: u64,
     pub norm_w: u64,
     pub desc: u64,
+    pub save_ab: u64,
     pub gdn_idx: u32,
     pub gdn_qkv: u32,
     pub gdn_k_heads: u32,
@@ -1276,4 +1319,255 @@ pub struct PMbArgmaxS1 {
     pub part_ids: u64,
     pub logits: u64,
     pub desc: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PMbGdnCommitConvAll {
+    pub save_conv_in_base: u64,
+    pub desc: u64,
+    pub gdn_qkv: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PMbGdnCommitSAll {
+    pub save_qkv_base: u64,
+    pub save_ab_base: u64,
+    pub gdn_param_ptrs: u64,
+    pub desc: u64,
+    pub gdn_qkv: u32,
+    pub gdn_k_heads: u32,
+    pub gdn_v_heads: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PMbPleCommitConv {
+    pub conv_backup: u64,
+    pub ple_gvn_save: u64,
+    pub desc: u64,
+    pub hidden_size: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PMbDfInitBlock {
+    pub x_out: u64,
+    pub anchors_bf16: u64,
+    pub mask_bf16: u64,
+    pub desc: u64,
+    pub hidden_size: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PMbDfQkRopeRing {
+    pub q_out: u64,
+    pub q_in: u64,
+    pub k_in: u64,
+    pub v_in: u64,
+    pub q_norm_w: u64,
+    pub k_norm_w: u64,
+    pub desc: u64,
+    pub ring_layer_off: u64,
+    pub has_q: u32,
+    pub commit_only: u32,
+    pub df_q_heads: u32,
+    pub df_kv_heads: u32,
+    pub rope_inv_step: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PMbDfWindowGqa {
+    pub attn_out: u64,
+    pub q: u64,
+    pub desc: u64,
+    pub ring_layer_off: u64,
+    pub df_q_heads: u32,
+    pub df_kv_heads: u32,
+    pub is_causal: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PMbDfSelectPath {
+    pub draft_ids: u64,
+    pub desc: u64,
+    pub cand_vals: u64,
+    pub cand_ids: u64,
+    pub sel_g: u64,
+    pub pred_cb: u64,
+    pub succ_cb: u64,
+}
+
+// --- High-Throughput Tensor Core Prefill Kernels (B <= 2048, kernels 79..86) ---
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PTcI8Gemm {
+    pub out: u64,
+    pub res_hc: u64,
+    pub inject: u64,
+    pub w: u64,
+    pub x: u64,
+    pub x_sc: u64,
+    pub batch_ptr: u64,
+    pub m: u32,
+    pub k: u32,
+    pub sc_block: u32,
+    pub act_mode: u32,
+    pub hc_combine: u32,
+    pub scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PTcBf16Gemm {
+    pub out: u64,
+    pub w: u64,
+    pub x: u64,
+    pub batch_ptr: u64,
+    pub m: u32,
+    pub k: u32,
+    pub act_mode: u32,
+    pub scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PPHcMixQuant {
+    pub cur: u64,
+    pub cur_i8: u64,
+    pub cur_sc: u64,
+    pub moe_x_h16: u64,
+    pub gate: u64,
+    pub x_norm: u64,
+    pub batch_ptr: u64,
+    pub hidden_size: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PPMoeGroupCsr {
+    pub exp_offsets: u64,
+    pub active_ids: u64,
+    pub active_cnt: u64,
+    pub exp_pairs: u64,
+    pub top_ids: u64,
+    pub batch_ptr: u64,
+    pub num_experts: u32,
+    pub top_k: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PPMoeNvfp4GateUp {
+    pub act_out_h16: u64,
+    pub gate_base: u64,
+    pub up_base: u64,
+    pub x_h16: u64,
+    pub exp_offsets: u64,
+    pub active_ids: u64,
+    pub active_cnt: u64,
+    pub exp_pairs: u64,
+    pub hidden_size: u32,
+    pub moe_inter: u32,
+    pub num_experts: u32,
+    pub top_k: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PPMoeNvfp4DownAcc {
+    pub moe_acc: u64,
+    pub down_base: u64,
+    pub act_in_h16: u64,
+    pub top_weights: u64,
+    pub exp_offsets: u64,
+    pub active_ids: u64,
+    pub active_cnt: u64,
+    pub exp_pairs: u64,
+    pub hidden_size: u32,
+    pub moe_inter: u32,
+    pub num_experts: u32,
+    pub top_k: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PPMoeAddHc {
+    pub res_hc: u64,
+    pub moe_acc: u64,
+    pub sh_out: u64,
+    pub sh_scalar: u64,
+    pub inject: u64,
+    pub batch_ptr: u64,
+    pub hidden_size: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PPQsaGqaPrefill {
+    pub attn_out_i8: u64,
+    pub attn_out_sc: u64,
+    pub q: u64,
+    pub gate: u64,
+    pub k_cache: u64,
+    pub v_cache: u64,
+    pub pos_ptr: u64,
+    pub batch_ptr: u64,
+    pub max_seq_len: u32,
+    pub q_heads: u32,
+    pub q_per_kv: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PPGdnChunk64Prep {
+    pub w_out: u64,
+    pub u_out: u64,
+    pub g_cum: u64,
+    pub qkv: u64,
+    pub a_in: u64,
+    pub b_in: u64,
+    pub a_log: u64,
+    pub dt_bias: u64,
+    pub batch_ptr: u64,
+    pub gdn_qkv: u32,
+    pub gdn_k_heads: u32,
+    pub gdn_v_heads: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PPGdnChunk64Recur {
+    pub state_s: u64,
+    pub u_vnew: u64,
+    pub o_inter: u64,
+    pub w_in: u64,
+    pub qkv: u64,
+    pub g_cum: u64,
+    pub batch_ptr: u64,
+    pub gdn_qkv: u32,
+    pub gdn_k_heads: u32,
+    pub gdn_v_heads: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PPGdnChunk64Out {
+    pub out_i8: u64,
+    pub out_sc: u64,
+    pub qkv: u64,
+    pub z: u64,
+    pub v_new: u64,
+    pub o_inter: u64,
+    pub g_cum: u64,
+    pub norm_w: u64,
+    pub batch_ptr: u64,
+    pub gdn_qkv: u32,
+    pub gdn_k_heads: u32,
+    pub gdn_v_heads: u32,
 }

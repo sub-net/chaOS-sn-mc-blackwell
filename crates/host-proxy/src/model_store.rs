@@ -4,6 +4,7 @@
 use std::fs::File;
 use std::mem::size_of;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -12,8 +13,9 @@ use chaos_ipc::{BULK_CHUNK_MAX, BULK_OFFSET, Message, MsgType, ShmLayout};
 use inference::format::{ModelHeader, build_ple_lut, ple_lookup_bf16_bytes};
 use inference::kernels::{
     MAX_BATCH_SLOTS, STEP_MODE_CACHE_INFO, STEP_MODE_CACHE_RESTORE, STEP_MODE_CACHE_SAVE,
-    STEP_MODE_DF_DRAFT, STEP_MODE_DF_MASK_INIT, STEP_MODE_DF_VERIFY, STEP_MODE_MB_STEP,
-    STEP_MODE_SLOT_CACHE_RESTORE, STEP_MODE_SLOT_RESET,
+    STEP_MODE_DF_DRAFT, STEP_MODE_DF_MASK_INIT, STEP_MODE_DF_VERIFY, STEP_MODE_MB_DF_DRAFT,
+    STEP_MODE_MB_DF_VERIFY, STEP_MODE_MB_STEP, STEP_MODE_PF_EXEC, STEP_MODE_PF_STAGE,
+    STEP_MODE_SLOT_CACHE_RESTORE, STEP_MODE_SLOT_PREFILL, STEP_MODE_SLOT_RESET,
 };
 
 #[derive(Debug, Clone)]
@@ -36,6 +38,7 @@ pub struct PrefillResult {
 }
 
 pub struct MappedModel {
+    file: File,
     ptr: *const u8,
     len: usize,
     ple_lut: [u16; 256],
@@ -70,6 +73,7 @@ impl MappedModel {
             ));
         }
         let mut m = Self {
+            file: f,
             ptr: ptr as *const u8,
             len,
             ple_lut: [0u16; 256],
@@ -111,6 +115,25 @@ impl MappedModel {
             }
         }
         Ok(m)
+    }
+
+    #[inline]
+    pub fn read_region_a_chunk(&self, file_off: u64, dst: &mut [u8]) -> Result<(), String> {
+        self.file
+            .read_exact_at(dst, file_off)
+            .map_err(|e| format!("pread Region A @ {file_off}: {e}"))
+    }
+
+    #[inline]
+    pub fn advise_region_a_sequential(&self, file_off: u64, len: u64) {
+        unsafe {
+            libc::posix_fadvise(
+                self.file.as_raw_fd(),
+                file_off as libc::off_t,
+                len as libc::off_t,
+                libc::POSIX_FADV_SEQUENTIAL,
+            );
+        }
     }
 
     #[inline]
@@ -180,6 +203,34 @@ impl MappedModel {
             &mut out_pair[eb..pb],
         );
     }
+
+    /// Fill multiple `(embed_bf16, ple_bf16)` pairs in parallel across scoped worker threads so
+    /// random-access NVMe PLE table page faults overlap across concurrent I/O queues.
+    pub fn fill_token_pairs_par(&self, triples: &[(u32, u32, u32)], out_bulk: &mut [u8]) {
+        let pb = self.header().expect("validated header").pair_bytes();
+        let n = triples.len();
+        if n <= 1 {
+            if n == 1 {
+                let (p2, p1, cur) = triples[0];
+                self.fill_token_pair(p2, p1, cur, &mut out_bulk[0..pb]);
+            }
+            return;
+        }
+        let n_threads = n.min(8);
+        let per = n.div_ceil(n_threads);
+        std::thread::scope(|s| {
+            let mut rest = out_bulk;
+            for t_slice in triples.chunks(per) {
+                let (mine, tail) = rest.split_at_mut(t_slice.len() * pb);
+                rest = tail;
+                s.spawn(move || {
+                    for (k, &(p2, p1, cur)) in t_slice.iter().enumerate() {
+                        self.fill_token_pair(p2, p1, cur, &mut mine[k * pb..(k + 1) * pb]);
+                    }
+                });
+            }
+        });
+    }
 }
 
 impl Drop for MappedModel {
@@ -200,6 +251,7 @@ pub struct ShmClient {
     max_seq_len: u32,
     prefix_max_seq: usize,
     active_slots_cap: usize,
+    pf_cap: usize,
 }
 
 // SAFETY: Synchronized externally (owned by the GPU scheduler thread in `serve`).
@@ -223,6 +275,7 @@ impl ShmClient {
             max_seq_len: 131_072,
             prefix_max_seq: 32_768,
             active_slots_cap: 1,
+            pf_cap: 0,
         })
     }
 
@@ -259,11 +312,17 @@ impl ShmClient {
         } else {
             1
         };
+        let pf_cap = if rp.len() >= 24 {
+            u32::from_le_bytes(rp[20..24].try_into().unwrap()) as usize
+        } else {
+            0
+        };
         self.prefix_slots = vec![None; slots];
         self.prefix_clock = 0;
         self.max_seq_len = max_seq.max(256);
         self.prefix_max_seq = prefix_max_seq.max(256);
         self.active_slots_cap = active_slots.clamp(1, MAX_BATCH_SLOTS);
+        self.pf_cap = pf_cap;
         Ok((slots, self.max_seq_len, kv_tok_bytes))
     }
 
@@ -334,14 +393,14 @@ impl ShmClient {
 
         // 2. Stream Region A in 8 MiB chunks via Copy Engine DMA (unless reusing VRAM weights)
         if !weights_already_loaded {
-            let vram_off_file = hdr.vram_file_off as usize;
+            let vram_off_file = hdr.vram_file_off;
             let total = hdr.vram_total_bytes as usize;
+            model.advise_region_a_sequential(vram_off_file, total as u64);
             let mut off = 0usize;
             let mut last_log = Instant::now();
             while off < total {
                 let chunk = (total - off).min(BULK_CHUNK_MAX);
-                self.bulk_mut(chunk)
-                    .copy_from_slice(&bytes[vram_off_file + off..vram_off_file + off + chunk]);
+                model.read_region_a_chunk(vram_off_file + (off as u64), self.bulk_mut(chunk))?;
                 let mut p = [0u8; 12];
                 p[0..8].copy_from_slice(&(off as u64).to_le_bytes());
                 p[8..12].copy_from_slice(&(chunk as u32).to_le_bytes());
@@ -351,7 +410,7 @@ impl ShmClient {
                     let dt = t0.elapsed().as_secs_f64().max(1e-6);
                     let gbps = (off as f64) / (1024.0 * 1024.0 * 1024.0) / dt;
                     eprintln!(
-                        "[load] {:.2}/{:.2} GiB streamed to RTX 5090 GDDR7 ({:.2} GiB/s)",
+                        "[load] {:.2}/{:.2} GiB streamed to GB202 GDDR7 ({:.2} GiB/s)",
                         (off as f64) / (1024.0 * 1024.0 * 1024.0),
                         (total as f64) / (1024.0 * 1024.0 * 1024.0),
                         gbps
@@ -395,7 +454,7 @@ impl ShmClient {
         let (cache_slots, eff_max_seq, kv_tok_bytes) =
             self.query_cache_info().unwrap_or((0, max_seq_len, 512));
         eprintln!(
-            "[load] READY in {:.2}s ({} pre-recorded sm_120a QMDs, dflash2={}, loop_T={}, prefix_slots={}, max_seq={}, kv_row={}B)",
+            "[load] READY in {:.2}s ({} pre-recorded sm_120a QMDs, dflash2={}, loop_T={}, prefix_slots={}, max_seq={}, kv_row={}B, pf_cap={})",
             t0.elapsed().as_secs_f64(),
             n_qmds,
             hdr.dflash2.present != 0,
@@ -403,6 +462,7 @@ impl ShmClient {
             cache_slots,
             eff_max_seq,
             kv_tok_bytes,
+            self.pf_cap,
         );
         Ok(n_qmds)
     }
@@ -493,25 +553,30 @@ impl ShmClient {
         mut prev2: u32,
         mut prev1: u32,
         want_sample_last: bool,
+        use_t1: bool,
     ) -> Result<(u32, u64, u32, u32), String> {
         let pair_bytes = model.header().expect("validated header").pair_bytes();
         let batch_max = (4 * 1024 * 1024) / pair_bytes; // <= 4 MiB (< 8 MiB bulk buffer)
         let mut total_gpu_ns = 0u64;
         let mut sampled = 0u32;
         let mut i = 0usize;
-        while i < tokens.len() {
-            let n = (tokens.len() - i).min(batch_max);
-            let is_last = want_sample_last && (i + n == tokens.len());
-            {
-                let bulk = self.bulk_mut(n * pair_bytes);
-                for k in 0..n {
-                    let cur = tokens[i + k];
-                    model.fill_token_pair(
-                        prev2,
-                        prev1,
-                        cur,
-                        &mut bulk[k * pair_bytes..(k + 1) * pair_bytes],
-                    );
+
+        // Stage C: High-throughput Tensor Core chunked prefill (B <= pf_cap) for non-sampled T=1 prefix chunks >= 128 tok.
+        let prefill_end = if want_sample_last {
+            tokens.len().saturating_sub(1)
+        } else {
+            tokens.len()
+        };
+        while self.pf_cap >= 128 && use_t1 && (prefill_end - i) >= 128 {
+            let chunk = (prefill_end - i).min(self.pf_cap);
+            let t_st = Instant::now();
+            let mut staged = 0usize;
+            while staged < chunk {
+                let sub = (chunk - staged).min(batch_max);
+                let mut triples = Vec::with_capacity(sub);
+                for k in 0..sub {
+                    let cur = tokens[i + staged + k];
+                    triples.push((prev2, prev1, cur));
                     if cur == eos_id {
                         prev2 = eos_id;
                         prev1 = eos_id;
@@ -520,6 +585,59 @@ impl ShmClient {
                         prev1 = cur;
                     }
                 }
+                {
+                    let bulk = self.bulk_mut(sub * pair_bytes);
+                    model.fill_token_pairs_par(&triples, bulk);
+                }
+                let mut sp = [0u8; 12];
+                sp[0..4].copy_from_slice(&(sub as u32).to_le_bytes());
+                sp[4..8].copy_from_slice(&STEP_MODE_PF_STAGE.to_le_bytes());
+                sp[8..12].copy_from_slice(&(staged as u32).to_le_bytes());
+                let _ = self.rpc(MsgType::TokenStep, &sp, Duration::from_secs(30))?;
+                staged += sub;
+            }
+            let stage_ms = t_st.elapsed().as_secs_f64() * 1000.0;
+            let t_ex = Instant::now();
+            let mut ep = [0u8; 8];
+            ep[0..4].copy_from_slice(&(chunk as u32).to_le_bytes());
+            ep[4..8].copy_from_slice(&STEP_MODE_PF_EXEC.to_le_bytes());
+            let resp = self.rpc(MsgType::TokenStep, &ep, Duration::from_secs(120))?;
+            let rp = resp.payload_slice();
+            let gpu_ns = if rp.len() >= 8 {
+                u64::from_le_bytes(rp[0..8].try_into().unwrap())
+            } else {
+                0
+            };
+            total_gpu_ns = total_gpu_ns.saturating_add(gpu_ns);
+            eprintln!(
+                "[pf]   B={} stage={:.1}ms gpu={:.1}ms wall_exec={:.1}ms ({:.0} tok/s)",
+                chunk,
+                stage_ms,
+                (gpu_ns as f64) / 1e6,
+                t_ex.elapsed().as_secs_f64() * 1000.0,
+                if gpu_ns > 0 { (chunk as f64) * 1e9 / (gpu_ns as f64) } else { 0.0 },
+            );
+            i += chunk;
+        }
+
+        while i < tokens.len() {
+            let n = (tokens.len() - i).min(batch_max);
+            let is_last = want_sample_last && (i + n == tokens.len());
+            let mut triples = Vec::with_capacity(n);
+            for k in 0..n {
+                let cur = tokens[i + k];
+                triples.push((prev2, prev1, cur));
+                if cur == eos_id {
+                    prev2 = eos_id;
+                    prev1 = eos_id;
+                } else {
+                    prev2 = prev1;
+                    prev1 = cur;
+                }
+            }
+            {
+                let bulk = self.bulk_mut(n * pair_bytes);
+                model.fill_token_pairs_par(&triples, bulk);
             }
             let mut p = [0u8; 8];
             p[0..4].copy_from_slice(&(n as u32).to_le_bytes());
@@ -626,6 +744,7 @@ impl ShmClient {
         }
 
         // 3. Prefill up to each checkpoint and save snapshot in GDDR7.
+        let use_t1 = loop_depth == 1 || !model.has_loop_adapter();
         let mut total_gpu_ns = 0u64;
         for cp in cps {
             if cp > cur_pos {
@@ -636,6 +755,7 @@ impl ShmClient {
                     prev2,
                     prev1,
                     false,
+                    use_t1,
                 )?;
                 total_gpu_ns = total_gpu_ns.saturating_add(dt);
                 prev2 = p2;
@@ -653,6 +773,7 @@ impl ShmClient {
             prev2,
             prev1,
             true,
+            use_t1,
         )?;
         total_gpu_ns = total_gpu_ns.saturating_add(dt);
 
@@ -790,20 +911,15 @@ impl ShmClient {
         }
         let dt_draft = u64::from_le_bytes(drp[28..36].try_into().unwrap());
 
-        // 2. Build (embed, ple) pairs for [anchor, draft_ids[0..batch-1]] and record rolling PLE history
+        // 2. Build (embed, ple) pairs for [anchor, draft_ids[0..batch-1]] in parallel and record rolling PLE history
         let mut hist_after = [(eos_id, eos_id); 8];
+        let mut triples = [(0u32, 0u32, 0u32); 8];
         {
-            let bulk = self.bulk_mut(batch * pair_bytes);
             let mut p2 = prev2;
             let mut p1 = prev1;
             for k in 0..batch {
                 let tok = if k == 0 { anchor } else { draft_ids[k - 1] };
-                model.fill_token_pair(
-                    p2,
-                    p1,
-                    tok,
-                    &mut bulk[k * pair_bytes..(k + 1) * pair_bytes],
-                );
+                triples[k] = (p2, p1, tok);
                 if tok == eos_id {
                     p2 = eos_id;
                     p1 = eos_id;
@@ -813,6 +929,8 @@ impl ShmClient {
                 }
                 hist_after[k] = (p2, p1);
             }
+            let bulk = self.bulk_mut(batch * pair_bytes);
+            model.fill_token_pairs_par(&triples[..batch], bulk);
         }
 
         // 3. Target verify + commit
@@ -952,5 +1070,178 @@ impl ShmClient {
         }
         let gpu_ns = u64::from_le_bytes(rp[16..24].try_into().unwrap());
         Ok((out, gpu_ns))
+    }
+
+    #[inline]
+    fn bulk_slice(&self, len: usize) -> &[u8] {
+        assert!(BULK_OFFSET + len <= self.len);
+        unsafe { std::slice::from_raw_parts(self.base_ptr.add(BULK_OFFSET), len) }
+    }
+
+    /// Batched prefill directly on active slot `slot_id` (updates GDN, PLE, QSA KV, and DF2 rings).
+    pub fn step_slot_prefill(
+        &mut self,
+        model: &MappedModel,
+        slot_id: u32,
+        tokens: &[u32],
+        eos_id: u32,
+        mut prev2: u32,
+        mut prev1: u32,
+        want_sample_last: bool,
+    ) -> Result<(u32, u64, u32, u32), String> {
+        let pair_bytes = model.header().expect("validated header").pair_bytes();
+        let batch_max = (4 * 1024 * 1024) / pair_bytes;
+        let mut total_gpu_ns = 0u64;
+        let mut sampled = 0u32;
+        let mut i = 0usize;
+        while i < tokens.len() {
+            let n = (tokens.len() - i).min(batch_max);
+            let is_last = want_sample_last && (i + n == tokens.len());
+            let mut triples = Vec::with_capacity(n);
+            for k in 0..n {
+                let cur = tokens[i + k];
+                triples.push((prev2, prev1, cur));
+                if cur == eos_id {
+                    prev2 = eos_id;
+                    prev1 = eos_id;
+                } else {
+                    prev2 = prev1;
+                    prev1 = cur;
+                }
+            }
+            {
+                let bulk = self.bulk_mut(n * pair_bytes);
+                model.fill_token_pairs_par(&triples, bulk);
+            }
+            let mut p = [0u8; 16];
+            p[0..4].copy_from_slice(&(n as u32).to_le_bytes());
+            p[4..8].copy_from_slice(&STEP_MODE_SLOT_PREFILL.to_le_bytes());
+            p[8..12].copy_from_slice(&slot_id.to_le_bytes());
+            p[12..16].copy_from_slice(&(if is_last { 1u32 } else { 0u32 }).to_le_bytes());
+            let resp = self.rpc(MsgType::TokenStep, &p, Duration::from_secs(120))?;
+            let rp = resp.payload_slice();
+            if rp.len() >= 12 {
+                sampled = u32::from_le_bytes(rp[0..4].try_into().unwrap());
+                total_gpu_ns = total_gpu_ns
+                    .saturating_add(u64::from_le_bytes(rp[4..12].try_into().unwrap()));
+            }
+            i += n;
+        }
+        Ok((sampled, total_gpu_ns, prev2, prev1))
+    }
+
+    /// Execute one multi-slot batched DFlash2 draft + verify + commit round across `1..=4` slots.
+    /// Each lane tuple is `(slot_id, prev2, prev1, anchor_tok, eos_id)`.
+    /// Uses `k_blk = 8` for `L <= 2`, `k_blk = 4` for `L = 3..=4` (total `L * k_blk <= 16`).
+    pub fn decode_mb_dflash2(
+        &mut self,
+        model: &MappedModel,
+        lanes: &[(u32, u32, u32, u32, u32)],
+        use_t1: bool,
+    ) -> Result<(Vec<(Vec<u32>, u32, u32)>, u64), String> {
+        let l_cnt = lanes.len();
+        if l_cnt == 0 || l_cnt > MAX_BATCH_SLOTS {
+            return Err(format!("invalid mb_dflash2 lane count {l_cnt}"));
+        }
+        let k_blk: usize = if l_cnt <= 2 { 8 } else { 4 };
+        let hdr = model.header().expect("validated header");
+        let emb_bytes = hdr.embed_bytes();
+        let pair_bytes = hdr.pair_bytes();
+
+        // 1. Batched DFlash2 draft across all L lanes
+        {
+            let bulk = self.bulk_mut(l_cnt * emb_bytes);
+            for (li, &(_, _, _, anchor_tok, _)) in lanes.iter().enumerate() {
+                model.fill_embed_only(
+                    anchor_tok,
+                    &mut bulk[li * emb_bytes..(li + 1) * emb_bytes],
+                );
+            }
+        }
+        let mut packed_slots = 0u32;
+        for (li, &(sid, _, _, _, _)) in lanes.iter().enumerate() {
+            packed_slots |= (sid & 0xFF) << (li * 8);
+        }
+        let mut dp = [0u8; 32];
+        dp[0..4].copy_from_slice(&(l_cnt as u32).to_le_bytes());
+        dp[4..8].copy_from_slice(&STEP_MODE_MB_DF_DRAFT.to_le_bytes());
+        dp[8..12].copy_from_slice(&(k_blk as u32).to_le_bytes());
+        dp[12..16].copy_from_slice(&packed_slots.to_le_bytes());
+        for (li, &(_, _, _, anchor_tok, _)) in lanes.iter().enumerate() {
+            dp[16 + li * 4..20 + li * 4].copy_from_slice(&anchor_tok.to_le_bytes());
+        }
+        let dresp = self.rpc(MsgType::TokenStep, &dp, Duration::from_secs(30))?;
+        let drp = dresp.payload_slice();
+        if drp.len() < 8 {
+            return Err("truncated MbDfDraft reply".into());
+        }
+        let dt_draft = u64::from_le_bytes(drp[0..8].try_into().unwrap());
+        let mut draft_ids = [[0u32; 7]; MAX_BATCH_SLOTS];
+        {
+            let obulk = self.bulk_slice(112);
+            for li in 0..l_cnt {
+                for d in 0..(k_blk - 1) {
+                    let o = (li * 7 + d) * 4;
+                    draft_ids[li][d] = u32::from_le_bytes(obulk[o..o + 4].try_into().unwrap());
+                }
+            }
+        }
+
+        // 2. Build (L * k_blk) token pairs in parallel + append draft_ids[4][7] right after pairs in bulk
+        let pairs_len = l_cnt * k_blk * pair_bytes;
+        let mut hist_after = [[(0u32, 0u32); 8]; MAX_BATCH_SLOTS];
+        let mut triples = Vec::with_capacity(l_cnt * k_blk);
+        for (li, &(_, mut p2, mut p1, anchor_tok, eos_id)) in lanes.iter().enumerate() {
+            for t in 0..k_blk {
+                let tok = if t == 0 { anchor_tok } else { draft_ids[li][t - 1] };
+                triples.push((p2, p1, tok));
+                if tok == eos_id {
+                    p2 = eos_id;
+                    p1 = eos_id;
+                } else {
+                    p2 = p1;
+                    p1 = tok;
+                }
+                hist_after[li][t] = (p2, p1);
+            }
+        }
+        {
+            let bulk = self.bulk_mut(pairs_len + 112);
+            model.fill_token_pairs_par(&triples, &mut bulk[..pairs_len]);
+            for li in 0..MAX_BATCH_SLOTS {
+                for d in 0..7 {
+                    let o = pairs_len + (li * 7 + d) * 4;
+                    bulk[o..o + 4].copy_from_slice(&draft_ids[li][d].to_le_bytes());
+                }
+            }
+        }
+
+        // 3. Target batched verify + per-lane exact commit
+        let mut vp = [0u8; 20];
+        vp[0..4].copy_from_slice(&(l_cnt as u32).to_le_bytes());
+        vp[4..8].copy_from_slice(&STEP_MODE_MB_DF_VERIFY.to_le_bytes());
+        vp[8..12].copy_from_slice(&(k_blk as u32).to_le_bytes());
+        vp[12..16].copy_from_slice(&packed_slots.to_le_bytes());
+        vp[16..20].copy_from_slice(&(if use_t1 { 1u32 } else { 0u32 }).to_le_bytes());
+        let vresp = self.rpc(MsgType::TokenStep, &vp, Duration::from_secs(30))?;
+        let vrp = vresp.payload_slice();
+        if vrp.len() < 24 {
+            return Err("truncated MbDfVerify reply".into());
+        }
+        let dt_verify = u64::from_le_bytes(vrp[16..24].try_into().unwrap());
+        let obulk = self.bulk_slice(128);
+        let mut results = Vec::with_capacity(l_cnt);
+        for li in 0..l_cnt {
+            let acc = (u32::from_le_bytes(vrp[li * 4..li * 4 + 4].try_into().unwrap()) as usize)
+                .clamp(1, k_blk);
+            let mut toks = Vec::with_capacity(acc);
+            for t in 0..acc {
+                let o = (li * 8 + t) * 4;
+                toks.push(u32::from_le_bytes(obulk[o..o + 4].try_into().unwrap()));
+            }
+            let (np2, np1) = hist_after[li][acc - 1];
+            results.push((toks, np2, np1));
+        }
+        Ok((results, dt_draft.saturating_add(dt_verify)))
     }
 }

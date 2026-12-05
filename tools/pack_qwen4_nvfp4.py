@@ -537,6 +537,7 @@ def pack_model(
         df2_head_dim = 0
         df2_rope_theta = 10_000_000.0
         df2_taps = [0] * DF2_NUM_TAPS
+        df2_flags = 0
         df2_top = (0, 0, 0, 0, 0, 0)
         df2_layers: list[tuple[int, ...]] = [(0,) * 15 for _ in range(DF2_NUM_LAYERS)]
         if dflash2_dir is not None:
@@ -587,6 +588,7 @@ def pack_model(
                 df2_head_dim = int(df_cfg.get("head_dim", df2_hidden // df2_q_heads))
                 df2_rope_theta = resolve_rope_theta(df_cfg, 10_000_000.0)
                 df2_taps = [int(x) for x in df_cfg["dflash_config"]["target_layer_ids"]]
+                df2_flags = 0 if bool(df_cfg.get("is_causal", True)) else 3  # NON_CAUSAL | TAP_HC_MEAN
                 assert len(df2_taps) == DF2_NUM_TAPS, f"expected 5 target_layer_ids, got {df2_taps}"
                 assert df2_hidden == hidden_size, f"DFlash2 hidden {df2_hidden} != backbone {hidden_size}"
                 df2_top = (
@@ -818,7 +820,7 @@ def pack_model(
             df2_head_dim,
             float(df2_rope_theta),
             *df2_taps,
-            0,  # _pad
+            df2_flags,
             *df2_top,
         ) + b"".join(struct.pack(DF2_LAYER_FMT, *rec) for rec in df2_layers)
         loop_blob = struct.pack(LOOP_OFFSETS_FMT, *loop_fields)

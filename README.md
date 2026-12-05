@@ -4,43 +4,40 @@ Bare-metal Ring-0 Rust LLM inference engine for **Qwen4-35B-A3B NVFP4** and **Qw
 
 No Linux guest OS. No NVIDIA kernel module inside the VM. No CUDA runtime. No Python at serving time.
 
-## Measured RTX 5090 Performance (`v0.4.0`)
+## Measured Blackwell Performance (`v0.5.0`)
 
-Single RTX 5090 (32 GiB GDDR7) via PCIe VFIO passthrough into a direct-boot PVH `chaOS` unikernel (~60 ms VM cold boot, `3.98 s` full weight DMA load, `6,369` SKED hardware-chained `sm_120a` QMDs pre-recorded in GDDR7, `15` GDDR7 prefix-cache slots, `128K` NVFP4 KV context, `4` active batch slots):
+### 1. NVIDIA RTX PRO 6000 (`96 GiB`, `450 W` TGP cap) — `Qwen3.8-Flash-Next` (`48L / 2560H / 512E / K=10` + `DFlash2`)
 
-### Single-Stream (`c=1`, Zero-Overhead `DFlash2` Fast Path)
+Single RTX PRO 6000 via PCIe VFIO passthrough into a direct-boot PVH `chaOS` unikernel (`9 s` GSP-RM boot with `450 W` PMGR power limit read-back verified, `26.51 s` cold load for `68.07 GiB` Region A via `pread`, `4,515` SKED hardware-chained `sm_120a` QMDs, `524K` NVFP4 KV context, `PfCap=2048`, `16` prefix slots, `15.1 GiB` free VRAM):
 
-| Model ID | Mode | Temp | Single-token GPU | Math (`df2_acc`) | Peak Structured Wall | Parity |
-| --- | --- | ---: | ---: | --- | ---: | :---: |
-| `local-qwen4-38b-fast` | `T=1` (40 layers) | `0.0` | 260 tok/s (`3.84 ms`) | **643.1 tok/s wall** (`6.89/8`) | **752.4 tok/s wall** | 14/14 |
-| `local-qwen4-38b` / `-loop` | `T=3` (72 layers) | `0.0` | 147 tok/s (`6.79 ms`) | **334.4 to 376.5 tok/s wall** (`6.07–7.53/8`) | **439.2 tok/s wall** | 14/14 |
-| `local-qwen4-38b-fast` | `T=1` (40 layers) | `0.6` | 260 tok/s | **348.5 tok/s GPU** (`3.49/8`, Gumbel-max) | — | live |
-| `local-qwen4-38b` | `T=3` (72 layers) | `0.6` | 147 tok/s | **224.9 tok/s GPU** (`3.86/8`, Gumbel-max) | — | live |
+| Workload | `chaOS` Ring-0 (`v0.5.0`) | GPU Throughput / Details |
+| --- | ---: | --- |
+| `c=1` Peak (`1..140`) | **`435.2 tok/s` cold / `460.9 tok/s` warm** | `465.8 tok/s` GPU (`df2_acc = 7.87/8`) |
+| `c=1` Math (`256 tok`) | **`291.8 tok/s` cold / `311.6 tok/s` warm** | `314.5 tok/s` GPU (`df2_acc = 5.08/8`, adaptive `B=5..8`) |
+| `c=1` Code (`256 tok`) | **`260.3 tok/s` cold / `279.7 tok/s` warm** | `282.3 tok/s` GPU (`df2_acc = 4.25/8`, adaptive `B=5..8`) |
+| `c=2` Concurrent SSE (`280 tok`) | **`473.7 tok/s` agg** (`236.8/usr`) | `558.3 tok/s` GPU (multi-slot `2×8` DFlash2, `8.00/8`) |
+| `c=4` Concurrent SSE (`560 tok`) | **`464.7 tok/s` agg** (`116.2/usr`) | `590.4 tok/s` GPU (multi-slot `4×4` DFlash2, `4.00/4`) |
+| Prefix `6K` (`6,053 tok`) cold / repeat / follow-up | `1,932.6 ms` / **`16.9 ms`** / **`81.9 ms`** | `1.54 ms` DMA restore, exact needle (`EMERALD-4412`) |
+| Prefix `12K` (`11,439 tok`) cold / repeat / follow-up | `4,128.8 ms` / **`24.2 ms`** / **`91.3 ms`** | `1.84 ms` DMA restore, exact needle (`SAPPHIRE-7731`) |
 
-### Multi-Slot Continuous Batching (`c=1..4`, Concurrent OpenAI SSE)
+### 2. NVIDIA RTX 5090 (`32 GiB`, `450 W` TGP cap) — `Qwen4-35B-A3B` (`40L / 2048H / 256E / K=8` + `DFlash2` + `Looped T=3`)
 
-| Model ID | Mode | `c=2` Aggregate (`per user`) | `c=4` Warm Aggregate (`per user`) | `c=4` Cold Aggregate (`per user`) | Cross-Slot Isolation |
-| --- | --- | ---: | ---: | ---: | :---: |
-| `local-qwen4-38b-fast` | `T=1` (40L) | **295.1 tok/s** (`147.6/usr`) | **518.9 tok/s** (`129.7/usr`) | **353.5 tok/s** (`88.4/usr`) | Exact zero-leak |
-| `local-qwen4-38b` | `T=3` (72L) | **161.0 tok/s** (`80.5/usr`) | **292.1 tok/s** (`73.0/usr`) | **222.7 tok/s** (`55.7/usr`) | Exact zero-leak |
-| Mixed (`2×T1 + 2×T3`) | Dual-mode | — | **257.3 tok/s** (`64.3/usr`) | — | Exact zero-leak |
+Single RTX 5090 via PCIe VFIO passthrough (`3.96 s` cold load at `5.44 GiB/s`, `7,884` SKED hardware-chained `sm_120a` QMDs, `128K` NVFP4 KV context, `PfCap=2048`, `15` prefix slots, `4` active batch slots):
 
-### GDDR7 Prefix Caching (GDN + QSA + PLE + DFlash2 State Snapshots)
+| Workload | `T=1` (`local-qwen4-38b-fast`) | `T=3` (`local-qwen4-38b`) | Notes |
+| --- | ---: | ---: | --- |
+| `c=1` Peak Structured Wall | **`783.5 tok/s`** (`df2_acc = 7.85/8`) | **`454.5 tok/s`** (`df2_acc = 7.85/8`) | Zero-overhead solo DFlash2 fast path, 14/14 parity |
+| `c=2` Concurrent SSE (MB-DF2 `2×8`) | **`803.2 tok/s` agg** (`401.6/usr`) | — | `937 tok/s` GPU, `df2_acc = 8.00/8`, zero leakage |
+| `c=4` Concurrent SSE (MB-DF2 `4×4`) | **`790.2 tok/s` agg** (`197.6/usr`) | — | `972.8 tok/s` GPU, `df2_acc = 4.00/4`, zero leakage |
+| Cold `6K` (`6,049 tok`) TC Prefill | **`993.6 ms` TTFT** (`~6,000 tok/s`) | — | Repeat **`11.2 ms`** (`0.90 ms` DMA), exact needle |
+| Cold `12K` (`11,434 tok`) TC Prefill | **`2,448.7 ms` TTFT** (`~4,670 tok/s`) | — | Repeat **`16.8 ms`** (`1.15 ms` DMA), exact needle |
 
-`15` LRU prefix-cache slots in spare GDDR7 restored via batched Copy Engine DMA (`0xCAB5`), verified bit-exact against cold prefill:
+### Native `sm_120a` NVFP4 QSA KV Cache & Tensor Core Prefill (`90` Zero-Spill Kernels)
 
-| Workload | Cold Prefill TTFT | Prefix-Hit Repeat TTFT | Multi-Turn Follow-Up TTFT | Restore DMA | Speedup |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `T=1` `4K` (4,023 tok) | `4,114.4 ms` | **`7.5 ms`** | **`44.8 ms`** | `1.21 ms` | **546.7×** / 91.9× |
-| `T=1` `8K` (7,983 tok) | `9,067.4 ms` | **`10.4 ms`** | **`49.4 ms`** | `1.80 ms` | **870.0×** / 183.4× |
-| `T=3` `4K` (4,023 tok) | `7,420.7 ms` | **`13.3 ms`** | **`68.7 ms`** | `2.11 ms` | **558.5×** / 108.0× |
-| `T=3` `8K` (7,983 tok) | `16,458.4 ms` | **`18.5 ms`** | **`89.1 ms`** | `3.17 ms` | **888.6×** / 184.6× |
-
-### Native `sm_120a` NVFP4 QSA KV Cache (`128K` RTX 5090 / `512K` RTX PRO 6000)
-
-- **3.2× smaller KV footprint:** `160 B` per `(kv_head, token)` (`128 B` packed `e2m1x2` + `32 B` FP16 block-16 scales vs `512 B` BF16), using native Blackwell `cvt.rn.f16x2.e2m1x2` hardware dequant inside FlashDecoding.
-- **`128K` context live on RTX 5090 (`32 GiB`):** `1,440 MiB` across all 18 `T=3` QSA slots on Slot 0, plus `3× 32K` auxiliary batch slots (`360 MiB` each) and `15× 32K` prefix-cache slots with `1.4 GiB` headroom.
-- **Live `32,017`-token Needle-in-a-Haystack retrieval:** Both `T=1` (`75.4 s` cold TTFT, `26.1 tok/s`) and `T=3` (`136.4 s` cold TTFT, `13.3 tok/s`) retrieved the exact verbatim hidden passkey (`COBALT-7491-ORION`).
+- **3.2× smaller KV footprint:** `160 B` per `(kv_head, token)` (`128 B` packed `e2m1x2` + `32 B` FP16 block-16 scales vs `512 B` BF16), using native Blackwell `cvt.rn.f16x2.e2m1x2` hardware dequant inside FlashDecoding (`128K` on 32 GiB RTX 5090, `524K` on 96 GiB RTX PRO 6000).
+- **Stage C Tensor Core Prefill (`B <= 2048`):** `IMMA.16832` INT8 + `HMMA.16816` BF16 dense GEMMs, 3-phase **Chunk-64 WY Tensor Core Gated Delta Rule** (`1.47 ms/L`), flat `TILE_N=64` smem-gather NVFP4 MoE (`2.19 ms/L`, 6.4× speedup), 8-query-tiled NVFP4 QSA FlashAttention, and 8-thread parallel host PLE staging.
+- **Dual-Mode `DFlash2` (`CHQ4NVF4` v6 `flags`):** supports both causal target-tap (`flags=0`, `Qwen4-35B-A3B`) and bidirectional `ENCODER_ONLY` + `mean(RES_HC)` target-tap (`flags=3`, `Qwen3.8-Flash-Next`), plus multi-slot batched DFlash2 (`2×8` and `4×4`) and adaptive `B=5..8` drafting for 512-expert models.
+- **Ring-0 GSP-RM Power Cap:** enforces a verified `450 W` TGP limit at boot via `NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_SET` (with read-back verification) for sustained Tensor Core stability in dual-GPU servers.
 
 ### `CHQ4NVF4` v6 & `Qwen3.8-Flash-Next` Readiness (`48L / 2560H / 512E / top_k=10`)
 
@@ -59,12 +56,12 @@ Every kernel, scratch buffer, and host/unikernel table is header-driven (`CHQ4NV
 
 - **Host proxy (`crates/host-proxy`):** 731 KiB pure Rust OpenAI HTTP/SSE server with continuous multi-slot scheduler (`bs=1..4`), LRU prefix-cache index, Qwen4 `tiktoken` tokenizer, `<think>` separation, OpenAI `tool_calls` parsing, `MADV_WILLNEED` embeddings, `MADV_RANDOM` PLE table, and lock-free `ivshmem-plain` SPSC rings + `8 MiB` bulk window.
 - **`chaOS` Ring-0 unikernel (`crates/unikernel`):** 865 KiB `no_std` PVH ELF (~60 ms cold boot, `1 GiB` identity huge pages). Uses `chaos-drv-gb202` for VFIO BAR0/BAR1 mapping, FSP Chain-of-Trust -> GSP-RM R620 MSGQ bring-up, Async Copy Engine (`0xCAB5`, `3.98 s` weight load + `1.2 ms` batched prefix DMA), and Compute Channel (`0xCEC0`, `6,369` SKED `DEPENDENT_QMD0` chains).
-- **Blackwell `sm_120a` kernels (`kernels/qwen4_sm120a.cu`):** 72 zero-spill parameterized kernels (`0 bytes stack frame, 0 spills`) — `HMMA.16816.F32` Tensor Core expert-grouped NVFP4 MoE (`256`/`512` experts, `LDG.128` + `e2m1x2`/`e4m3x2`), `IDP.4A`/`IMMA.16832` INT8 dense layers, native NVFP4 QSA KV FlashDecoding, multi-slot `k_mb_*` continuous-batch kernels, `DFlash2` 5-layer sliding-window drafter with exact `temperature >= 0` Gumbel-max verification, and `Looped-Qwen4` Open-Channel v4 (`22.8 MB`).
+- **Blackwell `sm_120a` kernels (`kernels/qwen4_sm120a.cu`):** 90 zero-spill parameterized kernels (`0 bytes stack frame, 0 spills`) — `HMMA.16816.F32` Tensor Core flat-tile-64 NVFP4 MoE (`256`/`512` experts, `LDG.128` + `e2m1x2`/`e4m3x2`), `IMMA.16832` INT8 & `HMMA.16816` BF16 dense prefill GEMMs, 3-phase Chunk-64 WY Gated Delta Rule, native NVFP4 QSA KV FlashDecoding + 8-query FlashAttention, multi-slot `k_mb_*` + `k_mb_df_*` batched DFlash2 kernels, dual-mode `DFlash2` drafter (`causal` + `ENCODER_ONLY`), and `Looped-Qwen4` Open-Channel v4 (`22.8 MB`).
 
 ## Repository Layout
 
-- [`crates/unikernel/`](crates/unikernel/) — `chaOS` Ring-0 module (`BOOTX64` PVH ELF / `BOOTX64.EFI`): GB202 boot, parameterized graph recording (`qwen4.rs`), prefix-cache DMA, multi-slot batching, and `ivshmem` poll loop.
-- [`crates/inference/`](crates/inference/) — `no_std` `CHQ4NVF4` v6 binary format (`format.rs`) and 72-kernel `CHQ4KERN` descriptor ABI (`kernels.rs`).
+- [`crates/unikernel/`](crates/unikernel/) — `chaOS` Ring-0 module (`BOOTX64` PVH ELF / `BOOTX64.EFI`): GB202 boot, parameterized graph recording (`qwen4.rs`), prefix-cache DMA, multi-slot batched DFlash2, Tensor Core prefill, and `ivshmem` poll loop.
+- [`crates/inference/`](crates/inference/) — `no_std` `CHQ4NVF4` v6 binary format (`format.rs`) and 90-kernel `CHQ4KERN` descriptor ABI (`kernels.rs`).
 - [`crates/host-proxy/`](crates/host-proxy/) — Linux host `ivshmem` client, multi-slot continuous-batch scheduler, LRU prefix manager, Qwen4 tokenizer, and OpenAI-compatible HTTP/SSE server (`serve`, `generate`, `status`, `ping`, `shutdown`).
 - [`kernels/`](kernels/) — clean-room MIT `sm_120a` CUDA C++ / inline PTX source (`qwen4_sm120a.cu`).
 - [`tools/`](tools/) — `build_kernels.py` (strict zero-spill `sm_120a` cubin packer) and `pack_qwen4_nvfp4.py` (`CHQ4NVF4` v6 checkpoint packer with `--dry-run` VRAM budget calculator and `--upgrade-v5-to-v6`).
@@ -87,7 +84,7 @@ RUSTFLAGS="-C link-arg=-T/path/to/chaOS/crates/chaos/pvh.ld -C relocation-model=
     --target x86_64-unknown-none --no-default-features --features pvh
 ```
 
-### 2. Compile the 72 `sm_120a` Kernels
+### 2. Compile the 90 `sm_120a` Kernels
 
 On a host with CUDA 13.5+ (`nvcc` + `cuobjdump`):
 

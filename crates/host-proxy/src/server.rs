@@ -73,6 +73,7 @@ struct ActiveJob {
     restore_ns: u64,
     prefill_gpu_ns: u64,
     df_dirty: bool,
+    df_ema_acc: f32,
     committed_tokens: Vec<u32>,
 }
 
@@ -86,6 +87,7 @@ pub fn spawn_gpu_scheduler(model: Arc<MappedModel>, mut client: ShmClient) -> mp
         let slot0_max_seq = client.max_seq_len() as usize;
         let extra_slot_max_seq = slot0_max_seq.min(32_768);
         let use_dflash2 = model.has_dflash2();
+        let adaptive_df2 = model.header().is_some_and(|h| h.num_experts >= 512);
         let mut free_slots = [false; 4];
         for s in free_slots.iter_mut().take(max_slots) {
             *s = true;
@@ -195,6 +197,7 @@ pub fn spawn_gpu_scheduler(model: Arc<MappedModel>, mut client: ShmClient) -> mp
                                 restore_ns: pf.restore_ns,
                                 prefill_gpu_ns: pf.prefill_gpu_ns,
                                 df_dirty: false,
+                                df_ema_acc: 8.0,
                                 committed_tokens: committed,
                             });
                         }
@@ -264,7 +267,8 @@ pub fn spawn_gpu_scheduler(model: Arc<MappedModel>, mut client: ShmClient) -> mp
                         cached_tokens: cached,
                         restore_ns: r_ns,
                         prefill_gpu_ns: 0,
-                        df_dirty: true,
+                        df_dirty: false,
+                        df_ema_acc: 8.0,
                         committed_tokens: Vec::new(),
                     });
                 }
@@ -291,7 +295,19 @@ pub fn spawn_gpu_scheduler(model: Arc<MappedModel>, mut client: ShmClient) -> mp
                 let mut clean_save = false;
 
                 if use_dflash2 && rem >= 2 && (aj.committed_tokens.len() + 8) < aj.slot_max_seq {
-                    match client.decode_dflash2(&model, aj.prev2, aj.prev1, last_tok, eos_id, rem) {
+                    let max_emit = if adaptive_df2 {
+                        let cap = if aj.df_ema_acc < 3.6 {
+                            5
+                        } else if aj.df_ema_acc < 5.2 {
+                            6
+                        } else {
+                            8
+                        };
+                        rem.min(cap)
+                    } else {
+                        rem
+                    };
+                    match client.decode_dflash2(&model, aj.prev2, aj.prev1, last_tok, eos_id, max_emit) {
                         Ok((toks, dt_ns, np2, np1)) => {
                             aj.prev2 = np2;
                             aj.prev1 = np1;
@@ -300,6 +316,7 @@ pub fn spawn_gpu_scheduler(model: Arc<MappedModel>, mut client: ShmClient) -> mp
                                 aj.committed_tokens.push(t);
                             }
                             let n_toks = toks.len();
+                            aj.df_ema_acc = 0.6 * aj.df_ema_acc + 0.4 * (n_toks as f32);
                             for (ti, &t) in toks.iter().enumerate() {
                                 if is_stop_tok(t) {
                                     finished = Some("stop");
@@ -387,6 +404,73 @@ pub fn spawn_gpu_scheduler(model: Arc<MappedModel>, mut client: ShmClient) -> mp
                 continue;
             }
 
+            // Case B0: Fast batched slot prefill for any concurrently admitted job still in Prefill!
+            if let Some(pidx) = active.iter().position(|a| matches!(a.phase, SlotPhase::Prefill { .. })) {
+                let mut remove_it = false;
+                {
+                    let aj = &mut active[pidx];
+                    let SlotPhase::Prefill { next_idx } = aj.phase else { unreachable!() };
+                    let plen = aj.job.prompt_tokens.len();
+                    // Prefill up to 64 tokens per turn so concurrent decoders stay low-latency
+                    let end = (next_idx + 64).min(plen);
+                    let is_last = end == plen;
+                    match client.step_slot_prefill(
+                        &model,
+                        aj.slot_id,
+                        &aj.job.prompt_tokens[next_idx..end],
+                        aj.job.eos_id,
+                        aj.prev2,
+                        aj.prev1,
+                        is_last,
+                    ) {
+                        Ok((sampled, dt_ns, np2, np1)) => {
+                            aj.prev2 = np2;
+                            aj.prev1 = np1;
+                            aj.prefill_gpu_ns = aj.prefill_gpu_ns.saturating_add(dt_ns);
+                            if is_last {
+                                let ttft_ms = aj.job.created_at.elapsed().as_secs_f64() * 1e3;
+                                let _ = aj.job.tx.send(JobEvent::PrefillDone {
+                                    ttft_ms,
+                                    prefill_gpu_ns: aj.prefill_gpu_ns,
+                                    cached_tokens: aj.cached_tokens,
+                                    cache_restore_ms: (aj.restore_ns as f64) * 1e-6,
+                                });
+                                if is_stop_tok(sampled) {
+                                    let _ = aj.job.tx.send(JobEvent::Done { finish_reason: "stop" });
+                                    remove_it = true;
+                                } else {
+                                    aj.comp_tokens += 1;
+                                    if aj.job.tx.send(JobEvent::Token {
+                                        tok: sampled,
+                                        gpu_ns: 0,
+                                        spec_round_inc: 0,
+                                        spec_acc_inc: 0,
+                                    }).is_err() {
+                                        remove_it = true;
+                                    } else if aj.comp_tokens >= aj.job.max_tokens {
+                                        let _ = aj.job.tx.send(JobEvent::Done { finish_reason: "length" });
+                                        remove_it = true;
+                                    } else {
+                                        aj.phase = SlotPhase::Decode { last_tok: sampled };
+                                    }
+                                }
+                            } else {
+                                aj.phase = SlotPhase::Prefill { next_idx: end };
+                            }
+                        }
+                        Err(e) => {
+                            let _ = aj.job.tx.send(JobEvent::Error(e));
+                            remove_it = true;
+                        }
+                    }
+                }
+                if remove_it {
+                    let slot = active.remove(pidx).slot_id as usize;
+                    free_slots[slot] = true;
+                }
+                continue;
+            }
+
             // Case B: Multi-slot continuous batching (`bs = 1..4` sharing weights in one GPU launch!)
             let has_t1 = active.iter().any(|a| a.job.loop_depth == 1);
             let has_t3 = active.iter().any(|a| a.job.loop_depth != 1);
@@ -398,24 +482,107 @@ pub fn spawn_gpu_scheduler(model: Arc<MappedModel>, mut client: ShmClient) -> mp
             };
 
             let mut selected: Vec<usize> = Vec::with_capacity(4);
-            let mut lanes: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(4);
-            for (idx, aj) in active.iter_mut().enumerate() {
+            for (idx, aj) in active.iter().enumerate() {
                 if (aj.job.loop_depth == 1) != step_use_t1 {
                     continue;
                 }
                 if selected.len() >= 4 {
                     break;
                 }
+                selected.push(idx);
+            }
+            if selected.is_empty() {
+                continue;
+            }
+
+            let k_blk_try: usize = if selected.len() <= 2 { 8 } else { 4 };
+            let can_mb_df2 = use_dflash2
+                && selected.iter().all(|&idx| {
+                    let aj = &active[idx];
+                    let rem = aj.job.max_tokens.saturating_sub(aj.comp_tokens) as usize;
+                    let cur_len = aj.job.prompt_tokens.len() + (aj.comp_tokens as usize);
+                    matches!(aj.phase, SlotPhase::Decode { .. })
+                        && rem >= 2
+                        && (cur_len + k_blk_try) < aj.slot_max_seq
+                });
+
+            if can_mb_df2 {
+                let mut df_lanes: Vec<(u32, u32, u32, u32, u32)> = Vec::with_capacity(selected.len());
+                for &idx in &selected {
+                    let aj = &active[idx];
+                    let SlotPhase::Decode { last_tok } = aj.phase else { unreachable!() };
+                    df_lanes.push((aj.slot_id, aj.prev2, aj.prev1, last_tok, aj.job.eos_id));
+                }
+                match client.decode_mb_dflash2(&model, &df_lanes, step_use_t1) {
+                    Ok((lane_results, dt_ns)) => {
+                        let per_lane_ns = dt_ns / (selected.len() as u64).max(1);
+                        let mut remove_flags = vec![false; active.len()];
+                        for (bi, &idx) in selected.iter().enumerate() {
+                            let aj = &mut active[idx];
+                            let (ref toks, np2, np1) = lane_results[bi];
+                            aj.prev2 = np2;
+                            aj.prev1 = np1;
+                            let n_toks = toks.len();
+                            for (ti, &t) in toks.iter().enumerate() {
+                                if is_stop_tok(t) {
+                                    let _ = aj.job.tx.send(JobEvent::Done { finish_reason: "stop" });
+                                    remove_flags[idx] = true;
+                                    break;
+                                }
+                                aj.comp_tokens += 1;
+                                if aj.job.tx.send(JobEvent::Token {
+                                    tok: t,
+                                    gpu_ns: if ti == 0 { per_lane_ns } else { 0 },
+                                    spec_round_inc: if ti == 0 { 1 } else { 0 },
+                                    spec_acc_inc: if ti == 0 { n_toks as u32 } else { 0 },
+                                }).is_err() {
+                                    remove_flags[idx] = true;
+                                    break;
+                                }
+                                aj.phase = SlotPhase::Decode { last_tok: t };
+                                if aj.comp_tokens >= aj.job.max_tokens
+                                    || (aj.job.prompt_tokens.len() + aj.comp_tokens as usize) >= aj.slot_max_seq
+                                {
+                                    let _ = aj.job.tx.send(JobEvent::Done { finish_reason: "length" });
+                                    remove_flags[idx] = true;
+                                    break;
+                                }
+                            }
+                        }
+                        let mut i = 0usize;
+                        active.retain(|aj| {
+                            let rm = remove_flags[i];
+                            i += 1;
+                            if rm {
+                                free_slots[aj.slot_id as usize] = true;
+                            }
+                            !rm
+                        });
+                    }
+                    Err(e) => {
+                        for &idx in &selected {
+                            let _ = active[idx].job.tx.send(JobEvent::Error(e.clone()));
+                            free_slots[active[idx].slot_id as usize] = true;
+                        }
+                        let mut i = 0usize;
+                        active.retain(|_| {
+                            let rm = selected.contains(&i);
+                            i += 1;
+                            !rm
+                        });
+                    }
+                }
+                continue;
+            }
+
+            let mut lanes: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(selected.len());
+            for &idx in &selected {
+                let aj = &active[idx];
                 let cur_tok = match aj.phase {
                     SlotPhase::Prefill { next_idx } => aj.job.prompt_tokens[next_idx],
                     SlotPhase::Decode { last_tok } => last_tok,
                 };
-                aj.df_dirty = true;
-                selected.push(idx);
                 lanes.push((aj.slot_id, aj.prev2, aj.prev1, cur_tok));
-            }
-            if lanes.is_empty() {
-                continue;
             }
 
             match client.step_multi_batch(&model, &lanes, step_use_t1) {

@@ -486,6 +486,15 @@ fn shm_bulk_slice(shm: &ShmLayout, len: usize) -> Option<&'static [u8]> {
     Some(unsafe { core::slice::from_raw_parts(base, len) })
 }
 
+fn shm_bulk_slice_mut(shm: &ShmLayout, len: usize) -> Option<&'static mut [u8]> {
+    if len > BULK_CHUNK_MAX + 4 * 1024 * 1024 {
+        return None;
+    }
+    let base = (shm as *const ShmLayout as *mut u8).wrapping_add(BULK_OFFSET);
+    // SAFETY: SPSC RPC protocol gives guest exclusive access to bulk region until reply push.
+    Some(unsafe { core::slice::from_raw_parts_mut(base, len) })
+}
+
 fn ipc_poll_loop(
     shm: &ShmLayout,
     mut active_gsp: Option<(GspSession, MmioRegion, Option<MmioRegion>)>,
@@ -751,14 +760,15 @@ fn ipc_poll_loop(
                                 }
                             }
                             inference::kernels::STEP_MODE_CACHE_INFO => {
-                                let (slots, max_seq, kv_tok_bytes, prefix_max_seq, active_slots) =
+                                let (slots, max_seq, kv_tok_bytes, prefix_max_seq, active_slots, pf_cap) =
                                     eng.cache_info();
-                                let mut out = [0u8; 20];
+                                let mut out = [0u8; 24];
                                 out[0..4].copy_from_slice(&slots.to_le_bytes());
                                 out[4..8].copy_from_slice(&max_seq.to_le_bytes());
                                 out[8..12].copy_from_slice(&kv_tok_bytes.to_le_bytes());
                                 out[12..16].copy_from_slice(&prefix_max_seq.to_le_bytes());
                                 out[16..20].copy_from_slice(&active_slots.to_le_bytes());
+                                out[20..24].copy_from_slice(&pf_cap.to_le_bytes());
                                 push_reply(shm, Message::new(MsgType::ModelAck, msg.seq, &out));
                             }
                             inference::kernels::STEP_MODE_SLOT_RESET => {
@@ -883,6 +893,211 @@ fn ipc_poll_loop(
                                     }
                                 } else {
                                     send_error(shm, msg.seq, 24);
+                                }
+                            }
+                            inference::kernels::STEP_MODE_SLOT_PREFILL => {
+                                let tok_count = arg0;
+                                let slot_id = if p.len() >= 12 {
+                                    u32::from_le_bytes(p[8..12].try_into().unwrap())
+                                } else {
+                                    0
+                                };
+                                let want_sample = p.len() >= 16
+                                    && u32::from_le_bytes(p[12..16].try_into().unwrap()) != 0;
+                                let byte_len =
+                                    (tok_count as usize).saturating_mul(eng.pair_bytes());
+                                if let Some(bulk) = shm_bulk_slice(shm, byte_len) {
+                                    match eng.step_slot_prefill(
+                                        bar0,
+                                        bar1.as_ref(),
+                                        slot_id,
+                                        bulk,
+                                        tok_count,
+                                        want_sample,
+                                    ) {
+                                        Ok((tok_id, gpu_ns)) => {
+                                            let mut out = [0u8; 12];
+                                            out[0..4].copy_from_slice(&tok_id.to_le_bytes());
+                                            out[4..12].copy_from_slice(&gpu_ns.to_le_bytes());
+                                            push_reply(shm, Message::new(MsgType::OutputToken, msg.seq, &out));
+                                        }
+                                        Err(err) => {
+                                            kprintln!("[q4]   SlotPrefill slot={} n={} failed: {:?}", slot_id, tok_count, err);
+                                            send_error(shm, msg.seq, 25);
+                                        }
+                                    }
+                                } else {
+                                    send_error(shm, msg.seq, 26);
+                                }
+                            }
+                            inference::kernels::STEP_MODE_MB_DF_DRAFT => {
+                                let l_cnt = arg0 as usize;
+                                if l_cnt >= 1
+                                    && l_cnt <= inference::kernels::MAX_BATCH_SLOTS
+                                    && p.len() >= 32
+                                    && let Some(bulk) =
+                                        shm_bulk_slice(shm, l_cnt.saturating_mul(eng.embed_bytes()))
+                                {
+                                    let k_blk = u32::from_le_bytes(p[8..12].try_into().unwrap());
+                                    let packed_slots = u32::from_le_bytes(p[12..16].try_into().unwrap());
+                                    let mut slots = [0u32; inference::kernels::MAX_BATCH_SLOTS];
+                                    let mut anchors = [0u32; inference::kernels::MAX_BATCH_SLOTS];
+                                    for li in 0..l_cnt {
+                                        slots[li] = (packed_slots >> (li * 8)) & 0xFF;
+                                        anchors[li] = u32::from_le_bytes(
+                                            p[16 + li * 4..20 + li * 4].try_into().unwrap(),
+                                        );
+                                    }
+                                    match eng.step_mb_df_draft(
+                                        bar0,
+                                        bar1.as_ref(),
+                                        &slots[..l_cnt],
+                                        &anchors[..l_cnt],
+                                        bulk,
+                                        k_blk,
+                                    ) {
+                                        Ok((draft_ids, gpu_ns)) => {
+                                            if let Some(obulk) = shm_bulk_slice_mut(shm, 112) {
+                                                for li in 0..inference::kernels::MAX_BATCH_SLOTS {
+                                                    for d in 0..7 {
+                                                        let o = (li * 7 + d) * 4;
+                                                        obulk[o..o + 4].copy_from_slice(&draft_ids[li][d].to_le_bytes());
+                                                    }
+                                                }
+                                                push_reply(
+                                                    shm,
+                                                    Message::new(MsgType::OutputToken, msg.seq, &gpu_ns.to_le_bytes()),
+                                                );
+                                            } else {
+                                                send_error(shm, msg.seq, 27);
+                                            }
+                                        }
+                                        Err(err) => {
+                                            kprintln!("[q4]   MbDfDraft l={} k={} failed: {:?}", l_cnt, k_blk, err);
+                                            send_error(shm, msg.seq, 28);
+                                        }
+                                    }
+                                } else {
+                                    send_error(shm, msg.seq, 29);
+                                }
+                            }
+                            inference::kernels::STEP_MODE_MB_DF_VERIFY => {
+                                let l_cnt = arg0 as usize;
+                                if l_cnt >= 1
+                                    && l_cnt <= inference::kernels::MAX_BATCH_SLOTS
+                                    && p.len() >= 20
+                                {
+                                    let k_blk = u32::from_le_bytes(p[8..12].try_into().unwrap());
+                                    let packed_slots = u32::from_le_bytes(p[12..16].try_into().unwrap());
+                                    let use_t1 = u32::from_le_bytes(p[16..20].try_into().unwrap()) == 1;
+                                    let mut slots = [0u32; inference::kernels::MAX_BATCH_SLOTS];
+                                    for li in 0..l_cnt {
+                                        slots[li] = (packed_slots >> (li * 8)) & 0xFF;
+                                    }
+                                    let pairs_len = (l_cnt * (k_blk as usize)).saturating_mul(eng.pair_bytes());
+                                    if let Some(bulk) = shm_bulk_slice(shm, pairs_len + 112) {
+                                        let mut draft_ids = [[0u32; 7]; inference::kernels::MAX_BATCH_SLOTS];
+                                        for li in 0..inference::kernels::MAX_BATCH_SLOTS {
+                                            for d in 0..7 {
+                                                let o = pairs_len + (li * 7 + d) * 4;
+                                                draft_ids[li][d] = u32::from_le_bytes(bulk[o..o + 4].try_into().unwrap());
+                                            }
+                                        }
+                                        match eng.step_mb_df_verify(
+                                            bar0,
+                                            bar1.as_ref(),
+                                            &slots[..l_cnt],
+                                            &bulk[..pairs_len],
+                                            &draft_ids,
+                                            k_blk,
+                                            use_t1,
+                                        ) {
+                                            Ok((acc_lens, out_toks, gpu_ns)) => {
+                                                if let Some(obulk) = shm_bulk_slice_mut(shm, 128) {
+                                                    for li in 0..inference::kernels::MAX_BATCH_SLOTS {
+                                                        for t in 0..8 {
+                                                            let o = (li * 8 + t) * 4;
+                                                            obulk[o..o + 4].copy_from_slice(&out_toks[li][t].to_le_bytes());
+                                                        }
+                                                    }
+                                                    let mut out = [0u8; 24];
+                                                    for li in 0..inference::kernels::MAX_BATCH_SLOTS {
+                                                        out[li * 4..li * 4 + 4].copy_from_slice(&acc_lens[li].to_le_bytes());
+                                                    }
+                                                    out[16..24].copy_from_slice(&gpu_ns.to_le_bytes());
+                                                    push_reply(shm, Message::new(MsgType::OutputToken, msg.seq, &out));
+                                                } else {
+                                                    send_error(shm, msg.seq, 30);
+                                                }
+                                            }
+                                            Err(err) => {
+                                                let (gg, gp, pb, qm) = eng.rt.debug_gr_state(bar0);
+                                                kprintln!(
+                                                    "[q4]   MbDfVerify l={} k={} failed: {:?} (GP_GET={} GP_PUT={} pb={}B qmds={})",
+                                                    l_cnt, k_blk, err, gg, gp, pb, qm
+                                                );
+                                                send_error(shm, msg.seq, 31);
+                                            }
+                                        }
+                                    } else {
+                                        send_error(shm, msg.seq, 32);
+                                    }
+                                } else {
+                                    send_error(shm, msg.seq, 33);
+                                }
+                            }
+                            inference::kernels::STEP_MODE_PF_STAGE => {
+                                let tok_count = arg0;
+                                let tok_off = if p.len() >= 12 {
+                                    u32::from_le_bytes(p[8..12].try_into().unwrap())
+                                } else {
+                                    0
+                                };
+                                let byte_len =
+                                    (tok_count as usize).saturating_mul(eng.pair_bytes());
+                                if let Some(bulk) = shm_bulk_slice(shm, byte_len) {
+                                    match eng.stage_pf_pairs(
+                                        bar0,
+                                        bar1.as_ref(),
+                                        tok_off,
+                                        tok_count,
+                                        bulk,
+                                    ) {
+                                        Ok(()) => {
+                                            push_reply(shm, Message::new(MsgType::ModelAck, msg.seq, &[]));
+                                        }
+                                        Err(err) => {
+                                            kprintln!(
+                                                "[q4]   PfStage off={} n={} failed: {:?}",
+                                                tok_off, tok_count, err
+                                            );
+                                            send_error(shm, msg.seq, 34);
+                                        }
+                                    }
+                                } else {
+                                    send_error(shm, msg.seq, 35);
+                                }
+                            }
+                            inference::kernels::STEP_MODE_PF_EXEC => {
+                                let tok_count = arg0;
+                                match eng.exec_pf_large(bar0, bar1.as_ref(), tok_count) {
+                                    Ok(gpu_ns) => {
+                                        push_reply(
+                                            shm,
+                                            Message::new(MsgType::ModelAck, msg.seq, &gpu_ns.to_le_bytes()),
+                                        );
+                                    }
+                                    Err(err) => {
+                                        let (gg, gp, pb, qm) = eng.rt.debug_gr_state(bar0);
+                                        kprintln!(
+                                            "[q4]   PfExec n={} failed: {:?} (GP_GET={} GP_PUT={} pb={}B qmds={})",
+                                            tok_count, err, gg, gp, pb, qm
+                                        );
+                                        let mut lsink = chaos::serial::LogWriter;
+                                        session.log_rm.drain_to(&mut lsink);
+                                        session.log_intr.drain_to(&mut lsink);
+                                        send_error(shm, msg.seq, 36);
+                                    }
                                 }
                             }
                             _ => {
