@@ -111,6 +111,13 @@ KERNEL_NAMES = [
     "k_p_gdn_chunk64_prep",
     "k_p_gdn_chunk64_recur",
     "k_p_gdn_chunk64_out",
+    "k_b_i8_gemm_1w_mapped",
+    "k_df_top16_stage1_mapped",
+    "k_df_pair_scores",
+    "k_df_select_walk",
+    "k_quant_i8_to_nvfp4",
+    "k_b_nvfp4_gemm_1w",
+    "k_b_nvfp4_swiglu_1w",
 ]
 
 

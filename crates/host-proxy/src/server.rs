@@ -495,7 +495,7 @@ pub fn spawn_gpu_scheduler(model: Arc<MappedModel>, mut client: ShmClient) -> mp
                 continue;
             }
 
-            let k_blk_try: usize = if selected.len() <= 2 { 8 } else { 4 };
+            let k_blk_try: usize = 8;
             let can_mb_df2 = use_dflash2
                 && selected.iter().all(|&idx| {
                     let aj = &active[idx];

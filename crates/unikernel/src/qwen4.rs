@@ -12,14 +12,16 @@ use chaos::kprintln;
 use chaos::pci::MmioRegion;
 use inference::format::{DF2_NUM_LAYERS, LOOP_MAX_PASSES, LayerOffsets, ModelHeader};
 use inference::kernels::{
-    KernelBundle, KernelId, KernelMeta, MAX_BATCH_SLOTS, MbBatchDesc, NUM_KERNELS,
-    PREFILL_MAX_BATCH, PBArgmaxS1, PBArgmaxS2, PBBf16Gemm, PBBf16GemmHcCombine, PBGdnConvSilu,
-    PBGdnDeltaRule, PBGdnInProj, PBHcDownInject, PBHcNorm, PBHcUpMix, PBI8Gemm, PBInitResHc,
-    PBMoeGroupExperts, PBMoeNvfp4DownHc, PBMoeNvfp4GateUp, PBMoeReduceHc, PBMoeRouterTopk8,
-    PBPleFused, PBQsaGqaPrefill, PBQsaQkRopeCache, PBQsaQkvProj, PBQuantI8, PBSharedGateUpSilu,
-    PBTapCopy, PBf16Matvec, PBf16MatvecHcCombine, PBf16ToF32, PDfConv2PostAdd, PDfConv2PreQuant,
-    PDfInitBlock, PDfQkRopeRing, PDfRmsNormQuant, PDfSelectPath, PDfSwigluQuant, PDfTop16Stage1,
-    PDfTop16Stage2, PDfWindowGqa, PGdnCommitConvAll, PGdnCommitSAll, PGdnConvSilu, PGdnDeltaRule,
+    DF2_BASE_VOCAB_N, DF2_CTX_RING_N, DF2_CTX_RING_OFFSET, DF2_DRAFT_VOCAB_N, DF2_SPEC_VOCAB_N,
+    DF2_SPEC_VOCAB_START, KernelBundle, KernelId, KernelMeta, MAX_BATCH_SLOTS, MbBatchDesc,
+    NUM_KERNELS, PREFILL_MAX_BATCH, PBArgmaxS1, PBArgmaxS2, PBBf16Gemm, PBBf16GemmHcCombine,
+    PBGdnConvSilu, PBGdnDeltaRule, PBGdnInProj, PBHcDownInject, PBHcNorm, PBHcUpMix, PBI8Gemm,
+    PBI8Gemm1WMapped, PBInitResHc, PBMoeGroupExperts, PBMoeNvfp4DownHc, PBMoeNvfp4GateUp,
+    PBMoeReduceHc, PBMoeRouterTopk8, PBNvfp4Gemm1W, PBNvfp4Swiglu1W, PBPleFused, PBQsaGqaPrefill,
+    PBQsaQkRopeCache, PBQsaQkvProj, PBQuantI8, PBSharedGateUpSilu, PBTapCopy, PBf16Matvec,
+    PBf16MatvecHcCombine, PBf16ToF32, PDfConv2PostAdd, PDfConv2PreQuant, PDfInitBlock,
+    PDfPairScores, PDfQkRopeRing, PDfRmsNormQuant, PDfSelectWalk, PDfSwigluQuant,
+    PDfTop16Stage1Mapped, PDfTop16Stage2, PDfWindowGqa, PGdnCommitConvAll, PGdnCommitSAll, PGdnConvSilu, PGdnDeltaRule,
     PGdnInProj, PHcDownInject, PHcNorm, PHcUpMix, PI8Matvec, PInitResHc, PLoopCopyHc,
     PLoopEntryFinish, PLoopEntryPrep, PLoopMixerFinish, PLoopMixerPrep, PMbArgmaxS1,
     PMbDfInitBlock, PMbDfQkRopeRing, PMbDfSelectPath, PMbDfWindowGqa, PMbGdnCommitConvAll,
@@ -27,9 +29,8 @@ use inference::kernels::{
     PMbQsaGqaDecode, PMbQsaQkRopeCache, PMoeNvfp4DownHc, PMoeNvfp4GateUp, PMoeRouterTopk8,
     PPGdnChunk64Out, PPGdnChunk64Prep, PPGdnChunk64Recur, PPHcMixQuant, PPMoeAddHc,
     PPMoeGroupCsr, PPMoeNvfp4DownAcc, PPMoeNvfp4GateUp, PPQsaGqaPrefill, PPleCommitConv,
-    PPleFused, PQsaGqaDecode, PQsaQkRopeCache, PQsaQkvProj,
-    PSampleStage1, PSampleStage2, PSharedGateUpSilu, PTcBf16Gemm, PTcI8Gemm, df, param_bytes,
-    scratch,
+    PPleFused, PQsaGqaDecode, PQsaQkRopeCache, PQsaQkvProj, PQuantI8ToNvfp4, PSampleStage1,
+    PSampleStage2, PSharedGateUpSilu, PTcBf16Gemm, PTcI8Gemm, df, param_bytes, scratch,
 };
 
 /// NVFP4 QSA KV cache row stride per `(kv_head, token)` for `head_dim=256`:
@@ -171,8 +172,8 @@ impl PfArena {
         let moe_acc_bytes = a4k(b * h * 4);
         let moe_acc = alloc(moe_acc_bytes);
         let sh_out = alloc(b * h * 4);
-        let exp_offsets = alloc(1024 * 4);
-        let active_ids = alloc(1024 * 4);
+        let exp_offsets = alloc(2048 * 4);
+        let active_ids = alloc(2048 * 4);
         let active_cnt = alloc(64);
         let exp_pairs = alloc(b * top_k * 4);
         let df_taps = if hdr.dflash2.present != 0 {
@@ -226,6 +227,9 @@ impl PfArena {
 #[repr(C, align(8))]
 struct HeaderStorage([u8; size_of::<ModelHeader>()]);
 static mut HEADER_BUF: HeaderStorage = HeaderStorage([0u8; size_of::<ModelHeader>()]);
+
+/// Static BSS storage for the 42,048-entry DFlash2 draft vocabulary + 1,024-entry context ring.
+static mut DF_ROW_IDS_BUF: [u32; DF2_DRAFT_VOCAB_N] = [0xFFFF_FFFF; DF2_DRAFT_VOCAB_N];
 
 /// Pure `no_std` `1.0 / sqrt(x)` accurate to full FP32 precision via Newton-Raphson in `f64`.
 fn inv_sqrt_f32(x: f32) -> f32 {
@@ -298,6 +302,8 @@ pub struct Qwen4Engine {
     df_v_ring_va: u64,
     df_ring_layer_stride: u64,
     df_enabled: bool,
+    df_nvfp4_converted: bool,
+    df_ctx_ring_head: usize,
     loop_depth: u32,
     n_gdn_active: u32,
 
@@ -332,6 +338,9 @@ pub struct Qwen4Engine {
     df_commit: GraphSlice,
     df_draft: GraphSlice,
     graph_ready: bool,
+    pdl_active: bool,
+    pdl_prev_slot: Option<usize>,
+    pdl_next_latch: u32,
 
     // Active session sampling parameters
     pos: u32,
@@ -410,6 +419,8 @@ impl Qwen4Engine {
             df_v_ring_va: 0,
             df_ring_layer_stride: 0,
             df_enabled: false,
+            df_nvfp4_converted: false,
+            df_ctx_ring_head: 0,
             loop_depth: 1,
             n_gdn_active: 0,
             prefix_slots: [PrefixSlot::default(); MAX_PREFIX_SLOTS],
@@ -441,6 +452,9 @@ impl Qwen4Engine {
             df_commit: GraphSlice::default(),
             df_draft: GraphSlice::default(),
             graph_ready: false,
+            pdl_active: false,
+            pdl_prev_slot: None,
+            pdl_next_latch: 1,
             pos: 0,
             inv_temp: 0.0,
             rng_seed: 1,
@@ -707,7 +721,7 @@ impl Qwen4Engine {
 
             // Allocate dedicated Tensor Core Large-Batch Prefill Arena from spare VRAM (leaving >= 256 MiB headroom).
             let mut chosen_pf = PfArena::default();
-            for &cand_cap in &[2048u32, 1024u32, 512u32, 256u32] {
+            for &cand_cap in &[4096u32, 2048u32, 1024u32, 512u32, 256u32] {
                 let probe = PfArena::layout(hdr, cand_cap, 0);
                 let need = align2m(probe.total_bytes);
                 if self.rt.free_vram_bytes() >= need.saturating_add(256 * 1024 * 1024) {
@@ -779,6 +793,8 @@ impl Qwen4Engine {
 
         self.header = Some(hdr);
         self.df_enabled = hdr.dflash2.present != 0;
+        self.df_nvfp4_converted = false;
+        self.df_ctx_ring_head = 0;
         self.loop_depth = active_loop_depth;
         self.graph_ready = false;
         Ok(())
@@ -799,6 +815,20 @@ impl Qwen4Engine {
     }
 
     #[inline]
+    fn begin_pdl_slice(&mut self) -> usize {
+        self.pdl_prev_slot = None;
+        self.pdl_active = true;
+        self.rt.begin_chained_graph_slice()
+    }
+
+    #[inline]
+    fn end_pdl_slice(&mut self, start: usize) -> Result<GraphSlice, ExecError> {
+        self.pdl_prev_slot = None;
+        self.pdl_active = false;
+        self.rt.end_chained_graph_slice(start)
+    }
+
+    #[inline]
     fn push_k<T: Copy>(
         &mut self,
         id: KernelId,
@@ -809,7 +839,7 @@ impl Qwen4Engine {
     ) -> Result<(), ExecError> {
         let idx = id as usize;
         let meta = self.kernels_meta[idx];
-        let _ = self.rt.push_kernel(
+        let slot = self.rt.push_kernel(
             self.kernel_vas[idx],
             grid,
             block,
@@ -819,6 +849,17 @@ impl Qwen4Engine {
             param_bytes(params),
             wait_after,
         )?;
+        self.rt.set_slot_program_prefetch(slot, self.kernel_vas[idx], meta.code_size);
+        if self.pdl_active {
+            if let Some(prev) = self.pdl_prev_slot
+                && id.is_pdl_consumer()
+            {
+                let latch_id = self.pdl_next_latch;
+                self.pdl_next_latch = self.pdl_next_latch.wrapping_add(1).max(1);
+                self.rt.set_pdl_edge(prev, slot, latch_id, true);
+            }
+            self.pdl_prev_slot = Some(slot);
+        }
         Ok(())
     }
 
@@ -846,6 +887,101 @@ impl Qwen4Engine {
         let (warps_per_blk, block_x): (u32, u16) = if m <= 512 { (1, 32) } else { (4, 128) };
         let grid_x = m.div_ceil(warps_per_blk);
         self.push_k(KernelId::Bf16Matvec, [grid_x, 1, 1], [block_x, 1, 1], &p, wait_after)
+    }
+
+    #[inline]
+    fn push_b_nvfp4_gemm_bp(
+        &mut self,
+        out: u64,
+        w: u64,
+        x_i8: u64,
+        x_sc: u64,
+        m: u32,
+        k: u32,
+        scale: f32,
+        batch_ptr: u64,
+        wait_after: bool,
+    ) -> Result<(), ExecError> {
+        self.push_k(
+            KernelId::BNvfp4Gemm1W,
+            [m.div_ceil(4), 1, 1],
+            [128, 1, 1],
+            &PBNvfp4Gemm1W {
+                out,
+                w,
+                x_i8,
+                x_sc,
+                m,
+                k,
+                scale,
+                _pad: 0,
+                batch_ptr,
+            },
+            wait_after,
+        )
+    }
+
+    #[inline]
+    fn push_b_nvfp4_swiglu_bp(
+        &mut self,
+        out: u64,
+        w_gate: u64,
+        w_up: u64,
+        x_i8: u64,
+        x_sc: u64,
+        m: u32,
+        k: u32,
+        batch_ptr: u64,
+        wait_after: bool,
+    ) -> Result<(), ExecError> {
+        self.push_k(
+            KernelId::BNvfp4Swiglu1W,
+            [m.div_ceil(4), 1, 1],
+            [128, 1, 1],
+            &PBNvfp4Swiglu1W {
+                out,
+                w_gate,
+                w_up,
+                x_i8,
+                x_sc,
+                m,
+                k,
+                batch_ptr,
+            },
+            wait_after,
+        )
+    }
+
+    /// Add any high-ID token (`>= 40,960` and outside the 64 reserved special tokens) into the
+    /// 1,024-entry dynamic DFlash2 draft context ring in VRAM so rare/domain tokens can be drafted.
+    fn note_df_ctx_token(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        tok: u32,
+    ) -> Result<(), ExecError> {
+        let Some(hdr) = self.header else {
+            return Ok(());
+        };
+        if !self.df_enabled || tok < (DF2_BASE_VOCAB_N as u32) || tok >= hdr.vocab_size {
+            return Ok(());
+        }
+        if tok >= DF2_SPEC_VOCAB_START && tok < DF2_SPEC_VOCAB_START + (DF2_SPEC_VOCAB_N as u32) {
+            return Ok(());
+        }
+        let slot = unsafe {
+            let ptr = (&raw mut DF_ROW_IDS_BUF).cast::<u32>();
+            let ring = core::slice::from_raw_parts_mut(ptr.add(DF2_CTX_RING_OFFSET), DF2_CTX_RING_N);
+            if ring.contains(&tok) {
+                return Ok(());
+            }
+            let s = self.df_ctx_ring_head;
+            ring[s] = tok;
+            self.df_ctx_ring_head = (s + 1) & (DF2_CTX_RING_N - 1);
+            s
+        };
+        let va = self.df_va + df::DRAFT_ROW_IDS + ((DF2_CTX_RING_OFFSET + slot) * 4) as u64;
+        self.rt.upload_vram_dma(bar0, bar1, va, &tok.to_le_bytes())
     }
 
     #[inline]
@@ -2206,8 +2342,8 @@ impl Qwen4Engine {
             true,
         )?;
         let db = self.df_va;
-        let gdn_qkv_stride_16 = (gdn_qkv as u64) * 16 * 4;
-        let gdn_ab_stride_16 = (gdn_v_heads as u64) * 2 * 16 * 4;
+        let gdn_qkv_stride_mb = (gdn_qkv as u64) * (PREFILL_MAX_BATCH as u64) * 4;
+        let gdn_ab_stride_mb = (gdn_v_heads as u64) * 2 * (PREFILL_MAX_BATCH as u64) * 4;
         self.push_k(
             KernelId::MbGdnConvSilu,
             [gdn_qkv.div_ceil(256), MAX_BATCH_SLOTS as u32, 1],
@@ -2216,8 +2352,8 @@ impl Qwen4Engine {
                 qkv: sb + scratch::B_QKV,
                 conv_w: wb + l.attn[4],
                 desc,
-                save_conv_in: db + df::GDN_SAVE_CONV_IN + (gdn_idx as u64) * gdn_qkv_stride_16,
-                save_qkv: db + df::GDN_SAVE_QKV + (gdn_idx as u64) * gdn_qkv_stride_16,
+                save_conv_in: db + df::GDN_SAVE_CONV_IN + (gdn_idx as u64) * gdn_qkv_stride_mb,
+                save_qkv: db + df::GDN_SAVE_QKV + (gdn_idx as u64) * gdn_qkv_stride_mb,
                 gdn_idx,
                 gdn_qkv,
             },
@@ -2238,7 +2374,7 @@ impl Qwen4Engine {
                 dt_bias: wb + l.attn[6],
                 norm_w: wb + l.attn[7],
                 desc,
-                save_ab: db + df::GDN_SAVE_AB + (gdn_idx as u64) * gdn_ab_stride_16,
+                save_ab: db + df::GDN_SAVE_AB + (gdn_idx as u64) * gdn_ab_stride_mb,
                 gdn_idx,
                 gdn_qkv,
                 gdn_k_heads,
@@ -2792,10 +2928,11 @@ impl Qwen4Engine {
                 },
                 true,
             )?;
+            let q_toks_per_blk = (16u32 / hdr.qsa_q_per_kv()).max(1);
             self.push_k(
                 KernelId::PQsaGqaPrefill,
-                [q_heads, cap.div_ceil(8), 1],
-                [256, 1, 1],
+                [hdr.num_kv_heads, cap.div_ceil(q_toks_per_blk), 1],
+                [128, 1, 1],
                 &PPQsaGqaPrefill {
                     attn_out_i8: pf.attn_mid_i8,
                     attn_out_sc: pf.attn_mid_sc,
@@ -3067,7 +3204,79 @@ impl Qwen4Engine {
             self.rt.upload_vram_dma(bar0, bar1, db + df::GDN_PARAM_PTRS_T1, &gdn_ptrs_t1[..g1 * 16])?;
         }
 
+        // Initialize DFlash2 draft-vocab row-ID map (40,960 base BPE + 64 special + 1,024 dynamic ctx ring)
+        // and round DFlash2's 5 big projections (q/o/gate/up/down) from INT8 -> NVFP4 in-place on GPU!
+        if self.df_enabled {
+            let row_ids_bytes: &[u8] = unsafe {
+                let ptr = (&raw mut DF_ROW_IDS_BUF).cast::<u32>();
+                let buf = core::slice::from_raw_parts_mut(ptr, DF2_DRAFT_VOCAB_N);
+                for i in 0..DF2_BASE_VOCAB_N {
+                    buf[i] = if (i as u32) < hdr.vocab_size { i as u32 } else { 0xFFFF_FFFF };
+                }
+                for i in 0..DF2_SPEC_VOCAB_N {
+                    let tid = DF2_SPEC_VOCAB_START + (i as u32);
+                    buf[DF2_BASE_VOCAB_N + i] = if tid < hdr.vocab_size { tid } else { 0xFFFF_FFFF };
+                }
+                for i in DF2_CTX_RING_OFFSET..DF2_DRAFT_VOCAB_N {
+                    buf[i] = 0xFFFF_FFFF;
+                }
+                core::slice::from_raw_parts(ptr as *const u8, DF2_DRAFT_VOCAB_N * 4)
+            };
+            self.df_ctx_ring_head = 0;
+            self.rt.upload_vram_dma(bar0, bar1, db + df::DRAFT_ROW_IDS, row_ids_bytes)?;
+
+            if !self.df_nvfp4_converted {
+                let dfh = &hdr.dflash2;
+                let df_h = dfh.hidden_size;
+                let df_inter = dfh.intermediate_size;
+                let df_q_dim = dfh.num_q_heads * dfh.head_dim;
+                let tmp_va = db + df::GDN_SAVE_CONV_IN; // 56 MiB contiguous free scratch during finalize
+                let t0_q = chaos::time::now_ns();
+                for dl in 0..DF2_NUM_LAYERS {
+                    let dlo = &dfh.layers[dl];
+                    let mats: [(u64, u32, u32); 5] = [
+                        (wb + dlo.q_proj, df_q_dim, df_h),
+                        (wb + dlo.o_proj, df_h, df_q_dim),
+                        (wb + dlo.gate_proj, df_inter, df_h),
+                        (wb + dlo.up_proj, df_inter, df_h),
+                        (wb + dlo.down_proj, df_h, df_inter),
+                    ];
+                    for (w_va, m, k) in mats {
+                        let i8_body = (((m as u64) * (k as u64)) + 63) & !63;
+                        let i8_len = i8_body + (m as u64) * 4;
+                        self.rt.copy_vram_dma_batch(bar0, bar1, &[(tmp_va, w_va, i8_len)])?;
+                        self.rt.begin_compute_batch();
+                        let qs = self.rt.begin_graph_slice();
+                        self.push_k(
+                            KernelId::QuantI8ToNvfp4,
+                            [m, 1, 1],
+                            [256, 1, 1],
+                            &PQuantI8ToNvfp4 {
+                                dst: w_va,
+                                src: tmp_va,
+                                m,
+                                k,
+                            },
+                            true,
+                        )?;
+                        let qs_slice = self.rt.end_graph_slice(qs);
+                        self.rt.sync_graphs_to_vram(bar0, bar1)?;
+                        let _ = self.rt.submit_slices_and_wait(bar0, bar1, &[qs_slice], 500_000_000)?;
+                    }
+                }
+                self.df_nvfp4_converted = true;
+                let dt_q_us = chaos::time::now_ns().saturating_sub(t0_q) / 1_000;
+                kprintln!(
+                    "[q4]   DFlash2 Turbo: 25 projections rounded INT8->NVFP4 in {}us | draft_vocab={}",
+                    dt_q_us,
+                    DF2_DRAFT_VOCAB_N
+                );
+            }
+        }
+
         self.rt.begin_compute_batch();
+        // Stage 4A: Blackwell QMD v5.0 CWD_MEMBAR_TASK_CHASING_ENABLE + c[0x0] PREFETCH_PRE.
+        self.rt.set_qmd_tuning(true, true);
         let mut qmd_count = 0usize;
 
         // --- Slice 1: `decode_body` (num_layers, optionally looped T=2/3, SKED-chained!) ---
@@ -3178,7 +3387,7 @@ impl Qwen4Engine {
         self.decode_head = self.rt.end_chained_graph_slice(head_start)?;
 
         // --- Slice 3: `prefill_batch` (dynamic B=1..16 prefill & DFlash2 B=8 verify!) ---
-        let prefill_start = self.rt.begin_chained_graph_slice();
+        let prefill_start = self.begin_pdl_slice();
         let bp = sb + scratch::SCALAR_BATCH;
         self.push_k(
             KernelId::BInitResHc,
@@ -3236,7 +3445,7 @@ impl Qwen4Engine {
         for li in core_end..num_layers {
             qmd_count += self.record_prefill_layer(hdr, li, true, &mut b_gdn_idx, &mut b_qsa_idx)?;
         }
-        self.prefill_batch = self.rt.end_chained_graph_slice(prefill_start)?;
+        self.prefill_batch = self.end_pdl_slice(prefill_start)?;
 
         if self.df_enabled {
             let dfh = &hdr.dflash2;
@@ -3262,16 +3471,20 @@ impl Qwen4Engine {
                 None,
             )?;
             self.push_b_quant_i8_bp(sb + scratch::B_CUR_I8, sb + scratch::B_CUR_SC, sb + scratch::B_CUR, h, bp, 8, true)?;
-            self.push_b_i8_gemm_bp(
+            self.push_tc_i8(
                 db + df::LOGITS_B8,
+                0,
+                0,
                 wb + hdr.lm_head,
                 sb + scratch::B_CUR_I8,
                 sb + scratch::B_CUR_SC,
                 hdr.vocab_size,
                 h,
-                1.0,
+                h,
                 0,
-                bp,
+                0,
+                1.0,
+                PREFILL_MAX_BATCH as u32,
                 true,
             )?;
             self.push_k(
@@ -3408,7 +3621,7 @@ impl Qwen4Engine {
             self.df_commit = self.rt.end_chained_graph_slice(dc_start)?;
 
             // --- Slice 7: `df_draft` (5-layer sliding-window block drafter B=8 -> 7 draft IDs!) ---
-            let dd_start = self.rt.begin_chained_graph_slice();
+            let dd_start = self.begin_pdl_slice();
             let bp8 = sb + scratch::SCALAR_DF_BATCH_8;
             let bp7 = sb + scratch::SCALAR_DF_BATCH_7;
             self.push_k(
@@ -3464,7 +3677,7 @@ impl Qwen4Engine {
                     },
                     true,
                 )?;
-                self.push_b_i8_gemm_bp(db + df::Q_RAW, wb + dlo.q_proj, db + df::CONV_I8, db + df::CONV_SC, df_q_dim, df_h, 1.0, 0, bp8, true)?;
+                self.push_b_nvfp4_gemm_bp(db + df::Q_RAW, wb + dlo.q_proj, db + df::CONV_I8, db + df::CONV_SC, df_q_dim, df_h, 1.0, bp8, true)?;
                 self.push_b_i8_gemm_bp(db + df::K_RAW, wb + dlo.k_proj, db + df::CONV_I8, db + df::CONV_SC, df_kv_dim, df_h, 1.0, 0, bp8, true)?;
                 self.push_b_i8_gemm_bp(db + df::V_RAW, wb + dlo.v_proj, db + df::CONV_I8, db + df::CONV_SC, df_kv_dim, df_h, 1.0, 0, bp8, true)?;
                 self.push_k(
@@ -3507,7 +3720,7 @@ impl Qwen4Engine {
                     true,
                 )?;
                 self.push_b_quant_i8_bp(db + df::CONV_I8, db + df::CONV_SC, db + df::ATTN_OUT, df_q_dim, bp8, 8, true)?;
-                self.push_b_i8_gemm_bp(db + df::TMP, wb + dlo.o_proj, db + df::CONV_I8, db + df::CONV_SC, df_h, df_q_dim, 1.0, 0, bp8, true)?;
+                self.push_b_nvfp4_gemm_bp(db + df::TMP, wb + dlo.o_proj, db + df::CONV_I8, db + df::CONV_SC, df_h, df_q_dim, 1.0, bp8, true)?;
                 self.push_k(
                     KernelId::DfConv2PostAdd,
                     [8, 1, 1],
@@ -3558,24 +3771,9 @@ impl Qwen4Engine {
                     },
                     true,
                 )?;
-                self.push_b_i8_gemm_bp(db + df::GATE, wb + dlo.gate_proj, db + df::CONV_I8, db + df::CONV_SC, df_inter, df_h, 1.0, 0, bp8, true)?;
-                self.push_b_i8_gemm_bp(db + df::UP, wb + dlo.up_proj, db + df::CONV_I8, db + df::CONV_SC, df_inter, df_h, 1.0, 0, bp8, true)?;
-                self.push_k(
-                    KernelId::DfSwigluQuant,
-                    [8, 1, 1],
-                    [256, 1, 1],
-                    &PDfSwigluQuant {
-                        h_i8: db + df::H_I8,
-                        h_sc: db + df::H_SC,
-                        gate: db + df::GATE,
-                        up: db + df::UP,
-                        df_inter,
-                        _pad: 0,
-                        batch_ptr: bp8,
-                    },
-                    true,
-                )?;
-                self.push_b_i8_gemm_bp(db + df::TMP, wb + dlo.down_proj, db + df::H_I8, db + df::H_SC, df_h, df_inter, 1.0, 0, bp8, true)?;
+                self.push_b_nvfp4_swiglu_bp(db + df::GATE, wb + dlo.gate_proj, wb + dlo.up_proj, db + df::CONV_I8, db + df::CONV_SC, df_inter, df_h, bp8, true)?;
+                self.push_b_quant_i8_bp(db + df::H_I8, db + df::H_SC, db + df::GATE, df_inter, bp8, 8, true)?;
+                self.push_b_nvfp4_gemm_bp(db + df::TMP, wb + dlo.down_proj, db + df::H_I8, db + df::H_SC, df_h, df_inter, 1.0, bp8, true)?;
                 self.push_k(
                     KernelId::DfConv2PostAdd,
                     [8, 1, 1],
@@ -3591,10 +3789,10 @@ impl Qwen4Engine {
                     },
                     true,
                 )?;
-                qmd_count += 19;
+                qmd_count += 18;
             }
 
-            // Rows 1..7 -> norm -> target lm_head (B=7) -> Top-16 -> candidate_selector -> draft_ids[7]!
+            // Rows 1..7 -> norm -> mapped 42,048-row draft lm_head (B=7) -> Top-16 -> parallel pair_scores + 1-warp walk!
             self.push_k(
                 KernelId::DfRmsNormQuant,
                 [7, 1, 1],
@@ -3611,26 +3809,33 @@ impl Qwen4Engine {
                 },
                 true,
             )?;
-            self.push_b_i8_gemm_bp(
-                db + df::LOGITS_B8,
-                wb + hdr.lm_head,
-                db + df::XN_I8,
-                db + df::XN_SC,
-                hdr.vocab_size,
-                df_h,
-                1.0,
-                0,
-                bp7,
+            self.push_k(
+                KernelId::BI8Gemm1WMapped,
+                [(DF2_DRAFT_VOCAB_N as u32).div_ceil(4), 1, 1],
+                [128, 1, 1],
+                &PBI8Gemm1WMapped {
+                    out: db + df::LOGITS_B8,
+                    w: wb + hdr.lm_head,
+                    row_ids: db + df::DRAFT_ROW_IDS,
+                    x_i8: db + df::XN_I8,
+                    x_sc: db + df::XN_SC,
+                    m_mapped: DF2_DRAFT_VOCAB_N as u32,
+                    m_full: hdr.vocab_size,
+                    k: df_h,
+                    scale: 1.0,
+                    batch_ptr: bp7,
+                },
                 true,
             )?;
             self.push_k(
-                KernelId::DfTop16Stage1,
+                KernelId::DfTop16Stage1Mapped,
                 [64, 7, 1],
                 [256, 1, 1],
-                &PDfTop16Stage1 {
+                &PDfTop16Stage1Mapped {
                     part_vals: db + df::PART_VALS,
                     part_ids: db + df::PART_IDS,
                     logits: db + df::LOGITS_B8,
+                    row_ids: db + df::DRAFT_ROW_IDS,
                     batch_ptr: bp7,
                 },
                 true,
@@ -3661,13 +3866,12 @@ impl Qwen4Engine {
                 true,
             )?;
             self.push_k(
-                KernelId::DfSelectPath,
-                [1, 1, 1],
+                KernelId::DfPairScores,
+                [16, 7, 1],
                 [512, 1, 1],
-                &PDfSelectPath {
-                    draft_ids: db + df::DRAFT_IDS,
+                &PDfPairScores {
+                    pair_dots: db + df::PAIR_DOTS,
                     anchor_id_ptr: sb + scratch::SCALAR_DF_ANCHOR_ID,
-                    cand_vals: db + df::CAND_VALS,
                     cand_ids: db + df::CAND_IDS,
                     sel_g: db + df::SEL_G,
                     pred_cb: wb + dfh.sel_pred_codebook,
@@ -3675,8 +3879,20 @@ impl Qwen4Engine {
                 },
                 true,
             )?;
-            qmd_count += 6;
-            self.df_draft = self.rt.end_chained_graph_slice(dd_start)?;
+            self.push_k(
+                KernelId::DfSelectWalk,
+                [1, 1, 1],
+                [32, 1, 1],
+                &PDfSelectWalk {
+                    draft_ids: db + df::DRAFT_IDS,
+                    cand_vals: db + df::CAND_VALS,
+                    cand_ids: db + df::CAND_IDS,
+                    pair_dots: db + df::PAIR_DOTS,
+                },
+                true,
+            )?;
+            qmd_count += 7;
+            self.df_draft = self.end_pdl_slice(dd_start)?;
         }
 
         // --- Optional Dual Fast T=1 Graphs (0 ms per-request switch alongside T=3!) ---
@@ -3701,7 +3917,7 @@ impl Qwen4Engine {
             }
             self.decode_body_t1 = self.rt.end_chained_graph_slice(b1_start)?;
 
-            let p1_start = self.rt.begin_chained_graph_slice();
+            let p1_start = self.begin_pdl_slice();
             self.push_k(
                 KernelId::BInitResHc,
                 [h.div_ceil(256), PREFILL_MAX_BATCH as u32, 1],
@@ -3721,7 +3937,7 @@ impl Qwen4Engine {
             for li in 0..num_layers {
                 qmd_count += self.record_prefill_layer(hdr, li, true, &mut bg1, &mut bq1)?;
             }
-            self.prefill_batch_t1 = self.rt.end_chained_graph_slice(p1_start)?;
+            self.prefill_batch_t1 = self.end_pdl_slice(p1_start)?;
 
             if self.df_enabled {
                 let vc1_start = self.rt.begin_chained_graph_slice();
@@ -3780,7 +3996,7 @@ impl Qwen4Engine {
 
         // --- Multi-Slot Continuous Batching + Multi-Slot DFlash2 Graphs ---
         {
-            let mb_start = self.rt.begin_chained_graph_slice();
+            let mb_start = self.begin_pdl_slice();
             self.push_k(
                 KernelId::BInitResHc,
                 [h.div_ceil(256), PREFILL_MAX_BATCH as u32, 1],
@@ -3835,10 +4051,10 @@ impl Qwen4Engine {
             for li in core_end..num_layers {
                 qmd_count += self.record_mb_layer(hdr, li, true, &mut mg, &mut mq)?;
             }
-            self.mb_decode = self.rt.end_chained_graph_slice(mb_start)?;
+            self.mb_decode = self.end_pdl_slice(mb_start)?;
 
             if dual_t1 {
-                let mb1_start = self.rt.begin_chained_graph_slice();
+                let mb1_start = self.begin_pdl_slice();
                 self.push_k(
                     KernelId::BInitResHc,
                     [h.div_ceil(256), PREFILL_MAX_BATCH as u32, 1],
@@ -3858,7 +4074,7 @@ impl Qwen4Engine {
                 for li in 0..num_layers {
                     qmd_count += self.record_mb_layer(hdr, li, true, &mut mg1, &mut mq1)?;
                 }
-                self.mb_decode_t1 = self.rt.end_chained_graph_slice(mb1_start)?;
+                self.mb_decode_t1 = self.end_pdl_slice(mb1_start)?;
             }
 
             let mh_start = self.rt.begin_chained_graph_slice();
@@ -3878,16 +4094,20 @@ impl Qwen4Engine {
                 PREFILL_MAX_BATCH as u32,
                 true,
             )?;
-            self.push_b_i8_gemm_bp(
+            self.push_tc_i8(
                 db + df::LOGITS_B8,
+                0,
+                0,
                 wb + hdr.lm_head,
                 sb + scratch::B_CUR_I8,
                 sb + scratch::B_CUR_SC,
                 hdr.vocab_size,
                 h,
-                1.0,
+                h,
                 0,
-                bp,
+                0,
+                1.0,
+                PREFILL_MAX_BATCH as u32,
                 true,
             )?;
             self.push_k(
@@ -4020,13 +4240,14 @@ impl Qwen4Engine {
                     self.mb_verify_commit_t1 = self.rt.end_chained_graph_slice(mvc1_start)?;
                 }
 
-                // Multi-slot DFlash2 KV ring commit (SCALAR_BATCH = L * K_blk <= 16; writes only t < accept_len[l])
+                // Multi-slot DFlash2 KV ring commit (SCALAR_BATCH = L * K_blk <= 32; writes only t < accept_len[l])
+                let mb_max = PREFILL_MAX_BATCH as u32;
                 let mdc_start = self.rt.begin_chained_graph_slice();
-                self.push_b_quant_i8_bp(db + df::TAPS_I8, db + df::TAPS_SC, db + df::TAPS, df_taps_dim, bp, 16, true)?;
+                self.push_b_quant_i8_bp(db + df::TAPS_I8, db + df::TAPS_SC, db + df::TAPS, df_taps_dim, bp, mb_max, true)?;
                 self.push_b_i8_gemm_bp(db + df::CTX_F32, wb + dfh.fc, db + df::TAPS_I8, db + df::TAPS_SC, df_h, df_taps_dim, 1.0, 0, bp, true)?;
                 self.push_k(
                     KernelId::DfRmsNormQuant,
-                    [16, 1, 1],
+                    [mb_max, 1, 1],
                     [256, 1, 1],
                     &PDfRmsNormQuant {
                         y_f32: 0,
@@ -4048,7 +4269,7 @@ impl Qwen4Engine {
                     self.push_b_i8_gemm_bp(db + df::V_RAW, wb + dlo.v_proj, db + df::CTX_I8, db + df::CTX_SC, df_kv_dim, df_h, 1.0, 0, bp, true)?;
                     self.push_k(
                         KernelId::MbDfQkRopeRing,
-                        [df_kv_heads, 16, 1],
+                        [df_kv_heads, mb_max, 1],
                         [128, 1, 1],
                         &PMbDfQkRopeRing {
                             q_out: 0,
@@ -4071,12 +4292,12 @@ impl Qwen4Engine {
                 }
                 self.mb_df_commit = self.rt.end_chained_graph_slice(mdc_start)?;
 
-                // Multi-slot batched DFlash2 draft slices for K_blk=4 (L=3..4) and K_blk=8 (L=2)
+                // Multi-slot batched DFlash2 draft slices for K_blk=4 and K_blk=8 (up to L=4 x 8 = 32!)
                 for &k_blk in &[4u32, 8u32] {
-                    let mdd_start = self.rt.begin_chained_graph_slice();
+                    let mdd_start = self.begin_pdl_slice();
                     self.push_k(
                         KernelId::MbDfInitBlock,
-                        [16, 1, 1],
+                        [mb_max, 1, 1],
                         [256, 1, 1],
                         &PMbDfInitBlock {
                             x_out: db + df::X,
@@ -4093,7 +4314,7 @@ impl Qwen4Engine {
                         let layer_off = (dl as u64) * self.df_ring_layer_stride;
                         self.push_k(
                             KernelId::DfRmsNormQuant,
-                            [16, 1, 1],
+                            [mb_max, 1, 1],
                             [256, 1, 1],
                             &PDfRmsNormQuant {
                                 y_f32: db + df::XN,
@@ -4110,7 +4331,7 @@ impl Qwen4Engine {
                         self.push_b_i8_gemm_bp(db + df::DYN, wb + dlo.attn_conv_proj, db + df::XN_I8, db + df::XN_SC, df_dyn_dim, df_h, 1.0, 0, bp, true)?;
                         self.push_k(
                             KernelId::DfConv2PreQuant,
-                            [16, 1, 1],
+                            [mb_max, 1, 1],
                             [256, 1, 1],
                             &PDfConv2PreQuant {
                                 y_i8: db + df::CONV_I8,
@@ -4124,12 +4345,12 @@ impl Qwen4Engine {
                             },
                             true,
                         )?;
-                        self.push_b_i8_gemm_bp(db + df::Q_RAW, wb + dlo.q_proj, db + df::CONV_I8, db + df::CONV_SC, df_q_dim, df_h, 1.0, 0, bp, true)?;
+                        self.push_b_nvfp4_gemm_bp(db + df::Q_RAW, wb + dlo.q_proj, db + df::CONV_I8, db + df::CONV_SC, df_q_dim, df_h, 1.0, bp, true)?;
                         self.push_b_i8_gemm_bp(db + df::K_RAW, wb + dlo.k_proj, db + df::CONV_I8, db + df::CONV_SC, df_kv_dim, df_h, 1.0, 0, bp, true)?;
                         self.push_b_i8_gemm_bp(db + df::V_RAW, wb + dlo.v_proj, db + df::CONV_I8, db + df::CONV_SC, df_kv_dim, df_h, 1.0, 0, bp, true)?;
                         self.push_k(
                             KernelId::MbDfQkRopeRing,
-                            [df_q_heads + df_kv_heads, 16, 1],
+                            [df_q_heads + df_kv_heads, mb_max, 1],
                             [128, 1, 1],
                             &PMbDfQkRopeRing {
                                 q_out: db + df::Q_ROT,
@@ -4150,7 +4371,7 @@ impl Qwen4Engine {
                         )?;
                         self.push_k(
                             KernelId::MbDfWindowGqa,
-                            [df_q_heads, 16, 1],
+                            [df_q_heads, mb_max, 1],
                             [128, 1, 1],
                             &PMbDfWindowGqa {
                                 attn_out: db + df::ATTN_OUT,
@@ -4163,11 +4384,11 @@ impl Qwen4Engine {
                             },
                             true,
                         )?;
-                        self.push_b_quant_i8_bp(db + df::CONV_I8, db + df::CONV_SC, db + df::ATTN_OUT, df_q_dim, bp, 16, true)?;
-                        self.push_b_i8_gemm_bp(db + df::TMP, wb + dlo.o_proj, db + df::CONV_I8, db + df::CONV_SC, df_h, df_q_dim, 1.0, 0, bp, true)?;
+                        self.push_b_quant_i8_bp(db + df::CONV_I8, db + df::CONV_SC, db + df::ATTN_OUT, df_q_dim, bp, mb_max, true)?;
+                        self.push_b_nvfp4_gemm_bp(db + df::TMP, wb + dlo.o_proj, db + df::CONV_I8, db + df::CONV_SC, df_h, df_q_dim, 1.0, bp, true)?;
                         self.push_k(
                             KernelId::DfConv2PostAdd,
-                            [16, 1, 1],
+                            [mb_max, 1, 1],
                             [256, 1, 1],
                             &PDfConv2PostAdd {
                                 x: db + df::X,
@@ -4182,7 +4403,7 @@ impl Qwen4Engine {
                         )?;
                         self.push_k(
                             KernelId::DfRmsNormQuant,
-                            [16, 1, 1],
+                            [mb_max, 1, 1],
                             [256, 1, 1],
                             &PDfRmsNormQuant {
                                 y_f32: db + df::XN,
@@ -4199,7 +4420,7 @@ impl Qwen4Engine {
                         self.push_b_i8_gemm_bp(db + df::DYN, wb + dlo.mlp_conv_proj, db + df::XN_I8, db + df::XN_SC, df_dyn_dim, df_h, 1.0, 0, bp, true)?;
                         self.push_k(
                             KernelId::DfConv2PreQuant,
-                            [16, 1, 1],
+                            [mb_max, 1, 1],
                             [256, 1, 1],
                             &PDfConv2PreQuant {
                                 y_i8: db + df::CONV_I8,
@@ -4213,27 +4434,12 @@ impl Qwen4Engine {
                             },
                             true,
                         )?;
-                        self.push_b_i8_gemm_bp(db + df::GATE, wb + dlo.gate_proj, db + df::CONV_I8, db + df::CONV_SC, df_inter, df_h, 1.0, 0, bp, true)?;
-                        self.push_b_i8_gemm_bp(db + df::UP, wb + dlo.up_proj, db + df::CONV_I8, db + df::CONV_SC, df_inter, df_h, 1.0, 0, bp, true)?;
-                        self.push_k(
-                            KernelId::DfSwigluQuant,
-                            [16, 1, 1],
-                            [256, 1, 1],
-                            &PDfSwigluQuant {
-                                h_i8: db + df::H_I8,
-                                h_sc: db + df::H_SC,
-                                gate: db + df::GATE,
-                                up: db + df::UP,
-                                df_inter,
-                                _pad: 0,
-                                batch_ptr: bp,
-                            },
-                            true,
-                        )?;
-                        self.push_b_i8_gemm_bp(db + df::TMP, wb + dlo.down_proj, db + df::H_I8, db + df::H_SC, df_h, df_inter, 1.0, 0, bp, true)?;
+                        self.push_b_nvfp4_swiglu_bp(db + df::GATE, wb + dlo.gate_proj, wb + dlo.up_proj, db + df::CONV_I8, db + df::CONV_SC, df_inter, df_h, bp, true)?;
+                        self.push_b_quant_i8_bp(db + df::H_I8, db + df::H_SC, db + df::GATE, df_inter, bp, mb_max, true)?;
+                        self.push_b_nvfp4_gemm_bp(db + df::TMP, wb + dlo.down_proj, db + df::H_I8, db + df::H_SC, df_h, df_inter, 1.0, bp, true)?;
                         self.push_k(
                             KernelId::DfConv2PostAdd,
-                            [16, 1, 1],
+                            [mb_max, 1, 1],
                             [256, 1, 1],
                             &PDfConv2PostAdd {
                                 x: db + df::X,
@@ -4246,11 +4452,11 @@ impl Qwen4Engine {
                             },
                             true,
                         )?;
-                        qmd_count += 19;
+                        qmd_count += 18;
                     }
                     self.push_k(
                         KernelId::DfRmsNormQuant,
-                        [16, 1, 1],
+                        [mb_max, 1, 1],
                         [256, 1, 1],
                         &PDfRmsNormQuant {
                             y_f32: db + df::XN,
@@ -4264,22 +4470,40 @@ impl Qwen4Engine {
                         },
                         true,
                     )?;
-                    self.push_b_i8_gemm_bp(db + df::LOGITS_B8, wb + hdr.lm_head, db + df::XN_I8, db + df::XN_SC, hdr.vocab_size, df_h, 1.0, 0, bp, true)?;
                     self.push_k(
-                        KernelId::DfTop16Stage1,
-                        [64, 16, 1],
+                        KernelId::BI8Gemm1WMapped,
+                        [(DF2_DRAFT_VOCAB_N as u32).div_ceil(4), 1, 1],
+                        [128, 1, 1],
+                        &PBI8Gemm1WMapped {
+                            out: db + df::LOGITS_B8,
+                            w: wb + hdr.lm_head,
+                            row_ids: db + df::DRAFT_ROW_IDS,
+                            x_i8: db + df::XN_I8,
+                            x_sc: db + df::XN_SC,
+                            m_mapped: DF2_DRAFT_VOCAB_N as u32,
+                            m_full: hdr.vocab_size,
+                            k: df_h,
+                            scale: 1.0,
+                            batch_ptr: bp,
+                        },
+                        true,
+                    )?;
+                    self.push_k(
+                        KernelId::DfTop16Stage1Mapped,
+                        [64, mb_max, 1],
                         [256, 1, 1],
-                        &PDfTop16Stage1 {
+                        &PDfTop16Stage1Mapped {
                             part_vals: db + df::PART_VALS,
                             part_ids: db + df::PART_IDS,
                             logits: db + df::LOGITS_B8,
+                            row_ids: db + df::DRAFT_ROW_IDS,
                             batch_ptr: bp,
                         },
                         true,
                     )?;
                     self.push_k(
                         KernelId::DfTop16Stage2,
-                        [16, 1, 1],
+                        [mb_max, 1, 1],
                         [256, 1, 1],
                         &PDfTop16Stage2 {
                             cand_vals: db + df::CAND_VALS,
@@ -4308,7 +4532,7 @@ impl Qwen4Engine {
                         true,
                     )?;
                     qmd_count += 6;
-                    let sl = self.rt.end_chained_graph_slice(mdd_start)?;
+                    let sl = self.end_pdl_slice(mdd_start)?;
                     if k_blk == 4 {
                         self.mb_df_draft_b4 = sl;
                     } else {
@@ -4939,6 +5163,9 @@ impl Qwen4Engine {
             desc.df_v_ring_base[li] = sl.df_v_ring_va;
         }
         let total_b = (l_cnt as u32) * k_blk;
+        for &aid in &anchor_ids[..l_cnt] {
+            self.note_df_ctx_token(bar0, bar1, aid)?;
+        }
         self.rt.upload_vram_dma(bar0, bar1, self.df_va + df::ANCHOR_BF16, &anchors_bf16[..l_cnt * emb_bytes])?;
         let pkt = Self::make_scalar_pkt(0, 0.0, 1, total_b, 0, 0, total_b, 0);
         self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
@@ -5207,6 +5434,7 @@ impl Qwen4Engine {
         if !self.graph_ready || !self.df_enabled || anchor_bf16.len() < emb_bytes {
             return Err(ExecError::MissingStaticInfo);
         }
+        self.note_df_ctx_token(bar0, bar1, anchor_id)?;
         self.rt.upload_vram_dma(bar0, bar1, self.df_va + df::ANCHOR_BF16, &anchor_bf16[..emb_bytes])?;
         let pkt = Self::make_scalar_pkt(self.pos, self.inv_temp, self.rng_seed, 8, 0, 0, 8, anchor_id);
         self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
@@ -5287,6 +5515,9 @@ impl Qwen4Engine {
         )?;
         self.pos += accept_len;
         self.active_slots[0].pos = self.pos;
+        for &tok in &target_toks[..(accept_len as usize).min(8)] {
+            self.note_df_ctx_token(bar0, bar1, tok)?;
+        }
         Ok((accept_len, target_toks, dt1.saturating_add(dt2)))
     }
 

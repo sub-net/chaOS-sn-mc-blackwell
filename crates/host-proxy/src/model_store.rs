@@ -107,11 +107,30 @@ impl MappedModel {
         // Disable 128 KiB sequential readahead on the 19 GiB random-access PLE n-gram table (32x less NVMe I/O on cold miss).
         if ple_off + ple_len <= len && ple_len > 0 {
             unsafe {
-                libc::madvise(
-                    m.ptr.add(ple_off) as *mut libc::c_void,
-                    ple_len,
-                    libc::MADV_RANDOM,
-                );
+                let ple_ptr = m.ptr.add(ple_off) as *mut libc::c_void;
+                libc::madvise(ple_ptr, ple_len, libc::MADV_RANDOM);
+                libc::madvise(ple_ptr, ple_len, libc::MADV_HUGEPAGE);
+            }
+            // If host has plenty of free RAM (> ple_len + 8 GiB), trigger non-blocking kernel readahead
+            // so PLE lookups hit RAM with THP instead of random NVMe faults.
+            if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
+                if let Some(avail_kb) = meminfo
+                    .lines()
+                    .find(|l| l.starts_with("MemAvailable:"))
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .and_then(|s| s.parse::<usize>().ok())
+                {
+                    let avail_bytes = avail_kb.saturating_mul(1024);
+                    if avail_bytes > ple_len.saturating_add(8 * 1024 * 1024 * 1024) {
+                        unsafe {
+                            libc::madvise(
+                                m.ptr.add(ple_off) as *mut libc::c_void,
+                                ple_len,
+                                libc::MADV_WILLNEED,
+                            );
+                        }
+                    }
+                }
             }
         }
         Ok(m)
@@ -731,10 +750,11 @@ impl ShmClient {
                     cps.push(sp);
                 }
             }
-            let mut blk = ((cur_pos / 2048) + 1) * 2048;
+            let ckpt_stride = self.pf_cap.clamp(2048, 4096);
+            let mut blk = ((cur_pos / ckpt_stride) + 1) * ckpt_stride;
             while blk < cp_cap {
                 cps.push(blk);
-                blk += 2048;
+                blk += ckpt_stride;
             }
             if cp_cap >= 32 && cp_cap > cur_pos {
                 cps.push(cp_cap);
@@ -1132,7 +1152,7 @@ impl ShmClient {
 
     /// Execute one multi-slot batched DFlash2 draft + verify + commit round across `1..=4` slots.
     /// Each lane tuple is `(slot_id, prev2, prev1, anchor_tok, eos_id)`.
-    /// Uses `k_blk = 8` for `L <= 2`, `k_blk = 4` for `L = 3..=4` (total `L * k_blk <= 16`).
+    /// Uses full `k_blk = 8` across ALL `L = 1..=4` concurrent slots (`L * k_blk <= 32`)!
     pub fn decode_mb_dflash2(
         &mut self,
         model: &MappedModel,
@@ -1143,7 +1163,7 @@ impl ShmClient {
         if l_cnt == 0 || l_cnt > MAX_BATCH_SLOTS {
             return Err(format!("invalid mb_dflash2 lane count {l_cnt}"));
         }
-        let k_blk: usize = if l_cnt <= 2 { 8 } else { 4 };
+        let k_blk: usize = 8;
         let hdr = model.header().expect("validated header");
         let emb_bytes = hdr.embed_bytes();
         let pair_bytes = hdr.pair_bytes();
