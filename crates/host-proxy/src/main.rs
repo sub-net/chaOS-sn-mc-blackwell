@@ -11,7 +11,7 @@ use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -447,15 +447,19 @@ fn main() -> ExitCode {
             if cmd == "serve" {
                 let prefix_slots = client.prefix_slot_count();
                 let max_seq_len = client.max_seq_len();
+                let batch_slots = client.active_slot_count();
+                let model = Arc::new(model);
+                let job_tx = server::spawn_gpu_scheduler(Arc::clone(&model), client);
                 let state = Arc::new(ServerState {
                     model_name,
                     default_loop_depth: loop_depth,
                     vram_mib,
                     prefix_slots,
                     max_seq_len,
+                    batch_slots,
                     model,
                     tokenizer,
-                    client: Mutex::new(client),
+                    job_tx,
                 });
                 if let Err(e) = run_http_server(&listen, state) {
                     eprintln!("http server error: {e}");

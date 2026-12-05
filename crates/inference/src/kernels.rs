@@ -5,8 +5,9 @@ use core::mem::size_of;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHQ4KERN";
 pub const KERNEL_VERSION: u32 = 1;
-pub const NUM_KERNELS: usize = 66;
+pub const NUM_KERNELS: usize = 72;
 pub const PREFILL_MAX_BATCH: usize = 16;
+pub const MAX_BATCH_SLOTS: usize = 4;
 
 /// `MsgType::TokenStep` mode flags (carried in `payload[4..8]`).
 pub const STEP_MODE_PREFILL: u32 = 0;
@@ -17,6 +18,9 @@ pub const STEP_MODE_DF_VERIFY: u32 = 4;
 pub const STEP_MODE_CACHE_SAVE: u32 = 5;
 pub const STEP_MODE_CACHE_RESTORE: u32 = 6;
 pub const STEP_MODE_CACHE_INFO: u32 = 7;
+pub const STEP_MODE_SLOT_RESET: u32 = 8;
+pub const STEP_MODE_SLOT_CACHE_RESTORE: u32 = 9;
+pub const STEP_MODE_MB_STEP: u32 = 10;
 
 /// Canonical kernel indices matching `tools/build_kernels.py` `KERNEL_NAMES`.
 #[repr(usize)]
@@ -88,6 +92,12 @@ pub enum KernelId {
     LoopEntryFinish = 63,
     LoopMixerPrep = 64,
     LoopMixerFinish = 65,
+    MbPleFused = 66,
+    MbGdnConvSilu = 67,
+    MbGdnDeltaRule = 68,
+    MbQsaQkRopeCache = 69,
+    MbQsaGqaDecode = 70,
+    MbArgmaxS1 = 71,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -165,6 +175,7 @@ pub mod scratch {
     pub const SCALAR_DF_BATCH_8: u64 = SCALARS + 40;  // u32 (constant 8)
     pub const SCALAR_DF_BATCH_7: u64 = SCALARS + 44;  // u32 (constant 7)
     pub const SCALAR_ONE: u64 = SCALARS + 48;         // u32 (constant 1)
+    pub const MB_DESC: u64 = 0x0000_2400;             // 248 B MbBatchDesc for multi-slot batching
 
     pub const RES_HC: u64 = 0x0001_0000;          // 32 KiB [4, 2048] F32
     pub const X_NORM: u64 = 0x0001_8000;          // 32 KiB [4, 2048] F32
@@ -1077,4 +1088,97 @@ pub struct PLoopMixerFinish {
     pub gamma_tanh: u64,
     pub one_plus_dkappa_tanh: u64,
     pub batch_ptr: u64,
+}
+
+/// Multi-slot continuous batch descriptor placed at `scratch::MB_DESC` (248 B).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MbBatchDesc {
+    pub batch_size: u32,
+    pub _pad0: u32,
+    pub pos: [u32; MAX_BATCH_SLOTS],
+    pub kv_max_seq: [u32; MAX_BATCH_SLOTS],
+    pub inv_temp: [f32; MAX_BATCH_SLOTS],
+    pub seed: [u64; MAX_BATCH_SLOTS],
+    pub gdn_s_base: [u64; MAX_BATCH_SLOTS],
+    pub gdn_conv_base: [u64; MAX_BATCH_SLOTS],
+    pub ple_conv_base: [u64; MAX_BATCH_SLOTS],
+    pub k_cache_base: [u64; MAX_BATCH_SLOTS],
+    pub v_cache_base: [u64; MAX_BATCH_SLOTS],
+}
+
+const _: () = {
+    assert!(size_of::<MbBatchDesc>() == 248);
+};
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PMbPleFused {
+    pub res_hc: u64,
+    pub ple_k_raw: u64,
+    pub ple_v: u64,
+    pub norm_key: u64,
+    pub norm_query: u64,
+    pub norm_conv: u64,
+    pub conv_w: u64,
+    pub desc: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PMbGdnConvSilu {
+    pub qkv: u64,
+    pub conv_w: u64,
+    pub desc: u64,
+    pub gdn_idx: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PMbGdnDeltaRule {
+    pub out_i8: u64,
+    pub out_sc: u64,
+    pub qkv: u64,
+    pub z: u64,
+    pub a_in: u64,
+    pub b_in: u64,
+    pub a_log: u64,
+    pub dt_bias: u64,
+    pub norm_w: u64,
+    pub desc: u64,
+    pub gdn_idx: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PMbQsaQkRopeCache {
+    pub q_out: u64,
+    pub gate_out: u64,
+    pub q_gate_raw: u64,
+    pub k_raw: u64,
+    pub v_raw: u64,
+    pub q_norm_w: u64,
+    pub k_norm_w: u64,
+    pub desc: u64,
+    pub qsa_idx: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PMbQsaGqaDecode {
+    pub attn_out_i8: u64,
+    pub attn_out_sc: u64,
+    pub q: u64,
+    pub gate: u64,
+    pub desc: u64,
+    pub qsa_idx: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PMbArgmaxS1 {
+    pub part_vals: u64,
+    pub part_ids: u64,
+    pub logits: u64,
+    pub desc: u64,
 }

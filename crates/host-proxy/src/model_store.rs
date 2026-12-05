@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 use chaos_ipc::{BULK_CHUNK_MAX, BULK_OFFSET, Message, MsgType, ShmLayout};
 use inference::format::{ModelHeader, build_ple_lut, ple_lookup_bf16_bytes};
 use inference::kernels::{
-    STEP_MODE_CACHE_INFO, STEP_MODE_CACHE_RESTORE, STEP_MODE_CACHE_SAVE, STEP_MODE_DF_DRAFT,
-    STEP_MODE_DF_MASK_INIT, STEP_MODE_DF_VERIFY,
+    MAX_BATCH_SLOTS, STEP_MODE_CACHE_INFO, STEP_MODE_CACHE_RESTORE, STEP_MODE_CACHE_SAVE,
+    STEP_MODE_DF_DRAFT, STEP_MODE_DF_MASK_INIT, STEP_MODE_DF_VERIFY, STEP_MODE_MB_STEP,
+    STEP_MODE_SLOT_CACHE_RESTORE, STEP_MODE_SLOT_RESET,
 };
 
 #[derive(Debug, Clone)]
@@ -195,9 +196,10 @@ pub struct ShmClient {
     prefix_clock: u64,
     max_seq_len: u32,
     prefix_max_seq: usize,
+    active_slots_cap: usize,
 }
 
-// SAFETY: Synchronized externally behind a `Mutex<ShmClient>` for serialized GPU access.
+// SAFETY: Synchronized externally (owned by the GPU scheduler thread in `serve`).
 unsafe impl Send for ShmClient {}
 
 impl ShmClient {
@@ -217,6 +219,7 @@ impl ShmClient {
             prefix_clock: 0,
             max_seq_len: 131_072,
             prefix_max_seq: 32_768,
+            active_slots_cap: 1,
         })
     }
 
@@ -226,6 +229,10 @@ impl ShmClient {
 
     pub fn prefix_slot_count(&self) -> usize {
         self.prefix_slots.len()
+    }
+
+    pub fn active_slot_count(&self) -> usize {
+        self.active_slots_cap
     }
 
     pub fn query_cache_info(&mut self) -> Result<(usize, u32, u32), String> {
@@ -244,10 +251,16 @@ impl ShmClient {
         } else {
             max_seq as usize
         };
+        let active_slots = if rp.len() >= 20 {
+            u32::from_le_bytes(rp[16..20].try_into().unwrap()) as usize
+        } else {
+            1
+        };
         self.prefix_slots = vec![None; slots];
         self.prefix_clock = 0;
         self.max_seq_len = max_seq.max(256);
         self.prefix_max_seq = prefix_max_seq.max(256);
+        self.active_slots_cap = active_slots.clamp(1, MAX_BATCH_SLOTS);
         Ok((slots, self.max_seq_len, kv_tok_bytes))
     }
 
@@ -796,5 +809,116 @@ impl ShmClient {
         let dt_verify = u64::from_le_bytes(vrp[36..44].try_into().unwrap());
         let (np2, np1) = hist_after[accept_len - 1];
         Ok((out_toks, dt_draft.saturating_add(dt_verify), np2, np1))
+    }
+
+    /// Find the longest cached strict prefix of `tokens` with matching `loop_depth` and length <= `max_len`.
+    pub fn find_prefix_match(
+        &self,
+        tokens: &[u32],
+        loop_depth: u32,
+        max_len: usize,
+    ) -> Option<(u32, usize, u32, u32)> {
+        let n_tok = tokens.len();
+        let mut best: Option<(u32, usize, u32, u32)> = None;
+        for (idx, slot) in self.prefix_slots.iter().enumerate() {
+            if let Some(ent) = slot {
+                let clen = ent.tokens.len();
+                if ent.loop_depth == loop_depth
+                    && clen > 0
+                    && clen < n_tok
+                    && clen <= max_len
+                    && tokens.starts_with(&ent.tokens)
+                {
+                    if best.is_none_or(|b| clen > b.1) {
+                        best = Some((idx as u32, clen, ent.prev2, ent.prev1));
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    pub fn reset_active_slot(
+        &mut self,
+        slot_id: u32,
+        temperature: f32,
+        seed: u64,
+        loop_depth: u32,
+    ) -> Result<(), String> {
+        let mut p = [0u8; 24];
+        p[0..4].copy_from_slice(&slot_id.to_le_bytes());
+        p[4..8].copy_from_slice(&STEP_MODE_SLOT_RESET.to_le_bytes());
+        p[8..12].copy_from_slice(&temperature.to_le_bytes());
+        p[12..20].copy_from_slice(&seed.to_le_bytes());
+        p[20..24].copy_from_slice(&loop_depth.to_le_bytes());
+        let _ = self.rpc(MsgType::TokenStep, &p, Duration::from_secs(10))?;
+        Ok(())
+    }
+
+    pub fn restore_prefix_to_slot(
+        &mut self,
+        active_slot_id: u32,
+        cache_slot_id: u32,
+        temperature: f32,
+        seed: u64,
+        loop_depth: u32,
+    ) -> Result<(usize, u64), String> {
+        let mut p = [0u8; 28];
+        p[0..4].copy_from_slice(&active_slot_id.to_le_bytes());
+        p[4..8].copy_from_slice(&STEP_MODE_SLOT_CACHE_RESTORE.to_le_bytes());
+        p[8..12].copy_from_slice(&cache_slot_id.to_le_bytes());
+        p[12..16].copy_from_slice(&temperature.to_le_bytes());
+        p[16..24].copy_from_slice(&seed.to_le_bytes());
+        p[24..28].copy_from_slice(&loop_depth.to_le_bytes());
+        let resp = self.rpc(MsgType::TokenStep, &p, Duration::from_secs(30))?;
+        let rp = resp.payload_slice();
+        if rp.len() < 12 {
+            return Err("truncated SlotCacheRestore reply".into());
+        }
+        let restored_pos = u32::from_le_bytes(rp[0..4].try_into().unwrap()) as usize;
+        let dma_ns = u64::from_le_bytes(rp[4..12].try_into().unwrap());
+        self.prefix_clock = self.prefix_clock.wrapping_add(1);
+        if let Some(Some(ent)) = self.prefix_slots.get_mut(cache_slot_id as usize) {
+            ent.last_used = self.prefix_clock;
+        }
+        Ok((restored_pos, dma_ns))
+    }
+
+    /// Execute one simultaneous multi-slot forward + sample step across `1..=4` active slots.
+    /// Each lane tuple is `(slot_id, prev2, prev1, cur_tok)`.
+    pub fn step_multi_batch(
+        &mut self,
+        model: &MappedModel,
+        lanes: &[(u32, u32, u32, u32)],
+        use_t1: bool,
+    ) -> Result<([u32; MAX_BATCH_SLOTS], u64), String> {
+        let b = lanes.len();
+        if b == 0 || b > MAX_BATCH_SLOTS {
+            return Err(format!("invalid multi-batch size {b}"));
+        }
+        {
+            let bulk = self.bulk_mut(b * 8192);
+            for (bi, &(_sid, p2, p1, cur)) in lanes.iter().enumerate() {
+                model.fill_token_pair(p2, p1, cur, &mut bulk[bi * 8192..(bi + 1) * 8192]);
+            }
+        }
+        let mut p = [0u8; 12 + MAX_BATCH_SLOTS * 4];
+        p[0..4].copy_from_slice(&(b as u32).to_le_bytes());
+        p[4..8].copy_from_slice(&STEP_MODE_MB_STEP.to_le_bytes());
+        p[8..12].copy_from_slice(&(if use_t1 { 1u32 } else { 0u32 }).to_le_bytes());
+        for (bi, &(sid, _, _, _)) in lanes.iter().enumerate() {
+            p[12 + bi * 4..16 + bi * 4].copy_from_slice(&sid.to_le_bytes());
+        }
+        let resp = self.rpc(MsgType::TokenStep, &p[..12 + b * 4], Duration::from_secs(60))?;
+        let rp = resp.payload_slice();
+        if rp.len() < 24 {
+            return Err("truncated MbStep reply".into());
+        }
+        let mut out = [0u32; MAX_BATCH_SLOTS];
+        for bi in 0..MAX_BATCH_SLOTS {
+            out[bi] = u32::from_le_bytes(rp[bi * 4..bi * 4 + 4].try_into().unwrap());
+        }
+        let gpu_ns = u64::from_le_bytes(rp[16..24].try_into().unwrap());
+        Ok((out, gpu_ns))
     }
 }

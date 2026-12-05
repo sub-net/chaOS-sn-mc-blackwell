@@ -749,13 +749,138 @@ fn ipc_poll_loop(
                                 }
                             }
                             inference::kernels::STEP_MODE_CACHE_INFO => {
-                                let (slots, max_seq, kv_tok_bytes, prefix_max_seq) = eng.cache_info();
-                                let mut out = [0u8; 16];
+                                let (slots, max_seq, kv_tok_bytes, prefix_max_seq, active_slots) =
+                                    eng.cache_info();
+                                let mut out = [0u8; 20];
                                 out[0..4].copy_from_slice(&slots.to_le_bytes());
                                 out[4..8].copy_from_slice(&max_seq.to_le_bytes());
                                 out[8..12].copy_from_slice(&kv_tok_bytes.to_le_bytes());
                                 out[12..16].copy_from_slice(&prefix_max_seq.to_le_bytes());
+                                out[16..20].copy_from_slice(&active_slots.to_le_bytes());
                                 push_reply(shm, Message::new(MsgType::ModelAck, msg.seq, &out));
+                            }
+                            inference::kernels::STEP_MODE_SLOT_RESET => {
+                                let temp = if p.len() >= 12 {
+                                    f32::from_le_bytes(p[8..12].try_into().unwrap())
+                                } else {
+                                    0.0
+                                };
+                                let seed = if p.len() >= 20 {
+                                    u64::from_le_bytes(p[12..20].try_into().unwrap())
+                                } else {
+                                    1
+                                };
+                                let req_loop_depth = if p.len() >= 24 {
+                                    u32::from_le_bytes(p[20..24].try_into().unwrap())
+                                } else {
+                                    0
+                                };
+                                match eng.reset_active_slot(
+                                    bar0,
+                                    bar1.as_ref(),
+                                    arg0,
+                                    temp,
+                                    seed,
+                                    req_loop_depth,
+                                ) {
+                                    Ok(()) => push_reply(shm, Message::new(MsgType::ModelAck, msg.seq, &[])),
+                                    Err(err) => {
+                                        kprintln!("[q4]   SlotReset slot={} failed: {:?}", arg0, err);
+                                        send_error(shm, msg.seq, 21);
+                                    }
+                                }
+                            }
+                            inference::kernels::STEP_MODE_SLOT_CACHE_RESTORE => {
+                                let cache_slot = if p.len() >= 12 {
+                                    u32::from_le_bytes(p[8..12].try_into().unwrap())
+                                } else {
+                                    0
+                                };
+                                let temp = if p.len() >= 16 {
+                                    f32::from_le_bytes(p[12..16].try_into().unwrap())
+                                } else {
+                                    0.0
+                                };
+                                let seed = if p.len() >= 24 {
+                                    u64::from_le_bytes(p[16..24].try_into().unwrap())
+                                } else {
+                                    1
+                                };
+                                let req_loop_depth = if p.len() >= 28 {
+                                    u32::from_le_bytes(p[24..28].try_into().unwrap())
+                                } else {
+                                    0
+                                };
+                                match eng.restore_prefix_to_slot(
+                                    bar0,
+                                    bar1.as_ref(),
+                                    arg0,
+                                    cache_slot,
+                                    temp,
+                                    seed,
+                                    req_loop_depth,
+                                ) {
+                                    Ok((restored_pos, dma_ns)) => {
+                                        let mut out = [0u8; 12];
+                                        out[0..4].copy_from_slice(&restored_pos.to_le_bytes());
+                                        out[4..12].copy_from_slice(&dma_ns.to_le_bytes());
+                                        push_reply(shm, Message::new(MsgType::ModelAck, msg.seq, &out));
+                                    }
+                                    Err(err) => {
+                                        kprintln!("[q4]   SlotCacheRestore active={} cache={} failed: {:?}", arg0, cache_slot, err);
+                                        send_error(shm, msg.seq, 22);
+                                    }
+                                }
+                            }
+                            inference::kernels::STEP_MODE_MB_STEP => {
+                                let b = arg0 as usize;
+                                let use_t1 = p.len() >= 12
+                                    && u32::from_le_bytes(p[8..12].try_into().unwrap()) == 1;
+                                if b >= 1
+                                    && b <= inference::kernels::MAX_BATCH_SLOTS
+                                    && p.len() >= 12 + b * 4
+                                    && let Some(bulk) = shm_bulk_slice(shm, b * 8192)
+                                {
+                                    let mut slots = [0u32; inference::kernels::MAX_BATCH_SLOTS];
+                                    for bi in 0..b {
+                                        slots[bi] = u32::from_le_bytes(
+                                            p[12 + bi * 4..16 + bi * 4].try_into().unwrap(),
+                                        );
+                                    }
+                                    match eng.step_multi_batch(
+                                        bar0,
+                                        bar1.as_ref(),
+                                        bulk,
+                                        &slots[..b],
+                                        use_t1,
+                                    ) {
+                                        Ok((toks, gpu_ns)) => {
+                                            let mut out = [0u8; 24];
+                                            for bi in 0..inference::kernels::MAX_BATCH_SLOTS {
+                                                out[bi * 4..bi * 4 + 4]
+                                                    .copy_from_slice(&toks[bi].to_le_bytes());
+                                            }
+                                            out[16..24].copy_from_slice(&gpu_ns.to_le_bytes());
+                                            push_reply(
+                                                shm,
+                                                Message::new(MsgType::OutputToken, msg.seq, &out),
+                                            );
+                                        }
+                                        Err(err) => {
+                                            let (gg, gp, pb, qm) = eng.rt.debug_gr_state(bar0);
+                                            kprintln!(
+                                                "[q4]   MbStep b={} failed: {:?} (GP_GET={} GP_PUT={} pb={}B qmds={})",
+                                                b, err, gg, gp, pb, qm
+                                            );
+                                            let mut lsink = chaos::serial::LogWriter;
+                                            session.log_rm.drain_to(&mut lsink);
+                                            session.log_intr.drain_to(&mut lsink);
+                                            send_error(shm, msg.seq, 23);
+                                        }
+                                    }
+                                } else {
+                                    send_error(shm, msg.seq, 24);
+                                }
                             }
                             _ => {
                                 let tok_count = arg0;

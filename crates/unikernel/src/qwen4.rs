@@ -14,18 +14,20 @@ use inference::format::{
     DF2_NUM_LAYERS, DF2_TARGET_LAYERS, LOOP_MAX_PASSES, LayerOffsets, ModelHeader, NUM_LAYERS,
 };
 use inference::kernels::{
-    KernelBundle, KernelId, KernelMeta, NUM_KERNELS, PREFILL_MAX_BATCH, PBArgmaxS1, PBArgmaxS2,
-    PBBf16Gemm, PBBf16GemmHcCombine, PBGdnConvSilu, PBGdnDeltaRule, PBGdnInProj, PBHcDownInject,
-    PBHcNorm, PBHcUpMix, PBI8Gemm, PBInitResHc, PBMoeGroupExperts, PBMoeNvfp4DownHc,
-    PBMoeNvfp4GateUp, PBMoeReduceHc, PBMoeRouterTopk8,
+    KernelBundle, KernelId, KernelMeta, MAX_BATCH_SLOTS, MbBatchDesc, NUM_KERNELS,
+    PREFILL_MAX_BATCH, PBArgmaxS1, PBArgmaxS2, PBBf16Gemm, PBBf16GemmHcCombine, PBGdnConvSilu,
+    PBGdnDeltaRule, PBGdnInProj, PBHcDownInject, PBHcNorm, PBHcUpMix, PBI8Gemm, PBInitResHc,
+    PBMoeGroupExperts, PBMoeNvfp4DownHc, PBMoeNvfp4GateUp, PBMoeReduceHc, PBMoeRouterTopk8,
     PBPleFused, PBQsaGqaPrefill, PBQsaQkRopeCache, PBQsaQkvProj, PBQuantI8, PBSharedGateUpSilu,
     PBTapCopy, PBf16Matvec, PBf16MatvecHcCombine, PBf16ToF32, PDfConv2PostAdd, PDfConv2PreQuant,
     PDfInitBlock, PDfQkRopeRing, PDfRmsNormQuant, PDfSelectPath, PDfSwigluQuant, PDfTop16Stage1,
     PDfTop16Stage2, PDfWindowGqa, PGdnCommitConvAll, PGdnCommitSAll, PGdnConvSilu, PGdnDeltaRule,
     PGdnInProj, PHcDownInject, PHcNorm, PHcUpMix, PI8Matvec, PInitResHc, PLoopCopyHc,
-    PLoopEntryFinish, PLoopEntryPrep, PLoopMixerFinish, PLoopMixerPrep, PMoeNvfp4DownHc,
-    PMoeNvfp4GateUp, PMoeRouterTopk8, PPleCommitConv, PPleFused, PQsaGqaDecode, PQsaQkRopeCache,
-    PQsaQkvProj, PSampleStage1, PSampleStage2, PSharedGateUpSilu, df, param_bytes, scratch,
+    PLoopEntryFinish, PLoopEntryPrep, PLoopMixerFinish, PLoopMixerPrep, PMbArgmaxS1,
+    PMbGdnConvSilu, PMbGdnDeltaRule, PMbPleFused, PMbQsaGqaDecode, PMbQsaQkRopeCache,
+    PMoeNvfp4DownHc, PMoeNvfp4GateUp, PMoeRouterTopk8, PPleCommitConv, PPleFused, PQsaGqaDecode,
+    PQsaQkRopeCache, PQsaQkvProj, PSampleStage1, PSampleStage2, PSharedGateUpSilu, df, param_bytes,
+    scratch,
 };
 
 /// NVFP4 QSA KV cache row stride per `(kv_head, token)` for `head_dim=256`:
@@ -35,8 +37,25 @@ pub const KV_NVFP4_ROW_BYTES: u64 = 160;
 pub const DEFAULT_MAX_SEQ_LEN: u32 = 131_072;
 /// Maximum prefix length stored per GDDR7 prefix-cache checkpoint slot (32K -> 360 MiB KV + 124 MiB GDN/DF2).
 pub const PREFIX_SLOT_MAX_SEQ: u32 = 32_768;
+/// Maximum KV capacity for extra concurrent batch slots `1..MAX_BATCH_SLOTS` (32K NVFP4 = 360 MiB/slot).
+pub const BATCH_SLOT_MAX_SEQ: u32 = 32_768;
 /// Maximum GDDR7 VRAM prefix-cache checkpoint slots allocated from spare VRAM.
 pub const MAX_PREFIX_SLOTS: usize = 16;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ActiveSlot {
+    gdn_s_va: u64,
+    gdn_conv_va: u64,
+    ple_conv_va: u64,
+    k_cache_va: u64,
+    v_cache_va: u64,
+    max_seq: u32,
+    pos: u32,
+    inv_temp: f32,
+    rng_seed: u64,
+    use_t1: bool,
+    allocated: bool,
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 struct PrefixSlot {
@@ -90,6 +109,9 @@ pub struct Qwen4Engine {
     num_prefix_slots: usize,
     prefix_max_seq: u32,
 
+    active_slots: [ActiveSlot; MAX_BATCH_SLOTS],
+    num_active_slots: usize,
+
     decode_body: GraphSlice,
     decode_head: GraphSlice,
     prefill_batch: GraphSlice,
@@ -98,6 +120,9 @@ pub struct Qwen4Engine {
     decode_body_t1: GraphSlice,
     prefill_batch_t1: GraphSlice,
     verify_commit_t1: GraphSlice,
+    mb_decode: GraphSlice,
+    mb_decode_t1: GraphSlice,
+    mb_head: GraphSlice,
     has_dual_t1: bool,
     active_use_t1: bool,
     df_commit: GraphSlice,
@@ -171,6 +196,8 @@ impl Qwen4Engine {
             prefix_slots: [PrefixSlot::default(); MAX_PREFIX_SLOTS],
             num_prefix_slots: 0,
             prefix_max_seq: PREFIX_SLOT_MAX_SEQ,
+            active_slots: [ActiveSlot::default(); MAX_BATCH_SLOTS],
+            num_active_slots: 0,
             decode_body: GraphSlice::default(),
             decode_head: GraphSlice::default(),
             prefill_batch: GraphSlice::default(),
@@ -179,6 +206,9 @@ impl Qwen4Engine {
             decode_body_t1: GraphSlice::default(),
             prefill_batch_t1: GraphSlice::default(),
             verify_commit_t1: GraphSlice::default(),
+            mb_decode: GraphSlice::default(),
+            mb_decode_t1: GraphSlice::default(),
+            mb_head: GraphSlice::default(),
             has_dual_t1: false,
             active_use_t1: false,
             df_commit: GraphSlice::default(),
@@ -328,17 +358,70 @@ impl Qwen4Engine {
             let (_, df_va) =
                 self.rt.alloc_vram_mapped_deferred(bar0, df::ARENA_BYTES, 2 * 1024 * 1024)?;
 
-            // Allocate GDDR7 prefix-cache checkpoint slots from spare VRAM (leaving >= 2.5 GiB headroom).
+            // Active concurrent sequence slot 0 aliases the primary buffers (full max_seq).
+            self.active_slots[0] = ActiveSlot {
+                gdn_s_va,
+                gdn_conv_va,
+                ple_conv_va,
+                k_cache_va,
+                v_cache_va,
+                max_seq,
+                pos: 0,
+                inv_temp: 0.0,
+                rng_seed: 1,
+                use_t1: false,
+                allocated: true,
+            };
+            let align2m = |x: u64| (x + (2 * 1024 * 1024 - 1)) & !(2 * 1024 * 1024 - 1);
+            // Allocate extra concurrent active batch slots 1..MAX_BATCH_SLOTS (32K NVFP4 KV each).
+            let batch_max_seq = max_seq.min(BATCH_SLOT_MAX_SEQ);
+            let batch_kv_bytes = n_qsa * 2 * (batch_max_seq as u64) * kv_tok_bytes;
+            let batch_slot_est = align2m(gdn_s_bytes)
+                + align2m(gdn_conv_bytes)
+                + align2m(ple_conv_bytes)
+                + align2m(batch_kv_bytes) * 2;
+            let batch_reserve: u64 = 1024 * 1024 * 1024;
+            let mut n_active = 1usize;
+            while n_active < MAX_BATCH_SLOTS
+                && self.rt.free_vram_bytes() >= batch_slot_est.saturating_add(batch_reserve)
+            {
+                let (_, b_gdn_s) =
+                    self.rt.alloc_vram_mapped_deferred(bar0, gdn_s_bytes, 2 * 1024 * 1024)?;
+                let (_, b_gdn_conv) =
+                    self.rt.alloc_vram_mapped_deferred(bar0, gdn_conv_bytes, 2 * 1024 * 1024)?;
+                let (_, b_ple_conv) =
+                    self.rt.alloc_vram_mapped_deferred(bar0, ple_conv_bytes, 0x1000)?;
+                let (_, b_k) =
+                    self.rt.alloc_vram_mapped_deferred(bar0, batch_kv_bytes, 2 * 1024 * 1024)?;
+                let (_, b_v) =
+                    self.rt.alloc_vram_mapped_deferred(bar0, batch_kv_bytes, 2 * 1024 * 1024)?;
+                self.active_slots[n_active] = ActiveSlot {
+                    gdn_s_va: b_gdn_s,
+                    gdn_conv_va: b_gdn_conv,
+                    ple_conv_va: b_ple_conv,
+                    k_cache_va: b_k,
+                    v_cache_va: b_v,
+                    max_seq: batch_max_seq,
+                    pos: 0,
+                    inv_temp: 0.0,
+                    rng_seed: 1,
+                    use_t1: false,
+                    allocated: true,
+                };
+                n_active += 1;
+            }
+            self.num_active_slots = n_active;
+
+            // Allocate GDDR7 prefix-cache checkpoint slots from remaining spare VRAM (leaving >= 1 GiB headroom).
             let prefix_max_seq = max_seq.min(PREFIX_SLOT_MAX_SEQ);
             let slot_kv_bytes = n_qsa * 2 * (prefix_max_seq as u64) * kv_tok_bytes;
             let df_ring_bytes = (DF2_NUM_LAYERS as u64) * df::RING_LAYER_STRIDE;
-            let align2m = |x: u64| (x + (2 * 1024 * 1024 - 1)) & !(2 * 1024 * 1024 - 1);
             let slot_est = align2m(gdn_s_bytes)
                 + align2m(gdn_conv_bytes)
                 + align2m(ple_conv_bytes)
                 + align2m(df_ring_bytes) * 2
                 + align2m(slot_kv_bytes) * 2;
-            let reserve_bytes: u64 = 2560 * 1024 * 1024;
+            let reserve_bytes: u64 = 1024 * 1024 * 1024;
             let mut allocated_slots = 0usize;
             while allocated_slots < MAX_PREFIX_SLOTS
                 && self.rt.free_vram_bytes() >= slot_est.saturating_add(reserve_bytes)
@@ -400,7 +483,7 @@ impl Qwen4Engine {
             self.rt.memset_vram_dma(bar0, bar1, df_va, df::ARENA_BYTES, 0)?;
 
             kprintln!(
-                "[q4]   VRAM mapped: weights={} MiB @ {:#x} | GDN({} slots)={} MiB | KV({} slots, {} tok)={} MiB | DF2={} MiB | PrefixCache={} slots ({} MiB free) (df2={} loop_T={}/{})",
+                "[q4]   VRAM mapped: weights={} MiB @ {:#x} | GDN({} slots)={} MiB | KV({} slots, {} tok)={} MiB | DF2={} MiB | BatchSlots={} | PrefixCache={} slots ({} MiB free) (df2={} loop_T={}/{})",
                 w_bytes / (1024 * 1024),
                 weights_va,
                 n_gdn,
@@ -409,6 +492,7 @@ impl Qwen4Engine {
                 max_seq,
                 (kv_bytes * 2) / (1024 * 1024),
                 df::ARENA_BYTES / (1024 * 1024),
+                n_active,
                 allocated_slots,
                 self.rt.free_vram_bytes() / (1024 * 1024),
                 hdr.dflash2.present != 0,
@@ -1629,6 +1713,212 @@ impl Qwen4Engine {
         Ok(q)
     }
 
+    fn record_mb_gdn_attn(&mut self, l: &LayerOffsets, gdn_idx: u32) -> Result<usize, ExecError> {
+        let wb = self.weights_va;
+        let sb = self.scratch_va;
+        let bp = sb + scratch::SCALAR_BATCH;
+        let desc = sb + scratch::MB_DESC;
+        self.push_k(
+            KernelId::BGdnInProj,
+            [3088, 1, 1],
+            [128, 1, 1],
+            &PBGdnInProj {
+                out_qkv: sb + scratch::B_QKV,
+                out_z: sb + scratch::B_Z_BUF,
+                out_a: sb + scratch::B_A_BUF,
+                out_b: sb + scratch::B_B_BUF,
+                w_qkv: wb + l.attn[0],
+                w_z: wb + l.attn[1],
+                w_a: wb + l.attn[2],
+                w_b: wb + l.attn[3],
+                x: sb + scratch::B_CUR,
+                x_i8: sb + scratch::B_CUR_I8,
+                x_sc: sb + scratch::B_CUR_SC_P16,
+                batch_ptr: bp,
+            },
+            true,
+        )?;
+        self.push_k(
+            KernelId::MbGdnConvSilu,
+            [32, MAX_BATCH_SLOTS as u32, 1],
+            [256, 1, 1],
+            &PMbGdnConvSilu {
+                qkv: sb + scratch::B_QKV,
+                conv_w: wb + l.attn[4],
+                desc,
+                gdn_idx,
+            },
+            true,
+        )?;
+        self.push_k(
+            KernelId::MbGdnDeltaRule,
+            [32, MAX_BATCH_SLOTS as u32, 1],
+            [512, 1, 1],
+            &PMbGdnDeltaRule {
+                out_i8: sb + scratch::B_ATTN_MID_I8,
+                out_sc: sb + scratch::B_ATTN_MID_SC,
+                qkv: sb + scratch::B_QKV,
+                z: sb + scratch::B_Z_BUF,
+                a_in: sb + scratch::B_A_BUF,
+                b_in: sb + scratch::B_B_BUF,
+                a_log: wb + l.attn[5],
+                dt_bias: wb + l.attn[6],
+                norm_w: wb + l.attn[7],
+                desc,
+                gdn_idx,
+            },
+            true,
+        )?;
+        self.push_k(
+            KernelId::BBf16GemmHcCombine,
+            [512, 1, 1],
+            [128, 1, 1],
+            &PBBf16GemmHcCombine {
+                res_hc: sb + scratch::B_RES_HC,
+                w: wb + l.attn[8],
+                x_i8: sb + scratch::B_ATTN_MID_I8,
+                x_sc: sb + scratch::B_ATTN_MID_SC,
+                inject: sb + scratch::B_HC_INJECT,
+                k: 4096,
+                head_shift: 7,
+                batch_ptr: bp,
+            },
+            true,
+        )?;
+        Ok(4)
+    }
+
+    fn record_mb_qsa_attn(&mut self, l: &LayerOffsets, qsa_idx: u32) -> Result<usize, ExecError> {
+        let wb = self.weights_va;
+        let sb = self.scratch_va;
+        let bp = sb + scratch::SCALAR_BATCH;
+        let desc = sb + scratch::MB_DESC;
+        self.push_k(
+            KernelId::BQsaQkvProj,
+            [2304, 1, 1],
+            [128, 1, 1],
+            &PBQsaQkvProj {
+                out_q: sb + scratch::B_QKV,
+                out_k: sb + scratch::B_QSA_K_RAW,
+                out_v: sb + scratch::B_QSA_V_RAW,
+                w_q: wb + l.attn[0],
+                w_k: wb + l.attn[1],
+                w_v: wb + l.attn[2],
+                x_i8: sb + scratch::B_CUR_I8,
+                x_sc: sb + scratch::B_CUR_SC_P16,
+                batch_ptr: bp,
+            },
+            true,
+        )?;
+        self.push_k(
+            KernelId::MbQsaQkRopeCache,
+            [18, MAX_BATCH_SLOTS as u32, 1],
+            [256, 1, 1],
+            &PMbQsaQkRopeCache {
+                q_out: sb + scratch::B_Z_BUF,
+                gate_out: sb + scratch::B_QSA_GATE,
+                q_gate_raw: sb + scratch::B_QKV,
+                k_raw: sb + scratch::B_QSA_K_RAW,
+                v_raw: sb + scratch::B_QSA_V_RAW,
+                q_norm_w: wb + l.attn[4],
+                k_norm_w: wb + l.attn[5],
+                desc,
+                qsa_idx,
+            },
+            true,
+        )?;
+        self.push_k(
+            KernelId::MbQsaGqaDecode,
+            [16, MAX_BATCH_SLOTS as u32, 1],
+            [256, 1, 1],
+            &PMbQsaGqaDecode {
+                attn_out_i8: sb + scratch::B_ATTN_MID_I8,
+                attn_out_sc: sb + scratch::B_ATTN_MID_SC,
+                q: sb + scratch::B_Z_BUF,
+                gate: sb + scratch::B_QSA_GATE,
+                desc,
+                qsa_idx,
+            },
+            true,
+        )?;
+        self.push_k(
+            KernelId::BBf16GemmHcCombine,
+            [512, 1, 1],
+            [128, 1, 1],
+            &PBBf16GemmHcCombine {
+                res_hc: sb + scratch::B_RES_HC,
+                w: wb + l.attn[3],
+                x_i8: sb + scratch::B_ATTN_MID_I8,
+                x_sc: sb + scratch::B_ATTN_MID_SC,
+                inject: sb + scratch::B_HC_INJECT,
+                k: 4096,
+                head_shift: 8,
+                batch_ptr: bp,
+            },
+            true,
+        )?;
+        Ok(4)
+    }
+
+    fn record_mb_layer(
+        &mut self,
+        hdr: &ModelHeader,
+        li: usize,
+        mb_gdn_idx: &mut u32,
+        mb_qsa_idx: &mut u32,
+    ) -> Result<usize, ExecError> {
+        let wb = self.weights_va;
+        let sb = self.scratch_va;
+        let desc = sb + scratch::MB_DESC;
+        let l = &hdr.layers[li];
+        let mut q = 0usize;
+
+        if li as u32 == hdr.ple_layer_idx {
+            self.push_b_gemm(sb + scratch::B_PLE_K_RAW, wb + hdr.ple_key_proj, sb + scratch::B_PLE_EMB, 8192, 2048, 1.0, 0, false)?;
+            self.push_b_gemm(sb + scratch::B_PLE_V, wb + hdr.ple_value_proj, sb + scratch::B_PLE_EMB, 2048, 2048, 1.0, 0, true)?;
+            self.push_k(
+                KernelId::MbPleFused,
+                [4, MAX_BATCH_SLOTS as u32, 1],
+                [256, 1, 1],
+                &PMbPleFused {
+                    res_hc: sb + scratch::B_RES_HC,
+                    ple_k_raw: sb + scratch::B_PLE_K_RAW,
+                    ple_v: sb + scratch::B_PLE_V,
+                    norm_key: wb + hdr.ple_norm_key,
+                    norm_query: wb + hdr.ple_norm_query,
+                    norm_conv: wb + hdr.ple_norm_conv,
+                    conv_w: wb + hdr.ple_conv1d,
+                    desc,
+                },
+                true,
+            )?;
+            q += 3;
+        }
+
+        q += self.record_b_hc_block(
+            wb + l.attn_hc_norm,
+            wb + l.attn_hc_down,
+            wb + l.attn_hc_up,
+            Some(wb + l.attn_hc_inject),
+        )?;
+        if !hdr.is_full_attn(li) {
+            q += self.record_mb_gdn_attn(l, *mb_gdn_idx)?;
+            *mb_gdn_idx += 1;
+        } else {
+            q += self.record_mb_qsa_attn(l, *mb_qsa_idx)?;
+            *mb_qsa_idx += 1;
+        }
+
+        q += self.record_b_hc_block(
+            wb + l.mlp_hc_norm,
+            wb + l.mlp_hc_down,
+            wb + l.mlp_hc_up,
+            Some(wb + l.mlp_hc_inject),
+        )?;
+        q += self.record_b_moe_block(l)?;
+        Ok(q)
+    }
+
     #[inline]
     fn tap_slot_for_layer(li: usize) -> Option<u32> {
         for (slot, &tl) in DF2_TARGET_LAYERS.iter().enumerate() {
@@ -2385,6 +2675,140 @@ impl Qwen4Engine {
         }
         self.active_use_t1 = false;
 
+        // --- Multi-Slot Continuous Batching Graphs (`mb_decode`, `mb_decode_t1`, `mb_head`) ---
+        {
+            let mb_start = self.rt.begin_chained_graph_slice();
+            self.push_k(
+                KernelId::BInitResHc,
+                [8, MAX_BATCH_SLOTS as u32, 1],
+                [256, 1, 1],
+                &PBInitResHc {
+                    res_hc: sb + scratch::B_RES_HC,
+                    ple_emb: sb + scratch::B_PLE_EMB,
+                    pairs_bf16: sb + scratch::B_PAIRS_BF16,
+                    batch_ptr: bp,
+                },
+                true,
+            )?;
+            qmd_count += 1;
+            let mut mg = 0u32;
+            let mut mq = 0u32;
+            for li in 0..core_start {
+                qmd_count += self.record_mb_layer(hdr, li, &mut mg, &mut mq)?;
+            }
+            if loop_depth > 1 {
+                qmd_count += self.record_loop_copy_hc(
+                    sb + scratch::LOOP_ANCHOR,
+                    sb + scratch::B_RES_HC,
+                    bp,
+                    MAX_BATCH_SLOTS as u32,
+                )?;
+            }
+            for pass in 0..loop_depth {
+                if pass > 0 {
+                    qmd_count += self.record_loop_workspace_entry(hdr, pass - 1, sb + scratch::B_RES_HC, true)?;
+                }
+                for li in core_start..core_end {
+                    if pass > 0
+                        && let Some(m_idx) = Self::mixer_slot_for_layer(hdr, li)
+                    {
+                        qmd_count += self.record_loop_mixer(hdr, pass - 1, m_idx, sb + scratch::B_RES_HC, true)?;
+                    }
+                    qmd_count += self.record_mb_layer(hdr, li, &mut mg, &mut mq)?;
+                }
+                if pass + 1 < loop_depth {
+                    qmd_count += self.record_loop_copy_hc(
+                        sb + scratch::LOOP_S_PREV,
+                        sb + scratch::B_RES_HC,
+                        bp,
+                        MAX_BATCH_SLOTS as u32,
+                    )?;
+                }
+            }
+            for li in core_end..NUM_LAYERS {
+                qmd_count += self.record_mb_layer(hdr, li, &mut mg, &mut mq)?;
+            }
+            self.mb_decode = self.rt.end_chained_graph_slice(mb_start)?;
+
+            if dual_t1 {
+                let mb1_start = self.rt.begin_chained_graph_slice();
+                self.push_k(
+                    KernelId::BInitResHc,
+                    [8, MAX_BATCH_SLOTS as u32, 1],
+                    [256, 1, 1],
+                    &PBInitResHc {
+                        res_hc: sb + scratch::B_RES_HC,
+                        ple_emb: sb + scratch::B_PLE_EMB,
+                        pairs_bf16: sb + scratch::B_PAIRS_BF16,
+                        batch_ptr: bp,
+                    },
+                    true,
+                )?;
+                qmd_count += 1;
+                let mut mg1 = 0u32;
+                let mut mq1 = 0u32;
+                for li in 0..NUM_LAYERS {
+                    qmd_count += self.record_mb_layer(hdr, li, &mut mg1, &mut mq1)?;
+                }
+                self.mb_decode_t1 = self.rt.end_chained_graph_slice(mb1_start)?;
+            }
+
+            let mh_start = self.rt.begin_chained_graph_slice();
+            qmd_count += self.record_b_hc_block(
+                wb + hdr.final_hc_norm,
+                wb + hdr.final_hc_down,
+                wb + hdr.final_hc_up,
+                None,
+            )?;
+            self.push_b_quant_i8_bp(
+                sb + scratch::B_CUR_I8,
+                sb + scratch::B_CUR_SC,
+                sb + scratch::B_CUR,
+                2048,
+                bp,
+                MAX_BATCH_SLOTS as u32,
+                true,
+            )?;
+            self.push_b_i8_gemm_bp(
+                db + df::LOGITS_B8,
+                wb + hdr.lm_head,
+                sb + scratch::B_CUR_I8,
+                sb + scratch::B_CUR_SC,
+                hdr.vocab_size,
+                2048,
+                1.0,
+                0,
+                bp,
+                true,
+            )?;
+            self.push_k(
+                KernelId::MbArgmaxS1,
+                [64, MAX_BATCH_SLOTS as u32, 1],
+                [256, 1, 1],
+                &PMbArgmaxS1 {
+                    part_vals: db + df::PART_VALS,
+                    part_ids: db + df::PART_IDS,
+                    logits: db + df::LOGITS_B8,
+                    desc: sb + scratch::MB_DESC,
+                },
+                true,
+            )?;
+            self.push_k(
+                KernelId::BArgmaxS2,
+                [MAX_BATCH_SLOTS as u32, 1, 1],
+                [64, 1, 1],
+                &PBArgmaxS2 {
+                    out_argmax: db + df::OUT_ARGMAX,
+                    part_vals: db + df::PART_VALS,
+                    part_ids: db + df::PART_IDS,
+                    batch_ptr: bp,
+                },
+                true,
+            )?;
+            qmd_count += 4;
+            self.mb_head = self.rt.end_chained_graph_slice(mh_start)?;
+        }
+
         // Sync all QMD + CB0 descriptors ONCE into GDDR7 VRAM!
         self.rt.sync_graphs_to_vram(bar0, bar1)?;
         self.graph_ready = true;
@@ -2492,20 +2916,202 @@ impl Qwen4Engine {
         self.inv_temp = if temp > 1e-5 { 1.0 / temp } else { 0.0 };
         self.rng_seed = seed.max(1);
         self.active_use_t1 = self.has_dual_t1 && req_loop_depth == 1;
+        self.active_slots[0].pos = 0;
+        self.active_slots[0].inv_temp = self.inv_temp;
+        self.active_slots[0].rng_seed = self.rng_seed;
+        self.active_slots[0].use_t1 = self.active_use_t1;
         self.rt.memset_vram_dma(bar0, bar1, self.gdn_s_va, self.gdn_s_bytes, 0)?;
         self.rt.memset_vram_dma(bar0, bar1, self.gdn_conv_va, self.gdn_conv_bytes, 0)?;
         self.rt.memset_vram_dma(bar0, bar1, self.ple_conv_va, self.ple_conv_bytes, 0)?;
         Ok(())
     }
 
-    /// Return `(num_prefix_slots, max_seq_len, kv_token_bytes, prefix_max_seq)` for host discovery.
-    pub fn cache_info(&self) -> (u32, u32, u32, u32) {
+    /// Return `(num_prefix_slots, max_seq_len, kv_token_bytes, prefix_max_seq, num_active_slots)`.
+    pub fn cache_info(&self) -> (u32, u32, u32, u32, u32) {
         (
             self.num_prefix_slots as u32,
             self.max_seq_len,
             self.kv_token_bytes,
             self.prefix_max_seq,
+            self.num_active_slots as u32,
         )
+    }
+
+    /// Reset any active concurrent sequence slot `0..num_active_slots`.
+    pub fn reset_active_slot(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot_id: u32,
+        temp: f32,
+        seed: u64,
+        req_loop_depth: u32,
+    ) -> Result<(), ExecError> {
+        let sid = slot_id as usize;
+        if !self.graph_ready || sid >= self.num_active_slots || !self.active_slots[sid].allocated {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let inv_temp = if temp > 1e-5 { 1.0 / temp } else { 0.0 };
+        let eff_seed = seed.max(1);
+        let use_t1 = self.has_dual_t1 && req_loop_depth == 1;
+        let sl = &mut self.active_slots[sid];
+        sl.pos = 0;
+        sl.inv_temp = inv_temp;
+        sl.rng_seed = eff_seed;
+        sl.use_t1 = use_t1;
+        let gdn_s_va = sl.gdn_s_va;
+        let gdn_conv_va = sl.gdn_conv_va;
+        let ple_conv_va = sl.ple_conv_va;
+        if sid == 0 {
+            self.pos = 0;
+            self.inv_temp = inv_temp;
+            self.rng_seed = eff_seed;
+            self.active_use_t1 = use_t1;
+        }
+        self.rt.memset_vram_dma(bar0, bar1, gdn_s_va, self.gdn_s_bytes, 0)?;
+        self.rt.memset_vram_dma(bar0, bar1, gdn_conv_va, self.gdn_conv_bytes, 0)?;
+        self.rt.memset_vram_dma(bar0, bar1, ple_conv_va, self.ple_conv_bytes, 0)?;
+        Ok(())
+    }
+
+    /// Restore a GDDR7 prefix-cache slot directly into active batch slot `active_slot_id`.
+    pub fn restore_prefix_to_slot(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        active_slot_id: u32,
+        cache_slot_id: u32,
+        temp: f32,
+        seed: u64,
+        req_loop_depth: u32,
+    ) -> Result<(u32, u64), ExecError> {
+        let aid = active_slot_id as usize;
+        let cid = cache_slot_id as usize;
+        if !self.graph_ready
+            || aid >= self.num_active_slots
+            || !self.active_slots[aid].allocated
+            || cid >= self.num_prefix_slots
+        {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        if aid == 0 {
+            let res = self.restore_prefix_slot(bar0, bar1, cache_slot_id, temp, seed, req_loop_depth)?;
+            self.active_slots[0].pos = self.pos;
+            self.active_slots[0].inv_temp = self.inv_temp;
+            self.active_slots[0].rng_seed = self.rng_seed;
+            self.active_slots[0].use_t1 = self.active_use_t1;
+            return Ok(res);
+        }
+        let cslot = self.prefix_slots[cid];
+        let aslot = self.active_slots[aid];
+        let want_t1 = self.has_dual_t1 && req_loop_depth == 1;
+        if !cslot.valid || cslot.use_t1 != want_t1 || cslot.saved_pos > aslot.max_seq {
+            return Err(ExecError::MissingStaticInfo);
+        }
+
+        let n_gdn = if want_t1 { self.n_gdn_t1 } else { self.n_gdn_total } as u64;
+        let n_qsa = if want_t1 { self.n_qsa_t1 } else { self.n_qsa_total } as usize;
+        let gdn_s_len = n_gdn * 32 * 128 * 128 * 4;
+        let gdn_conv_len = n_gdn * 8192 * 3 * 4;
+        let ple_len = self.ple_conv_bytes;
+
+        let mut ops = [(0u64, 0u64, 0u64); 128];
+        let mut n_ops = 0usize;
+        let mut push_op = |dst: u64, src: u64, len: u64| {
+            if len > 0 && n_ops < ops.len() {
+                ops[n_ops] = (dst, src, len);
+                n_ops += 1;
+            }
+        };
+        push_op(aslot.gdn_s_va, cslot.gdn_s_va, gdn_s_len);
+        push_op(aslot.gdn_conv_va, cslot.gdn_conv_va, gdn_conv_len);
+        push_op(aslot.ple_conv_va, cslot.ple_conv_va, ple_len);
+
+        let active_head_stride = (aslot.max_seq as u64) * (self.kv_token_bytes as u64);
+        let cache_head_stride = (self.prefix_max_seq as u64) * (self.kv_token_bytes as u64);
+        let copy_len = (cslot.saved_pos as u64) * (self.kv_token_bytes as u64);
+        if copy_len > 0 {
+            let n_heads = n_qsa * 2;
+            for h in 0..n_heads {
+                let a_off = (h as u64) * active_head_stride;
+                let c_off = (h as u64) * cache_head_stride;
+                push_op(aslot.k_cache_va + a_off, cslot.k_cache_va + c_off, copy_len);
+                push_op(aslot.v_cache_va + a_off, cslot.v_cache_va + c_off, copy_len);
+            }
+        }
+        let t0 = chaos::time::now_ns();
+        self.rt.copy_vram_dma_batch(bar0, bar1, &ops[..n_ops])?;
+        let dt_ns = chaos::time::now_ns().saturating_sub(t0);
+
+        let sl = &mut self.active_slots[aid];
+        sl.pos = cslot.saved_pos;
+        sl.inv_temp = if temp > 1e-5 { 1.0 / temp } else { 0.0 };
+        sl.rng_seed = seed.max(1);
+        sl.use_t1 = want_t1;
+        Ok((cslot.saved_pos, dt_ns))
+    }
+
+    /// Execute one batched forward + sample step across `1..=4` independent active slots simultaneously.
+    pub fn step_multi_batch(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        pairs_bytes: &[u8],
+        lane_slots: &[u32],
+        use_t1: bool,
+    ) -> Result<([u32; MAX_BATCH_SLOTS], u64), ExecError> {
+        let b = lane_slots.len();
+        if !self.graph_ready || b == 0 || b > MAX_BATCH_SLOTS || pairs_bytes.len() < b * 8192 {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let mut desc = MbBatchDesc {
+            batch_size: b as u32,
+            ..Default::default()
+        };
+        for (bi, &sid_u32) in lane_slots.iter().enumerate() {
+            let sid = sid_u32 as usize;
+            if sid >= self.num_active_slots || !self.active_slots[sid].allocated {
+                return Err(ExecError::MissingStaticInfo);
+            }
+            let sl = self.active_slots[sid];
+            if sl.pos >= sl.max_seq {
+                return Err(ExecError::DmaOutOfMemory);
+            }
+            desc.pos[bi] = sl.pos;
+            desc.kv_max_seq[bi] = sl.max_seq;
+            desc.inv_temp[bi] = sl.inv_temp;
+            desc.seed[bi] = sl.rng_seed;
+            desc.gdn_s_base[bi] = sl.gdn_s_va;
+            desc.gdn_conv_base[bi] = sl.gdn_conv_va;
+            desc.ple_conv_base[bi] = sl.ple_conv_va;
+            desc.k_cache_base[bi] = sl.k_cache_va;
+            desc.v_cache_base[bi] = sl.v_cache_va;
+        }
+
+        self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::B_PAIRS_BF16, &pairs_bytes[..b * 8192])?;
+        let pkt = Self::make_scalar_pkt(0, 0.0, 1, b as u32, 0, 0, b as u32, 0);
+        self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
+        self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::MB_DESC, param_bytes(&desc))?;
+
+        let body = if use_t1 && self.has_dual_t1 {
+            self.mb_decode_t1
+        } else {
+            self.mb_decode
+        };
+        let dt_ns = self.rt.submit_slices_and_wait(bar0, bar1, &[body, self.mb_head], 2_000_000_000)?;
+
+        let mut raw = [0u8; 16];
+        self.rt.download_vram_dma(bar0, bar1, self.df_va + df::OUT_ARGMAX, &mut raw)?;
+        let mut out_toks = [0u32; MAX_BATCH_SLOTS];
+        for bi in 0..b {
+            out_toks[bi] = u32::from_le_bytes(raw[bi * 4..bi * 4 + 4].try_into().unwrap());
+            let sid = lane_slots[bi] as usize;
+            self.active_slots[sid].pos += 1;
+            if sid == 0 {
+                self.pos = self.active_slots[0].pos;
+            }
+        }
+        Ok((out_toks, dt_ns))
     }
 
     fn copy_prefix_state(
@@ -2718,6 +3324,7 @@ impl Qwen4Engine {
             500_000_000,
         )?;
         self.pos += accept_len;
+        self.active_slots[0].pos = self.pos;
         Ok((accept_len, target_toks, dt1.saturating_add(dt2)))
     }
 
@@ -2832,6 +3439,7 @@ impl Qwen4Engine {
             )?;
             out_tok = u32::from_le_bytes(tok_bytes);
         }
+        self.active_slots[0].pos = self.pos;
         Ok((out_tok, total_gpu_ns))
     }
 

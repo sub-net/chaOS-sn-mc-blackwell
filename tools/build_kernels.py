@@ -87,6 +87,12 @@ KERNEL_NAMES = [
     "k_loop_entry_finish",
     "k_loop_mixer_prep",
     "k_loop_mixer_finish",
+    "k_mb_ple_fused",
+    "k_mb_gdn_conv_silu",
+    "k_mb_gdn_delta_rule",
+    "k_mb_qsa_qk_rope_cache",
+    "k_mb_qsa_gqa_decode",
+    "k_mb_argmax_s1",
 ]
 
 

@@ -5,9 +5,10 @@
 //! - `GET  /v1/models`
 //! - `POST /v1/chat/completions` (streaming SSE & non-streaming JSON, Qwen4 `<think>` split)
 
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, mpsc};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
@@ -15,8 +16,519 @@ use serde_json::{Value, json};
 
 use crate::model_store::{MappedModel, ShmClient};
 use crate::tokenizer::{
-    Qwen4Tokenizer, StreamDecoder, TOK_ENDOFTEXT, TOK_IM_START, TOK_THINK_END, TOK_THINK_START,
+    Qwen4Tokenizer, StreamDecoder, TOK_ENDOFTEXT, TOK_IM_END, TOK_IM_START, TOK_THINK_END,
+    TOK_THINK_START,
 };
+
+#[inline]
+fn is_stop_tok(tok: u32) -> bool {
+    tok == TOK_ENDOFTEXT || tok == TOK_IM_END
+}
+
+pub enum JobEvent {
+    PrefillDone {
+        ttft_ms: f64,
+        prefill_gpu_ns: u64,
+        cached_tokens: usize,
+        cache_restore_ms: f64,
+    },
+    Token {
+        tok: u32,
+        gpu_ns: u64,
+        spec_round_inc: u32,
+        spec_acc_inc: u32,
+    },
+    Done {
+        finish_reason: &'static str,
+    },
+    Error(String),
+}
+
+pub struct ChatJob {
+    pub prompt_tokens: Vec<u32>,
+    pub split_points: Vec<usize>,
+    pub max_tokens: u32,
+    pub temperature: f32,
+    pub seed: u64,
+    pub loop_depth: u32,
+    pub eos_id: u32,
+    pub created_at: Instant,
+    pub tx: mpsc::Sender<JobEvent>,
+}
+
+enum SlotPhase {
+    Prefill { next_idx: usize },
+    Decode { last_tok: u32 },
+}
+
+struct ActiveJob {
+    slot_id: u32,
+    slot_max_seq: usize,
+    job: ChatJob,
+    phase: SlotPhase,
+    prev2: u32,
+    prev1: u32,
+    comp_tokens: u32,
+    cached_tokens: usize,
+    restore_ns: u64,
+    prefill_gpu_ns: u64,
+    df_dirty: bool,
+    committed_tokens: Vec<u32>,
+}
+
+/// Spawn the single GPU scheduler thread that owns `ShmClient` and runs:
+/// - `c = 1` solo fast path: `B=16` prefill + GDDR7 prefix cache + `DFlash2` speculative decode
+/// - `c = 2..4` continuous batching: true multi-slot `STEP_MODE_MB_STEP` sharing weight reads
+pub fn spawn_gpu_scheduler(model: Arc<MappedModel>, mut client: ShmClient) -> mpsc::Sender<ChatJob> {
+    let (job_tx, job_rx) = mpsc::channel::<ChatJob>();
+    std::thread::spawn(move || {
+        let max_slots = client.active_slot_count().clamp(1, 4);
+        let slot0_max_seq = client.max_seq_len() as usize;
+        let extra_slot_max_seq = slot0_max_seq.min(32_768);
+        let use_dflash2 = model.has_dflash2();
+        let mut free_slots = [false; 4];
+        for s in free_slots.iter_mut().take(max_slots) {
+            *s = true;
+        }
+        let mut waiting: VecDeque<ChatJob> = VecDeque::new();
+        let mut active: Vec<ActiveJob> = Vec::with_capacity(max_slots);
+        let mut rr_prefer_t1 = false;
+
+        loop {
+            if active.is_empty() && waiting.is_empty() {
+                match job_rx.recv() {
+                    Ok(j) => waiting.push_back(j),
+                    Err(_) => break,
+                }
+            }
+            while let Ok(j) = job_rx.try_recv() {
+                waiting.push_back(j);
+            }
+
+            // Admit waiting jobs into free GPU active slots (prefer slot 0 for 128K + DFlash2).
+            let mut admit_tries = waiting.len();
+            while admit_tries > 0 {
+                admit_tries -= 1;
+                let Some(job) = waiting.pop_front() else {
+                    break;
+                };
+                let need_long = job.prompt_tokens.len() + (job.max_tokens as usize) > extra_slot_max_seq;
+                let chosen_slot = if free_slots[0] {
+                    Some(0u32)
+                } else if !need_long {
+                    (1..max_slots).find(|&s| free_slots[s]).map(|s| s as u32)
+                } else {
+                    None
+                };
+                let Some(slot_id) = chosen_slot else {
+                    waiting.push_back(job);
+                    continue;
+                };
+                let slot_max_seq = if slot_id == 0 {
+                    slot0_max_seq
+                } else {
+                    extra_slot_max_seq
+                };
+                if job.prompt_tokens.len() >= slot_max_seq {
+                    let _ = job.tx.send(JobEvent::Error(format!(
+                        "prompt length {} exceeds slot capacity {}",
+                        job.prompt_tokens.len(),
+                        slot_max_seq
+                    )));
+                    continue;
+                }
+                free_slots[slot_id as usize] = false;
+
+                // Solo `c=1` fast path: slot 0 is the only job -> run fast B=16 `prefill_cached` immediately!
+                if active.is_empty() && waiting.is_empty() && slot_id == 0 {
+                    match client.prefill_cached(
+                        &model,
+                        &job.prompt_tokens,
+                        job.eos_id,
+                        job.temperature,
+                        job.seed,
+                        job.loop_depth,
+                        &job.split_points,
+                    ) {
+                        Ok(pf) => {
+                            let ttft_ms = job.created_at.elapsed().as_secs_f64() * 1e3;
+                            let _ = job.tx.send(JobEvent::PrefillDone {
+                                ttft_ms,
+                                prefill_gpu_ns: pf.prefill_gpu_ns,
+                                cached_tokens: pf.cached_tokens,
+                                cache_restore_ms: (pf.restore_ns as f64) * 1e-6,
+                            });
+                            let first_tok = pf.first_tok;
+                            if is_stop_tok(first_tok) {
+                                let _ = job.tx.send(JobEvent::Done {
+                                    finish_reason: "stop",
+                                });
+                                free_slots[0] = true;
+                                continue;
+                            }
+                            if job.tx.send(JobEvent::Token {
+                                tok: first_tok,
+                                gpu_ns: 0,
+                                spec_round_inc: 0,
+                                spec_acc_inc: 0,
+                            }).is_err() {
+                                free_slots[0] = true;
+                                continue;
+                            }
+                            if job.max_tokens <= 1 {
+                                let _ = job.tx.send(JobEvent::Done {
+                                    finish_reason: "length",
+                                });
+                                free_slots[0] = true;
+                                continue;
+                            }
+                            let committed = job.prompt_tokens.clone();
+                            active.push(ActiveJob {
+                                slot_id: 0,
+                                slot_max_seq,
+                                job,
+                                phase: SlotPhase::Decode { last_tok: first_tok },
+                                prev2: pf.prev2,
+                                prev1: pf.prev1,
+                                comp_tokens: 1,
+                                cached_tokens: pf.cached_tokens,
+                                restore_ns: pf.restore_ns,
+                                prefill_gpu_ns: pf.prefill_gpu_ns,
+                                df_dirty: false,
+                                committed_tokens: committed,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = job.tx.send(JobEvent::Error(e));
+                            free_slots[0] = true;
+                        }
+                    }
+                } else {
+                    // Concurrent admission: restore prefix cache into `slot_id` if available, else reset slot.
+                    let mut start_idx = 0usize;
+                    let mut p2 = job.eos_id;
+                    let mut p1 = job.eos_id;
+                    let mut cached = 0usize;
+                    let mut r_ns = 0u64;
+                    let mut init_ok = true;
+                    if let Some((cid, hlen, hp2, hp1)) =
+                        client.find_prefix_match(&job.prompt_tokens, job.loop_depth, slot_max_seq)
+                    {
+                        match client.restore_prefix_to_slot(
+                            slot_id,
+                            cid,
+                            job.temperature,
+                            job.seed,
+                            job.loop_depth,
+                        ) {
+                            Ok((rpos, dma_ns)) if rpos == hlen => {
+                                start_idx = hlen;
+                                p2 = hp2;
+                                p1 = hp1;
+                                cached = hlen;
+                                r_ns = dma_ns;
+                            }
+                            _ => {
+                                if let Err(e) = client.reset_active_slot(
+                                    slot_id,
+                                    job.temperature,
+                                    job.seed,
+                                    job.loop_depth,
+                                ) {
+                                    let _ = job.tx.send(JobEvent::Error(e));
+                                    init_ok = false;
+                                }
+                            }
+                        }
+                    } else if let Err(e) = client.reset_active_slot(
+                        slot_id,
+                        job.temperature,
+                        job.seed,
+                        job.loop_depth,
+                    ) {
+                        let _ = job.tx.send(JobEvent::Error(e));
+                        init_ok = false;
+                    }
+                    if !init_ok {
+                        free_slots[slot_id as usize] = true;
+                        continue;
+                    }
+                    active.push(ActiveJob {
+                        slot_id,
+                        slot_max_seq,
+                        job,
+                        phase: SlotPhase::Prefill { next_idx: start_idx },
+                        prev2: p2,
+                        prev1: p1,
+                        comp_tokens: 0,
+                        cached_tokens: cached,
+                        restore_ns: r_ns,
+                        prefill_gpu_ns: 0,
+                        df_dirty: true,
+                        committed_tokens: Vec::new(),
+                    });
+                }
+            }
+
+            if active.is_empty() {
+                continue;
+            }
+
+            // Case A: Solo `c=1` in slot 0 with clean DFlash2 ring -> run full-speed DFlash2 speculative round!
+            if active.len() == 1
+                && waiting.is_empty()
+                && active[0].slot_id == 0
+                && !active[0].df_dirty
+                && matches!(active[0].phase, SlotPhase::Decode { .. })
+            {
+                let aj = &mut active[0];
+                let SlotPhase::Decode { last_tok } = aj.phase else {
+                    unreachable!()
+                };
+                let rem = (aj.job.max_tokens.saturating_sub(aj.comp_tokens)) as usize;
+                let eos_id = aj.job.eos_id;
+                let mut finished: Option<&'static str> = None;
+                let mut clean_save = false;
+
+                if use_dflash2 && rem >= 2 && (aj.committed_tokens.len() + 8) < aj.slot_max_seq {
+                    match client.decode_dflash2(&model, aj.prev2, aj.prev1, last_tok, eos_id, rem) {
+                        Ok((toks, dt_ns, np2, np1)) => {
+                            aj.prev2 = np2;
+                            aj.prev1 = np1;
+                            aj.committed_tokens.push(last_tok);
+                            for &t in &toks[..toks.len().saturating_sub(1)] {
+                                aj.committed_tokens.push(t);
+                            }
+                            let n_toks = toks.len();
+                            for (ti, &t) in toks.iter().enumerate() {
+                                if is_stop_tok(t) {
+                                    finished = Some("stop");
+                                    clean_save = ti + 1 == n_toks;
+                                    break;
+                                }
+                                aj.comp_tokens += 1;
+                                let send_res = aj.job.tx.send(JobEvent::Token {
+                                    tok: t,
+                                    gpu_ns: if ti == 0 { dt_ns } else { 0 },
+                                    spec_round_inc: if ti == 0 { 1 } else { 0 },
+                                    spec_acc_inc: if ti == 0 { n_toks as u32 } else { 0 },
+                                });
+                                if send_res.is_err() {
+                                    finished = Some("abort");
+                                    break;
+                                }
+                                aj.phase = SlotPhase::Decode { last_tok: t };
+                                if aj.comp_tokens >= aj.job.max_tokens {
+                                    finished = Some("length");
+                                    clean_save = ti + 1 == n_toks;
+                                    break;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let _ = aj.job.tx.send(JobEvent::Error(e));
+                            finished = Some("error");
+                        }
+                    }
+                } else {
+                    match client.decode_one(&model, aj.prev2, aj.prev1, last_tok, eos_id) {
+                        Ok((next_tok, dt_ns, np2, np1)) => {
+                            aj.prev2 = np2;
+                            aj.prev1 = np1;
+                            aj.committed_tokens.push(last_tok);
+                            if is_stop_tok(next_tok) {
+                                finished = Some("stop");
+                                clean_save = true;
+                            } else {
+                                aj.comp_tokens += 1;
+                                if aj.job.tx.send(JobEvent::Token {
+                                    tok: next_tok,
+                                    gpu_ns: dt_ns,
+                                    spec_round_inc: 0,
+                                    spec_acc_inc: 0,
+                                }).is_err() {
+                                    finished = Some("abort");
+                                } else {
+                                    aj.phase = SlotPhase::Decode { last_tok: next_tok };
+                                    if aj.comp_tokens >= aj.job.max_tokens {
+                                        finished = Some("length");
+                                        clean_save = true;
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let _ = aj.job.tx.send(JobEvent::Error(e));
+                            finished = Some("error");
+                        }
+                    }
+                }
+
+                if let Some(reason) = finished {
+                    if clean_save
+                        && aj.committed_tokens.len() > aj.job.prompt_tokens.len()
+                        && aj.committed_tokens.len() >= 64
+                    {
+                        let _ = client.save_prefix_checkpoint(
+                            &aj.committed_tokens,
+                            aj.job.loop_depth,
+                            aj.prev2,
+                            aj.prev1,
+                        );
+                    }
+                    if reason != "error" && reason != "abort" {
+                        let _ = aj.job.tx.send(JobEvent::Done {
+                            finish_reason: reason,
+                        });
+                    }
+                    free_slots[0] = true;
+                    active.clear();
+                }
+                continue;
+            }
+
+            // Case B: Multi-slot continuous batching (`bs = 1..4` sharing weights in one GPU launch!)
+            let has_t1 = active.iter().any(|a| a.job.loop_depth == 1);
+            let has_t3 = active.iter().any(|a| a.job.loop_depth != 1);
+            let step_use_t1 = if has_t1 && has_t3 {
+                rr_prefer_t1 = !rr_prefer_t1;
+                rr_prefer_t1
+            } else {
+                has_t1
+            };
+
+            let mut selected: Vec<usize> = Vec::with_capacity(4);
+            let mut lanes: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(4);
+            for (idx, aj) in active.iter_mut().enumerate() {
+                if (aj.job.loop_depth == 1) != step_use_t1 {
+                    continue;
+                }
+                if selected.len() >= 4 {
+                    break;
+                }
+                let cur_tok = match aj.phase {
+                    SlotPhase::Prefill { next_idx } => aj.job.prompt_tokens[next_idx],
+                    SlotPhase::Decode { last_tok } => last_tok,
+                };
+                aj.df_dirty = true;
+                selected.push(idx);
+                lanes.push((aj.slot_id, aj.prev2, aj.prev1, cur_tok));
+            }
+            if lanes.is_empty() {
+                continue;
+            }
+
+            match client.step_multi_batch(&model, &lanes, step_use_t1) {
+                Ok((out_toks, dt_ns)) => {
+                    let per_lane_ns = dt_ns / (lanes.len() as u64).max(1);
+                    let mut remove_flags = vec![false; active.len()];
+                    for (bi, &idx) in selected.iter().enumerate() {
+                        let aj = &mut active[idx];
+                        let cur_tok = lanes[bi].3;
+                        let eos_id = aj.job.eos_id;
+                        if cur_tok == eos_id {
+                            aj.prev2 = eos_id;
+                            aj.prev1 = eos_id;
+                        } else {
+                            aj.prev2 = aj.prev1;
+                            aj.prev1 = cur_tok;
+                        }
+                        let sampled = out_toks[bi];
+                        match aj.phase {
+                            SlotPhase::Prefill { next_idx } => {
+                                aj.prefill_gpu_ns = aj.prefill_gpu_ns.saturating_add(per_lane_ns);
+                                let next_i = next_idx + 1;
+                                if next_i >= aj.job.prompt_tokens.len() {
+                                    let ttft_ms = aj.job.created_at.elapsed().as_secs_f64() * 1e3;
+                                    let _ = aj.job.tx.send(JobEvent::PrefillDone {
+                                        ttft_ms,
+                                        prefill_gpu_ns: aj.prefill_gpu_ns,
+                                        cached_tokens: aj.cached_tokens,
+                                        cache_restore_ms: (aj.restore_ns as f64) * 1e-6,
+                                    });
+                                    if is_stop_tok(sampled) {
+                                        let _ = aj.job.tx.send(JobEvent::Done {
+                                            finish_reason: "stop",
+                                        });
+                                        remove_flags[idx] = true;
+                                    } else {
+                                        aj.comp_tokens += 1;
+                                        if aj.job.tx.send(JobEvent::Token {
+                                            tok: sampled,
+                                            gpu_ns: 0,
+                                            spec_round_inc: 0,
+                                            spec_acc_inc: 0,
+                                        }).is_err() {
+                                            remove_flags[idx] = true;
+                                        } else if aj.comp_tokens >= aj.job.max_tokens {
+                                            let _ = aj.job.tx.send(JobEvent::Done {
+                                                finish_reason: "length",
+                                            });
+                                            remove_flags[idx] = true;
+                                        } else {
+                                            aj.phase = SlotPhase::Decode { last_tok: sampled };
+                                        }
+                                    }
+                                } else {
+                                    aj.phase = SlotPhase::Prefill { next_idx: next_i };
+                                }
+                            }
+                            SlotPhase::Decode { .. } => {
+                                if is_stop_tok(sampled) {
+                                    let _ = aj.job.tx.send(JobEvent::Done {
+                                        finish_reason: "stop",
+                                    });
+                                    remove_flags[idx] = true;
+                                } else {
+                                    aj.comp_tokens += 1;
+                                    if aj.job.tx.send(JobEvent::Token {
+                                        tok: sampled,
+                                        gpu_ns: per_lane_ns,
+                                        spec_round_inc: 0,
+                                        spec_acc_inc: 0,
+                                    }).is_err() {
+                                        remove_flags[idx] = true;
+                                    } else if aj.comp_tokens >= aj.job.max_tokens
+                                        || (aj.job.prompt_tokens.len() + aj.comp_tokens as usize) >= aj.slot_max_seq
+                                    {
+                                        let _ = aj.job.tx.send(JobEvent::Done {
+                                            finish_reason: "length",
+                                        });
+                                        remove_flags[idx] = true;
+                                    } else {
+                                        aj.phase = SlotPhase::Decode { last_tok: sampled };
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let mut i = 0usize;
+                    active.retain(|aj| {
+                        let rm = remove_flags[i];
+                        i += 1;
+                        if rm {
+                            free_slots[aj.slot_id as usize] = true;
+                        }
+                        !rm
+                    });
+                }
+                Err(e) => {
+                    for &idx in &selected {
+                        let _ = active[idx].job.tx.send(JobEvent::Error(e.clone()));
+                        free_slots[active[idx].slot_id as usize] = true;
+                    }
+                    let mut i = 0usize;
+                    active.retain(|_| {
+                        let rm = selected.contains(&i);
+                        i += 1;
+                        !rm
+                    });
+                }
+            }
+        }
+    });
+    job_tx
+}
 
 pub struct ServerState {
     pub model_name: String,
@@ -24,9 +536,10 @@ pub struct ServerState {
     pub vram_mib: u64,
     pub prefix_slots: usize,
     pub max_seq_len: u32,
-    pub model: MappedModel,
+    pub batch_slots: usize,
+    pub model: Arc<MappedModel>,
     pub tokenizer: Qwen4Tokenizer,
-    pub client: Mutex<ShmClient>,
+    pub job_tx: mpsc::Sender<ChatJob>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -181,6 +694,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     "backend": "chaOS-Ring0-GB202",
                     "vram_mib": state.vram_mib,
                     "prefix_slots": state.prefix_slots,
+                    "batch_slots": state.batch_slots,
                     "max_seq_len": state.max_seq_len,
                 }),
             );
@@ -323,43 +837,33 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
     }
     im_starts.clear();
 
-    let mut client = state.client.lock().unwrap();
-    let max_seq_len = client.max_seq_len() as usize;
-    let wall_t0 = Instant::now();
-    let pf = match client.prefill_cached(
-        &state.model,
-        &prompt_tokens,
-        eos_id,
+    let (ev_tx, ev_rx) = mpsc::channel::<JobEvent>();
+    let job = ChatJob {
+        prompt_tokens,
+        split_points,
+        max_tokens,
         temperature,
         seed,
-        req_loop_depth,
-        &split_points,
-    ) {
-        Ok(v) => v,
-        Err(e) => {
-            write_json_response(
-                stream,
-                "500 Internal Server Error",
-                &json!({"error": {"message": e}}),
-            );
-            return;
-        }
+        loop_depth: req_loop_depth,
+        eos_id,
+        created_at: Instant::now(),
+        tx: ev_tx,
     };
-    let first_tok = pf.first_tok;
-    let prefill_gpu_ns = pf.prefill_gpu_ns;
-    let cached_tokens = pf.cached_tokens;
-    let cache_restore_ms = (pf.restore_ns as f64) * 1e-6;
-    let mut prev2 = pf.prev2;
-    let mut prev1 = pf.prev1;
-    let ttft_ms = wall_t0.elapsed().as_secs_f64() * 1e3;
-    let mut committed_tokens: Vec<u32> = prompt_tokens.clone();
-
-    if is_stream {
-        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
-        if stream.write_all(hdr.as_bytes()).is_err() {
-            return;
-        }
+    if state.job_tx.send(job).is_err() {
+        write_json_response(
+            stream,
+            "503 Service Unavailable",
+            &json!({"error": {"message": "GPU scheduler unavailable"}}),
+        );
+        return;
     }
+
+    let mut ttft_ms = 0.0f64;
+    let mut prefill_gpu_ns = 0u64;
+    let mut cached_tokens = 0usize;
+    let mut cache_restore_ms = 0.0f64;
+    let mut sse_headers_sent = false;
+    let mut decode_t0 = Instant::now();
 
     let mut in_think = enable_thinking;
     let mut in_tool_call = false;
@@ -371,110 +875,71 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
     let mut full_content = String::new();
     let mut comp_tokens = 0u32;
     let mut decode_gpu_ns = 0u64;
-    let mut pending = std::collections::VecDeque::new();
-    pending.push_back(first_tok);
-    let mut last_tok = first_tok;
     let mut spec_rounds = 0u32;
     let mut spec_accepted = 0u32;
-    let use_dflash2 = state.model.has_dflash2();
     let mut finish_reason = "length";
 
-    let decode_t0 = Instant::now();
-    while comp_tokens < max_tokens {
-        let cur_tok = match pending.pop_front() {
-            Some(t) => t,
-            None => {
-                let rem = (max_tokens - comp_tokens) as usize;
-                if use_dflash2 && rem >= 2 && (committed_tokens.len() + 8) < max_seq_len {
-                    match client.decode_dflash2(&state.model, prev2, prev1, last_tok, eos_id, rem) {
-                        Ok((toks, dt_ns, np2, np1)) => {
-                            decode_gpu_ns = decode_gpu_ns.saturating_add(dt_ns);
-                            prev2 = np2;
-                            prev1 = np1;
-                            spec_rounds += 1;
-                            spec_accepted += toks.len() as u32;
-                            // Exact tokens committed to GPU state: `[anchor, toks[0..toks.len()-1]]`.
-                            committed_tokens.push(last_tok);
-                            for &t in &toks[..toks.len().saturating_sub(1)] {
-                                committed_tokens.push(t);
-                            }
-                            for t in toks {
-                                pending.push_back(t);
-                            }
-                            match pending.pop_front() {
-                                Some(t) => t,
-                                None => break,
-                            }
-                        }
-                        Err(e) => {
-                            eprintln!("[http] dflash2 error: {e}");
-                            break;
-                        }
-                    }
+    while let Ok(ev) = ev_rx.recv() {
+        match ev {
+            JobEvent::Error(e) => {
+                if !sse_headers_sent {
+                    write_json_response(
+                        stream,
+                        "500 Internal Server Error",
+                        &json!({"error": {"message": e}}),
+                    );
                 } else {
-                    match client.decode_one(&state.model, prev2, prev1, last_tok, eos_id) {
-                        Ok((next_tok, dt_ns, np2, np1)) => {
-                            decode_gpu_ns = decode_gpu_ns.saturating_add(dt_ns);
-                            prev2 = np2;
-                            prev1 = np1;
-                            committed_tokens.push(last_tok);
-                            next_tok
-                        }
-                        Err(e) => {
-                            eprintln!("[http] decode error: {e}");
-                            break;
-                        }
-                    }
+                    eprintln!("[http] mid-stream error: {e}");
                 }
+                return;
             }
-        };
-        last_tok = cur_tok;
-
-        if state.tokenizer.is_stop_token(cur_tok) {
-            finish_reason = "stop";
-            break;
-        }
-        comp_tokens += 1;
-
-        if cur_tok == TOK_THINK_END {
-            in_think = false;
-        } else if cur_tok == TOK_THINK_START {
-            in_think = true;
-        } else {
-            let bytes = state.tokenizer.token_bytes(cur_tok);
-            let piece = if in_think {
-                let s = dec_think.push(bytes);
-                full_think.push_str(&s);
-                s
-            } else {
-                let s = dec_content.push(bytes);
-                full_content.push_str(&s);
-                s
-            };
-            if is_stream && !piece.is_empty() {
-                if in_think {
-                    let chunk = json!({
-                        "id": req_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model_id,
-                        "choices": [{
-                            "index": 0,
-                            "delta": {"reasoning_content": piece},
-                            "finish_reason": Value::Null,
-                        }]
-                    });
-                    if write_sse_chunk(stream, &chunk).is_err() {
+            JobEvent::PrefillDone {
+                ttft_ms: t,
+                prefill_gpu_ns: p_ns,
+                cached_tokens: c_tok,
+                cache_restore_ms: r_ms,
+            } => {
+                ttft_ms = t;
+                prefill_gpu_ns = p_ns;
+                cached_tokens = c_tok;
+                cache_restore_ms = r_ms;
+                decode_t0 = Instant::now();
+                if is_stream && !sse_headers_sent {
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                    if stream.write_all(hdr.as_bytes()).is_err() {
                         return;
                     }
-                } else if in_tool_call || piece.contains("<tool_call>") {
-                    in_tool_call = true;
-                    tool_call_buf.push_str(&piece);
-                    if tool_call_buf.contains("</tool_call>") {
-                        let (_, parsed) = parse_qwen4_tool_calls(&tool_call_buf);
-                        for mut tc in parsed {
-                            tc["index"] = json!(streamed_tool_calls);
-                            streamed_tool_calls += 1;
+                    sse_headers_sent = true;
+                }
+            }
+            JobEvent::Token {
+                tok: cur_tok,
+                gpu_ns,
+                spec_round_inc,
+                spec_acc_inc,
+            } => {
+                decode_gpu_ns = decode_gpu_ns.saturating_add(gpu_ns);
+                spec_rounds += spec_round_inc;
+                spec_accepted += spec_acc_inc;
+                comp_tokens += 1;
+
+                if cur_tok == TOK_THINK_END {
+                    in_think = false;
+                } else if cur_tok == TOK_THINK_START {
+                    in_think = true;
+                } else {
+                    let bytes = state.tokenizer.token_bytes(cur_tok);
+                    let piece = if in_think {
+                        let s = dec_think.push(bytes);
+                        full_think.push_str(&s);
+                        s
+                    } else {
+                        let s = dec_content.push(bytes);
+                        full_content.push_str(&s);
+                        s
+                    };
+                    if is_stream && !piece.is_empty() {
+                        if in_think {
                             let chunk = json!({
                                 "id": req_id,
                                 "object": "chat.completion.chunk",
@@ -482,7 +947,48 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
                                 "model": model_id,
                                 "choices": [{
                                     "index": 0,
-                                    "delta": {"tool_calls": [tc]},
+                                    "delta": {"reasoning_content": piece},
+                                    "finish_reason": Value::Null,
+                                }]
+                            });
+                            if write_sse_chunk(stream, &chunk).is_err() {
+                                return;
+                            }
+                        } else if in_tool_call || piece.contains("<tool_call>") {
+                            in_tool_call = true;
+                            tool_call_buf.push_str(&piece);
+                            if tool_call_buf.contains("</tool_call>") {
+                                let (_, parsed) = parse_qwen4_tool_calls(&tool_call_buf);
+                                for mut tc in parsed {
+                                    tc["index"] = json!(streamed_tool_calls);
+                                    streamed_tool_calls += 1;
+                                    let chunk = json!({
+                                        "id": req_id,
+                                        "object": "chat.completion.chunk",
+                                        "created": created,
+                                        "model": model_id,
+                                        "choices": [{
+                                            "index": 0,
+                                            "delta": {"tool_calls": [tc]},
+                                            "finish_reason": Value::Null,
+                                        }]
+                                    });
+                                    if write_sse_chunk(stream, &chunk).is_err() {
+                                        return;
+                                    }
+                                }
+                                tool_call_buf.clear();
+                                in_tool_call = false;
+                            }
+                        } else {
+                            let chunk = json!({
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_id,
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {"content": piece},
                                     "finish_reason": Value::Null,
                                 }]
                             });
@@ -490,32 +996,14 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
                                 return;
                             }
                         }
-                        tool_call_buf.clear();
-                        in_tool_call = false;
-                    }
-                } else {
-                    let chunk = json!({
-                        "id": req_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model_id,
-                        "choices": [{
-                            "index": 0,
-                            "delta": {"content": piece},
-                            "finish_reason": Value::Null,
-                        }]
-                    });
-                    if write_sse_chunk(stream, &chunk).is_err() {
-                        return;
                     }
                 }
             }
+            JobEvent::Done { finish_reason: fr } => {
+                finish_reason = fr;
+                break;
+            }
         }
-    }
-
-    // If generation ended cleanly with no post-stop draft tokens committed, snapshot Turn state for Turn N+1!
-    if committed_tokens.len() > prompt_len && pending.is_empty() && committed_tokens.len() >= 64 {
-        let _ = client.save_prefix_checkpoint(&committed_tokens, req_loop_depth, prev2, prev1);
     }
 
     let tail_t = dec_think.flush();
