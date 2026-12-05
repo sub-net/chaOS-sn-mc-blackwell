@@ -1,9 +1,8 @@
 //! Bare-metal Ring-0 `Qwen4-35B-A3B-NVFP4` inference runner on `BlackwellRuntime`.
 //!
-//! Pre-records the 40-layer Qwen4 transformer into two reusable GDDR7-resident
-//! [`GraphSlice`] segments (`decode_body` = ~685 QMDs, `decode_head` = 6 QMDs):
-//! - Intermediate prefill tokens execute `decode_body` only (skipping the 1 GB `lm_head`).
-//! - Decode and final prefill tokens chain `[decode_body, decode_head]` in one doorbell ring.
+//! Pre-records SKED hardware-chained (`DEPENDENT_QMD0`) GDDR7-resident [`GraphSlice`]
+//! segments for both stock `T=1` (40 layers) and `Looped-Qwen4` `T=3` (72 effective
+//! layers), plus `DFlash2` block speculative drafting and exact Gumbel-max verification.
 
 use core::mem::size_of;
 
@@ -32,7 +31,7 @@ use inference::kernels::{
 /// Default KV cache capacity in tokens (16,384 tokens -> 320 MiB BF16 across 10 QSA layers).
 pub const DEFAULT_MAX_SEQ_LEN: u32 = 16_384;
 
-/// Static BSS storage for the 8.5 KiB `ModelHeader` so we never touch the Ring-0 stack.
+/// Static BSS storage for `ModelHeader` (~9.5 KiB) so we never touch the Ring-0 stack.
 #[repr(C, align(8))]
 struct HeaderStorage([u8; size_of::<ModelHeader>()]);
 static mut HEADER_BUF: HeaderStorage = HeaderStorage([0u8; size_of::<ModelHeader>()]);
@@ -82,7 +81,7 @@ pub struct Qwen4Engine {
 }
 
 impl Qwen4Engine {
-    /// Upload the `CHQ4KERN` `sm_120a` shader bundle into GDDR7 and allocate the 4 MiB scratch arena.
+    /// Upload the `CHQ4KERN` `sm_120a` shader bundle into GDDR7 and allocate the 16 MiB scratch arena.
     pub fn new(
         mut rt: BlackwellRuntime,
         bar0: &MmioRegion,
@@ -331,7 +330,7 @@ impl Qwen4Engine {
         Ok(())
     }
 
-    /// Handle `MsgType::ModelChunk`: stream a chunk of the 21.17 GiB GDDR7 backbone via CE DMA.
+    /// Handle `MsgType::ModelChunk`: stream a chunk of the GDDR7 weight backbone via CE DMA.
     pub fn upload_weight_chunk(
         &mut self,
         bar0: &MmioRegion,

@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Pack a Qwen4-35B-A3B NVFP4 safetensors checkpoint into a single 4 KiB-aligned
-chaOS zero-copy binary image (`CHQ4NVF4`).
+"""Pack a Qwen4-35B-A3B NVFP4 safetensors checkpoint (plus optional DFlash2 drafter
+and Looped-Qwen4 Open-Channel v4 adapter) into a single 4 KiB-aligned chaOS
+zero-copy binary image (`CHQ4NVF4` v5).
 
 Layout:
-  0x0000 .. 0x4000 : ModelHeader + LayerOffsets[40] (16 KiB, little-endian)
-  0x10000 ..       : Region A — GDDR7 backbone (~21.19 GiB, 256 B aligned tensors,
-                     pre-folded 1+w RMSNorm weights, contiguous [256, ...] NVFP4 experts)
-  Region B         : Host virtio-pmem tables (embed_tokens BF16 + 128-shard PLE F8_E4M3)
+  0x0000 .. 0x4000 : ModelHeader + LayerOffsets[40] + DFlash2Offsets + LoopOffsets (16 KiB)
+  0x10000 ..       : Region A — GDDR7 backbone (~19.58 GiB, 256 B aligned tensors,
+                     row-wise INT8 dense weights, pre-folded 1+w RMSNorm weights,
+                     contiguous [256, ...] NVFP4 experts, DFlash2, Looped-Qwen4)
+  Region B         : Host mmap tables (embed_tokens BF16 + 128-shard PLE F8_E4M3)
 """
 
 from __future__ import annotations

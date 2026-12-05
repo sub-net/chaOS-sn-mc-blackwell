@@ -3,6 +3,6 @@ name = "inference"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "no_std Qwen 4 / Qwen 3.8 inference graph scaffold (Milestone 4)"
+description = "no_std Qwen4-35B-A3B NVFP4 + DFlash2 + Looped-Qwen4 binary format and sm_120a kernel ABI"
 
 [dependencies]
