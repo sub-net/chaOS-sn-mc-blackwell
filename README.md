@@ -19,19 +19,18 @@ Single RTX 5090 via PCIe VFIO passthrough (`3.52 s` cold load at `6.01 GiB/s`, `
 | TC Prefill `B=2048` Chunk | `5,498 tok/s` (`372.5 ms`) | **`9,878 tok/s` (`207.3 ms`)** | **`1.80×`** faster via native `mxf4nvf4` `m16n8k64` TC MoE + GQA FA-2 |
 | Cold `6K` / `12K` / `46K` Needle | `1,284` / `2,449 ms` / — | **`1,062`** / **`2,248`** / **`11,145 ms`** | Prefix-hit **`307 ms`** (`7.7K`), **`325 ms`** (`15.4K`), exact 46K needle |
 
-### 2. NVIDIA RTX PRO 6000 (`96 GiB`, `450 W` TGP cap) — `Qwen3.8-Flash-Next` (`48L / 2560H / 512E / K=10` + `DFlash2`, `v0.5.0` A/B)
+### 2. NVIDIA RTX PRO 6000 (`96 GiB`, `450 W` TGP cap) — `Qwen3.8-Flash-Next` (`48L / 2560H / 512E / K=10` + `DFlash2 Turbo`, Live `v0.6.0` Production)
 
-Single RTX PRO 6000 via PCIe VFIO passthrough into a direct-boot PVH `chaOS` unikernel (`9 s` GSP-RM boot with `450 W` PMGR power limit read-back verified, `26.51 s` cold load for `68.07 GiB` Region A via `pread`, `4,515` SKED hardware-chained `sm_120a` QMDs, `524K` NVFP4 KV context, `PfCap=2048`, `16` prefix slots, `15.1 GiB` free VRAM):
+Single RTX PRO 6000 via PCIe VFIO passthrough running side-by-side with the RTX 5090 in a dual-GPU pure Ring-0 host (`9 s` GSP-RM boot with `450 W` PMGR power limit read-back verified, `27.04 s` cold load for `68.07 GiB` Region A, `4,501` SKED + hardware PDL `sm_120a` QMDs, `524K` NVFP4 KV context, `PfCap=4096` at `5,488 tok/s`, `16` prefix slots, `14.3 GiB` free VRAM, `93 GiB` host RAM reclaimed vs Python/SGLang so the `48.87 GiB` PLE table stays hot in RAM):
 
-| Workload | `chaOS` Ring-0 (`v0.5.0`) | GPU Throughput / Details |
+| Workload | `chaOS` Ring-0 (`v0.6.0` / `v0.5.0` A/B) | Throughput / Details |
 | --- | ---: | --- |
-| `c=1` Peak (`1..140`) | **`435.2 tok/s` cold / `460.9 tok/s` warm** | `465.8 tok/s` GPU (`df2_acc = 7.87/8`) |
-| `c=1` Math (`256 tok`) | **`291.8 tok/s` cold / `311.6 tok/s` warm** | `314.5 tok/s` GPU (`df2_acc = 5.08/8`, adaptive `B=5..8`) |
-| `c=1` Code (`256 tok`) | **`260.3 tok/s` cold / `279.7 tok/s` warm** | `282.3 tok/s` GPU (`df2_acc = 4.25/8`, adaptive `B=5..8`) |
-| `c=2` Concurrent SSE (`2×8` DF2) | **`473.7 tok/s` agg** (`236.8/usr`) | `558.3 tok/s` GPU (multi-slot `2×8` DFlash2, `8.00/8`) |
-| `c=4` Concurrent SSE (`4×4` DF2) | **`464.7 tok/s` agg** (`116.2/usr`) | `590.4 tok/s` GPU (multi-slot `4×4` DFlash2, `4.00/4`) |
-| Prefix `6K` (`6,053 tok`) cold / repeat / follow-up | `1,932.6 ms` / **`16.9 ms`** / **`81.9 ms`** | `1.54 ms` DMA restore, exact needle (`EMERALD-4412`) |
-| Prefix `12K` (`11,439 tok`) cold / repeat / follow-up | `4,128.8 ms` / **`24.2 ms`** / **`91.3 ms`** | `1.84 ms` DMA restore, exact needle (`SAPPHIRE-7731`) |
+| Cold Start (`68.07 GiB` → READY) | **`27.04 s`** (`v0.6.0` live) | `4,501` PDL QMDs, `PfCap=4096`, `14.3 GiB` free VRAM (vs ~`8–12 min` cold / `~65 s` cached SGLang) |
+| TC Prefill `B=4096` Chunk | **`5,488 tok/s`** (`746 ms`, `v0.6.0`) | Native `mxf4nvf4` `m16n8k64` TC MoE + GQA FA-2 + Chunk-64 WY GDN |
+| Live 4-Slot Production Burst (`240+` reqs) | **`522.8 tok/s` GPU peak** (`v0.6.0`) | `df2_acc = 6.9–7.6/8`, `14/14` replay determinism, `26.6K` session hit `24.1K` cached in `2.52 ms` |
+| `c=1` Peak / Math / Code (`v0.5.0` A/B) | **`460.9`** / **`311.6`** / **`279.7 tok/s`** | `+50.4%` / `+8.0%` / `+25.3%` vs SGLang Pennyroyal 3.1.7 (`450 W` cap) |
+| `c=2` Concurrent SSE (`2×8` DF2, `v0.5.0` A/B) | **`473.7 tok/s` agg** (`236.8/usr`) | `+35.9%` vs SGLang (`558.3 tok/s` GPU, `df2_acc = 8.00/8`) |
+| Prefix `6K` / `12K` Repeat TTFT | **`16.9 ms`** / **`24.2 ms`** | `7.6×` / `5.4×` faster than SGLang (`1.54` / `1.84 ms` CE DMA restore) |
 
 ### Native `sm_120a` Blackwell Optimizations (`97` Zero-Spill Kernels)
 
@@ -57,8 +56,8 @@ Every kernel, scratch buffer, and host/unikernel table is header-driven (`CHQ4NV
 
 *Source: [`docs/architecture.d2`](docs/architecture.d2), rendered to self-contained SVG via [d.sub-net.at](https://d.sub-net.at/llms.txt) (`D2 + ELK`).*
 
-- **Host proxy (`crates/host-proxy`):** 731 KiB pure Rust OpenAI HTTP/SSE server with continuous multi-slot scheduler (`bs=1..4`), LRU prefix-cache index, Qwen4 `tiktoken` tokenizer, `<think>` separation, OpenAI `tool_calls` parsing, `MADV_WILLNEED` embeddings, `MADV_RANDOM` PLE table, and lock-free `ivshmem-plain` SPSC rings + `8 MiB` bulk window.
-- **`chaOS` Ring-0 unikernel (`crates/unikernel`):** 865 KiB `no_std` PVH ELF (~60 ms cold boot, `1 GiB` identity huge pages). Uses `chaos-drv-gb202` for VFIO BAR0/BAR1 mapping, FSP Chain-of-Trust -> GSP-RM R620 MSGQ bring-up, Async Copy Engine (`0xCAB5`, `3.98 s` weight load + `1.2 ms` batched prefix DMA), and Compute Channel (`0xCEC0`, `6,369` SKED `DEPENDENT_QMD0` chains).
+- **Host proxy (`crates/host-proxy`):** 759 KiB pure Rust OpenAI HTTP/SSE server with continuous multi-slot `4×8` scheduler (`bs=1..4`), LRU prefix-cache index, Qwen4 `tiktoken` tokenizer, `<think>` separation, OpenAI `tool_calls` parsing, `MADV_WILLNEED` embeddings, `MADV_HUGEPAGE` + RAM-aware PLE staging, and lock-free `ivshmem-plain` SPSC rings + `8 MiB` bulk window (supports dual-GPU multi-VM hosts via `--shm`).
+- **`chaOS` Ring-0 unikernel (`crates/unikernel`):** 1.1 MiB `no_std` PVH ELF (~60 ms cold boot, `1 GiB` identity huge pages). Uses `chaos-drv-gb202` for VFIO BAR0/BAR1 mapping, FSP Chain-of-Trust -> GSP-RM R620 MSGQ + `450 W` PMGR cap, Async Copy Engine (`0xCAB5`, `3.52 s` / `27.04 s` weight load + `1.2–2.5 ms` batched prefix DMA), and Compute Channel (`0xCEC0`, `16,384`-slot QMD v5.0 pool with hardware PDL latches, task chasing, `c[0x0]` prefetch, and `PROGRAM_PREFETCH`).
 - **Blackwell `sm_120a` kernels (`kernels/qwen4_sm120a.cu`):** 97 zero-spill parameterized kernels (`0 bytes stack frame, 0 spills`) — native Blackwell `mxf4nvf4` `m16n8k64` FP4 Tensor Core MoE (`256`/`512` experts), GQA-grouped `HMMA.16816` FlashAttention-2 QSA prefill, `IMMA.16832` INT8 & `HMMA.16816` BF16 dense prefill GEMMs, 3-phase Chunk-64 WY Gated Delta Rule, native NVFP4 QSA KV FlashDecoding, multi-slot `k_mb_*` + `4×8` `k_mb_df_*` batched DFlash2, DFlash2 Turbo (42,048 draft-vocab + NVFP4 SwiGLU + 112-block selector), hardware PDL (`ACQBULK`) consumer hooks, and `Looped-Qwen4` Open-Channel v4 (`22.8 MB`).
 
 ## Repository Layout
