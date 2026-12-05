@@ -603,10 +603,15 @@ fn ipc_poll_loop(
                     } else {
                         1
                     };
+                    let req_loop_depth = if p.len() >= 16 {
+                        u32::from_le_bytes(p[12..16].try_into().unwrap())
+                    } else {
+                        0
+                    };
                     if let (Some(eng), Some((_, bar0, bar1))) =
                         (qwen4_engine.as_mut(), active_gsp.as_ref())
                     {
-                        match eng.reset_session(bar0, bar1.as_ref(), temp, seed) {
+                        match eng.reset_session(bar0, bar1.as_ref(), temp, seed, req_loop_depth) {
                             Ok(()) => {
                                 push_reply(shm, Message::new(MsgType::ModelAck, msg.seq, &[]));
                             }

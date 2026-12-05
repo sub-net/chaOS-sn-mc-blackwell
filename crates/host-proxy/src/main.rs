@@ -445,6 +445,7 @@ fn main() -> ExitCode {
             if cmd == "serve" {
                 let state = Arc::new(ServerState {
                     model_name,
+                    default_loop_depth: loop_depth,
                     vram_mib,
                     model,
                     tokenizer,
@@ -467,7 +468,7 @@ fn main() -> ExitCode {
                     .header()
                     .map(|h| h.ple_eos_token_id)
                     .unwrap_or(TOK_ENDOFTEXT);
-                if let Err(e) = client.reset_session(temp, 42) {
+                if let Err(e) = client.reset_session(temp, 42, loop_depth) {
                     eprintln!("reset failed: {e}");
                     return ExitCode::FAILURE;
                 }

@@ -236,7 +236,7 @@ pub mod scratch {
     pub const B_CUR_I8: u64 = 0x0082_1000;        // 32 KiB  [16, 2048] S8
     pub const B_CUR_SC: u64 = 0x0082_9000;        // 256 B   [16] F32
     pub const B_ATTN_MID_I8: u64 = 0x0082_A000;   // 64 KiB  [16, 4096] S8
-    pub const B_ATTN_MID_SC: u64 = 0x0083_A000;   // 256 B   [16] F32
+    pub const B_ATTN_MID_SC: u64 = 0x0083_A000;   // 2 KiB   [16, 32] F32 (per-head scales for GDN/QSA)
     pub const B_SH_MID_I8: u64 = 0x0083_B000;     // 8 KiB   [16, 512] S8
     pub const B_SH_MID_SC: u64 = 0x0083_D000;     // 256 B   [16] F32
     pub const B_MOE_EXP_IDS: u64 = 0x0084_0000;   // 512 B   [128] U32
@@ -264,7 +264,8 @@ pub mod df {
     pub const GDN_SAVE_LAYER_QKV_BYTES: u64 = 8 * 8192 * 4;
     pub const GDN_SAVE_LAYER_AB_BYTES: u64 = 8 * 64 * 4;
 
-    pub const GDN_PARAM_PTRS: u64 = 0x0000_0000;   // 4 KiB  [54, 2] U64
+    pub const GDN_PARAM_PTRS: u64 = 0x0000_0000;   // 2 KiB  [54, 2] U64 (T=3)
+    pub const GDN_PARAM_PTRS_T1: u64 = 0x0000_0800;// 2 KiB  [30, 2] U64 (T=1)
     pub const MASK_BF16: u64 = 0x0000_1000;        // 4 KiB  [2048] BF16
     pub const ANCHOR_BF16: u64 = 0x0000_2000;      // 4 KiB  [2048] BF16
     pub const OUT_ARGMAX: u64 = 0x0000_3000;       // 4 KiB  [8] U32
@@ -618,7 +619,7 @@ pub struct PBBf16GemmHcCombine {
     pub x_sc: u64,
     pub inject: u64,
     pub k: u32,
-    pub _pad: u32,
+    pub head_shift: u32,
     pub batch_ptr: u64,
 }
 
@@ -672,7 +673,8 @@ pub struct PBGdnConvSilu {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct PBGdnDeltaRule {
-    pub out: u64,
+    pub out_i8: u64,
+    pub out_sc: u64,
     pub qkv: u64,
     pub z: u64,
     pub a_in: u64,
@@ -721,7 +723,8 @@ pub struct PBQsaQkRopeCache {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct PBQsaGqaPrefill {
-    pub attn_out: u64,
+    pub attn_out_i8: u64,
+    pub attn_out_sc: u64,
     pub q: u64,
     pub gate: u64,
     pub k_cache: u64,
@@ -997,6 +1000,18 @@ pub struct PDfSelectPath {
     pub sel_g: u64,
     pub pred_cb: u64,
     pub succ_cb: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PBArgmaxS1 {
+    pub part_vals: u64,
+    pub part_ids: u64,
+    pub logits: u64,
+    pub batch_ptr: u64,
+    pub inv_temp_ptr: u64,
+    pub seed_ptr: u64,
+    pub pos_ptr: u64,
 }
 
 #[repr(C)]

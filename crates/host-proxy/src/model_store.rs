@@ -51,9 +51,11 @@ impl MappedModel {
             len,
             ple_lut: [0u16; 256],
         };
-        let (ple_scale, ple_off, ple_len) = match m.header() {
+        let (ple_scale, emb_off, emb_len, ple_off, ple_len) = match m.header() {
             Some(h) => (
                 h.ple_weight_scale,
+                h.embed_tokens_file_off as usize,
+                (h.vocab_size as usize) * 4096,
                 h.ple_table_file_off as usize,
                 (h.ple_table_rows as usize) * 128,
             ),
@@ -65,6 +67,16 @@ impl MappedModel {
             }
         };
         m.ple_lut = build_ple_lut(ple_scale);
+        // Pre-warm the 969 MiB embed_tokens slice asynchronously so first-request token lookups never fault.
+        if emb_off + emb_len <= len && emb_len > 0 {
+            unsafe {
+                libc::madvise(
+                    m.ptr.add(emb_off) as *mut libc::c_void,
+                    emb_len,
+                    libc::MADV_WILLNEED,
+                );
+            }
+        }
         // Disable 128 KiB sequential readahead on the 19 GiB random-access PLE n-gram table (32x less NVMe I/O on cold miss).
         if ple_off + ple_len <= len && ple_len > 0 {
             unsafe {
@@ -108,6 +120,11 @@ impl MappedModel {
     #[inline]
     pub fn has_dflash2(&self) -> bool {
         self.header().is_some_and(|h| h.dflash2.present != 0)
+    }
+
+    #[inline]
+    pub fn has_loop_adapter(&self) -> bool {
+        self.header().is_some_and(|h| h.loop_adapter.present != 0)
     }
 
     /// Copy one raw 4 KiB BF16 embedding row for `tok_id`.
@@ -307,10 +324,11 @@ impl ShmClient {
         Ok(n_qmds)
     }
 
-    pub fn reset_session(&self, temperature: f32, seed: u64) -> Result<(), String> {
-        let mut p = [0u8; 12];
+    pub fn reset_session(&self, temperature: f32, seed: u64, loop_depth: u32) -> Result<(), String> {
+        let mut p = [0u8; 16];
         p[0..4].copy_from_slice(&temperature.to_le_bytes());
         p[4..12].copy_from_slice(&seed.to_le_bytes());
+        p[12..16].copy_from_slice(&loop_depth.to_le_bytes());
         let _ = self.rpc(MsgType::SessionReset, &p, Duration::from_secs(10))?;
         Ok(())
     }

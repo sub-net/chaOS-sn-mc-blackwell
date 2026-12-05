@@ -18,6 +18,7 @@ use crate::tokenizer::{Qwen4Tokenizer, StreamDecoder, TOK_ENDOFTEXT, TOK_THINK_E
 
 pub struct ServerState {
     pub model_name: String,
+    pub default_loop_depth: u32,
     pub vram_mib: u64,
     pub model: MappedModel,
     pub tokenizer: Qwen4Tokenizer,
@@ -179,17 +180,33 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
             );
         }
         ("GET", "/v1/models") => {
+            let now = unix_ts();
+            let mut models = vec![json!({
+                "id": state.model_name,
+                "object": "model",
+                "created": now,
+                "owned_by": "chaOS",
+            })];
+            if state.model.has_loop_adapter() && state.default_loop_depth != 1 {
+                models.push(json!({
+                    "id": format!("{}-fast", state.model_name),
+                    "object": "model",
+                    "created": now,
+                    "owned_by": "chaOS",
+                }));
+                models.push(json!({
+                    "id": format!("{}-loop", state.model_name),
+                    "object": "model",
+                    "created": now,
+                    "owned_by": "chaOS",
+                }));
+            }
             write_json_response(
                 &mut stream,
                 "200 OK",
                 &json!({
                     "object": "list",
-                    "data": [{
-                        "id": state.model_name,
-                        "object": "model",
-                        "created": unix_ts(),
-                        "owned_by": "chaOS",
-                    }]
+                    "data": models,
                 }),
             );
         }
@@ -269,6 +286,13 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
         .as_ref()
         .is_some_and(|o| o.include_usage);
     let model_id = req.model.unwrap_or_else(|| state.model_name.clone());
+    let req_loop_depth = if model_id.ends_with("-fast") || model_id.ends_with("-t1") {
+        1u32
+    } else if model_id.ends_with("-loop") || model_id.ends_with("-t3") {
+        3u32
+    } else {
+        state.default_loop_depth
+    };
     let req_id = format!("chatcmpl-chaos-{}", unix_ts());
     let created = unix_ts();
     let eos_id = state
@@ -279,7 +303,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
 
     let mut client = state.client.lock().unwrap();
     let wall_t0 = Instant::now();
-    if let Err(e) = client.reset_session(temperature, seed) {
+    if let Err(e) = client.reset_session(temperature, seed, req_loop_depth) {
         write_json_response(
             stream,
             "500 Internal Server Error",
@@ -324,7 +348,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
     let mut last_tok = first_tok;
     let mut spec_rounds = 0u32;
     let mut spec_accepted = 0u32;
-    let use_dflash2 = state.model.has_dflash2() && temperature <= 1e-5;
+    let use_dflash2 = state.model.has_dflash2();
     let mut finish_reason = "length";
 
     let decode_t0 = Instant::now();
