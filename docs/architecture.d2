@@ -1,4 +1,4 @@
-# chaOS-sn-mc-blackwell — Bare-Metal Ring-0 RTX 5090 + Qwen4-35B-A3B Architecture
+# chaOS-sn-mc-blackwell — Bare-Metal Ring-0 Blackwell GB202 Inference Architecture (v0.4.0)
 # Regenerate via Sub-Net Kroki / D2:
 #   curl -fsS -X POST -H 'Content-Type: text/plain' --data-binary @docs/architecture.d2 \
 #     "https://d.sub-net.at/d2/svg?layout=elk" > docs/architecture.svg
@@ -124,20 +124,10 @@ classes: {
       italic: false
     }
   }
-  edge-base: {
-    style: {
-      stroke: "#27AE60"
-      stroke-width: 2
-      stroke-dash: 4
-      font-size: 17
-      font-color: "#A9DFBF"
-      italic: false
-    }
-  }
 }
 
 # ---------- TOP PIPELINE (LEFT -> RIGHT) ----------
-pipeline: "Request & Bare-Metal Inference Path  ·  sub-net.at  ·  github.com/sub-net" {
+pipeline: "Request & Bare-Metal Inference Path (v0.4.0)  ·  sub-net.at  ·  github.com/sub-net" {
   style: {
     fill: transparent
     stroke: transparent
@@ -147,18 +137,18 @@ pipeline: "Request & Bare-Metal Inference Path  ·  sub-net.at  ·  github.com/s
   }
   direction: right
 
-  clients: "1. OpenAI Clients" {
+  clients: "1. Concurrent OpenAI Clients" {
     class: zone-host
     grid-columns: 1
     grid-gap: 14
 
-    api: "Open WebUI · Agents · curl\nPOST /v1/chat/completions (SSE)" {
+    api: "Open WebUI · Agents · curl\nPOST /v1/chat/completions (SSE)\nc=1..4 Continuous Batching" {
       class: client
     }
-    mode_t3: "local-qwen4-38b (-loop)\nT=3 Looped (72L) · 439 tok/s" {
+    mode_t3: "local-qwen4-38b (-loop)\nT=3 Looped (72L) · 439 tok/s (c=1)\n292 tok/s agg (c=4)" {
       class: card-green
     }
-    mode_t1: "local-qwen4-38b-fast\nT=1 Stock (40L) · 734 tok/s\n0 ms per-request switch" {
+    mode_t1: "local-qwen4-38b-fast\nT=1 Stock (40L) · 752 tok/s (c=1)\n519 tok/s agg (c=4) · 0 ms switch" {
       class: card-dark
     }
   }
@@ -168,10 +158,10 @@ pipeline: "Request & Bare-Metal Inference Path  ·  sub-net.at  ·  github.com/s
     grid-columns: 1
     grid-gap: 14
 
-    proxy: "host-proxy (641 KiB)\nHTTP/SSE · Qwen4 Tiktoken\n<think> split · OpenAI tool_calls" {
+    proxy: "host-proxy (731 KiB)\nMulti-Slot Scheduler (bs=1..4)\nLRU Prefix Tree · <think> · Tools" {
       class: card
     }
-    mmap: "CHQ4NVF4 v5 mmap (39.6 GiB)\n969 MiB embed (MADV_WILLNEED)\n19.1 GiB PLE (MADV_RANDOM)" {
+    mmap: "CHQ4NVF4 v6 mmap (39.6 GiB)\nQwen4-35B & Flash-Next (up to 64L)\n969 MiB embed + 19.1 GiB PLE" {
       class: card
     }
     ivshm: "ivshmem-plain (/dev/shm)\nLock-Free SPSC Rings\n8 MiB Zero-Copy Bulk Window" {
@@ -184,34 +174,34 @@ pipeline: "Request & Bare-Metal Inference Path  ·  sub-net.at  ·  github.com/s
     grid-columns: 1
     grid-gap: 14
 
-    boot: "BOOTX64 PVH ELF (829 KiB · ~60 ms Boot)\nNo Linux · No CUDA · No Python\n1 GiB Identity Huge Pages (512 GiB)" {
+    boot: "BOOTX64 PVH ELF (865 KiB · ~60 ms)\nNo Linux · No CUDA · No Python\n1 GiB Identity Huge Pages (512 GiB)" {
       class: card-dark
     }
     gsp: "chaos-drv-gb202 (Clean-Room MIT)\nVFIO BAR0/BAR1 · FSP Chain-of-Trust\nGSP-RM R620 MSGQ · 57-bit MMU V3" {
       class: card-green
     }
-    dma: "Copy Engine (0xCAB5) · 8 MiB DMA\n19.58 GiB Weight Load in 4.22 s\nCompute (0xCEC0) · 4,183 SKED QMDs" {
+    dma: "Copy Engine (0xCAB5) · 3.98 s Load\n15x GDDR7 Prefix DMA (1.2 ms Hit)\nCompute (0xCEC0) · 6,369 SKED QMDs" {
       class: card-green
     }
   }
 
-  gpu: "4. NVIDIA RTX 5090 (GB202 · 32 GiB)" {
+  gpu: "4. Blackwell GB202 (32 / 96 GiB)" {
     class: zone-gpu
     grid-columns: 1
     grid-gap: 14
 
-    moe: "HMMA.16816.F32 Tensor Core MoE\n256 NVFP4 Experts (LDG.128)\nIDP.4A / IMMA.16832 INT8 Dense" {
+    moe: "HMMA.16816.F32 Tensor Core MoE\n256 / 512 NVFP4 Experts (LDG.128)\nIDP.4A / IMMA.16832 INT8 Dense" {
       class: card-blue
     }
-    attn: "Fused Hybrid Attention (66 Kernels)\n54 GDN + 18 QSA Slots (T=3)\nFused Per-Head INT8 · 0 Spills" {
+    attn: "NVFP4 QSA KV + Hybrid GDN (72 Kernels)\n128K Ctx (5090) · 512K Ready (PRO 6000)\n4 Active Batch Slots · 0 Spills" {
       class: card-blue
     }
-    spec: "DFlash2 + Looped-Qwen4 v4\n5L Draft · Gumbel-Max (temp >= 0)\n14/14 Parity · 1..8 Tokens / Step" {
+    spec: "DFlash2 + Looped-Qwen4 v4\n5L Draft · Gumbel-Max (temp >= 0)\n14/14 Parity · 888x Prefix TTFT" {
       class: card-green
     }
   }
 
-  clients <-> host: "HTTP / SSE\nTokens" {class: edge-main}
+  clients <-> host: "HTTP / SSE\n1..4 Streams" {class: edge-main}
   host <-> vm: "PCIe BAR2 ivshmem\nZero-Copy SPSC" {class: edge-main}
   vm <-> gpu: "1 MMIO Doorbell\nper Decode Graph" {class: edge-main}
 }
@@ -230,11 +220,11 @@ foundation: "Built on chaOS Ring-0 Workspace (MIT · github.com/sub-net/chaOS)" 
     class: card-dark
     width: 530
   }
-  c3: "chaos-drv-gb202\nFSP Chain-of-Trust · GSP-RM R620\nCE 0xCAB5 · Compute 0xCEC0" {
+  c3: "chaos-drv-gb202\nFSP Chain-of-Trust · GSP-RM R620\nCE 0xCAB5 Batch · Compute 0xCEC0" {
     class: card-green
     width: 530
   }
-  c4: "chaOS-sn-mc-blackwell\ninference · unikernel · host-proxy\n66 Zero-Spill sm_120a Kernels" {
+  c4: "chaOS-sn-mc-blackwell v0.4.0\nCHQ4NVF4 v6 · NVFP4 KV · bs=1..4\n72 Zero-Spill sm_120a Kernels" {
     class: card-green
     width: 530
   }
