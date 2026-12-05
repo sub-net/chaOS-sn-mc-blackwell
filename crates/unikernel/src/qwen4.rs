@@ -638,8 +638,15 @@ impl Qwen4Engine {
                 + align2m(df_ring_bytes) * 2
                 + align2m(batch_kv_bytes) * 2;
             let batch_reserve: u64 = 1024 * 1024 * 1024;
+            // Cap 32 GiB GPUs at 4 active slots so GDDR7 prefix cache keeps full headroom;
+            // unlock all MAX_BATCH_SLOTS (8) on high-VRAM GPUs (>= 10 GiB free after primary KV).
+            let active_slot_cap = if self.rt.free_vram_bytes() >= 10 * 1024 * 1024 * 1024 {
+                MAX_BATCH_SLOTS
+            } else {
+                MAX_BATCH_SLOTS.min(4)
+            };
             let mut n_active = 1usize;
-            while n_active < MAX_BATCH_SLOTS
+            while n_active < active_slot_cap
                 && self.rt.free_vram_bytes() >= batch_slot_est.saturating_add(batch_reserve)
             {
                 let (_, b_gdn_s) =
@@ -5014,7 +5021,7 @@ impl Qwen4Engine {
             self.rt.submit_slices_and_wait(bar0, bar1, &[body, self.mb_head], 2_000_000_000)?
         };
 
-        let mut raw = [0u8; 16];
+        let mut raw = [0u8; MAX_BATCH_SLOTS * 4];
         self.rt.download_vram_dma(bar0, bar1, self.df_va + df::OUT_ARGMAX, &mut raw)?;
         let mut out_toks = [0u32; MAX_BATCH_SLOTS];
         for bi in 0..b {

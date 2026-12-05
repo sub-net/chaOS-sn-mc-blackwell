@@ -1081,14 +1081,15 @@ impl ShmClient {
         }
         let resp = self.rpc(MsgType::TokenStep, &p[..12 + b * 4], Duration::from_secs(60))?;
         let rp = resp.payload_slice();
-        if rp.len() < 24 {
+        let g_off = MAX_BATCH_SLOTS * 4;
+        if rp.len() < g_off + 8 {
             return Err("truncated MbStep reply".into());
         }
         let mut out = [0u32; MAX_BATCH_SLOTS];
         for bi in 0..MAX_BATCH_SLOTS {
             out[bi] = u32::from_le_bytes(rp[bi * 4..bi * 4 + 4].try_into().unwrap());
         }
-        let gpu_ns = u64::from_le_bytes(rp[16..24].try_into().unwrap());
+        let gpu_ns = u64::from_le_bytes(rp[g_off..g_off + 8].try_into().unwrap());
         Ok((out, gpu_ns))
     }
 
@@ -1150,9 +1151,9 @@ impl ShmClient {
         Ok((sampled, total_gpu_ns, prev2, prev1))
     }
 
-    /// Execute one multi-slot batched DFlash2 draft + verify + commit round across `1..=4` slots.
+    /// Execute one multi-slot batched DFlash2 draft + verify + commit round across `1..=MAX_BATCH_SLOTS` slots.
     /// Each lane tuple is `(slot_id, prev2, prev1, anchor_tok, eos_id)`.
-    /// Uses full `k_blk = 8` across ALL `L = 1..=4` concurrent slots (`L * k_blk <= 32`)!
+    /// Uses `k_blk = 8` for `L <= 4` and `k_blk = 4` for `L = 5..=8` so `L * k_blk <= 32`!
     pub fn decode_mb_dflash2(
         &mut self,
         model: &MappedModel,
@@ -1163,33 +1164,34 @@ impl ShmClient {
         if l_cnt == 0 || l_cnt > MAX_BATCH_SLOTS {
             return Err(format!("invalid mb_dflash2 lane count {l_cnt}"));
         }
-        let k_blk: usize = 8;
+        let k_blk: usize = if l_cnt <= 4 { 8 } else { 4 };
         let hdr = model.header().expect("validated header");
         let emb_bytes = hdr.embed_bytes();
         let pair_bytes = hdr.pair_bytes();
 
-        // 1. Batched DFlash2 draft across all L lanes
+        // 1. Batched DFlash2 draft across all L lanes (embeddings + anchors[MAX_BATCH_SLOTS] in bulk)
+        let emb_total = l_cnt * emb_bytes;
+        let anc_bytes = MAX_BATCH_SLOTS * 4;
         {
-            let bulk = self.bulk_mut(l_cnt * emb_bytes);
+            let bulk = self.bulk_mut(emb_total + anc_bytes);
             for (li, &(_, _, _, anchor_tok, _)) in lanes.iter().enumerate() {
                 model.fill_embed_only(
                     anchor_tok,
                     &mut bulk[li * emb_bytes..(li + 1) * emb_bytes],
                 );
+                let ao = emb_total + li * 4;
+                bulk[ao..ao + 4].copy_from_slice(&anchor_tok.to_le_bytes());
             }
         }
-        let mut packed_slots = 0u32;
+        let mut packed_slots = 0u64;
         for (li, &(sid, _, _, _, _)) in lanes.iter().enumerate() {
-            packed_slots |= (sid & 0xFF) << (li * 8);
+            packed_slots |= ((sid & 0xFF) as u64) << (li * 8);
         }
-        let mut dp = [0u8; 32];
+        let mut dp = [0u8; 20];
         dp[0..4].copy_from_slice(&(l_cnt as u32).to_le_bytes());
         dp[4..8].copy_from_slice(&STEP_MODE_MB_DF_DRAFT.to_le_bytes());
         dp[8..12].copy_from_slice(&(k_blk as u32).to_le_bytes());
-        dp[12..16].copy_from_slice(&packed_slots.to_le_bytes());
-        for (li, &(_, _, _, anchor_tok, _)) in lanes.iter().enumerate() {
-            dp[16 + li * 4..20 + li * 4].copy_from_slice(&anchor_tok.to_le_bytes());
-        }
+        dp[12..20].copy_from_slice(&packed_slots.to_le_bytes());
         let dresp = self.rpc(MsgType::TokenStep, &dp, Duration::from_secs(30))?;
         let drp = dresp.payload_slice();
         if drp.len() < 8 {
@@ -1197,8 +1199,9 @@ impl ShmClient {
         }
         let dt_draft = u64::from_le_bytes(drp[0..8].try_into().unwrap());
         let mut draft_ids = [[0u32; 7]; MAX_BATCH_SLOTS];
+        let dids_len = MAX_BATCH_SLOTS * 7 * 4;
         {
-            let obulk = self.bulk_slice(112);
+            let obulk = self.bulk_slice(dids_len);
             for li in 0..l_cnt {
                 for d in 0..(k_blk - 1) {
                     let o = (li * 7 + d) * 4;
@@ -1207,7 +1210,7 @@ impl ShmClient {
             }
         }
 
-        // 2. Build (L * k_blk) token pairs in parallel + append draft_ids[4][7] right after pairs in bulk
+        // 2. Build (L * k_blk) token pairs in parallel + append draft_ids[MAX_BATCH_SLOTS][7] right after pairs in bulk
         let pairs_len = l_cnt * k_blk * pair_bytes;
         let mut hist_after = [[(0u32, 0u32); 8]; MAX_BATCH_SLOTS];
         let mut triples = Vec::with_capacity(l_cnt * k_blk);
@@ -1226,7 +1229,7 @@ impl ShmClient {
             }
         }
         {
-            let bulk = self.bulk_mut(pairs_len + 112);
+            let bulk = self.bulk_mut(pairs_len + dids_len);
             model.fill_token_pairs_par(&triples, &mut bulk[..pairs_len]);
             for li in 0..MAX_BATCH_SLOTS {
                 for d in 0..7 {
@@ -1237,19 +1240,20 @@ impl ShmClient {
         }
 
         // 3. Target batched verify + per-lane exact commit
-        let mut vp = [0u8; 20];
+        let mut vp = [0u8; 24];
         vp[0..4].copy_from_slice(&(l_cnt as u32).to_le_bytes());
         vp[4..8].copy_from_slice(&STEP_MODE_MB_DF_VERIFY.to_le_bytes());
         vp[8..12].copy_from_slice(&(k_blk as u32).to_le_bytes());
-        vp[12..16].copy_from_slice(&packed_slots.to_le_bytes());
-        vp[16..20].copy_from_slice(&(if use_t1 { 1u32 } else { 0u32 }).to_le_bytes());
+        vp[12..20].copy_from_slice(&packed_slots.to_le_bytes());
+        vp[20..24].copy_from_slice(&(if use_t1 { 1u32 } else { 0u32 }).to_le_bytes());
         let vresp = self.rpc(MsgType::TokenStep, &vp, Duration::from_secs(30))?;
         let vrp = vresp.payload_slice();
-        if vrp.len() < 24 {
+        let g_off = MAX_BATCH_SLOTS * 4;
+        if vrp.len() < g_off + 8 {
             return Err("truncated MbDfVerify reply".into());
         }
-        let dt_verify = u64::from_le_bytes(vrp[16..24].try_into().unwrap());
-        let obulk = self.bulk_slice(128);
+        let dt_verify = u64::from_le_bytes(vrp[g_off..g_off + 8].try_into().unwrap());
+        let obulk = self.bulk_slice(MAX_BATCH_SLOTS * 8 * 4);
         let mut results = Vec::with_capacity(l_cnt);
         for li in 0..l_cnt {
             let acc = (u32::from_le_bytes(vrp[li * 4..li * 4 + 4].try_into().unwrap()) as usize)

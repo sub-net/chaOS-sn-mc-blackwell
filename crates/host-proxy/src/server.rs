@@ -2,18 +2,22 @@
 //!
 //! Endpoints:
 //! - `GET  /health`
+//! - `GET  /metrics` (Prometheus exposition format + Ring-0 GPU telemetry)
 //! - `GET  /v1/models`
 //! - `POST /v1/chat/completions` (streaming SSE & non-streaming JSON, Qwen4 `<think>` split)
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use inference::kernels::MAX_BATCH_SLOTS;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::MappedShm;
 use crate::model_store::{MappedModel, ShmClient};
 use crate::tokenizer::{
     Qwen4Tokenizer, StreamDecoder, TOK_ENDOFTEXT, TOK_IM_END, TOK_IM_START, TOK_THINK_END,
@@ -79,16 +83,16 @@ struct ActiveJob {
 
 /// Spawn the single GPU scheduler thread that owns `ShmClient` and runs:
 /// - `c = 1` solo fast path: `B=16` prefill + GDDR7 prefix cache + `DFlash2` speculative decode
-/// - `c = 2..4` continuous batching: true multi-slot `STEP_MODE_MB_STEP` sharing weight reads
+/// - `c = 2..MAX_BATCH_SLOTS` continuous batching: true multi-slot `STEP_MODE_MB_*` sharing weight reads
 pub fn spawn_gpu_scheduler(model: Arc<MappedModel>, mut client: ShmClient) -> mpsc::Sender<ChatJob> {
     let (job_tx, job_rx) = mpsc::channel::<ChatJob>();
     std::thread::spawn(move || {
-        let max_slots = client.active_slot_count().clamp(1, 4);
+        let max_slots = client.active_slot_count().clamp(1, MAX_BATCH_SLOTS);
         let slot0_max_seq = client.max_seq_len() as usize;
         let extra_slot_max_seq = slot0_max_seq.min(32_768);
         let use_dflash2 = model.has_dflash2();
         let adaptive_df2 = model.header().is_some_and(|h| h.num_experts >= 512);
-        let mut free_slots = [false; 4];
+        let mut free_slots = [false; MAX_BATCH_SLOTS];
         for s in free_slots.iter_mut().take(max_slots) {
             *s = true;
         }
@@ -471,7 +475,7 @@ pub fn spawn_gpu_scheduler(model: Arc<MappedModel>, mut client: ShmClient) -> mp
                 continue;
             }
 
-            // Case B: Multi-slot continuous batching (`bs = 1..4` sharing weights in one GPU launch!)
+            // Case B: Multi-slot continuous batching (`bs = 1..MAX_BATCH_SLOTS` sharing weights in one GPU launch!)
             let has_t1 = active.iter().any(|a| a.job.loop_depth == 1);
             let has_t3 = active.iter().any(|a| a.job.loop_depth != 1);
             let step_use_t1 = if has_t1 && has_t3 {
@@ -481,12 +485,12 @@ pub fn spawn_gpu_scheduler(model: Arc<MappedModel>, mut client: ShmClient) -> mp
                 has_t1
             };
 
-            let mut selected: Vec<usize> = Vec::with_capacity(4);
+            let mut selected: Vec<usize> = Vec::with_capacity(MAX_BATCH_SLOTS);
             for (idx, aj) in active.iter().enumerate() {
                 if (aj.job.loop_depth == 1) != step_use_t1 {
                     continue;
                 }
-                if selected.len() >= 4 {
+                if selected.len() >= MAX_BATCH_SLOTS {
                     break;
                 }
                 selected.push(idx);
@@ -495,7 +499,7 @@ pub fn spawn_gpu_scheduler(model: Arc<MappedModel>, mut client: ShmClient) -> mp
                 continue;
             }
 
-            let k_blk_try: usize = 8;
+            let k_blk_try: usize = if selected.len() <= 4 { 8 } else { 4 };
             let can_mb_df2 = use_dflash2
                 && selected.iter().all(|&idx| {
                     let aj = &active[idx];
@@ -697,6 +701,35 @@ pub fn spawn_gpu_scheduler(model: Arc<MappedModel>, mut client: ShmClient) -> mp
     job_tx
 }
 
+#[derive(Default)]
+pub struct ProxyMetrics {
+    pub requests_total: AtomicU64,
+    pub requests_errors_total: AtomicU64,
+    pub requests_active: AtomicU64,
+    pub prompt_tokens_total: AtomicU64,
+    pub completion_tokens_total: AtomicU64,
+    pub prefix_hits_total: AtomicU64,
+    pub prefix_cached_tokens_total: AtomicU64,
+    pub spec_rounds_total: AtomicU64,
+    pub spec_accepted_tokens_total: AtomicU64,
+    pub last_decode_tps_milli: AtomicU64,
+}
+
+struct ActiveRequestGuard<'a>(&'a AtomicU64);
+
+impl<'a> ActiveRequestGuard<'a> {
+    fn enter(counter: &'a AtomicU64) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for ActiveRequestGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub struct ServerState {
     pub model_name: String,
     pub default_loop_depth: u32,
@@ -707,6 +740,8 @@ pub struct ServerState {
     pub model: Arc<MappedModel>,
     pub tokenizer: Qwen4Tokenizer,
     pub job_tx: mpsc::Sender<ChatJob>,
+    pub shm: Arc<MappedShm>,
+    pub metrics: ProxyMetrics,
 }
 
 #[derive(Debug, Deserialize)]
@@ -784,6 +819,94 @@ fn write_json_response(stream: &mut TcpStream, status: &str, body: &Value) {
     let _ = stream.flush();
 }
 
+fn write_text_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) {
+    let hdr = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(hdr.as_bytes());
+    let _ = stream.write_all(body.as_bytes());
+    let _ = stream.flush();
+}
+
+fn format_prometheus_metrics(state: &ServerState) -> String {
+    use std::fmt::Write as _;
+    let m = state.model_name.replace('\\', "\\\\").replace('"', "\\\"");
+    let t = state.shm.read_gpu_telemetry();
+    let pm = &state.metrics;
+    let mut out = String::with_capacity(2048);
+    let _ = writeln!(out, "# HELP chaos_blackwell_up 1 when the chaOS Blackwell proxy is ready.");
+    let _ = writeln!(out, "# TYPE chaos_blackwell_up gauge");
+    let _ = writeln!(out, "chaos_blackwell_up{{model=\"{m}\"}} 1");
+    if t.temp_mc > 0 {
+        let _ = writeln!(out, "# HELP chaos_blackwell_gpu_temperature_celsius Live Ring-0 GSP-RM GPU die temperature in Celsius.");
+        let _ = writeln!(out, "# TYPE chaos_blackwell_gpu_temperature_celsius gauge");
+        let _ = writeln!(out, "chaos_blackwell_gpu_temperature_celsius{{model=\"{m}\"}} {:.3}", (t.temp_mc as f64) / 1000.0);
+    }
+    if t.power_mw > 0 {
+        let _ = writeln!(out, "# HELP chaos_blackwell_gpu_power_watts Live Ring-0 GSP-RM GPU power draw in watts.");
+        let _ = writeln!(out, "# TYPE chaos_blackwell_gpu_power_watts gauge");
+        let _ = writeln!(out, "chaos_blackwell_gpu_power_watts{{model=\"{m}\"}} {:.3}", (t.power_mw as f64) / 1000.0);
+    }
+    if t.power_limit_mw > 0 {
+        let _ = writeln!(out, "# HELP chaos_blackwell_gpu_power_limit_watts Enforced Ring-0 GSP-RM TGP power limit in watts.");
+        let _ = writeln!(out, "# TYPE chaos_blackwell_gpu_power_limit_watts gauge");
+        let _ = writeln!(out, "chaos_blackwell_gpu_power_limit_watts{{model=\"{m}\"}} {:.3}", (t.power_limit_mw as f64) / 1000.0);
+    }
+    let _ = writeln!(out, "# HELP chaos_blackwell_gpu_vram_total_bytes Total GPU VRAM in bytes.");
+    let _ = writeln!(out, "# TYPE chaos_blackwell_gpu_vram_total_bytes gauge");
+    let _ = writeln!(out, "chaos_blackwell_gpu_vram_total_bytes{{model=\"{m}\"}} {}", state.vram_mib * 1024 * 1024);
+    let _ = writeln!(out, "# HELP chaos_blackwell_gpu_vram_used_bytes Allocated GPU VRAM in bytes.");
+    let _ = writeln!(out, "# TYPE chaos_blackwell_gpu_vram_used_bytes gauge");
+    let _ = writeln!(out, "chaos_blackwell_gpu_vram_used_bytes{{model=\"{m}\"}} {}", (t.vram_used_mib as u64) * 1024 * 1024);
+    let _ = writeln!(out, "# HELP chaos_blackwell_gpu_pstate_mask Current GPU P-state bitmask (1 = P0).");
+    let _ = writeln!(out, "# TYPE chaos_blackwell_gpu_pstate_mask gauge");
+    let _ = writeln!(out, "chaos_blackwell_gpu_pstate_mask{{model=\"{m}\"}} {}", t.pstate);
+    let _ = writeln!(out, "# HELP chaos_blackwell_gpu_telemetry_updates_total Number of Ring-0 telemetry updates written to shared memory.");
+    let _ = writeln!(out, "# TYPE chaos_blackwell_gpu_telemetry_updates_total counter");
+    let _ = writeln!(out, "chaos_blackwell_gpu_telemetry_updates_total{{model=\"{m}\"}} {}", t.seq);
+    let _ = writeln!(out, "# HELP chaos_blackwell_batch_slots Active continuous-batching GPU slots.");
+    let _ = writeln!(out, "# TYPE chaos_blackwell_batch_slots gauge");
+    let _ = writeln!(out, "chaos_blackwell_batch_slots{{model=\"{m}\"}} {}", state.batch_slots);
+    let _ = writeln!(out, "# HELP chaos_blackwell_prefix_slots GDDR7 prefix cache slots.");
+    let _ = writeln!(out, "# TYPE chaos_blackwell_prefix_slots gauge");
+    let _ = writeln!(out, "chaos_blackwell_prefix_slots{{model=\"{m}\"}} {}", state.prefix_slots);
+    let _ = writeln!(out, "# HELP chaos_blackwell_max_seq_len Maximum context length on primary slot.");
+    let _ = writeln!(out, "# TYPE chaos_blackwell_max_seq_len gauge");
+    let _ = writeln!(out, "chaos_blackwell_max_seq_len{{model=\"{m}\"}} {}", state.max_seq_len);
+    let _ = writeln!(out, "# HELP chaos_blackwell_requests_total Total chat completion requests served.");
+    let _ = writeln!(out, "# TYPE chaos_blackwell_requests_total counter");
+    let _ = writeln!(out, "chaos_blackwell_requests_total{{model=\"{m}\"}} {}", pm.requests_total.load(Ordering::Relaxed));
+    let _ = writeln!(out, "# HELP chaos_blackwell_requests_errors_total Total chat completion requests that failed.");
+    let _ = writeln!(out, "# TYPE chaos_blackwell_requests_errors_total counter");
+    let _ = writeln!(out, "chaos_blackwell_requests_errors_total{{model=\"{m}\"}} {}", pm.requests_errors_total.load(Ordering::Relaxed));
+    let _ = writeln!(out, "# HELP chaos_blackwell_requests_active Currently active chat completion requests.");
+    let _ = writeln!(out, "# TYPE chaos_blackwell_requests_active gauge");
+    let _ = writeln!(out, "chaos_blackwell_requests_active{{model=\"{m}\"}} {}", pm.requests_active.load(Ordering::Relaxed));
+    let _ = writeln!(out, "# HELP chaos_blackwell_prompt_tokens_total Total prompt tokens processed.");
+    let _ = writeln!(out, "# TYPE chaos_blackwell_prompt_tokens_total counter");
+    let _ = writeln!(out, "chaos_blackwell_prompt_tokens_total{{model=\"{m}\"}} {}", pm.prompt_tokens_total.load(Ordering::Relaxed));
+    let _ = writeln!(out, "# HELP chaos_blackwell_completion_tokens_total Total completion tokens generated.");
+    let _ = writeln!(out, "# TYPE chaos_blackwell_completion_tokens_total counter");
+    let _ = writeln!(out, "chaos_blackwell_completion_tokens_total{{model=\"{m}\"}} {}", pm.completion_tokens_total.load(Ordering::Relaxed));
+    let _ = writeln!(out, "# HELP chaos_blackwell_prefix_cache_hits_total Total requests with a GDDR7 prefix cache hit.");
+    let _ = writeln!(out, "# TYPE chaos_blackwell_prefix_cache_hits_total counter");
+    let _ = writeln!(out, "chaos_blackwell_prefix_cache_hits_total{{model=\"{m}\"}} {}", pm.prefix_hits_total.load(Ordering::Relaxed));
+    let _ = writeln!(out, "# HELP chaos_blackwell_prefix_cache_tokens_total Total prompt tokens served from GDDR7 prefix cache.");
+    let _ = writeln!(out, "# TYPE chaos_blackwell_prefix_cache_tokens_total counter");
+    let _ = writeln!(out, "chaos_blackwell_prefix_cache_tokens_total{{model=\"{m}\"}} {}", pm.prefix_cached_tokens_total.load(Ordering::Relaxed));
+    let _ = writeln!(out, "# HELP chaos_blackwell_dflash2_rounds_total Total DFlash2 speculative decoding rounds.");
+    let _ = writeln!(out, "# TYPE chaos_blackwell_dflash2_rounds_total counter");
+    let _ = writeln!(out, "chaos_blackwell_dflash2_rounds_total{{model=\"{m}\"}} {}", pm.spec_rounds_total.load(Ordering::Relaxed));
+    let _ = writeln!(out, "# HELP chaos_blackwell_dflash2_accepted_tokens_total Total tokens accepted via DFlash2 speculative decoding.");
+    let _ = writeln!(out, "# TYPE chaos_blackwell_dflash2_accepted_tokens_total counter");
+    let _ = writeln!(out, "chaos_blackwell_dflash2_accepted_tokens_total{{model=\"{m}\"}} {}", pm.spec_accepted_tokens_total.load(Ordering::Relaxed));
+    let _ = writeln!(out, "# HELP chaos_blackwell_last_decode_tokens_per_second Wall-clock decode throughput of the most recent completed request.");
+    let _ = writeln!(out, "# TYPE chaos_blackwell_last_decode_tokens_per_second gauge");
+    let _ = writeln!(out, "chaos_blackwell_last_decode_tokens_per_second{{model=\"{m}\"}} {:.3}", (pm.last_decode_tps_milli.load(Ordering::Relaxed) as f64) / 1000.0);
+    out
+}
+
 fn write_sse_chunk(stream: &mut TcpStream, body: &Value) -> std::io::Result<()> {
     let line = format!("data: {}\n\n", body);
     stream.write_all(line.as_bytes())?;
@@ -852,6 +975,22 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
 
     match (method, path) {
         ("GET", "/health") => {
+            let t = state.shm.read_gpu_telemetry();
+            let temp_c = if t.temp_mc > 0 {
+                json!((t.temp_mc as f64) / 1000.0)
+            } else {
+                Value::Null
+            };
+            let power_w = if t.power_mw > 0 {
+                json!((t.power_mw as f64) / 1000.0)
+            } else {
+                Value::Null
+            };
+            let power_limit_w = if t.power_limit_mw > 0 {
+                json!((t.power_limit_mw as f64) / 1000.0)
+            } else {
+                Value::Null
+            };
             write_json_response(
                 &mut stream,
                 "200 OK",
@@ -860,10 +999,25 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     "model": state.model_name,
                     "backend": "chaOS-Ring0-GB202",
                     "vram_mib": state.vram_mib,
+                    "vram_used_mib": t.vram_used_mib,
+                    "gpu_temp_c": temp_c,
+                    "gpu_power_w": power_w,
+                    "gpu_power_limit_w": power_limit_w,
+                    "gpu_pstate": t.pstate,
+                    "gpu_telemetry_seq": t.seq,
                     "prefix_slots": state.prefix_slots,
                     "batch_slots": state.batch_slots,
                     "max_seq_len": state.max_seq_len,
                 }),
+            );
+        }
+        ("GET", "/metrics") => {
+            let body = format_prometheus_metrics(state);
+            write_text_response(
+                &mut stream,
+                "200 OK",
+                "text/plain; version=0.0.4; charset=utf-8",
+                &body,
             );
         }
         ("GET", "/v1/models") => {
@@ -1016,7 +1170,10 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
         created_at: Instant::now(),
         tx: ev_tx,
     };
+    let _active_guard = ActiveRequestGuard::enter(&state.metrics.requests_active);
+    state.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
     if state.job_tx.send(job).is_err() {
+        state.metrics.requests_errors_total.fetch_add(1, Ordering::Relaxed);
         write_json_response(
             stream,
             "503 Service Unavailable",
@@ -1049,6 +1206,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
     while let Ok(ev) = ev_rx.recv() {
         match ev {
             JobEvent::Error(e) => {
+                state.metrics.requests_errors_total.fetch_add(1, Ordering::Relaxed);
                 if !sse_headers_sent {
                     write_json_response(
                         stream,
@@ -1181,6 +1339,19 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
     let decode_sec = decode_t0.elapsed().as_secs_f64().max(1e-6);
     let decode_tps = (comp_tokens as f64) / decode_sec;
     let total_tokens = prompt_len + (comp_tokens as usize);
+    state.metrics.prompt_tokens_total.fetch_add(prompt_len as u64, Ordering::Relaxed);
+    state.metrics.completion_tokens_total.fetch_add(comp_tokens as u64, Ordering::Relaxed);
+    if cached_tokens > 0 {
+        state.metrics.prefix_hits_total.fetch_add(1, Ordering::Relaxed);
+        state.metrics.prefix_cached_tokens_total.fetch_add(cached_tokens as u64, Ordering::Relaxed);
+    }
+    if spec_rounds > 0 {
+        state.metrics.spec_rounds_total.fetch_add(spec_rounds as u64, Ordering::Relaxed);
+        state.metrics.spec_accepted_tokens_total.fetch_add(spec_accepted as u64, Ordering::Relaxed);
+    }
+    if comp_tokens > 0 {
+        state.metrics.last_decode_tps_milli.store((decode_tps * 1000.0) as u64, Ordering::Relaxed);
+    }
     let avg_acc = if spec_rounds > 0 {
         (spec_accepted as f64) / (spec_rounds as f64)
     } else {

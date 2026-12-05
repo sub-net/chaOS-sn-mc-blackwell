@@ -19,17 +19,22 @@ use chaos_drv_gb202::gpu::{ChipId, card_name};
 use chaos_ipc::{GuestState, HostState, MIN_SHM_SIZE, Message, MsgType, ShmLayout};
 
 use crate::model_store::{MappedModel, ShmClient};
-use crate::server::{ServerState, run_http_server};
+use crate::server::{ProxyMetrics, ServerState, run_http_server};
 use crate::tokenizer::{Qwen4Tokenizer, StreamDecoder, TOK_ENDOFTEXT};
 
 const DEFAULT_SHM_PATH: &str = "/dev/shm/chaos-blackwell-ipc";
 const DEFAULT_LISTEN: &str = "[::]:8004";
 const DEFAULT_MODEL_NAME: &str = "local-qwen4-38b";
 
-struct MappedShm {
+pub struct MappedShm {
     ptr: *mut u8,
     len: usize,
 }
+
+// SAFETY: `MappedShm` only exposes atomic read access to `ShmHeader` fields across threads
+// once mapped, and unmaps only when the last `Arc<MappedShm>` is dropped on process exit.
+unsafe impl Send for MappedShm {}
+unsafe impl Sync for MappedShm {}
 
 impl MappedShm {
     fn open(path: &PathBuf) -> Result<Self, String> {
@@ -80,6 +85,12 @@ impl MappedShm {
         unsafe { chaos_ipc::map_layout(self.ptr, self.len) }
             .map_err(|e| format!("invalid ShmLayout mapping: {e:?}"))
     }
+
+    pub fn read_gpu_telemetry(&self) -> chaos_ipc::ShmGpuTelemetry {
+        self.layout()
+            .map(|l| l.read_gpu_telemetry())
+            .unwrap_or_default()
+    }
 }
 
 impl Drop for MappedShm {
@@ -128,6 +139,23 @@ fn print_status(shm: &ShmLayout) {
     println!("gsp_state       : {gsp_state:?}");
     if vram_bytes > 0 {
         println!("gpu_vram        : {} MiB", vram_bytes / (1024 * 1024));
+    }
+    let telem = shm.read_gpu_telemetry();
+    if telem.seq > 0 {
+        if telem.temp_mc > 0 {
+            println!("gpu_temp        : {:.1} C", (telem.temp_mc as f64) / 1000.0);
+        }
+        if telem.power_mw > 0 || telem.power_limit_mw > 0 {
+            println!(
+                "gpu_power       : {:.1} W / {:.1} W",
+                (telem.power_mw as f64) / 1000.0,
+                (telem.power_limit_mw as f64) / 1000.0
+            );
+        }
+        if telem.vram_used_mib > 0 {
+            println!("gpu_vram_used   : {} MiB", telem.vram_used_mib);
+        }
+        println!("gpu_pstate      : {:#x} (seq={})", telem.pstate, telem.seq);
     }
     if vid != 0 {
         let chip = ChipId::decode(boot0, boot42);
@@ -285,7 +313,7 @@ fn main() -> ExitCode {
     }
 
     let mapped = match MappedShm::open(&shm_path) {
-        Ok(m) => m,
+        Ok(m) => Arc::new(m),
         Err(e) => {
             eprintln!("error: {e}");
             return ExitCode::FAILURE;
@@ -460,6 +488,8 @@ fn main() -> ExitCode {
                     model,
                     tokenizer,
                     job_tx,
+                    shm: Arc::clone(&mapped),
+                    metrics: ProxyMetrics::default(),
                 });
                 if let Err(e) = run_http_server(&listen, state) {
                     eprintln!("http server error: {e}");

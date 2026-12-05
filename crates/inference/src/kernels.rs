@@ -7,7 +7,7 @@ pub const KERNEL_MAGIC: [u8; 8] = *b"CHQ4KERN";
 pub const KERNEL_VERSION: u32 = 1;
 pub const NUM_KERNELS: usize = 97;
 pub const PREFILL_MAX_BATCH: usize = 32;
-pub const MAX_BATCH_SLOTS: usize = 4;
+pub const MAX_BATCH_SLOTS: usize = 8;
 
 /// DFlash2 draft-vocabulary head mapping (`64 chunks x 657 cols = 42,048` rows).
 pub const DF2_DRAFT_VOCAB_N: usize = 42_048;
@@ -347,18 +347,17 @@ pub mod scratch {
     pub const LOOP_A_RMS: u64 = 0x0212_0000;      // 4 KiB   [32, 4] F32
 }
 
-/// Fixed offsets inside the GDDR7 DFlash2 + Verify workspace arena (B <= 32).
-/// `K_RING` starts at `RING_BASE` (`0x0B60_0000`); `V_RING` follows immediately at
+/// Fixed offsets inside the GDDR7 DFlash2 + Verify workspace arena (B <= 32, MAX_BATCH_SLOTS = 8).
+/// `K_RING` starts at `RING_BASE` (`0x0B80_0000`); `V_RING` follows immediately at
 /// `RING_BASE + align_up(5 * hdr.df2_ring_layer_stride(), 1 MiB)`.
 pub mod df {
-    pub const RING_BASE: u64 = 0x0B60_0000;
+    pub const RING_BASE: u64 = 0x0B80_0000;
 
     pub const GDN_PARAM_PTRS: u64 = 0x0000_0000;   // 2 KiB  [<=64, 2] U64 (T=3 / active)
     pub const GDN_PARAM_PTRS_T1: u64 = 0x0000_0800;// 2 KiB  [<=64, 2] U64 (T=1)
     pub const MASK_BF16: u64 = 0x0000_1000;        // 8 KiB  [<=2560] BF16
-    pub const ANCHOR_BF16: u64 = 0x0000_3000;      // 32 KiB [4, <=2560] BF16 (up to 4 anchors for MB-DF2)
     pub const OUT_ARGMAX: u64 = 0x0000_B000;       // 4 KiB  [32] U32
-    pub const DRAFT_IDS: u64 = 0x0000_C000;        // 4 KiB  [4, 8] U32
+    pub const DRAFT_IDS: u64 = 0x0000_C000;        // 4 KiB  [8, 8] U32
     pub const CAND_VALS: u64 = 0x0000_D000;        // 4 KiB  [32, 16] F32
     pub const CAND_IDS: u64 = 0x0000_E000;         // 4 KiB  [32, 16] U32
     pub const SEL_G: u64 = 0x0001_0000;            // 32 KiB [32, 256] F32
@@ -390,14 +389,15 @@ pub mod df {
     pub const H_I8: u64 = 0x0092_0000;             // 256 KiB  [32, <=7680] S8
     pub const H_SC: u64 = 0x0096_0000;             // 4 KiB    [32] F32
 
-    pub const PLE_BACKUP: u64 = 0x0098_0000;       // 1.5 MiB  [4, 9, <=10240] F32
-    pub const PLE_GVN_SAVE: u64 = 0x00B0_0000;     // 1.5 MiB  [32, <=10240] F32
-    pub const GDN_SAVE_AB: u64 = 0x00C8_0000;      // 1 MiB    [<=54, 32, <=96] F32
-    pub const GDN_SAVE_CONV_IN: u64 = 0x00D8_0000; // 68 MiB   [<=54, 32, <=10240] F32
-    pub const GDN_SAVE_QKV: u64 = 0x0518_0000;     // 68 MiB   [<=54, 32, <=10240] F32
-    pub const LOGITS_B8: u64 = 0x0958_0000;        // 32 MiB   [32, 248320] F32
-    pub const DRAFT_ROW_IDS: u64 = 0x0B58_0000;    // 256 KiB  [42048] U32 (40960 base + 64 spec + 1024 ctx ring)
-    pub const PAIR_DOTS: u64 = 0x0B5C_0000;        // 16 KiB   [7, 16, 16] F32
+    pub const PLE_BACKUP: u64 = 0x0098_0000;       // 3 MiB    [8, 9, <=10240] F32
+    pub const PLE_GVN_SAVE: u64 = 0x00C8_0000;     // 1.5 MiB  [32, <=10240] F32
+    pub const GDN_SAVE_AB: u64 = 0x00E0_0000;      // 1 MiB    [<=54, 32, <=96] F32
+    pub const GDN_SAVE_CONV_IN: u64 = 0x00F0_0000; // 68 MiB   [<=54, 32, <=10240] F32
+    pub const GDN_SAVE_QKV: u64 = 0x0530_0000;     // 68 MiB   [<=54, 32, <=10240] F32
+    pub const LOGITS_B8: u64 = 0x0970_0000;        // 32 MiB   [32, 248320] F32
+    pub const DRAFT_ROW_IDS: u64 = 0x0B70_0000;    // 256 KiB  [42048] U32 (40960 base + 64 spec + 1024 ctx ring)
+    pub const PAIR_DOTS: u64 = 0x0B74_0000;        // 16 KiB   [7, 16, 16] F32
+    pub const ANCHOR_BF16: u64 = 0x0B75_0000;      // 64 KiB   [8, <=2560] BF16 (up to 8 anchors for MB-DF2)
 }
 
 #[inline]
@@ -1263,7 +1263,7 @@ pub struct PLoopMixerFinish {
     pub hidden_size: u32,
 }
 
-/// Multi-slot continuous batch + DFlash2 descriptor placed at `scratch::MB_DESC` (352 B).
+/// Multi-slot continuous batch + DFlash2 descriptor placed at `scratch::MB_DESC` (688 B).
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct MbBatchDesc {
@@ -1287,7 +1287,7 @@ pub struct MbBatchDesc {
 }
 
 const _: () = {
-    assert!(size_of::<MbBatchDesc>() == 352);
+    assert!(size_of::<MbBatchDesc>() == 688);
 };
 
 #[repr(C)]
