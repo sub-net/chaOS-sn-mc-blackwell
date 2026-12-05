@@ -1,11 +1,12 @@
 # chaOS-sn-mc-blackwell — Bare-Metal Ring-0 Blackwell GB202 Inference Architecture (v0.6.0)
+# Designed for crisp 1:1 readability inside GitHub's ~900px README column.
 # Regenerate via Sub-Net Kroki / D2:
 #   curl -fsS -X POST -H 'Content-Type: text/plain' --data-binary @docs/architecture.d2 \
 #     "https://d.sub-net.at/d2/svg?layout=elk" > docs/architecture.svg
 
 vars: {
   d2-config: {
-    pad: 28
+    pad: 24
   }
 }
 
@@ -13,36 +14,34 @@ style: {
   fill: "#151C24"
 }
 
-direction: right
-grid-rows: 2
-grid-gap: 24
+direction: down
 
 classes: {
-  zone-host: {
+  tier-host: {
     style: {
       fill: "#1E2A36"
-      stroke: "#48637D"
+      stroke: "#52718F"
       stroke-width: 2
       font-size: 22
-      font-color: "#DCE6F0"
+      font-color: "#ECF2F8"
       bold: true
       border-radius: 10
     }
   }
-  zone-chaos: {
+  tier-chaos: {
     style: {
-      fill: "#162A22"
-      stroke: "#27AE60"
+      fill: "#132920"
+      stroke: "#2ECC71"
       stroke-width: 3
       font-size: 22
-      font-color: "#2ECC71"
+      font-color: "#58D68D"
       bold: true
       border-radius: 10
     }
   }
-  zone-gpu: {
+  tier-gpu: {
     style: {
-      fill: "#1B2531"
+      fill: "#172536"
       stroke: "#5DADE2"
       stroke-width: 2
       font-size: 22
@@ -51,35 +50,23 @@ classes: {
       border-radius: 10
     }
   }
-  zone-base: {
-    style: {
-      fill: "#19222C"
-      stroke: "#27AE60"
-      stroke-width: 2
-      stroke-dash: 4
-      font-size: 20
-      font-color: "#A9DFBF"
-      bold: true
-      border-radius: 10
-    }
-  }
   card: {
     style: {
-      fill: "#243342"
-      stroke: "#48637D"
+      fill: "#263647"
+      stroke: "#52718F"
       stroke-width: 2
-      font-size: 18
-      font-color: "#F0F4F8"
+      font-size: 19
+      font-color: "#FFFFFF"
       border-radius: 8
     }
   }
   card-green: {
     style: {
-      fill: "#1B3B2B"
-      stroke: "#27AE60"
+      fill: "#1B3F2E"
+      stroke: "#2ECC71"
       stroke-width: 2
-      font-size: 18
-      font-color: "#EAFAF1"
+      font-size: 19
+      font-color: "#F2FBF6"
       border-radius: 8
     }
   }
@@ -88,37 +75,26 @@ classes: {
       fill: "#151C24"
       stroke: "#27AE60"
       stroke-width: 2
-      font-size: 18
-      font-color: "#F0F4F8"
+      font-size: 19
+      font-color: "#FFFFFF"
       border-radius: 8
     }
   }
   card-blue: {
     style: {
-      fill: "#1B2E40"
+      fill: "#1E354D"
       stroke: "#5DADE2"
       stroke-width: 2
-      font-size: 18
-      font-color: "#EBF5FB"
+      font-size: 19
+      font-color: "#F4FAFF"
       border-radius: 8
     }
   }
-  client: {
+  edge-flow: {
     style: {
-      fill: "#2C3E50"
-      stroke: "#27AE60"
-      stroke-width: 2
-      font-size: 18
-      font-color: "#FFFFFF"
-      bold: true
-      border-radius: 10
-    }
-  }
-  edge-main: {
-    style: {
-      stroke: "#27AE60"
+      stroke: "#2ECC71"
       stroke-width: 3
-      font-size: 18
+      font-size: 19
       font-color: "#A9DFBF"
       bold: true
       italic: false
@@ -126,108 +102,83 @@ classes: {
   }
 }
 
-# ---------- TOP PIPELINE (LEFT -> RIGHT) ----------
-pipeline: "Dual-GPU Ring-0 Inference Stack (v0.6.0)  ·  sub-net.at  ·  github.com/sub-net" {
-  style: {
-    fill: transparent
-    stroke: transparent
-    font-size: 24
-    font-color: "#8599AD"
-    bold: true
-  }
-  direction: right
+# ---------- TIER 1: CONCURRENT CLIENTS & DUAL-GPU ENDPOINTS ----------
+clients: "1. OpenAI Clients & Dual-GPU Production Endpoints  (v0.6.0 · MIT)" {
+  class: tier-host
+  grid-columns: 2
+  grid-gap: 18
 
-  clients: "1. Concurrent OpenAI Clients" {
-    class: zone-host
-    grid-columns: 1
-    grid-gap: 14
-
-    api: "OpenAI /v1/chat/completions (SSE)\nc=1..4 Continuous Batching\nTool Calls · <think> · Prefix LRU" {
-      class: client
-    }
-    mode_pro: "RTX PRO 6000 (96 GiB · 450 W)\nQwen3.8-Flash-Next (48L/512E/K=10)\n512K Ctx · PfCap=4096 · 27s Load" {
-      class: card-green
-    }
-    mode_5090: "RTX 5090 (32 GiB · 450 W)\nQwen4-35B-A3B · 787 tok/s T=1\n464 tok/s T=3 · 1,129 GPU c=4" {
-      class: card-dark
-    }
-  }
-
-  host: "2. Linux Host Proxy (Pure Rust)" {
-    class: zone-host
-    grid-columns: 1
-    grid-gap: 14
-
-    proxy: "host-proxy (759 KiB Rust)\nMulti-Slot 4x8 DFlash2 Scheduler\nLRU Prefix Tree · 8-Thr PLE" {
-      class: card
-    }
-    mmap: "CHQ4NVF4 v6 mmap (0-Pin)\nMADV_HUGEPAGE + RAM-Warmed PLE\n93 GiB Host RAM Freed vs Python" {
-      class: card
-    }
-    ivshm: "ivshmem-plain (/dev/shm)\nLock-Free SPSC Rings per GPU\n8 MiB Zero-Copy Bulk Window" {
-      class: card-dark
-    }
-  }
-
-  vm: "3. chaOS Ring-0 Unikernel (PVH)" {
-    class: zone-chaos
-    grid-columns: 1
-    grid-gap: 14
-
-    boot: "BOOTX64 PVH ELF (1.1 MiB · ~60 ms)\nNo Linux · No CUDA · No Python\n1 GiB Identity Huge Pages (512 GiB)" {
-      class: card-dark
-    }
-    gsp: "chaos-drv-gb202 (Clean-Room MIT)\nVFIO BAR0/BAR1 · FSP Chain-of-Trust\nGSP-RM R620 + 450 W PMGR Power Cap" {
-      class: card-green
-    }
-    dma: "Copy Engine (0xCAB5) · 16K QMD Pool\nQMD v5.0 Hardware PDL Latches\nTask Chasing · c[0x0] & I-Cache Prefetch" {
-      class: card-green
-    }
-  }
-
-  gpu: "4. Blackwell GB202 (sm_120a)" {
-    class: zone-gpu
-    grid-columns: 1
-    grid-gap: 14
-
-    moe: "Native mxf4nvf4 m16n8k64 FP4 TC\n256/512 NVFP4 Experts · 9,878 tok/s\nIMMA.16832 Dense + GQA FlashAttn-2" {
-      class: card-blue
-    }
-    attn: "NVFP4 QSA KV + Chunk-64 WY GDN\n128K (5090) · 512K (PRO 6000)\n97 Zero-Spill Kernels · ACQBULK PDL" {
-      class: card-blue
-    }
-    spec: "DFlash2 Turbo + Looped-Qwen4 T=3\n42K Draft Vocab + 1K Ctx Ring\nLoad-Time NVFP4 SwiGLU · 14/14 Parity" {
-      class: card-green
-    }
-  }
-
-  clients <-> host: "HTTP / SSE\n1..4 Streams" {class: edge-main}
-  host <-> vm: "PCIe BAR2 ivshmem\nZero-Copy SPSC" {class: edge-main}
-  vm <-> gpu: "1 MMIO Doorbell\nPDL QMD Chain" {class: edge-main}
-}
-
-# ---------- BOTTOM CRATE STACK ----------
-foundation: "Built on chaOS Ring-0 Workspace (MIT · github.com/sub-net/chaOS)" {
-  class: zone-base
-  grid-columns: 4
-  grid-gap: 24
-
-  c1: "chaos + chaos-mm\nPVH / UEFI · GDT/IDT · APIC\n1 GiB Identity Paging (512 GiB)" {
-    class: card-dark
-    width: 530
-  }
-  c2: "chaos-pci + ivshmem\nDirect PCIe ECAM · MSI-X\nDual-GPU VFIO BAR0 / BAR1 / BAR2" {
-    class: card-dark
-    width: 530
-  }
-  c3: "chaos-drv-gb202\nFSP COT · GSP-RM R620 · 450W PMGR\nQMD v5.0 PDL + Task Chasing + Prefetch" {
+  gpu0: "GPU 0 · RTX PRO 6000 (96 GiB · 450 W)\nQwen3.8-Flash-Next (48L · 512E · K=10)\n512K Ctx · PfCap=4096 · 27s Cold Load" {
     class: card-green
-    width: 530
+    width: 490
   }
-  c4: "chaOS-sn-mc-blackwell v0.6.0\nDFlash2 Turbo · mxf4nvf4 TC · 4x8 MB\n97 Zero-Spill sm_120a Kernels" {
-    class: card-green
-    width: 530
+  gpu1: "GPU 1 · RTX 5090 (32 GiB · 450 W)\nQwen4-35B-A3B (T=1 787 / T=3 464 tok/s)\n128K Ctx · c=4 1,129 GPU · 3.5s Load" {
+    class: card-dark
+    width: 490
   }
 }
 
-# End of diagram
+# ---------- TIER 2: LINUX HOST PROXY (PURE RUST) ----------
+host: "2. Pure Rust Host Proxy  (Zero Python · 93 GiB Host RAM Reclaimed)" {
+  class: tier-host
+  grid-columns: 3
+  grid-gap: 16
+
+  proxy: "host-proxy (759 KiB)\n4x8 DFlash2 Batching\n<think> · Tools · SSE" {
+    class: card
+    width: 320
+  }
+  mmap: "CHQ4NVF4 v6 mmap\nMADV_HUGEPAGE PLE\n100% RAM-Hot Cache" {
+    class: card
+    width: 320
+  }
+  ivshm: "ivshmem-plain (/dev/shm)\nLock-Free SPSC Rings\n8 MiB Bulk Window" {
+    class: card-dark
+    width: 320
+  }
+}
+
+# ---------- TIER 3: CHAOS RING-0 UNIKERNEL (HERO) ----------
+vm: "3. chaOS Ring-0 PVH Unikernels  (Zero Linux Guest · Zero nvidia.ko · Zero CUDA)" {
+  class: tier-chaos
+  grid-columns: 3
+  grid-gap: 16
+
+  boot: "BOOTX64 PVH (1.1 MiB)\n~60 ms Cold Boot\n1 GiB Identity Paging" {
+    class: card-dark
+    width: 320
+  }
+  gsp: "chaos-drv-gb202 (MIT)\nVFIO BAR0/1 · FSP COT\nGSP-RM R620 + 450W Cap" {
+    class: card-green
+    width: 320
+  }
+  sked: "CE 0xCAB5 · GR0 0xCEC0\n16K QMD v5.0 HW PDL\nTask Chasing + Prefetch" {
+    class: card-green
+    width: 320
+  }
+}
+
+# ---------- TIER 4: BLACKWELL GB202 SILICON ----------
+gpu: "4. NVIDIA Blackwell GB202 (sm_120a)  ·  97 Zero-Spill Kernels" {
+  class: tier-gpu
+  grid-columns: 3
+  grid-gap: 16
+
+  moe: "Native mxf4nvf4 FP4 TC\nm16n8k64 MoE · 9,878 tok/s\nIMMA.16832 + GQA FA-2" {
+    class: card-blue
+    width: 320
+  }
+  attn: "NVFP4 QSA KV + GDN\nChunk-64 WY · 160 B/tok\nACQBULK PDL · 0 Spills" {
+    class: card-blue
+    width: 320
+  }
+  spec: "DFlash2 Turbo + Loop T=3\n42K Vocab + 1K Ctx Ring\nNVFP4 SwiGLU · 14/14 Det" {
+    class: card-green
+    width: 320
+  }
+}
+
+# ---------- VERTICAL FLOW ----------
+clients <-> host: "  OpenAI HTTP / SSE  (c=1..4 Concurrent Streams)  " {class: edge-flow}
+host <-> vm: "  PCIe BAR2 ivshmem  (Zero-Copy SPSC per GPU)  " {class: edge-flow}
+vm <-> gpu: "  1 MMIO Doorbell  →  Hardware PDL QMD Chain  " {class: edge-flow}
