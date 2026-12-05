@@ -20,16 +20,20 @@ import time
 from pathlib import Path
 
 MAGIC = b"CHQ4NVF4"
-VERSION = 1
+VERSION = 4
 HEADER_BYTES = 16384
 VRAM_REGION_OFFSET = 65536
 TENSOR_ALIGN = 256
 PAGE_ALIGN = 4096
 NUM_LAYERS = 40
 NUM_EXPERTS = 256
+DF2_NUM_LAYERS = 5
 
 # LayerOffsets: 25 x u64 = 200 bytes (40 * 200 = 8000 bytes, fits inside 16 KiB header)
 LAYER_OFFSETS_FMT = "<25Q"
+# DFlash2LayerOffsets: 15 x u64 = 120 bytes; DFlash2Offsets prefix: 2 x u32 + 6 x u64 = 56 bytes
+DF2_LAYER_FMT = "<15Q"
+DF2_PREFIX_FMT = "<2I6Q"
 # Fixed header prefix before layers[40]:
 # magic[8], version u32, num_layers u32, hidden_size u32, hc_count u32, hc_lowrank u32,
 # vocab_size u32, num_experts u32, num_experts_per_tok u32, moe_inter u32, shared_inter u32,
@@ -74,6 +78,27 @@ def bf16_bytes_to_f32(raw: bytes) -> bytes:
     for i, h in enumerate(u16s):
         struct.pack_into("<I", out, i * 4, h << 16)
     return bytes(out)
+
+
+def bf16_matrix_to_rowwise_i8(raw: bytes, shape: list[int]) -> bytes:
+    """Quantize a 2D BF16 matrix [M, K] into row-wise INT8 (S8) + trailing FP32 scales.
+
+    Layout (all from single base VA `W`):
+      [0 .. M*K)                : int8[M, K] symmetric [-127, 127] (7-bit mantissa)
+      [align_up(M*K, 64) .. +4M): float32[M] per-row dequant scale = max(amax, 1e-12) / 127.0
+    """
+    import torch
+
+    assert len(shape) == 2, f"expected 2D matrix, got {shape}"
+    m, k = int(shape[0]), int(shape[1])
+    w = torch.frombuffer(bytearray(raw), dtype=torch.bfloat16).reshape(m, k).to(torch.float32)
+    amax = w.abs().amax(dim=1).clamp(min=1e-12)
+    scales = (amax / 127.0).to(torch.float32)
+    w_q = torch.round(w / scales.unsqueeze(1)).clamp(-127.0, 127.0).to(torch.int8)
+    q_bytes = w_q.contiguous().numpy().tobytes()
+    pad = align_up(len(q_bytes), 64) - len(q_bytes)
+    s_bytes = scales.contiguous().numpy().tobytes()
+    return q_bytes + (b"\x00" * pad) + s_bytes
 
 
 class SafetensorsReader:
@@ -127,7 +152,7 @@ class SafetensorsReader:
         return written
 
 
-def pack_model(model_dir: Path, out_path: Path) -> None:
+def pack_model(model_dir: Path, out_path: Path, dflash2_dir: Path | None = None) -> None:
     t0 = time.monotonic()
     cfg = json.loads((model_dir / "config.json").read_text())["text_config"]
     assert cfg["num_hidden_layers"] == NUM_LAYERS
@@ -185,14 +210,18 @@ def pack_model(model_dir: Path, out_path: Path) -> None:
             vram_cur = off + total
             return off
 
-        # 1. Global final mixer + lm_head + Layer 1 PLE small projection weights
-        print("[pack] writing global & PLE projection tensors ...", flush=True)
+        def write_vram_i8(name: str) -> int:
+            meta = reader.meta(name)
+            return write_vram_bytes(bf16_matrix_to_rowwise_i8(reader.read_raw(name), meta["shape"]))
+
+        # 1. Global final mixer + lm_head (row-wise INT8) + Layer 1 PLE (BF16)
+        print("[pack] writing global & PLE projection tensors (row-wise INT8 dense) ...", flush=True)
         final_hc_norm = write_vram_tensor(
             "model.language_model.hyper_connection_mixer.hc_norm.weight", bf16_bytes_add_one
         )
-        final_hc_down = write_vram_tensor("model.language_model.hyper_connection_mixer.input_mix_weight_down.weight")
-        final_hc_up = write_vram_tensor("model.language_model.hyper_connection_mixer.input_mix_weight_up.weight")
-        lm_head = write_vram_tensor("lm_head.weight")
+        final_hc_down = write_vram_i8("model.language_model.hyper_connection_mixer.input_mix_weight_down.weight")
+        final_hc_up = write_vram_i8("model.language_model.hyper_connection_mixer.input_mix_weight_up.weight")
+        lm_head = write_vram_i8("lm_head.weight")
 
         ple_key_proj = write_vram_tensor(ple_pref + "key_proj.weight")
         ple_value_proj = write_vram_tensor(ple_pref + "value_proj.weight")
@@ -208,42 +237,43 @@ def pack_model(model_dir: Path, out_path: Path) -> None:
             is_full = bool((layer_is_full_attn >> li) & 1)
 
             attn_hc_norm = write_vram_tensor(lp + "attn_hyper_connection.hc_norm.weight", bf16_bytes_add_one)
-            attn_hc_down = write_vram_tensor(lp + "attn_hyper_connection.input_mix_weight_down.weight")
-            attn_hc_up = write_vram_tensor(lp + "attn_hyper_connection.input_mix_weight_up.weight")
+            attn_hc_down = write_vram_i8(lp + "attn_hyper_connection.input_mix_weight_down.weight")
+            attn_hc_up = write_vram_i8(lp + "attn_hyper_connection.input_mix_weight_up.weight")
             attn_hc_inject = write_vram_tensor(lp + "attn_hyper_connection.block_inject_weight.weight")
 
             mlp_hc_norm = write_vram_tensor(lp + "mlp_hyper_connection.hc_norm.weight", bf16_bytes_add_one)
-            mlp_hc_down = write_vram_tensor(lp + "mlp_hyper_connection.input_mix_weight_down.weight")
-            mlp_hc_up = write_vram_tensor(lp + "mlp_hyper_connection.input_mix_weight_up.weight")
+            mlp_hc_down = write_vram_i8(lp + "mlp_hyper_connection.input_mix_weight_down.weight")
+            mlp_hc_up = write_vram_i8(lp + "mlp_hyper_connection.input_mix_weight_up.weight")
             mlp_hc_inject = write_vram_tensor(lp + "mlp_hyper_connection.block_inject_weight.weight")
 
             if is_full:
                 # QSA full attention: slot a0..a8
-                a0 = write_vram_tensor(lp + "self_attn.q_proj.weight")
-                a1 = write_vram_tensor(lp + "self_attn.k_proj.weight")
-                a2 = write_vram_tensor(lp + "self_attn.v_proj.weight")
-                a3 = write_vram_tensor(lp + "self_attn.o_proj.weight")
+                a0 = write_vram_i8(lp + "self_attn.q_proj.weight")
+                a1 = write_vram_i8(lp + "self_attn.k_proj.weight")
+                a2 = write_vram_i8(lp + "self_attn.v_proj.weight")
+                a3 = write_vram_i8(lp + "self_attn.o_proj.weight")
                 a4 = write_vram_tensor(lp + "self_attn.q_norm.weight", bf16_bytes_add_one)
                 a5 = write_vram_tensor(lp + "self_attn.k_norm.weight", bf16_bytes_add_one)
                 a6 = 0
                 a7 = 0
                 a8 = 0
             else:
-                # GDN linear attention: slot a0..a8
-                a0 = write_vram_tensor(lp + "linear_attn.in_proj_qkv.weight")
-                a1 = write_vram_tensor(lp + "linear_attn.in_proj_z.weight")
+                # GDN linear attention: qkv/z/out_proj INT8; tiny a/b decay gates stay BF16!
+                a0 = write_vram_i8(lp + "linear_attn.in_proj_qkv.weight")
+                a1 = write_vram_i8(lp + "linear_attn.in_proj_z.weight")
                 a2 = write_vram_tensor(lp + "linear_attn.in_proj_a.weight")
                 a3 = write_vram_tensor(lp + "linear_attn.in_proj_b.weight")
                 a4 = write_vram_tensor(lp + "linear_attn.conv1d.weight")
                 a5 = write_vram_tensor(lp + "linear_attn.A_log", bf16_bytes_to_f32)
                 a6 = write_vram_tensor(lp + "linear_attn.dt_bias", bf16_bytes_to_f32)
                 a7 = write_vram_tensor(lp + "linear_attn.norm.weight")  # already ~1.0, no +1!
-                a8 = write_vram_tensor(lp + "linear_attn.out_proj.weight")
+                a8 = write_vram_i8(lp + "linear_attn.out_proj.weight")
 
+            # Keep router & 1-row shared_expert_gate in BF16 for exact top-8 routing parity!
             router = write_vram_tensor(lp + "mlp.gate.weight")
-            sh_gate = write_vram_tensor(lp + "mlp.shared_expert.gate_proj.weight")
-            sh_up = write_vram_tensor(lp + "mlp.shared_expert.up_proj.weight")
-            sh_down = write_vram_tensor(lp + "mlp.shared_expert.down_proj.weight")
+            sh_gate = write_vram_i8(lp + "mlp.shared_expert.gate_proj.weight")
+            sh_up = write_vram_i8(lp + "mlp.shared_expert.up_proj.weight")
+            sh_down = write_vram_i8(lp + "mlp.shared_expert.down_proj.weight")
             sh_s_gate = write_vram_tensor(lp + "mlp.shared_expert_gate.weight")
 
             # Pack all 256 NVFP4 experts contiguously:
@@ -279,6 +309,69 @@ def pack_model(model_dir: Path, out_path: Path) -> None:
                 print(
                     f"[pack] layer {li + 1:2d}/{NUM_LAYERS} done  vram={vram_cur / (1 << 30):.3f} GiB  "
                     f"({time.monotonic() - t0:.1f}s)",
+                    flush=True,
+                )
+
+        # Optional embedded DFlash2 block speculative drafter (inside VRAM Region A)
+        df2_present = 0
+        df2_mask_id = 248077
+        df2_top = (0, 0, 0, 0, 0, 0)
+        df2_layers: list[tuple[int, ...]] = [(0,) * 15 for _ in range(DF2_NUM_LAYERS)]
+        if dflash2_dir is not None:
+            df_cfg = json.loads((dflash2_dir / "config.json").read_text())
+            df_st_path = dflash2_dir / "model.safetensors"
+            with df_st_path.open("rb") as df_f:
+                hlen = struct.unpack("<Q", df_f.read(8))[0]
+                df_hdr = json.loads(df_f.read(hlen))
+                df_base = 8 + hlen
+
+                def df_read_raw(name: str) -> tuple[bytes, list[int]]:
+                    m = df_hdr[name]
+                    lo, hi = m["data_offsets"]
+                    df_f.seek(df_base + lo)
+                    return df_f.read(hi - lo), m["shape"]
+
+                def write_df_bf16(name: str) -> int:
+                    raw, _ = df_read_raw(name)
+                    return write_vram_bytes(raw)
+
+                def write_df_i8(name: str) -> int:
+                    raw, shape = df_read_raw(name)
+                    return write_vram_bytes(bf16_matrix_to_rowwise_i8(raw, shape))
+
+                print(f"[pack] packing DFlash2 drafter from {dflash2_dir} ...", flush=True)
+                df2_present = 1
+                df2_mask_id = int(df_cfg["dflash_config"]["mask_token_id"])
+                df2_top = (
+                    write_df_i8("fc.weight"),
+                    write_df_bf16("hidden_norm.weight"),
+                    write_df_bf16("norm.weight"),
+                    write_df_bf16("candidate_selector.hidden_projection.weight"),
+                    write_df_bf16("candidate_selector.predecessor_codebook"),
+                    write_df_bf16("candidate_selector.successor_codebook"),
+                )
+                df2_layers = []
+                for di in range(DF2_NUM_LAYERS):
+                    dp = f"layers.{di}."
+                    df2_layers.append((
+                        write_df_bf16(f"{dp}input_layernorm.weight"),
+                        write_df_bf16(f"{dp}post_attention_layernorm.weight"),
+                        write_df_i8(f"{dp}self_attn.q_proj.weight"),
+                        write_df_i8(f"{dp}self_attn.k_proj.weight"),
+                        write_df_i8(f"{dp}self_attn.v_proj.weight"),
+                        write_df_i8(f"{dp}self_attn.o_proj.weight"),
+                        write_df_bf16(f"{dp}self_attn.q_norm.weight"),
+                        write_df_bf16(f"{dp}self_attn.k_norm.weight"),
+                        write_df_i8(f"{dp}mlp.gate_proj.weight"),
+                        write_df_i8(f"{dp}mlp.up_proj.weight"),
+                        write_df_i8(f"{dp}mlp.down_proj.weight"),
+                        write_df_bf16(f"{dp}attention_conv.base_kernel"),
+                        write_df_i8(f"{dp}attention_conv.kernel_projection.weight"),
+                        write_df_bf16(f"{dp}mlp_conv.base_kernel"),
+                        write_df_i8(f"{dp}mlp_conv.kernel_projection.weight"),
+                    ))
+                print(
+                    f"[pack] DFlash2 packed: total vram={vram_cur / (1 << 30):.3f} GiB ({time.monotonic() - t0:.1f}s)",
                     flush=True,
                 )
 
@@ -370,7 +463,10 @@ def pack_model(model_dir: Path, out_path: Path) -> None:
             0,  # _reserved
         )
         layers_blob = b"".join(struct.pack(LAYER_OFFSETS_FMT, *rec) for rec in layer_records)
-        hdr_blob = prefix + layers_blob
+        df2_blob = struct.pack(DF2_PREFIX_FMT, df2_present, df2_mask_id, *df2_top) + b"".join(
+            struct.pack(DF2_LAYER_FMT, *rec) for rec in df2_layers
+        )
+        hdr_blob = prefix + layers_blob + df2_blob
         assert len(hdr_blob) <= HEADER_BYTES, f"header too big: {len(hdr_blob)}"
         out.seek(0)
         out.write(hdr_blob)
@@ -390,8 +486,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Pack Qwen4-35B-A3B NVFP4 checkpoint into chaOS binary image")
     ap.add_argument("--src", type=Path, required=True, help="Source HuggingFace safetensors directory")
     ap.add_argument("--out", type=Path, required=True, help="Output .chaosbin path")
+    ap.add_argument("--dflash2", type=Path, default=None, help="Optional DFlash2 drafter directory")
     args = ap.parse_args()
-    pack_model(args.src, args.out)
+    pack_model(args.src, args.out, args.dflash2)
     return 0
 
 

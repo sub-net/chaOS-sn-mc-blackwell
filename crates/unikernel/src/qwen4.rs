@@ -11,16 +11,19 @@ use chaos::gb202::exec::ExecError;
 use chaos::gb202::runtime::{BlackwellRuntime, GraphSlice};
 use chaos::kprintln;
 use chaos::pci::MmioRegion;
-use inference::format::{LayerOffsets, ModelHeader, NUM_LAYERS};
+use inference::format::{DF2_NUM_LAYERS, DF2_TARGET_LAYERS, LayerOffsets, ModelHeader, NUM_LAYERS};
 use inference::kernels::{
-    KernelBundle, KernelId, KernelMeta, NUM_KERNELS, PREFILL_MAX_BATCH, PBBf16Gemm,
+    KernelBundle, KernelId, KernelMeta, NUM_KERNELS, PREFILL_MAX_BATCH, PBArgmaxS2, PBBf16Gemm,
     PBBf16GemmHcCombine, PBGdnConvSilu, PBGdnDeltaRule, PBGdnInProj, PBHcDownInject, PBHcNorm,
-    PBHcUpMix, PBInitResHc, PBMoeNvfp4DownHc, PBMoeNvfp4GateUp, PBMoeRouterTopk8, PBPleFused,
-    PBQsaGqaPrefill, PBQsaQkRopeCache, PBQsaQkvProj, PBSharedGateUpSilu, PBf16Matvec,
-    PBf16MatvecHcCombine, PBf16ToF32, PGdnConvSilu, PGdnDeltaRule, PGdnInProj, PHcDownInject,
-    PHcNorm, PHcUpMix, PInitResHc, PMoeNvfp4DownHc, PMoeNvfp4GateUp, PMoeRouterTopk8, PPleFused,
-    PQsaGqaDecode, PQsaQkRopeCache, PQsaQkvProj, PSampleStage1, PSampleStage2, PSharedGateUpSilu,
-    param_bytes, scratch,
+    PBHcUpMix, PBI8Gemm, PBInitResHc, PBMoeGroupExperts, PBMoeNvfp4DownHc, PBMoeNvfp4GateUp,
+    PBMoeReduceHc, PBMoeRouterTopk8,
+    PBPleFused, PBQsaGqaPrefill, PBQsaQkRopeCache, PBQsaQkvProj, PBQuantI8, PBSharedGateUpSilu,
+    PBTapCopy, PBf16Matvec, PBf16MatvecHcCombine, PBf16ToF32, PDfConv2PostAdd, PDfConv2PreQuant,
+    PDfInitBlock, PDfQkRopeRing, PDfRmsNormQuant, PDfSelectPath, PDfSwigluQuant, PDfTop16Stage1,
+    PDfTop16Stage2, PDfWindowGqa, PGdnCommitConvAll, PGdnCommitSAll, PGdnConvSilu, PGdnDeltaRule,
+    PGdnInProj, PHcDownInject, PHcNorm, PHcUpMix, PI8Matvec, PInitResHc, PMoeNvfp4DownHc,
+    PMoeNvfp4GateUp, PMoeRouterTopk8, PPleCommitConv, PPleFused, PQsaGqaDecode, PQsaQkRopeCache,
+    PQsaQkvProj, PSampleStage1, PSampleStage2, PSharedGateUpSilu, df, param_bytes, scratch,
 };
 
 /// Default KV cache capacity in tokens (16,384 tokens -> 320 MiB BF16 across 10 QSA layers).
@@ -50,10 +53,16 @@ pub struct Qwen4Engine {
     ple_conv_bytes: u64,
     k_cache_va: u64,
     v_cache_va: u64,
+    df_va: u64,
+    df_enabled: bool,
 
     decode_body: GraphSlice,
     decode_head: GraphSlice,
     prefill_batch: GraphSlice,
+    verify_head: GraphSlice,
+    verify_commit: GraphSlice,
+    df_commit: GraphSlice,
+    df_draft: GraphSlice,
     graph_ready: bool,
 
     // Active session sampling parameters
@@ -111,9 +120,15 @@ impl Qwen4Engine {
             ple_conv_bytes: 0,
             k_cache_va: 0,
             v_cache_va: 0,
+            df_va: 0,
+            df_enabled: false,
             decode_body: GraphSlice::default(),
             decode_head: GraphSlice::default(),
             prefill_batch: GraphSlice::default(),
+            verify_head: GraphSlice::default(),
+            verify_commit: GraphSlice::default(),
+            df_commit: GraphSlice::default(),
+            df_draft: GraphSlice::default(),
             graph_ready: false,
             pos: 0,
             inv_temp: 0.0,
@@ -147,6 +162,8 @@ impl Qwen4Engine {
             [512, 1, 1],
             &PHcNorm {
                 x_norm: scratch_va + scratch::X_NORM,
+                x_norm_i8: scratch_va + scratch::X_NORM_I8,
+                x_norm_sc: scratch_va + scratch::X_NORM_SC,
                 res_hc: scratch_va + scratch::RES_HC,
                 w_bf16: scratch_va + scratch::HC_GATE,
             },
@@ -223,6 +240,8 @@ impl Qwen4Engine {
                 self.rt.alloc_vram_mapped_deferred(bar0, kv_bytes, 2 * 1024 * 1024)?;
             let (_, v_cache_va) =
                 self.rt.alloc_vram_mapped_deferred(bar0, kv_bytes, 2 * 1024 * 1024)?;
+            let (_, df_va) =
+                self.rt.alloc_vram_mapped_deferred(bar0, df::ARENA_BYTES, 2 * 1024 * 1024)?;
 
             self.rt.flush_mmu(bar0)?;
 
@@ -236,23 +255,28 @@ impl Qwen4Engine {
             self.ple_conv_bytes = ple_conv_bytes;
             self.k_cache_va = k_cache_va;
             self.v_cache_va = v_cache_va;
+            self.df_va = df_va;
             self.max_seq_len = max_seq;
 
             self.rt.memset_vram_dma(bar0, bar1, gdn_s_va, gdn_s_bytes, 0)?;
             self.rt.memset_vram_dma(bar0, bar1, gdn_conv_va, gdn_conv_bytes, 0)?;
             self.rt.memset_vram_dma(bar0, bar1, ple_conv_va, ple_conv_bytes, 0)?;
+            self.rt.memset_vram_dma(bar0, bar1, df_va, df::ARENA_BYTES, 0)?;
 
             kprintln!(
-                "[q4]   VRAM mapped: weights={} MiB @ {:#x} | GDN={} MiB | KV({} tok)={} MiB",
+                "[q4]   VRAM mapped: weights={} MiB @ {:#x} | GDN={} MiB | KV({} tok)={} MiB | DF2={} MiB (enabled={})",
                 w_bytes / (1024 * 1024),
                 weights_va,
                 (gdn_s_bytes + gdn_conv_bytes) / (1024 * 1024),
                 max_seq,
                 (kv_bytes * 2) / (1024 * 1024),
+                df::ARENA_BYTES / (1024 * 1024),
+                hdr.dflash2.present != 0,
             );
         }
 
         self.header = Some(hdr);
+        self.df_enabled = hdr.dflash2.present != 0;
         self.graph_ready = false;
         Ok(())
     }
@@ -322,6 +346,171 @@ impl Qwen4Engine {
     }
 
     #[inline]
+    fn push_b_quant_i8_bp(
+        &mut self,
+        dst_i8: u64,
+        dst_sc: u64,
+        src: u64,
+        n: u32,
+        batch_ptr: u64,
+        max_b: u32,
+        wait_after: bool,
+    ) -> Result<(), ExecError> {
+        self.push_k(
+            KernelId::BQuantI8,
+            [max_b, 1, 1],
+            [256, 1, 1],
+            &PBQuantI8 {
+                dst_i8,
+                dst_sc,
+                src,
+                n,
+                _pad: 0,
+                batch_ptr,
+            },
+            wait_after,
+        )
+    }
+
+    #[inline]
+    fn push_b_quant_i8(
+        &mut self,
+        dst_i8: u64,
+        dst_sc: u64,
+        src: u64,
+        n: u32,
+        wait_after: bool,
+    ) -> Result<(), ExecError> {
+        self.push_b_quant_i8_bp(
+            dst_i8,
+            dst_sc,
+            src,
+            n,
+            self.scratch_va + scratch::SCALAR_BATCH,
+            PREFILL_MAX_BATCH as u32,
+            wait_after,
+        )
+    }
+
+    #[inline]
+    fn push_i8_matvec(
+        &mut self,
+        out: u64,
+        w: u64,
+        x_i8: u64,
+        x_sc_ptr: u64,
+        m: u32,
+        k: u32,
+        scale: f32,
+        act_mode: u32,
+        wait_after: bool,
+    ) -> Result<(), ExecError> {
+        let p = PI8Matvec {
+            out,
+            w,
+            x_i8,
+            x_sc_ptr,
+            m,
+            k,
+            scale,
+            act_mode,
+        };
+        let (warps_per_blk, block_x): (u32, u16) = if m <= 512 { (1, 32) } else { (4, 128) };
+        let grid_x = m.div_ceil(warps_per_blk);
+        self.push_k(KernelId::I8Matvec, [grid_x, 1, 1], [block_x, 1, 1], &p, wait_after)
+    }
+
+    #[inline]
+    fn push_b_i8_gemm_bp(
+        &mut self,
+        out: u64,
+        w: u64,
+        x_i8: u64,
+        x_sc: u64,
+        m: u32,
+        k: u32,
+        scale: f32,
+        act_mode: u32,
+        batch_ptr: u64,
+        wait_after: bool,
+    ) -> Result<(), ExecError> {
+        let p = PBI8Gemm {
+            out,
+            w,
+            x_i8,
+            x_sc,
+            m,
+            k,
+            scale,
+            act_mode,
+            batch_ptr,
+        };
+        if m <= 6144 {
+            let (warps_per_blk, block_x): (u32, u16) = if m <= 512 { (1, 32) } else { (4, 128) };
+            let grid_x = m.div_ceil(warps_per_blk);
+            self.push_k(KernelId::BI8Gemm1W, [grid_x, 1, 1], [block_x, 1, 1], &p, wait_after)
+        } else {
+            let grid_x = m.div_ceil(4);
+            self.push_k(KernelId::B8I8GemmHead, [grid_x, 1, 1], [128, 1, 1], &p, wait_after)
+        }
+    }
+
+    #[inline]
+    fn push_b_i8_gemm(
+        &mut self,
+        out: u64,
+        w: u64,
+        x_i8: u64,
+        x_sc: u64,
+        m: u32,
+        k: u32,
+        scale: f32,
+        act_mode: u32,
+        wait_after: bool,
+    ) -> Result<(), ExecError> {
+        self.push_b_i8_gemm_bp(
+            out,
+            w,
+            x_i8,
+            x_sc,
+            m,
+            k,
+            scale,
+            act_mode,
+            self.scratch_va + scratch::SCALAR_BATCH,
+            wait_after,
+        )
+    }
+
+    #[inline]
+    fn push_b_gemm_bp(
+        &mut self,
+        out: u64,
+        w: u64,
+        x: u64,
+        m: u32,
+        k: u32,
+        scale: f32,
+        act_mode: u32,
+        batch_ptr: u64,
+        wait_after: bool,
+    ) -> Result<(), ExecError> {
+        let p = PBBf16Gemm {
+            out,
+            w,
+            x,
+            m,
+            k,
+            scale,
+            act_mode,
+            batch_ptr,
+        };
+        let (warps_per_blk, block_x): (u32, u16) = if m <= 512 { (1, 32) } else { (4, 128) };
+        let grid_x = m.div_ceil(warps_per_blk);
+        self.push_k(KernelId::BBf16Gemm, [grid_x, 1, 1], [block_x, 1, 1], &p, wait_after)
+    }
+
+    #[inline]
     fn push_b_gemm(
         &mut self,
         out: u64,
@@ -333,7 +522,7 @@ impl Qwen4Engine {
         act_mode: u32,
         wait_after: bool,
     ) -> Result<(), ExecError> {
-        let p = PBBf16Gemm {
+        self.push_b_gemm_bp(
             out,
             w,
             x,
@@ -341,10 +530,9 @@ impl Qwen4Engine {
             k,
             scale,
             act_mode,
-            batch_ptr: self.scratch_va + scratch::SCALAR_BATCH,
-        };
-        let grid_x = m.div_ceil(32);
-        self.push_k(KernelId::BBf16Gemm, [grid_x, 1, 1], [128, 1, 1], &p, wait_after)
+            self.scratch_va + scratch::SCALAR_BATCH,
+            wait_after,
+        )
     }
 
     fn record_hc_block(
@@ -361,6 +549,8 @@ impl Qwen4Engine {
             [512, 1, 1],
             &PHcNorm {
                 x_norm: sb + scratch::X_NORM,
+                x_norm_i8: sb + scratch::X_NORM_I8,
+                x_norm_sc: sb + scratch::X_NORM_SC,
                 res_hc: sb + scratch::RES_HC,
                 w_bf16: w_norm,
             },
@@ -380,15 +570,19 @@ impl Qwen4Engine {
                 w_down,
                 w_inject: w_inj_va,
                 x_norm: sb + scratch::X_NORM,
+                x_norm_i8: sb + scratch::X_NORM_I8,
+                x_norm_sc: sb + scratch::X_NORM_SC,
             },
             true,
         )?;
         self.push_k(
             KernelId::HcUpMix,
-            [512, 1, 1],
             [128, 1, 1],
+            [256, 1, 1],
             &PHcUpMix {
                 cur: sb + scratch::CUR,
+                cur_i8: sb + scratch::CUR_I8,
+                cur_sc: sb + scratch::CUR_SC,
                 w_up,
                 lo: sb + scratch::HC_LO,
                 x_norm: sb + scratch::X_NORM,
@@ -415,6 +609,8 @@ impl Qwen4Engine {
                 w_a: wb + l.attn[2],
                 w_b: wb + l.attn[3],
                 x: sb + scratch::CUR,
+                x_i8: sb + scratch::CUR_I8,
+                x_sc_ptr: sb + scratch::CUR_SC,
             },
             true,
         )?;
@@ -436,7 +632,8 @@ impl Qwen4Engine {
             [32, 1, 1],
             [128, 1, 1],
             &PGdnDeltaRule {
-                out: sb + scratch::ATTN_MID,
+                out_i8: sb + scratch::ATTN_MID_I8,
+                out_sc: sb + scratch::ATTN_MID_SC,
                 qkv: sb + scratch::QKV,
                 z: sb + scratch::Z_BUF,
                 a_in: sb + scratch::A_BUF,
@@ -455,9 +652,11 @@ impl Qwen4Engine {
             &PBf16MatvecHcCombine {
                 res_hc: sb + scratch::RES_HC,
                 w: wb + l.attn[8],
-                x: sb + scratch::ATTN_MID,
+                x_i8: sb + scratch::ATTN_MID_I8,
+                x_scales: sb + scratch::ATTN_MID_SC,
                 inject: sb + scratch::HC_INJECT,
                 k: 4096,
+                head_shift: 7,
             },
             true,
         )?;
@@ -483,7 +682,8 @@ impl Qwen4Engine {
                 w_q: wb + l.attn[0],
                 w_k: wb + l.attn[1],
                 w_v: wb + l.attn[2],
-                x: sb + scratch::CUR,
+                x_i8: sb + scratch::CUR_I8,
+                x_sc_ptr: sb + scratch::CUR_SC,
             },
             true,
         )?;
@@ -511,7 +711,8 @@ impl Qwen4Engine {
             [16, 1, 1],
             [256, 1, 1],
             &PQsaGqaDecode {
-                attn_out: sb + scratch::ATTN_MID,
+                attn_out_i8: sb + scratch::ATTN_MID_I8,
+                attn_out_sc: sb + scratch::ATTN_MID_SC,
                 q: sb + scratch::Z_BUF,
                 gate: sb + scratch::QSA_GATE,
                 k_cache: layer_k_va,
@@ -528,9 +729,11 @@ impl Qwen4Engine {
             &PBf16MatvecHcCombine {
                 res_hc: sb + scratch::RES_HC,
                 w: wb + l.attn[3],
-                x: sb + scratch::ATTN_MID,
+                x_i8: sb + scratch::ATTN_MID_I8,
+                x_scales: sb + scratch::ATTN_MID_SC,
                 inject: sb + scratch::HC_INJECT,
                 k: 4096,
+                head_shift: 8,
             },
             true,
         )?;
@@ -541,24 +744,27 @@ impl Qwen4Engine {
         let wb = self.weights_va;
         let sb = self.scratch_va;
 
-        // 1. Router logits + fused shared gate/up/scalar run concurrently (all read `cur`)!
+        // 1. BF16 router logits + fused INT8 shared gate/up/quant run concurrently (1 WFI)!
         self.push_matvec(sb + scratch::ROUTER_LOGITS, wb + l.router, sb + scratch::CUR, 256, 2048, 1.0, 0, false)?;
         self.push_k(
             KernelId::SharedGateUpSilu,
-            [257, 1, 1],
-            [64, 1, 1],
+            [33, 1, 1],
+            [256, 1, 1],
             &PSharedGateUpSilu {
-                out_mid: sb + scratch::SH_MID,
+                out_mid_i8: sb + scratch::SH_MID_I8,
+                out_mid_sc: sb + scratch::SH_MID_SC,
                 out_scalar: sb + scratch::SH_SCALAR,
                 w_gate: wb + l.shared_gate_proj,
                 w_up: wb + l.shared_up_proj,
                 w_sh_gate: wb + l.shared_expert_gate,
                 x: sb + scratch::CUR,
+                x_i8: sb + scratch::CUR_I8,
+                x_sc: sb + scratch::CUR_SC,
             },
             true,
         )?;
 
-        // 2. Top-8 router selection & shared down projection run concurrently (1 WFI)!
+        // 2. Top-8 router selection & shared INT8 down projection run concurrently (1 WFI)!
         self.push_k(
             KernelId::MoeRouterTopk8,
             [1, 1, 1],
@@ -570,7 +776,17 @@ impl Qwen4Engine {
             },
             false,
         )?;
-        self.push_matvec(sb + scratch::SH_OUT, wb + l.shared_down_proj, sb + scratch::SH_MID, 2048, 512, 1.0, 0, true)?;
+        self.push_i8_matvec(
+            sb + scratch::SH_OUT,
+            wb + l.shared_down_proj,
+            sb + scratch::SH_MID_I8,
+            sb + scratch::SH_MID_SC,
+            2048,
+            512,
+            1.0,
+            0,
+            true,
+        )?;
 
         // 3. NVFP4 Gate+Up -> Fused NVFP4 Down + Shared Add + HC Combine!
         self.push_k(
@@ -612,7 +828,7 @@ impl Qwen4Engine {
         w_norm: u64,
         w_down: u64,
         w_up: u64,
-        w_inject: u64,
+        w_inject: Option<u64>,
     ) -> Result<usize, ExecError> {
         let sb = self.scratch_va;
         let bp = sb + scratch::SCALAR_BATCH;
@@ -622,32 +838,42 @@ impl Qwen4Engine {
             [512, 1, 1],
             &PBHcNorm {
                 x_norm: sb + scratch::B_X_NORM,
+                x_norm_i8: sb + scratch::B_X_NORM_I8,
+                x_norm_sc: sb + scratch::B_X_NORM_SC,
                 res_hc: sb + scratch::B_RES_HC,
                 w_bf16: w_norm,
                 batch_ptr: bp,
             },
             true,
         )?;
+        let (grid_down, w_inj_va) = match w_inject {
+            Some(v) => (260, v),
+            None => (256, w_down),
+        };
         self.push_k(
             KernelId::BHcDownInject,
-            [33, 1, 1],
+            [grid_down, 1, 1],
             [128, 1, 1],
             &PBHcDownInject {
                 lo_out: sb + scratch::B_HC_LO,
                 inject_out: sb + scratch::B_HC_INJECT,
                 w_down,
-                w_inject,
+                w_inject: w_inj_va,
                 x_norm: sb + scratch::B_X_NORM,
+                x_norm_i8: sb + scratch::B_X_NORM_I8,
+                x_norm_sc: sb + scratch::B_X_NORM_SC,
                 batch_ptr: bp,
             },
             true,
         )?;
         self.push_k(
             KernelId::BHcUpMix,
-            [64, 1, 1],
             [128, 1, 1],
+            [512, 1, 1],
             &PBHcUpMix {
                 cur: sb + scratch::B_CUR,
+                cur_i8: sb + scratch::B_CUR_I8,
+                cur_sc_p16: sb + scratch::B_CUR_SC_P16,
                 w_up,
                 lo: sb + scratch::B_HC_LO,
                 x_norm: sb + scratch::B_X_NORM,
@@ -661,10 +887,12 @@ impl Qwen4Engine {
     fn record_b_gdn_attn(&mut self, l: &LayerOffsets, gdn_idx: u64) -> Result<usize, ExecError> {
         let wb = self.weights_va;
         let sb = self.scratch_va;
+        let db = self.df_va;
         let bp = sb + scratch::SCALAR_BATCH;
+        let vmp = sb + scratch::SCALAR_VERIFY_MODE;
         self.push_k(
             KernelId::BGdnInProj,
-            [386, 1, 1],
+            [3088, 1, 1],
             [128, 1, 1],
             &PBGdnInProj {
                 out_qkv: sb + scratch::B_QKV,
@@ -676,12 +904,17 @@ impl Qwen4Engine {
                 w_a: wb + l.attn[2],
                 w_b: wb + l.attn[3],
                 x: sb + scratch::B_CUR,
+                x_i8: sb + scratch::B_CUR_I8,
+                x_sc: sb + scratch::B_CUR_SC_P16,
                 batch_ptr: bp,
             },
             true,
         )?;
         let layer_conv_va = self.gdn_conv_va + gdn_idx * (8192 * 3 * 4);
         let layer_s_va = self.gdn_s_va + gdn_idx * (32 * 128 * 128 * 4);
+        let save_conv_in = db + df::GDN_SAVE_CONV_IN + gdn_idx * df::GDN_SAVE_LAYER_QKV_BYTES;
+        let save_qkv = db + df::GDN_SAVE_QKV + gdn_idx * df::GDN_SAVE_LAYER_QKV_BYTES;
+        let save_ab = db + df::GDN_SAVE_AB + gdn_idx * df::GDN_SAVE_LAYER_AB_BYTES;
         self.push_k(
             KernelId::BGdnConvSilu,
             [32, 1, 1],
@@ -691,6 +924,9 @@ impl Qwen4Engine {
                 conv_w: wb + l.attn[4],
                 conv_state: layer_conv_va,
                 batch_ptr: bp,
+                verify_mode_ptr: vmp,
+                save_conv_in,
+                save_qkv,
             },
             true,
         )?;
@@ -709,17 +945,27 @@ impl Qwen4Engine {
                 norm_w: wb + l.attn[7],
                 state_s: layer_s_va,
                 batch_ptr: bp,
+                verify_mode_ptr: vmp,
+                save_ab,
             },
+            true,
+        )?;
+        self.push_b_quant_i8(
+            sb + scratch::B_ATTN_MID_I8,
+            sb + scratch::B_ATTN_MID_SC,
+            sb + scratch::B_ATTN_MID,
+            4096,
             true,
         )?;
         self.push_k(
             KernelId::BBf16GemmHcCombine,
-            [64, 1, 1],
+            [512, 1, 1],
             [128, 1, 1],
             &PBBf16GemmHcCombine {
                 res_hc: sb + scratch::B_RES_HC,
                 w: wb + l.attn[8],
-                x: sb + scratch::B_ATTN_MID,
+                x_i8: sb + scratch::B_ATTN_MID_I8,
+                x_sc: sb + scratch::B_ATTN_MID_SC,
                 inject: sb + scratch::B_HC_INJECT,
                 k: 4096,
                 _pad: 0,
@@ -727,7 +973,7 @@ impl Qwen4Engine {
             },
             true,
         )?;
-        Ok(4)
+        Ok(5)
     }
 
     fn record_b_qsa_attn(&mut self, l: &LayerOffsets, qsa_idx: u64) -> Result<usize, ExecError> {
@@ -741,7 +987,7 @@ impl Qwen4Engine {
 
         self.push_k(
             KernelId::BQsaQkvProj,
-            [288, 1, 1],
+            [2304, 1, 1],
             [128, 1, 1],
             &PBQsaQkvProj {
                 out_q: sb + scratch::B_QKV,
@@ -750,7 +996,8 @@ impl Qwen4Engine {
                 w_q: wb + l.attn[0],
                 w_k: wb + l.attn[1],
                 w_v: wb + l.attn[2],
-                x: sb + scratch::B_CUR,
+                x_i8: sb + scratch::B_CUR_I8,
+                x_sc: sb + scratch::B_CUR_SC_P16,
                 batch_ptr: bp,
             },
             true,
@@ -793,14 +1040,22 @@ impl Qwen4Engine {
             },
             true,
         )?;
+        self.push_b_quant_i8(
+            sb + scratch::B_ATTN_MID_I8,
+            sb + scratch::B_ATTN_MID_SC,
+            sb + scratch::B_ATTN_MID,
+            4096,
+            true,
+        )?;
         self.push_k(
             KernelId::BBf16GemmHcCombine,
-            [64, 1, 1],
+            [512, 1, 1],
             [128, 1, 1],
             &PBBf16GemmHcCombine {
                 res_hc: sb + scratch::B_RES_HC,
                 w: wb + l.attn[3],
-                x: sb + scratch::B_ATTN_MID,
+                x_i8: sb + scratch::B_ATTN_MID_I8,
+                x_sc: sb + scratch::B_ATTN_MID_SC,
                 inject: sb + scratch::B_HC_INJECT,
                 k: 4096,
                 _pad: 0,
@@ -808,7 +1063,7 @@ impl Qwen4Engine {
             },
             true,
         )?;
-        Ok(4)
+        Ok(5)
     }
 
     fn record_b_moe_block(&mut self, l: &LayerOffsets) -> Result<usize, ExecError> {
@@ -816,11 +1071,11 @@ impl Qwen4Engine {
         let sb = self.scratch_va;
         let bp = sb + scratch::SCALAR_BATCH;
 
-        self.push_b_gemm(sb + scratch::B_ROUTER_LOGITS, wb + l.router, sb + scratch::B_CUR, 256, 2048, 1.0, 0, false)?;
+        self.push_b_gemm(sb + scratch::B_ROUTER_LOGITS, wb + l.router, sb + scratch::B_CUR, 256, 2048, 1.0, 0, true)?;
         self.push_k(
             KernelId::BSharedGateUpSilu,
-            [17, 1, 1],
-            [128, 1, 1],
+            [513, 1, 1],
+            [32, 1, 1],
             &PBSharedGateUpSilu {
                 out_mid: sb + scratch::B_SH_MID,
                 out_scalar: sb + scratch::B_SH_SCALAR,
@@ -828,6 +1083,8 @@ impl Qwen4Engine {
                 w_up: wb + l.shared_up_proj,
                 w_sh_gate: wb + l.shared_expert_gate,
                 x: sb + scratch::B_CUR,
+                x_i8: sb + scratch::B_CUR_I8,
+                x_sc: sb + scratch::B_CUR_SC_P16,
                 batch_ptr: bp,
             },
             true,
@@ -844,30 +1101,72 @@ impl Qwen4Engine {
             },
             false,
         )?;
-        self.push_b_gemm(sb + scratch::B_SH_OUT, wb + l.shared_down_proj, sb + scratch::B_SH_MID, 2048, 512, 1.0, 0, true)?;
+        self.push_b_quant_i8(sb + scratch::B_SH_MID_I8, sb + scratch::B_SH_MID_SC, sb + scratch::B_SH_MID, 512, true)?;
+        self.push_b_i8_gemm(
+            sb + scratch::B_SH_OUT,
+            wb + l.shared_down_proj,
+            sb + scratch::B_SH_MID_I8,
+            sb + scratch::B_SH_MID_SC,
+            2048,
+            512,
+            1.0,
+            0,
+            false,
+        )?;
         self.push_k(
-            KernelId::BMoeNvfp4GateUp,
-            [64, (PREFILL_MAX_BATCH * 8) as u32, 1],
+            KernelId::BMoeGroupExperts,
+            [1, 1, 1],
             [256, 1, 1],
-            &PBMoeNvfp4GateUp {
-                act_out: sb + scratch::B_MOE_ACT,
-                gate_base: wb + l.exp_gate_base,
-                up_base: wb + l.exp_up_base,
-                x: sb + scratch::B_CUR,
+            &PBMoeGroupExperts {
+                exp_ids: sb + scratch::B_MOE_EXP_IDS,
+                exp_counts: sb + scratch::B_MOE_EXP_COUNTS,
+                exp_pairs: sb + scratch::B_MOE_EXP_PAIRS,
+                active_cnt: sb + scratch::B_MOE_ACTIVE_CNT,
+                x_h16: sb + scratch::B_MOE_X_H16,
+                x_f32: sb + scratch::B_CUR,
                 top_ids: sb + scratch::B_TOP_IDS,
                 batch_ptr: bp,
             },
             true,
         )?;
         self.push_k(
+            KernelId::BMoeNvfp4GateUp,
+            [64, 32, 1],
+            [256, 1, 1],
+            &PBMoeNvfp4GateUp {
+                act_out_h16: sb + scratch::B_MOE_ACT,
+                gate_base: wb + l.exp_gate_base,
+                up_base: wb + l.exp_up_base,
+                x_h16: sb + scratch::B_MOE_X_H16,
+                exp_ids: sb + scratch::B_MOE_EXP_IDS,
+                exp_counts: sb + scratch::B_MOE_EXP_COUNTS,
+                exp_pairs: sb + scratch::B_MOE_EXP_PAIRS,
+                active_cnt: sb + scratch::B_MOE_ACTIVE_CNT,
+            },
+            true,
+        )?;
+        self.push_k(
             KernelId::BMoeNvfp4DownHc,
-            [512, PREFILL_MAX_BATCH as u32, 1],
-            [128, 1, 1],
+            [256, 8, 1],
+            [256, 1, 1],
             &PBMoeNvfp4DownHc {
-                res_hc: sb + scratch::B_RES_HC,
+                partial_out: sb + scratch::B_MOE_PARTIAL,
                 down_base: wb + l.exp_down_base,
-                act_in: sb + scratch::B_MOE_ACT,
-                top_ids: sb + scratch::B_TOP_IDS,
+                act_in_h16: sb + scratch::B_MOE_ACT,
+                exp_ids: sb + scratch::B_MOE_EXP_IDS,
+                exp_counts: sb + scratch::B_MOE_EXP_COUNTS,
+                exp_pairs: sb + scratch::B_MOE_EXP_PAIRS,
+                active_cnt: sb + scratch::B_MOE_ACTIVE_CNT,
+            },
+            true,
+        )?;
+        self.push_k(
+            KernelId::BMoeReduceHc,
+            [8, PREFILL_MAX_BATCH as u32, 1],
+            [256, 1, 1],
+            &PBMoeReduceHc {
+                res_hc: sb + scratch::B_RES_HC,
+                partial_in: sb + scratch::B_MOE_PARTIAL,
                 top_weights: sb + scratch::B_TOP_WEIGHTS,
                 sh_out: sb + scratch::B_SH_OUT,
                 sh_scalar: sb + scratch::B_SH_SCALAR,
@@ -876,10 +1175,47 @@ impl Qwen4Engine {
             },
             true,
         )?;
-        Ok(6)
+        Ok(9)
     }
 
-    /// Handle `MsgType::ModelFinalize`: pre-record `decode_body` + `decode_head` into GDDR7 VRAM.
+    #[inline]
+    fn tap_slot_for_layer(li: usize) -> Option<u32> {
+        for (slot, &tl) in DF2_TARGET_LAYERS.iter().enumerate() {
+            if tl + 1 == li {
+                return Some(slot as u32);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn make_scalar_pkt(
+        pos: u32,
+        inv_temp: f32,
+        seed: u64,
+        batch: u32,
+        verify_mode: u32,
+        accept_len: u32,
+        df_batch: u32,
+        df_anchor_id: u32,
+    ) -> [u8; 52] {
+        let mut pkt = [0u8; 52];
+        pkt[0..4].copy_from_slice(&pos.to_le_bytes());
+        pkt[4..8].copy_from_slice(&inv_temp.to_le_bytes());
+        pkt[8..16].copy_from_slice(&seed.to_le_bytes());
+        pkt[16..20].copy_from_slice(&0u32.to_le_bytes());
+        pkt[20..24].copy_from_slice(&batch.to_le_bytes());
+        pkt[24..28].copy_from_slice(&verify_mode.to_le_bytes());
+        pkt[28..32].copy_from_slice(&accept_len.to_le_bytes());
+        pkt[32..36].copy_from_slice(&df_batch.to_le_bytes());
+        pkt[36..40].copy_from_slice(&df_anchor_id.to_le_bytes());
+        pkt[40..44].copy_from_slice(&8u32.to_le_bytes());
+        pkt[44..48].copy_from_slice(&7u32.to_le_bytes());
+        pkt[48..52].copy_from_slice(&1u32.to_le_bytes());
+        pkt
+    }
+
+    /// Handle `MsgType::ModelFinalize`: pre-record all hardware-chained `sm_120a` graphs into GDDR7.
     pub fn finalize_graph(
         &mut self,
         bar0: &MmioRegion,
@@ -888,12 +1224,27 @@ impl Qwen4Engine {
         let hdr = self.header.ok_or(ExecError::MissingStaticInfo)?;
         let wb = self.weights_va;
         let sb = self.scratch_va;
+        let db = self.df_va;
+
+        // Upload 30-entry GDN (a_log_va, dt_bias_va) pointer table for single-launch verify commit.
+        let mut gdn_ptrs = [0u8; 30 * 16];
+        let mut gi = 0usize;
+        for li in 0..NUM_LAYERS {
+            if !hdr.is_full_attn(li) && gi < 30 {
+                let a_va = wb + hdr.layers[li].attn[5];
+                let d_va = wb + hdr.layers[li].attn[6];
+                gdn_ptrs[gi * 16..gi * 16 + 8].copy_from_slice(&a_va.to_le_bytes());
+                gdn_ptrs[gi * 16 + 8..gi * 16 + 16].copy_from_slice(&d_va.to_le_bytes());
+                gi += 1;
+            }
+        }
+        self.rt.upload_vram_dma(bar0, bar1, db + df::GDN_PARAM_PTRS, &gdn_ptrs)?;
 
         self.rt.begin_compute_batch();
         let mut qmd_count = 0usize;
 
-        // --- Slice 1: `decode_body` (40 layers, runs on every prefill & decode token) ---
-        let body_start = self.rt.begin_graph_slice();
+        // --- Slice 1: `decode_body` (40 layers, hardware-chained via SKED DEPENDENT_QMD0!) ---
+        let body_start = self.rt.begin_chained_graph_slice();
         self.push_k(
             KernelId::InitResHc,
             [8, 1, 1],
@@ -952,6 +1303,24 @@ impl Qwen4Engine {
                 wb + l.attn_hc_up,
                 Some(wb + l.attn_hc_inject),
             )?;
+            if self.df_enabled
+                && let Some(slot) = Self::tap_slot_for_layer(li)
+            {
+                self.push_k(
+                    KernelId::BTapCopy,
+                    [8, 1, 1],
+                    [256, 1, 1],
+                    &PBTapCopy {
+                        df_taps: db + df::TAPS,
+                        cur: sb + scratch::CUR,
+                        slot,
+                        _pad: 0,
+                        batch_ptr: sb + scratch::SCALAR_ONE,
+                    },
+                    true,
+                )?;
+                qmd_count += 1;
+            }
             if !hdr.is_full_attn(li) {
                 qmd_count += self.record_gdn_attn(l, gdn_idx)?;
                 gdn_idx += 1;
@@ -968,17 +1337,27 @@ impl Qwen4Engine {
             )?;
             qmd_count += self.record_moe_block(l)?;
         }
-        self.decode_body = self.rt.end_graph_slice(body_start);
+        self.decode_body = self.rt.end_chained_graph_slice(body_start)?;
 
-        // --- Slice 2: `decode_head` (final HC + lm_head + sampler; skipped on non-final prefill!) ---
-        let head_start = self.rt.begin_graph_slice();
+        // --- Slice 2: `decode_head` (final HC + lm_head + sampler) ---
+        let head_start = self.rt.begin_chained_graph_slice();
         qmd_count += self.record_hc_block(
             wb + hdr.final_hc_norm,
             wb + hdr.final_hc_down,
             wb + hdr.final_hc_up,
             None,
         )?;
-        self.push_matvec(sb + scratch::LOGITS, wb + hdr.lm_head, sb + scratch::CUR, hdr.vocab_size, 2048, 1.0, 0, true)?;
+        self.push_i8_matvec(
+            sb + scratch::LOGITS,
+            wb + hdr.lm_head,
+            sb + scratch::CUR_I8,
+            sb + scratch::CUR_SC,
+            hdr.vocab_size,
+            2048,
+            1.0,
+            0,
+            true,
+        )?;
         self.push_k(
             KernelId::SampleStage1,
             [256, 1, 1],
@@ -1006,11 +1385,12 @@ impl Qwen4Engine {
             true,
         )?;
         qmd_count += 3;
-        self.decode_head = self.rt.end_graph_slice(head_start);
+        self.decode_head = self.rt.end_chained_graph_slice(head_start)?;
 
-        // --- Slice 3: `prefill_batch` (40-layer dynamic B=1..16 batched prefill!) ---
-        let prefill_start = self.rt.begin_graph_slice();
+        // --- Slice 3: `prefill_batch` (40-layer dynamic B=1..16 prefill & DFlash2 B=8 verify!) ---
+        let prefill_start = self.rt.begin_chained_graph_slice();
         let bp = sb + scratch::SCALAR_BATCH;
+        let vmp = sb + scratch::SCALAR_VERIFY_MODE;
         self.push_k(
             KernelId::BInitResHc,
             [8, PREFILL_MAX_BATCH as u32, 1],
@@ -1049,6 +1429,9 @@ impl Qwen4Engine {
                         conv_state: self.ple_conv_va,
                         pos_ptr: sb + scratch::SCALAR_POS,
                         batch_ptr: bp,
+                        verify_mode_ptr: vmp,
+                        conv_backup: db + df::PLE_BACKUP,
+                        ple_gvn_save: db + df::PLE_GVN_SAVE,
                     },
                     true,
                 )?;
@@ -1059,8 +1442,26 @@ impl Qwen4Engine {
                 wb + l.attn_hc_norm,
                 wb + l.attn_hc_down,
                 wb + l.attn_hc_up,
-                wb + l.attn_hc_inject,
+                Some(wb + l.attn_hc_inject),
             )?;
+            if self.df_enabled
+                && let Some(slot) = Self::tap_slot_for_layer(li)
+            {
+                self.push_k(
+                    KernelId::BTapCopy,
+                    [8, PREFILL_MAX_BATCH as u32, 1],
+                    [256, 1, 1],
+                    &PBTapCopy {
+                        df_taps: db + df::TAPS,
+                        cur: sb + scratch::B_CUR,
+                        slot,
+                        _pad: 0,
+                        batch_ptr: bp,
+                    },
+                    true,
+                )?;
+                qmd_count += 1;
+            }
             if !hdr.is_full_attn(li) {
                 qmd_count += self.record_b_gdn_attn(l, b_gdn_idx)?;
                 b_gdn_idx += 1;
@@ -1073,21 +1474,446 @@ impl Qwen4Engine {
                 wb + l.mlp_hc_norm,
                 wb + l.mlp_hc_down,
                 wb + l.mlp_hc_up,
-                wb + l.mlp_hc_inject,
+                Some(wb + l.mlp_hc_inject),
             )?;
             qmd_count += self.record_b_moe_block(l)?;
         }
-        self.prefill_batch = self.rt.end_graph_slice(prefill_start);
+        self.prefill_batch = self.rt.end_chained_graph_slice(prefill_start)?;
+
+        if self.df_enabled {
+            let dfh = &hdr.dflash2;
+
+            // --- Slice 4: `verify_head` (batched final HC + lm_head + greedy argmax for B<=8) ---
+            let vh_start = self.rt.begin_chained_graph_slice();
+            qmd_count += self.record_b_hc_block(
+                wb + hdr.final_hc_norm,
+                wb + hdr.final_hc_down,
+                wb + hdr.final_hc_up,
+                None,
+            )?;
+            self.push_b_quant_i8_bp(sb + scratch::B_CUR_I8, sb + scratch::B_CUR_SC, sb + scratch::B_CUR, 2048, bp, 8, true)?;
+            self.push_b_i8_gemm_bp(
+                db + df::LOGITS_B8,
+                wb + hdr.lm_head,
+                sb + scratch::B_CUR_I8,
+                sb + scratch::B_CUR_SC,
+                hdr.vocab_size,
+                2048,
+                1.0,
+                0,
+                bp,
+                true,
+            )?;
+            self.push_k(
+                KernelId::BArgmaxS1,
+                [64, 8, 1],
+                [256, 1, 1],
+                &PDfTop16Stage1 {
+                    part_vals: db + df::PART_VALS,
+                    part_ids: db + df::PART_IDS,
+                    logits: db + df::LOGITS_B8,
+                    batch_ptr: bp,
+                },
+                true,
+            )?;
+            self.push_k(
+                KernelId::BArgmaxS2,
+                [8, 1, 1],
+                [64, 1, 1],
+                &PBArgmaxS2 {
+                    out_argmax: db + df::OUT_ARGMAX,
+                    part_vals: db + df::PART_VALS,
+                    part_ids: db + df::PART_IDS,
+                    batch_ptr: bp,
+                },
+                true,
+            )?;
+            qmd_count += 4;
+            self.verify_head = self.rt.end_chained_graph_slice(vh_start)?;
+
+            // --- Slice 5: `verify_commit` (commit accept_len tokens to GDN conv/S + PLE conv) ---
+            let vc_start = self.rt.begin_chained_graph_slice();
+            let acc_p = sb + scratch::SCALAR_ACCEPT_LEN;
+            self.push_k(
+                KernelId::GdnCommitConvAll,
+                [32, 30, 1],
+                [256, 1, 1],
+                &PGdnCommitConvAll {
+                    gdn_conv_base: self.gdn_conv_va,
+                    save_conv_in_base: db + df::GDN_SAVE_CONV_IN,
+                    accept_len_ptr: acc_p,
+                },
+                true,
+            )?;
+            self.push_k(
+                KernelId::GdnCommitSAll,
+                [32, 30, 1],
+                [512, 1, 1],
+                &PGdnCommitSAll {
+                    gdn_s_base: self.gdn_s_va,
+                    save_qkv_base: db + df::GDN_SAVE_QKV,
+                    save_ab_base: db + df::GDN_SAVE_AB,
+                    gdn_param_ptrs: db + df::GDN_PARAM_PTRS,
+                    accept_len_ptr: acc_p,
+                },
+                true,
+            )?;
+            self.push_k(
+                KernelId::PleCommitConv,
+                [4, 1, 1],
+                [256, 1, 1],
+                &PPleCommitConv {
+                    conv_state: self.ple_conv_va,
+                    conv_backup: db + df::PLE_BACKUP,
+                    ple_gvn_save: db + df::PLE_GVN_SAVE,
+                    pos_ptr: sb + scratch::SCALAR_POS,
+                    accept_len_ptr: acc_p,
+                },
+                true,
+            )?;
+            qmd_count += 3;
+            self.verify_commit = self.rt.end_chained_graph_slice(vc_start)?;
+
+            // --- Slice 6: `df_commit` (project SCALAR_DF_BATCH tap rows into 5-layer KV rings) ---
+            let dc_start = self.rt.begin_chained_graph_slice();
+            let df_bp = sb + scratch::SCALAR_DF_BATCH;
+            self.push_b_quant_i8_bp(db + df::TAPS_I8, db + df::TAPS_SC, db + df::TAPS, 10240, df_bp, 16, true)?;
+            self.push_b_i8_gemm_bp(db + df::CTX_F32, wb + dfh.fc, db + df::TAPS_I8, db + df::TAPS_SC, 2048, 10240, 1.0, 0, df_bp, true)?;
+            self.push_k(
+                KernelId::DfRmsNormQuant,
+                [16, 1, 1],
+                [256, 1, 1],
+                &PDfRmsNormQuant {
+                    y_f32: 0,
+                    y_i8: db + df::CTX_I8,
+                    y_sc: db + df::CTX_SC,
+                    src: db + df::CTX_F32,
+                    w_bf16: wb + dfh.hidden_norm,
+                    row_offset: 0,
+                    _pad: 0,
+                    batch_ptr: df_bp,
+                },
+                true,
+            )?;
+            qmd_count += 3;
+            for dl in 0..DF2_NUM_LAYERS {
+                let dlo = &dfh.layers[dl];
+                let kr = db + df::K_RING + (dl as u64) * df::RING_LAYER_STRIDE;
+                let vr = db + df::V_RING + (dl as u64) * df::RING_LAYER_STRIDE;
+                self.push_b_i8_gemm_bp(db + df::K_RAW, wb + dlo.k_proj, db + df::CTX_I8, db + df::CTX_SC, 256, 2048, 1.0, 0, df_bp, true)?;
+                self.push_b_i8_gemm_bp(db + df::V_RAW, wb + dlo.v_proj, db + df::CTX_I8, db + df::CTX_SC, 256, 2048, 1.0, 0, df_bp, true)?;
+                self.push_k(
+                    KernelId::DfQkRopeRing,
+                    [2, 16, 1],
+                    [128, 1, 1],
+                    &PDfQkRopeRing {
+                        q_out: 0,
+                        k_ring: kr,
+                        v_ring: vr,
+                        q_in: 0,
+                        k_in: db + df::K_RAW,
+                        v_in: db + df::V_RAW,
+                        q_norm_w: wb + dlo.q_norm,
+                        k_norm_w: wb + dlo.k_norm,
+                        pos_ptr: sb + scratch::SCALAR_POS,
+                        batch_ptr: df_bp,
+                        has_q: 0,
+                    },
+                    true,
+                )?;
+                qmd_count += 3;
+            }
+            self.df_commit = self.rt.end_chained_graph_slice(dc_start)?;
+
+            // --- Slice 7: `df_draft` (5-layer sliding-window block drafter B=8 -> 7 draft IDs!) ---
+            let dd_start = self.rt.begin_chained_graph_slice();
+            let bp8 = sb + scratch::SCALAR_DF_BATCH_8;
+            let bp7 = sb + scratch::SCALAR_DF_BATCH_7;
+            self.push_k(
+                KernelId::DfInitBlock,
+                [8, 1, 1],
+                [256, 1, 1],
+                &PDfInitBlock {
+                    x_out: db + df::X,
+                    anchor_bf16: db + df::ANCHOR_BF16,
+                    mask_bf16: db + df::MASK_BF16,
+                },
+                true,
+            )?;
+            qmd_count += 1;
+
+            for dl in 0..DF2_NUM_LAYERS {
+                let dlo = &dfh.layers[dl];
+                let kr = db + df::K_RING + (dl as u64) * df::RING_LAYER_STRIDE;
+                let vr = db + df::V_RING + (dl as u64) * df::RING_LAYER_STRIDE;
+
+                // Attention sublayer wrapped in 2-tap group-16 dynamic conv
+                self.push_k(
+                    KernelId::DfRmsNormQuant,
+                    [8, 1, 1],
+                    [256, 1, 1],
+                    &PDfRmsNormQuant {
+                        y_f32: db + df::XN,
+                        y_i8: db + df::XN_I8,
+                        y_sc: db + df::XN_SC,
+                        src: db + df::X,
+                        w_bf16: wb + dlo.input_layernorm,
+                        row_offset: 0,
+                        _pad: 0,
+                        batch_ptr: bp8,
+                    },
+                    true,
+                )?;
+                self.push_b_i8_gemm_bp(db + df::DYN, wb + dlo.attn_conv_proj, db + df::XN_I8, db + df::XN_SC, 512, 2048, 1.0, 0, bp8, true)?;
+                self.push_k(
+                    KernelId::DfConv2PreQuant,
+                    [8, 1, 1],
+                    [256, 1, 1],
+                    &PDfConv2PreQuant {
+                        y_i8: db + df::CONV_I8,
+                        y_sc: db + df::CONV_SC,
+                        z: db + df::XN,
+                        dyn_in: db + df::DYN,
+                        base_k: wb + dlo.attn_conv_base,
+                    },
+                    true,
+                )?;
+                self.push_b_i8_gemm_bp(db + df::Q_RAW, wb + dlo.q_proj, db + df::CONV_I8, db + df::CONV_SC, 2048, 2048, 1.0, 0, bp8, true)?;
+                self.push_b_i8_gemm_bp(db + df::K_RAW, wb + dlo.k_proj, db + df::CONV_I8, db + df::CONV_SC, 256, 2048, 1.0, 0, bp8, true)?;
+                self.push_b_i8_gemm_bp(db + df::V_RAW, wb + dlo.v_proj, db + df::CONV_I8, db + df::CONV_SC, 256, 2048, 1.0, 0, bp8, true)?;
+                self.push_k(
+                    KernelId::DfQkRopeRing,
+                    [18, 8, 1],
+                    [128, 1, 1],
+                    &PDfQkRopeRing {
+                        q_out: db + df::Q_ROT,
+                        k_ring: kr,
+                        v_ring: vr,
+                        q_in: db + df::Q_RAW,
+                        k_in: db + df::K_RAW,
+                        v_in: db + df::V_RAW,
+                        q_norm_w: wb + dlo.q_norm,
+                        k_norm_w: wb + dlo.k_norm,
+                        pos_ptr: sb + scratch::SCALAR_POS,
+                        batch_ptr: bp8,
+                        has_q: 1,
+                    },
+                    true,
+                )?;
+                self.push_k(
+                    KernelId::DfWindowGqa,
+                    [16, 8, 1],
+                    [128, 1, 1],
+                    &PDfWindowGqa {
+                        attn_out: db + df::ATTN_OUT,
+                        q: db + df::Q_ROT,
+                        k_ring: kr,
+                        v_ring: vr,
+                        pos_ptr: sb + scratch::SCALAR_POS,
+                    },
+                    true,
+                )?;
+                self.push_b_quant_i8_bp(db + df::CONV_I8, db + df::CONV_SC, db + df::ATTN_OUT, 2048, bp8, 8, true)?;
+                self.push_b_i8_gemm_bp(db + df::TMP, wb + dlo.o_proj, db + df::CONV_I8, db + df::CONV_SC, 2048, 2048, 1.0, 0, bp8, true)?;
+                self.push_k(
+                    KernelId::DfConv2PostAdd,
+                    [8, 1, 1],
+                    [256, 1, 1],
+                    &PDfConv2PostAdd {
+                        x: db + df::X,
+                        z: db + df::TMP,
+                        dyn_in: db + df::DYN,
+                        base_k: wb + dlo.attn_conv_base,
+                    },
+                    true,
+                )?;
+
+                // MLP sublayer wrapped in 2-tap group-16 dynamic conv
+                self.push_k(
+                    KernelId::DfRmsNormQuant,
+                    [8, 1, 1],
+                    [256, 1, 1],
+                    &PDfRmsNormQuant {
+                        y_f32: db + df::XN,
+                        y_i8: db + df::XN_I8,
+                        y_sc: db + df::XN_SC,
+                        src: db + df::X,
+                        w_bf16: wb + dlo.post_attention_layernorm,
+                        row_offset: 0,
+                        _pad: 0,
+                        batch_ptr: bp8,
+                    },
+                    true,
+                )?;
+                self.push_b_i8_gemm_bp(db + df::DYN, wb + dlo.mlp_conv_proj, db + df::XN_I8, db + df::XN_SC, 512, 2048, 1.0, 0, bp8, true)?;
+                self.push_k(
+                    KernelId::DfConv2PreQuant,
+                    [8, 1, 1],
+                    [256, 1, 1],
+                    &PDfConv2PreQuant {
+                        y_i8: db + df::CONV_I8,
+                        y_sc: db + df::CONV_SC,
+                        z: db + df::XN,
+                        dyn_in: db + df::DYN,
+                        base_k: wb + dlo.mlp_conv_base,
+                    },
+                    true,
+                )?;
+                self.push_b_i8_gemm_bp(db + df::GATE, wb + dlo.gate_proj, db + df::CONV_I8, db + df::CONV_SC, 6144, 2048, 1.0, 0, bp8, true)?;
+                self.push_b_i8_gemm_bp(db + df::UP, wb + dlo.up_proj, db + df::CONV_I8, db + df::CONV_SC, 6144, 2048, 1.0, 0, bp8, true)?;
+                self.push_k(
+                    KernelId::DfSwigluQuant,
+                    [8, 1, 1],
+                    [256, 1, 1],
+                    &PDfSwigluQuant {
+                        h_i8: db + df::H_I8,
+                        h_sc: db + df::H_SC,
+                        gate: db + df::GATE,
+                        up: db + df::UP,
+                    },
+                    true,
+                )?;
+                self.push_b_i8_gemm_bp(db + df::TMP, wb + dlo.down_proj, db + df::H_I8, db + df::H_SC, 2048, 6144, 1.0, 0, bp8, true)?;
+                self.push_k(
+                    KernelId::DfConv2PostAdd,
+                    [8, 1, 1],
+                    [256, 1, 1],
+                    &PDfConv2PostAdd {
+                        x: db + df::X,
+                        z: db + df::TMP,
+                        dyn_in: db + df::DYN,
+                        base_k: wb + dlo.mlp_conv_base,
+                    },
+                    true,
+                )?;
+                qmd_count += 19;
+            }
+
+            // Rows 1..7 -> norm -> target lm_head (B=7) -> Top-16 -> candidate_selector -> draft_ids[7]!
+            self.push_k(
+                KernelId::DfRmsNormQuant,
+                [7, 1, 1],
+                [256, 1, 1],
+                &PDfRmsNormQuant {
+                    y_f32: db + df::XN,
+                    y_i8: db + df::XN_I8,
+                    y_sc: db + df::XN_SC,
+                    src: db + df::X,
+                    w_bf16: wb + dfh.norm,
+                    row_offset: 1,
+                    _pad: 0,
+                    batch_ptr: bp7,
+                },
+                true,
+            )?;
+            self.push_b_i8_gemm_bp(
+                db + df::LOGITS_B8,
+                wb + hdr.lm_head,
+                db + df::XN_I8,
+                db + df::XN_SC,
+                hdr.vocab_size,
+                2048,
+                1.0,
+                0,
+                bp7,
+                true,
+            )?;
+            self.push_k(
+                KernelId::DfTop16Stage1,
+                [64, 7, 1],
+                [256, 1, 1],
+                &PDfTop16Stage1 {
+                    part_vals: db + df::PART_VALS,
+                    part_ids: db + df::PART_IDS,
+                    logits: db + df::LOGITS_B8,
+                    batch_ptr: bp7,
+                },
+                true,
+            )?;
+            self.push_k(
+                KernelId::DfTop16Stage2,
+                [7, 1, 1],
+                [256, 1, 1],
+                &PDfTop16Stage2 {
+                    cand_vals: db + df::CAND_VALS,
+                    cand_ids: db + df::CAND_IDS,
+                    out_argmax: db + df::OUT_ARGMAX,
+                    part_vals: db + df::PART_VALS,
+                    part_ids: db + df::PART_IDS,
+                    batch_ptr: bp7,
+                },
+                true,
+            )?;
+            self.push_b_gemm_bp(
+                db + df::SEL_G,
+                wb + dfh.sel_hidden_proj,
+                db + df::XN,
+                256,
+                2048,
+                1.0,
+                0,
+                bp7,
+                true,
+            )?;
+            self.push_k(
+                KernelId::DfSelectPath,
+                [1, 1, 1],
+                [512, 1, 1],
+                &PDfSelectPath {
+                    draft_ids: db + df::DRAFT_IDS,
+                    anchor_id_ptr: sb + scratch::SCALAR_DF_ANCHOR_ID,
+                    cand_vals: db + df::CAND_VALS,
+                    cand_ids: db + df::CAND_IDS,
+                    sel_g: db + df::SEL_G,
+                    pred_cb: wb + dfh.sel_pred_codebook,
+                    succ_cb: wb + dfh.sel_succ_codebook,
+                },
+                true,
+            )?;
+            qmd_count += 6;
+            self.df_draft = self.rt.end_chained_graph_slice(dd_start)?;
+        }
 
         // Sync all QMD + CB0 descriptors ONCE into GDDR7 VRAM!
         self.rt.sync_graphs_to_vram(bar0, bar1)?;
         self.graph_ready = true;
+
+        // Warmup + exact GPU timing summary
+        let pkt = Self::make_scalar_pkt(0, 0.0, 1, 16, 0, 1, 1, 0);
+        self.rt.upload_vram_dma(bar0, bar1, sb + scratch::SCALARS, &pkt)?;
+        let _ = self.rt.submit_slices_and_wait(bar0, bar1, &[self.decode_body, self.decode_head], 500_000_000)?;
+        let dt_both = self.rt.submit_slices_and_wait(bar0, bar1, &[self.decode_body, self.decode_head], 500_000_000)?;
+        let dt_pf16 = self.rt.submit_slices_and_wait(bar0, bar1, &[self.prefill_batch], 2_000_000_000)?;
+        let mut dt_vb = 0u64;
+        let mut dt_vh = 0u64;
+        let mut dt_vc = 0u64;
+        let mut dt_df = 0u64;
+        if self.df_enabled {
+            let pkt8 = Self::make_scalar_pkt(0, 0.0, 1, 8, 1, 4, 4, 0);
+            self.rt.upload_vram_dma(bar0, bar1, sb + scratch::SCALARS, &pkt8)?;
+            dt_vb = self.rt.submit_slices_and_wait(bar0, bar1, &[self.prefill_batch], 2_000_000_000)?;
+            dt_vh = self.rt.submit_slices_and_wait(bar0, bar1, &[self.verify_head], 2_000_000_000)?;
+            dt_vc = self.rt.submit_slices_and_wait(bar0, bar1, &[self.verify_commit, self.df_commit], 500_000_000)?;
+            dt_df = self.rt.submit_slices_and_wait(bar0, bar1, &[self.df_draft], 500_000_000)?;
+        }
+        self.rt.memset_vram_dma(bar0, bar1, self.gdn_s_va, self.gdn_s_bytes, 0)?;
+        self.rt.memset_vram_dma(bar0, bar1, self.gdn_conv_va, self.gdn_conv_bytes, 0)?;
+        self.rt.memset_vram_dma(bar0, bar1, self.ple_conv_va, self.ple_conv_bytes, 0)?;
+
         kprintln!(
-            "[q4]   pre-recorded 40-layer Qwen4 graphs: {} sm_120a QMDs (body={}B head={}B prefill16={}B)",
+            "[q4]   pre-recorded Qwen4+DF2 graphs: {} sm_120a QMDs (SKED-chained, df2={})",
             qmd_count,
-            self.decode_body.pb_bytes,
-            self.decode_head.pb_bytes,
-            self.prefill_batch.pb_bytes,
+            self.df_enabled,
+        );
+        kprintln!(
+            "[q4]   GPU profile: dec1={}us ({} tok/s) | pf16={}us | ver8={}+{}us + commit={}us | df2_draft={}us",
+            dt_both / 1000,
+            if dt_both > 0 { 1_000_000_000 / dt_both } else { 0 },
+            dt_pf16 / 1000,
+            dt_vb / 1000,
+            dt_vh / 1000,
+            dt_vc / 1000,
+            dt_df / 1000,
         );
         Ok(qmd_count)
     }
@@ -1112,10 +1938,109 @@ impl Qwen4Engine {
         Ok(())
     }
 
+    /// Upload the static `<|MASK|>` BF16 embedding row (4096 B) once for DFlash2 drafting.
+    pub fn set_df_mask(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        mask_bf16: &[u8],
+    ) -> Result<(), ExecError> {
+        if !self.graph_ready || !self.df_enabled || mask_bf16.len() < 4096 {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        self.rt.upload_vram_dma(bar0, bar1, self.df_va + df::MASK_BF16, &mask_bf16[..4096])
+    }
+
+    /// Draft 7 candidate tokens from `anchor_id` (`anchor_bf16`, 4096 B) at `self.pos`.
+    pub fn step_draft(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        anchor_id: u32,
+        anchor_bf16: &[u8],
+    ) -> Result<([u32; 7], u64), ExecError> {
+        if !self.graph_ready || !self.df_enabled || anchor_bf16.len() < 4096 {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        self.rt.upload_vram_dma(bar0, bar1, self.df_va + df::ANCHOR_BF16, &anchor_bf16[..4096])?;
+        let pkt = Self::make_scalar_pkt(self.pos, self.inv_temp, self.rng_seed, 8, 0, 0, 8, anchor_id);
+        self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
+
+        let dt = self.rt.submit_slices_and_wait(bar0, bar1, &[self.df_draft], 500_000_000)?;
+        let mut raw = [0u8; 28];
+        self.rt.download_vram_dma(bar0, bar1, self.df_va + df::DRAFT_IDS, &mut raw)?;
+        let mut ids = [0u32; 7];
+        for i in 0..7 {
+            ids[i] = u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        Ok((ids, dt))
+    }
+
+    /// Verify a block of `batch` tokens (`[anchor, draft_0..draft_{batch-2}]`, `2 <= batch <= 8`),
+    /// accept matching prefix + 1 bonus token, commit exact target + DFlash2 states, and return
+    /// `(accept_len, out_tokens[0..8], total_gpu_ns)`.
+    pub fn step_verify(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        pairs_bytes: &[u8],
+        batch: u32,
+        draft_ids: &[u32; 7],
+    ) -> Result<(u32, [u32; 8], u64), ExecError> {
+        if !self.graph_ready || !self.df_enabled || batch < 2 || batch > 8 {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let byte_len = (batch as usize) * 8192;
+        if pairs_bytes.len() < byte_len {
+            return Err(ExecError::DmaOutOfMemory);
+        }
+        if self.pos.saturating_add(batch) > self.max_seq_len {
+            return Err(ExecError::DmaOutOfMemory);
+        }
+
+        // 1. Run target verify_batch (output-only for GDN/PLE states) + verify_head (greedy argmax).
+        self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::B_PAIRS_BF16, &pairs_bytes[..byte_len])?;
+        let pkt = Self::make_scalar_pkt(self.pos, 0.0, self.rng_seed, batch, 1, 0, batch, 0);
+        self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
+        let dt1 = self.rt.submit_slices_and_wait(
+            bar0,
+            bar1,
+            &[self.prefill_batch, self.verify_head],
+            2_000_000_000,
+        )?;
+
+        let mut raw = [0u8; 32];
+        self.rt.download_vram_dma(bar0, bar1, self.df_va + df::OUT_ARGMAX, &mut raw)?;
+        let mut target_toks = [0u32; 8];
+        for i in 0..8 {
+            target_toks[i] = u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+
+        // 2. Greedy acceptance: anchor (b=0) always produces target_toks[0]; each matching draft unlocks next!
+        let mut accept_len = 1u32;
+        while accept_len < batch {
+            let idx = (accept_len - 1) as usize;
+            if target_toks[idx] == draft_ids[idx] {
+                accept_len += 1;
+            } else {
+                break;
+            }
+        }
+
+        // 3. Commit EXACT accept_len tokens to GDN conv/S, PLE conv, and DFlash2 5-layer KV rings!
+        let pkt_c = Self::make_scalar_pkt(self.pos, 0.0, self.rng_seed, batch, 1, accept_len, accept_len, 0);
+        self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt_c)?;
+        let dt2 = self.rt.submit_slices_and_wait(
+            bar0,
+            bar1,
+            &[self.verify_commit, self.df_commit],
+            500_000_000,
+        )?;
+        self.pos += accept_len;
+        Ok((accept_len, target_toks, dt1.saturating_add(dt2)))
+    }
+
     /// Execute one or more tokens from the bulk `(embed_bf16[4096 B], ple_bf16[4096 B])` array.
-    /// Uses dynamic batched prefill (`prefill_batch`, B <= 16) for multi-token prompts so dense
-    /// weights are read ONCE per 16 tokens, and chains `[decode_body, decode_head]` on the final
-    /// sampled token.
     pub fn step_tokens(
         &mut self,
         bar0: &MmioRegion,
@@ -1137,9 +2062,6 @@ impl Qwen4Engine {
         }
 
         let mut total_gpu_ns = 0u64;
-        let mut scalar_pkt = [0u8; 24];
-
-        // Number of non-final prefill tokens that can run in batched chunks (B <= 16).
         let prefill_end = if want_sample { total - 1 } else { total };
         let mut idx = 0usize;
 
@@ -1150,19 +2072,19 @@ impl Qwen4Engine {
                 let chunk = &pairs_bytes[idx * pair_sz..(idx + batch) * pair_sz];
                 self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::B_PAIRS_BF16, chunk)?;
 
-                scalar_pkt[0..4].copy_from_slice(&self.pos.to_le_bytes());
-                scalar_pkt[4..8].copy_from_slice(&self.inv_temp.to_le_bytes());
-                scalar_pkt[8..16].copy_from_slice(&0u64.to_le_bytes());
-                scalar_pkt[16..20].copy_from_slice(&0u32.to_le_bytes());
-                scalar_pkt[20..24].copy_from_slice(&(batch as u32).to_le_bytes());
-                self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &scalar_pkt)?;
+                let pkt = Self::make_scalar_pkt(self.pos, self.inv_temp, 0, batch as u32, 0, 0, batch as u32, 0);
+                self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
 
-                let dt = self.rt.submit_slices_and_wait(
-                    bar0,
-                    bar1,
-                    &[self.prefill_batch],
-                    2_000_000_000,
-                )?;
+                let dt = if self.df_enabled {
+                    self.rt.submit_slices_and_wait(
+                        bar0,
+                        bar1,
+                        &[self.prefill_batch, self.df_commit],
+                        2_000_000_000,
+                    )?
+                } else {
+                    self.rt.submit_slices_and_wait(bar0, bar1, &[self.prefill_batch], 2_000_000_000)?
+                };
                 total_gpu_ns = total_gpu_ns.saturating_add(dt);
                 self.pos += batch as u32;
                 idx += batch;
@@ -1170,14 +2092,19 @@ impl Qwen4Engine {
                 let pair = &pairs_bytes[idx * pair_sz..(idx + 1) * pair_sz];
                 self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::EMBED_BF16, pair)?;
 
-                scalar_pkt[0..4].copy_from_slice(&self.pos.to_le_bytes());
-                scalar_pkt[4..8].copy_from_slice(&self.inv_temp.to_le_bytes());
-                scalar_pkt[8..16].copy_from_slice(&0u64.to_le_bytes());
-                scalar_pkt[16..20].copy_from_slice(&0u32.to_le_bytes());
-                scalar_pkt[20..24].copy_from_slice(&1u32.to_le_bytes());
-                self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &scalar_pkt)?;
+                let pkt = Self::make_scalar_pkt(self.pos, self.inv_temp, 0, 1, 0, 0, 1, 0);
+                self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
 
-                let dt = self.rt.submit_slices_and_wait(bar0, bar1, &[self.decode_body], 500_000_000)?;
+                let dt = if self.df_enabled {
+                    self.rt.submit_slices_and_wait(
+                        bar0,
+                        bar1,
+                        &[self.decode_body, self.df_commit],
+                        500_000_000,
+                    )?
+                } else {
+                    self.rt.submit_slices_and_wait(bar0, bar1, &[self.decode_body], 500_000_000)?
+                };
                 total_gpu_ns = total_gpu_ns.saturating_add(dt);
                 self.pos += 1;
                 idx += 1;
@@ -1192,19 +2119,24 @@ impl Qwen4Engine {
             let step_seed = self
                 .rng_seed
                 .wrapping_add((self.pos as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-            scalar_pkt[0..4].copy_from_slice(&self.pos.to_le_bytes());
-            scalar_pkt[4..8].copy_from_slice(&self.inv_temp.to_le_bytes());
-            scalar_pkt[8..16].copy_from_slice(&step_seed.to_le_bytes());
-            scalar_pkt[16..20].copy_from_slice(&0u32.to_le_bytes());
-            scalar_pkt[20..24].copy_from_slice(&1u32.to_le_bytes());
-            self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &scalar_pkt)?;
+            let pkt = Self::make_scalar_pkt(self.pos, self.inv_temp, step_seed, 1, 0, 0, 1, 0);
+            self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
 
-            let dt = self.rt.submit_slices_and_wait(
-                bar0,
-                bar1,
-                &[self.decode_body, self.decode_head],
-                500_000_000,
-            )?;
+            let dt = if self.df_enabled {
+                self.rt.submit_slices_and_wait(
+                    bar0,
+                    bar1,
+                    &[self.decode_body, self.decode_head, self.df_commit],
+                    500_000_000,
+                )?
+            } else {
+                self.rt.submit_slices_and_wait(
+                    bar0,
+                    bar1,
+                    &[self.decode_body, self.decode_head],
+                    500_000_000,
+                )?
+            };
             total_gpu_ns = total_gpu_ns.saturating_add(dt);
             self.pos += 1;
 

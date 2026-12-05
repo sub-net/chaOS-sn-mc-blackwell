@@ -4,9 +4,53 @@
 use core::mem::{align_of, size_of};
 
 pub const MODEL_MAGIC: [u8; 8] = *b"CHQ4NVF4";
-pub const MODEL_VERSION: u32 = 1;
+pub const MODEL_VERSION: u32 = 4;
 pub const NUM_LAYERS: usize = 40;
 pub const NUM_EXPERTS: usize = 256;
+
+pub const DF2_NUM_LAYERS: usize = 5;
+pub const DF2_BLOCK_SIZE: usize = 8;
+pub const DF2_NUM_TAPS: usize = 5;
+pub const DF2_TARGET_LAYERS: [usize; DF2_NUM_TAPS] = [19, 23, 27, 31, 35];
+pub const DF2_WINDOW: u32 = 2048;
+pub const DF2_RING_CAP: u32 = 2112;
+pub const DF2_MASK_TOKEN_ID: u32 = 248_077;
+
+/// Offsets (relative to GPU `vram_base_va`) for one DFlash2 sliding-window drafter layer.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DFlash2LayerOffsets {
+    pub input_layernorm: u64,
+    pub post_attention_layernorm: u64,
+    pub q_proj: u64,
+    pub k_proj: u64,
+    pub v_proj: u64,
+    pub o_proj: u64,
+    pub q_norm: u64,
+    pub k_norm: u64,
+    pub gate_proj: u64,
+    pub up_proj: u64,
+    pub down_proj: u64,
+    pub attn_conv_base: u64,
+    pub attn_conv_proj: u64,
+    pub mlp_conv_base: u64,
+    pub mlp_conv_proj: u64,
+}
+
+/// Optional embedded DFlash2 block speculative drafter section inside VRAM backbone.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DFlash2Offsets {
+    pub present: u32,
+    pub mask_token_id: u32,
+    pub fc: u64,
+    pub hidden_norm: u64,
+    pub norm: u64,
+    pub sel_hidden_proj: u64,
+    pub sel_pred_codebook: u64,
+    pub sel_succ_codebook: u64,
+    pub layers: [DFlash2LayerOffsets; DF2_NUM_LAYERS],
+}
 
 /// Expert weight/scale stride constants for Qwen4-35B-A3B-NVFP4 (`hidden=2048, moe_inter=512`).
 pub const EXP_GATE_UP_W_BYTES: u64 = 512 * 1024; // [512, 1024] U8
@@ -126,10 +170,13 @@ pub struct ModelHeader {
     pub ple_table_rows: u64,
     pub _reserved: u64,
     pub layers: [LayerOffsets; NUM_LAYERS],
+    pub dflash2: DFlash2Offsets,
 }
 
 const _: () = {
     assert!(size_of::<LayerOffsets>() == 200);
+    assert!(size_of::<DFlash2LayerOffsets>() == 120);
+    assert!(size_of::<DFlash2Offsets>() == 656);
     assert!(size_of::<ModelHeader>() <= 16384);
     assert!(align_of::<ModelHeader>() == 8);
 };
@@ -217,6 +264,40 @@ pub fn ple_ngram_rows(
         let v = hdr.ple_head_vocab_sizes[h];
         let o = hdr.ple_head_offsets[h];
         out_rows[h] = (mix3.rem_euclid(v) + o) as u64;
+    }
+}
+
+/// Build a 256-entry lookup table mapping FP8 E4M3 bytes directly to scaled BF16 (`u16`).
+pub fn build_ple_lut(weight_scale: f32) -> [u16; 256] {
+    let mut lut = [0u16; 256];
+    for i in 0..256 {
+        lut[i] = f32_to_bf16(fp8_e4m3_to_f32(i as u8) * weight_scale);
+    }
+    lut
+}
+
+/// Fast LUT-accelerated Layer 1 PLE lookup directly into a 4096-byte little-endian BF16 buffer.
+pub fn ple_lookup_bf16_bytes(
+    hdr: &ModelHeader,
+    pmem: &[u8],
+    lut: &[u16; 256],
+    prev2: u32,
+    prev1: u32,
+    cur_tok: u32,
+    out_4096: &mut [u8],
+) {
+    let mut rows = [0u64; 16];
+    ple_ngram_rows(hdr, prev2, prev1, cur_tok, &mut rows);
+    let table_base = hdr.ple_table_file_off as usize;
+    for (h, &row) in rows.iter().enumerate() {
+        let src_off = table_base + (row as usize) * 128;
+        let src = &pmem[src_off..src_off + 128];
+        let dst = &mut out_4096[h * 256..(h + 1) * 256];
+        for i in 0..128 {
+            let v = lut[src[i] as usize].to_le_bytes();
+            dst[i * 2] = v[0];
+            dst[i * 2 + 1] = v[1];
+        }
     }
 }
 

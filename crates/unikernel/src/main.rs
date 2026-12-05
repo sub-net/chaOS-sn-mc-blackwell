@@ -620,37 +620,107 @@ fn ipc_poll_loop(
                         && let (Some(eng), Some((session, bar0, bar1))) =
                             (qwen4_engine.as_mut(), active_gsp.as_mut())
                     {
-                        let tok_count = u32::from_le_bytes(p[0..4].try_into().unwrap());
-                        let want_sample = u32::from_le_bytes(p[4..8].try_into().unwrap()) != 0;
-                        let byte_len = (tok_count as usize).saturating_mul(8192);
-                        if let Some(bulk) = shm_bulk_slice(shm, byte_len) {
-                            match eng.step_tokens(bar0, bar1.as_ref(), bulk, tok_count, want_sample)
-                            {
-                                Ok((tok_id, gpu_ns)) => {
-                                    let mut out = [0u8; 12];
-                                    out[0..4].copy_from_slice(&tok_id.to_le_bytes());
-                                    out[4..12].copy_from_slice(&gpu_ns.to_le_bytes());
-                                    let kind = if want_sample {
-                                        MsgType::OutputToken
-                                    } else {
-                                        MsgType::ModelAck
-                                    };
-                                    push_reply(shm, Message::new(kind, msg.seq, &out));
-                                }
-                                Err(err) => {
-                                    let (gg, gp, pb, qm) = eng.rt.debug_gr_state(bar0);
-                                    kprintln!(
-                                        "[q4]   TokenStep failed: {:?} (GP_GET={} GP_PUT={} pb={}B qmds={})",
-                                        err, gg, gp, pb, qm
-                                    );
-                                    let mut lsink = chaos::serial::LogWriter;
-                                    session.log_rm.drain_to(&mut lsink);
-                                    session.log_intr.drain_to(&mut lsink);
-                                    send_error(shm, msg.seq, 10);
+                        let arg0 = u32::from_le_bytes(p[0..4].try_into().unwrap());
+                        let mode = u32::from_le_bytes(p[4..8].try_into().unwrap());
+                        match mode {
+                            inference::kernels::STEP_MODE_DF_MASK_INIT => {
+                                if let Some(bulk) = shm_bulk_slice(shm, 4096) {
+                                    match eng.set_df_mask(bar0, bar1.as_ref(), bulk) {
+                                        Ok(()) => push_reply(shm, Message::new(MsgType::ModelAck, msg.seq, &[])),
+                                        Err(_) => send_error(shm, msg.seq, 13),
+                                    }
+                                } else {
+                                    send_error(shm, msg.seq, 14);
                                 }
                             }
-                        } else {
-                            send_error(shm, msg.seq, 11);
+                            inference::kernels::STEP_MODE_DF_DRAFT => {
+                                if let Some(bulk) = shm_bulk_slice(shm, 4096) {
+                                    match eng.step_draft(bar0, bar1.as_ref(), arg0, bulk) {
+                                        Ok((draft_ids, gpu_ns)) => {
+                                            let mut out = [0u8; 36];
+                                            for i in 0..7 {
+                                                out[i * 4..i * 4 + 4].copy_from_slice(&draft_ids[i].to_le_bytes());
+                                            }
+                                            out[28..36].copy_from_slice(&gpu_ns.to_le_bytes());
+                                            push_reply(shm, Message::new(MsgType::OutputToken, msg.seq, &out));
+                                        }
+                                        Err(err) => {
+                                            kprintln!("[q4]   DfDraft failed: {:?}", err);
+                                            send_error(shm, msg.seq, 15);
+                                        }
+                                    }
+                                } else {
+                                    send_error(shm, msg.seq, 16);
+                                }
+                            }
+                            inference::kernels::STEP_MODE_DF_VERIFY => {
+                                let byte_len = (arg0 as usize).saturating_mul(8192);
+                                if p.len() >= 36
+                                    && let Some(bulk) = shm_bulk_slice(shm, byte_len)
+                                {
+                                    let mut draft_ids = [0u32; 7];
+                                    for i in 0..7 {
+                                        draft_ids[i] = u32::from_le_bytes(p[8 + i * 4..12 + i * 4].try_into().unwrap());
+                                    }
+                                    match eng.step_verify(bar0, bar1.as_ref(), bulk, arg0, &draft_ids) {
+                                        Ok((accept_len, toks, gpu_ns)) => {
+                                            let mut out = [0u8; 44];
+                                            out[0..4].copy_from_slice(&accept_len.to_le_bytes());
+                                            for i in 0..8 {
+                                                out[4 + i * 4..8 + i * 4].copy_from_slice(&toks[i].to_le_bytes());
+                                            }
+                                            out[36..44].copy_from_slice(&gpu_ns.to_le_bytes());
+                                            push_reply(shm, Message::new(MsgType::OutputToken, msg.seq, &out));
+                                        }
+                                        Err(err) => {
+                                            let (gg, gp, pb, qm) = eng.rt.debug_gr_state(bar0);
+                                            kprintln!(
+                                                "[q4]   DfVerify failed: {:?} (GP_GET={} GP_PUT={} pb={}B qmds={})",
+                                                err, gg, gp, pb, qm
+                                            );
+                                            let mut lsink = chaos::serial::LogWriter;
+                                            session.log_rm.drain_to(&mut lsink);
+                                            session.log_intr.drain_to(&mut lsink);
+                                            send_error(shm, msg.seq, 17);
+                                        }
+                                    }
+                                } else {
+                                    send_error(shm, msg.seq, 18);
+                                }
+                            }
+                            _ => {
+                                let tok_count = arg0;
+                                let want_sample = mode != 0;
+                                let byte_len = (tok_count as usize).saturating_mul(8192);
+                                if let Some(bulk) = shm_bulk_slice(shm, byte_len) {
+                                    match eng.step_tokens(bar0, bar1.as_ref(), bulk, tok_count, want_sample) {
+                                        Ok((tok_id, gpu_ns)) => {
+                                            let mut out = [0u8; 12];
+                                            out[0..4].copy_from_slice(&tok_id.to_le_bytes());
+                                            out[4..12].copy_from_slice(&gpu_ns.to_le_bytes());
+                                            let kind = if want_sample {
+                                                MsgType::OutputToken
+                                            } else {
+                                                MsgType::ModelAck
+                                            };
+                                            push_reply(shm, Message::new(kind, msg.seq, &out));
+                                        }
+                                        Err(err) => {
+                                            let (gg, gp, pb, qm) = eng.rt.debug_gr_state(bar0);
+                                            kprintln!(
+                                                "[q4]   TokenStep failed: {:?} (GP_GET={} GP_PUT={} pb={}B qmds={})",
+                                                err, gg, gp, pb, qm
+                                            );
+                                            let mut lsink = chaos::serial::LogWriter;
+                                            session.log_rm.drain_to(&mut lsink);
+                                            session.log_intr.drain_to(&mut lsink);
+                                            send_error(shm, msg.seq, 10);
+                                        }
+                                    }
+                                } else {
+                                    send_error(shm, msg.seq, 11);
+                                }
+                            }
                         }
                     } else {
                         send_error(shm, msg.seq, 12);

@@ -9,11 +9,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use chaos_ipc::{BULK_CHUNK_MAX, BULK_OFFSET, Message, MsgType, ShmLayout};
-use inference::format::{ModelHeader, ple_lookup_bf16};
+use inference::format::{ModelHeader, build_ple_lut, ple_lookup_bf16_bytes};
+use inference::kernels::{STEP_MODE_DF_DRAFT, STEP_MODE_DF_MASK_INIT, STEP_MODE_DF_VERIFY};
 
 pub struct MappedModel {
     ptr: *const u8,
     len: usize,
+    ple_lut: [u16; 256],
 }
 
 // SAFETY: `MappedModel` is an immutable read-only `MAP_SHARED` file mapping.
@@ -44,15 +46,34 @@ impl MappedModel {
                 std::io::Error::last_os_error()
             ));
         }
-        let m = Self {
+        let mut m = Self {
             ptr: ptr as *const u8,
             len,
+            ple_lut: [0u16; 256],
         };
-        if m.header().is_none() {
-            return Err(format!(
-                "{} does not contain a valid CHQ4NVF4 ModelHeader",
-                path.display()
-            ));
+        let (ple_scale, ple_off, ple_len) = match m.header() {
+            Some(h) => (
+                h.ple_weight_scale,
+                h.ple_table_file_off as usize,
+                (h.ple_table_rows as usize) * 128,
+            ),
+            None => {
+                return Err(format!(
+                    "{} does not contain a valid CHQ4NVF4 ModelHeader",
+                    path.display()
+                ));
+            }
+        };
+        m.ple_lut = build_ple_lut(ple_scale);
+        // Disable 128 KiB sequential readahead on the 19 GiB random-access PLE n-gram table (32x less NVMe I/O on cold miss).
+        if ple_off + ple_len <= len && ple_len > 0 {
+            unsafe {
+                libc::madvise(
+                    m.ptr.add(ple_off) as *mut libc::c_void,
+                    ple_len,
+                    libc::MADV_RANDOM,
+                );
+            }
         }
         Ok(m)
     }
@@ -84,6 +105,20 @@ impl MappedModel {
         }
     }
 
+    #[inline]
+    pub fn has_dflash2(&self) -> bool {
+        self.header().is_some_and(|h| h.dflash2.present != 0)
+    }
+
+    /// Copy one raw 4 KiB BF16 embedding row for `tok_id`.
+    pub fn fill_embed_only(&self, tok_id: u32, out_4096: &mut [u8]) {
+        let bytes = self.as_bytes();
+        let hdr = self.header().expect("validated header");
+        let tok = (tok_id as usize).min((hdr.vocab_size as usize) - 1);
+        let emb_off = (hdr.embed_tokens_file_off as usize) + tok * 4096;
+        out_4096[0..4096].copy_from_slice(&bytes[emb_off..emb_off + 4096]);
+    }
+
     /// Build the 8 KiB `(embed_bf16[4096 B], ple_bf16[4096 B])` pair for one token.
     pub fn fill_token_pair(&self, prev2: u32, prev1: u32, cur_tok: u32, out_8192: &mut [u8]) {
         let bytes = self.as_bytes();
@@ -92,12 +127,15 @@ impl MappedModel {
         let emb_off = (hdr.embed_tokens_file_off as usize) + tok * 4096;
         out_8192[0..4096].copy_from_slice(&bytes[emb_off..emb_off + 4096]);
 
-        let mut ple_u16 = [0u16; 2048];
-        ple_lookup_bf16(hdr, bytes, prev2, prev1, cur_tok, &mut ple_u16);
-        let ple_dst = &mut out_8192[4096..8192];
-        for (i, &w) in ple_u16.iter().enumerate() {
-            ple_dst[i * 2..i * 2 + 2].copy_from_slice(&w.to_le_bytes());
-        }
+        ple_lookup_bf16_bytes(
+            hdr,
+            bytes,
+            &self.ple_lut,
+            prev2,
+            prev1,
+            cur_tok,
+            &mut out_8192[4096..8192],
+        );
     }
 }
 
@@ -230,10 +268,22 @@ impl ShmClient {
         } else {
             0
         };
+        if hdr.dflash2.present != 0 {
+            let mask_id = hdr.dflash2.mask_token_id;
+            {
+                let bulk = self.bulk_mut(4096);
+                model.fill_embed_only(mask_id, bulk);
+            }
+            let mut mp = [0u8; 8];
+            mp[0..4].copy_from_slice(&mask_id.to_le_bytes());
+            mp[4..8].copy_from_slice(&STEP_MODE_DF_MASK_INIT.to_le_bytes());
+            let _ = self.rpc(MsgType::TokenStep, &mp, Duration::from_secs(10))?;
+        }
         eprintln!(
-            "[load] READY in {:.2}s ({} pre-recorded sm_120a QMDs)",
+            "[load] READY in {:.2}s ({} pre-recorded sm_120a QMDs, dflash2={})",
             t0.elapsed().as_secs_f64(),
-            n_qmds
+            n_qmds,
+            hdr.dflash2.present != 0,
         );
         Ok(n_qmds)
     }
@@ -325,5 +375,79 @@ impl ShmClient {
             (prev1, cur_tok)
         };
         Ok((next_tok, gpu_ns, np2, np1))
+    }
+
+    /// Execute one DFlash2 speculative round (draft 7 + target verify B<=8) and return
+    /// `(accepted_tokens[1..=8], total_gpu_ns, new_prev2, new_prev1)`.
+    pub fn decode_dflash2(
+        &mut self,
+        model: &MappedModel,
+        prev2: u32,
+        prev1: u32,
+        anchor: u32,
+        eos_id: u32,
+        max_emit: usize,
+    ) -> Result<(Vec<u32>, u64, u32, u32), String> {
+        let batch = max_emit.clamp(2, 8);
+
+        // 1. Draft 7 candidate tokens from `anchor`
+        {
+            let bulk = self.bulk_mut(4096);
+            model.fill_embed_only(anchor, bulk);
+        }
+        let mut dp = [0u8; 8];
+        dp[0..4].copy_from_slice(&anchor.to_le_bytes());
+        dp[4..8].copy_from_slice(&STEP_MODE_DF_DRAFT.to_le_bytes());
+        let dresp = self.rpc(MsgType::TokenStep, &dp, Duration::from_secs(30))?;
+        let drp = dresp.payload_slice();
+        if drp.len() < 36 {
+            return Err("truncated DfDraft reply".into());
+        }
+        let mut draft_ids = [0u32; 7];
+        for i in 0..7 {
+            draft_ids[i] = u32::from_le_bytes(drp[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        let dt_draft = u64::from_le_bytes(drp[28..36].try_into().unwrap());
+
+        // 2. Build (embed, ple) pairs for [anchor, draft_ids[0..batch-1]] and record rolling PLE history
+        let mut hist_after = [(eos_id, eos_id); 8];
+        {
+            let bulk = self.bulk_mut(batch * 8192);
+            let mut p2 = prev2;
+            let mut p1 = prev1;
+            for k in 0..batch {
+                let tok = if k == 0 { anchor } else { draft_ids[k - 1] };
+                model.fill_token_pair(p2, p1, tok, &mut bulk[k * 8192..(k + 1) * 8192]);
+                if tok == eos_id {
+                    p2 = eos_id;
+                    p1 = eos_id;
+                } else {
+                    p2 = p1;
+                    p1 = tok;
+                }
+                hist_after[k] = (p2, p1);
+            }
+        }
+
+        // 3. Target verify + commit
+        let mut vp = [0u8; 36];
+        vp[0..4].copy_from_slice(&(batch as u32).to_le_bytes());
+        vp[4..8].copy_from_slice(&STEP_MODE_DF_VERIFY.to_le_bytes());
+        for i in 0..7 {
+            vp[8 + i * 4..12 + i * 4].copy_from_slice(&draft_ids[i].to_le_bytes());
+        }
+        let vresp = self.rpc(MsgType::TokenStep, &vp, Duration::from_secs(30))?;
+        let vrp = vresp.payload_slice();
+        if vrp.len() < 44 {
+            return Err("truncated DfVerify reply".into());
+        }
+        let accept_len = (u32::from_le_bytes(vrp[0..4].try_into().unwrap()) as usize).clamp(1, batch);
+        let mut out_toks = Vec::with_capacity(accept_len);
+        for i in 0..accept_len {
+            out_toks.push(u32::from_le_bytes(vrp[4 + i * 4..8 + i * 4].try_into().unwrap()));
+        }
+        let dt_verify = u64::from_le_bytes(vrp[36..44].try_into().unwrap());
+        let (np2, np1) = hist_after[accept_len - 1];
+        Ok((out_toks, dt_draft.saturating_add(dt_verify), np2, np1))
     }
 }

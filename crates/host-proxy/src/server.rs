@@ -319,11 +319,59 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
     let mut full_content = String::new();
     let mut comp_tokens = 0u32;
     let mut decode_gpu_ns = 0u64;
-    let mut cur_tok = first_tok;
+    let mut pending = std::collections::VecDeque::new();
+    pending.push_back(first_tok);
+    let mut last_tok = first_tok;
+    let mut spec_rounds = 0u32;
+    let mut spec_accepted = 0u32;
+    let use_dflash2 = state.model.has_dflash2() && temperature <= 1e-5;
     let mut finish_reason = "length";
 
     let decode_t0 = Instant::now();
-    for step in 0..max_tokens {
+    while comp_tokens < max_tokens {
+        let cur_tok = match pending.pop_front() {
+            Some(t) => t,
+            None => {
+                let rem = (max_tokens - comp_tokens) as usize;
+                if use_dflash2 && rem >= 2 && (prompt_len + (comp_tokens as usize) + 8) < 16_384 {
+                    match client.decode_dflash2(&state.model, prev2, prev1, last_tok, eos_id, rem) {
+                        Ok((toks, dt_ns, np2, np1)) => {
+                            decode_gpu_ns = decode_gpu_ns.saturating_add(dt_ns);
+                            prev2 = np2;
+                            prev1 = np1;
+                            spec_rounds += 1;
+                            spec_accepted += toks.len() as u32;
+                            for t in toks {
+                                pending.push_back(t);
+                            }
+                            match pending.pop_front() {
+                                Some(t) => t,
+                                None => break,
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("[http] dflash2 error: {e}");
+                            break;
+                        }
+                    }
+                } else {
+                    match client.decode_one(&state.model, prev2, prev1, last_tok, eos_id) {
+                        Ok((next_tok, dt_ns, np2, np1)) => {
+                            decode_gpu_ns = decode_gpu_ns.saturating_add(dt_ns);
+                            prev2 = np2;
+                            prev1 = np1;
+                            next_tok
+                        }
+                        Err(e) => {
+                            eprintln!("[http] decode error: {e}");
+                            break;
+                        }
+                    }
+                }
+            }
+        };
+        last_tok = cur_tok;
+
         if state.tokenizer.is_stop_token(cur_tok) {
             finish_reason = "stop";
             break;
@@ -405,22 +453,6 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
                 }
             }
         }
-
-        if step + 1 >= max_tokens {
-            break;
-        }
-        match client.decode_one(&state.model, prev2, prev1, cur_tok, eos_id) {
-            Ok((next_tok, dt_ns, np2, np1)) => {
-                cur_tok = next_tok;
-                decode_gpu_ns = decode_gpu_ns.saturating_add(dt_ns);
-                prev2 = np2;
-                prev1 = np1;
-            }
-            Err(e) => {
-                eprintln!("[http] decode error: {e}");
-                break;
-            }
-        }
     }
 
     let tail_t = dec_think.flush();
@@ -431,8 +463,13 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
     let decode_sec = decode_t0.elapsed().as_secs_f64().max(1e-6);
     let decode_tps = (comp_tokens as f64) / decode_sec;
     let total_tokens = prompt_len + (comp_tokens as usize);
+    let avg_acc = if spec_rounds > 0 {
+        (spec_accepted as f64) / (spec_rounds as f64)
+    } else {
+        1.0
+    };
     eprintln!(
-        "[req]  prompt={} tok ({:.1}ms TTFT)  gen={} tok ({:.1} tok/s wall, {:.1} tok/s GPU)  finish={}",
+        "[req]  prompt={} tok ({:.1}ms TTFT)  gen={} tok ({:.1} tok/s wall, {:.1} tok/s GPU, df2_acc={:.2}/8)  finish={}",
         prompt_len,
         ttft_ms,
         comp_tokens,
@@ -442,6 +479,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
         } else {
             0.0
         },
+        avg_acc,
         finish_reason
     );
 
