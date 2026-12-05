@@ -28,8 +28,13 @@ use inference::kernels::{
     PQsaQkvProj, PSampleStage1, PSampleStage2, PSharedGateUpSilu, df, param_bytes, scratch,
 };
 
-/// Default KV cache capacity in tokens (16,384 tokens -> 320 MiB BF16 across 10 QSA layers).
-pub const DEFAULT_MAX_SEQ_LEN: u32 = 16_384;
+/// NVFP4 QSA KV cache row stride per `(kv_head, token)` for `head_dim=256`:
+/// 128 B packed `e2m1x2` + 32 B FP16 block scales (16 blocks of 16 elements) = 160 B (3.2x smaller than BF16).
+pub const KV_NVFP4_ROW_BYTES: u64 = 160;
+/// Default KV cache capacity in tokens (131,072 = 128K context -> 1,440 MiB NVFP4 across 18 QSA slots).
+pub const DEFAULT_MAX_SEQ_LEN: u32 = 131_072;
+/// Maximum prefix length stored per GDDR7 prefix-cache checkpoint slot (32K -> 360 MiB KV + 124 MiB GDN/DF2).
+pub const PREFIX_SLOT_MAX_SEQ: u32 = 32_768;
 /// Maximum GDDR7 VRAM prefix-cache checkpoint slots allocated from spare VRAM.
 pub const MAX_PREFIX_SLOTS: usize = 16;
 
@@ -83,6 +88,7 @@ pub struct Qwen4Engine {
 
     prefix_slots: [PrefixSlot; MAX_PREFIX_SLOTS],
     num_prefix_slots: usize,
+    prefix_max_seq: u32,
 
     decode_body: GraphSlice,
     decode_head: GraphSlice,
@@ -157,13 +163,14 @@ impl Qwen4Engine {
             n_qsa_total: 0,
             n_gdn_t1: 0,
             n_qsa_t1: 0,
-            kv_token_bytes: 256 * 2,
+            kv_token_bytes: KV_NVFP4_ROW_BYTES as u32,
             df_va: 0,
             df_enabled: false,
             loop_depth: 1,
             n_gdn_active: 30,
             prefix_slots: [PrefixSlot::default(); MAX_PREFIX_SLOTS],
             num_prefix_slots: 0,
+            prefix_max_seq: PREFIX_SLOT_MAX_SEQ,
             decode_body: GraphSlice::default(),
             decode_head: GraphSlice::default(),
             prefill_batch: GraphSlice::default(),
@@ -250,7 +257,7 @@ impl Qwen4Engine {
                 .ok_or(ExecError::MissingStaticInfo)?
         };
 
-        let max_seq = if (256..=65536).contains(&requested_max_seq) {
+        let max_seq = if (256..=524_288).contains(&requested_max_seq) {
             requested_max_seq
         } else {
             DEFAULT_MAX_SEQ_LEN
@@ -312,7 +319,7 @@ impl Qwen4Engine {
             let (_, ple_conv_va) =
                 self.rt.alloc_vram_mapped_deferred(bar0, ple_conv_bytes, 0x1000)?;
 
-            let kv_tok_bytes = 256u64 * 2;
+            let kv_tok_bytes = KV_NVFP4_ROW_BYTES;
             let kv_bytes = n_qsa * 2 * (max_seq as u64) * kv_tok_bytes;
             let (_, k_cache_va) =
                 self.rt.alloc_vram_mapped_deferred(bar0, kv_bytes, 2 * 1024 * 1024)?;
@@ -321,15 +328,17 @@ impl Qwen4Engine {
             let (_, df_va) =
                 self.rt.alloc_vram_mapped_deferred(bar0, df::ARENA_BYTES, 2 * 1024 * 1024)?;
 
-            // Allocate GDDR7 prefix-cache checkpoint slots from spare VRAM (leaving >= 1.5 GiB headroom).
+            // Allocate GDDR7 prefix-cache checkpoint slots from spare VRAM (leaving >= 2.5 GiB headroom).
+            let prefix_max_seq = max_seq.min(PREFIX_SLOT_MAX_SEQ);
+            let slot_kv_bytes = n_qsa * 2 * (prefix_max_seq as u64) * kv_tok_bytes;
             let df_ring_bytes = (DF2_NUM_LAYERS as u64) * df::RING_LAYER_STRIDE;
             let align2m = |x: u64| (x + (2 * 1024 * 1024 - 1)) & !(2 * 1024 * 1024 - 1);
             let slot_est = align2m(gdn_s_bytes)
                 + align2m(gdn_conv_bytes)
                 + align2m(ple_conv_bytes)
                 + align2m(df_ring_bytes) * 2
-                + align2m(kv_bytes) * 2;
-            let reserve_bytes: u64 = 1536 * 1024 * 1024;
+                + align2m(slot_kv_bytes) * 2;
+            let reserve_bytes: u64 = 2560 * 1024 * 1024;
             let mut allocated_slots = 0usize;
             while allocated_slots < MAX_PREFIX_SLOTS
                 && self.rt.free_vram_bytes() >= slot_est.saturating_add(reserve_bytes)
@@ -345,9 +354,9 @@ impl Qwen4Engine {
                 let (_, s_df_v) =
                     self.rt.alloc_vram_mapped_deferred(bar0, df_ring_bytes, 2 * 1024 * 1024)?;
                 let (_, s_k) =
-                    self.rt.alloc_vram_mapped_deferred(bar0, kv_bytes, 2 * 1024 * 1024)?;
+                    self.rt.alloc_vram_mapped_deferred(bar0, slot_kv_bytes, 2 * 1024 * 1024)?;
                 let (_, s_v) =
-                    self.rt.alloc_vram_mapped_deferred(bar0, kv_bytes, 2 * 1024 * 1024)?;
+                    self.rt.alloc_vram_mapped_deferred(bar0, slot_kv_bytes, 2 * 1024 * 1024)?;
                 self.prefix_slots[allocated_slots] = PrefixSlot {
                     gdn_s_va: s_gdn_s,
                     gdn_conv_va: s_gdn_conv,
@@ -363,6 +372,7 @@ impl Qwen4Engine {
                 allocated_slots += 1;
             }
             self.num_prefix_slots = allocated_slots;
+            self.prefix_max_seq = prefix_max_seq;
 
             self.rt.flush_mmu(bar0)?;
 
@@ -800,7 +810,7 @@ impl Qwen4Engine {
         let wb = self.weights_va;
         let sb = self.scratch_va;
         let max_seq = self.max_seq_len;
-        let kv_layer_stride = 2u64 * (max_seq as u64) * 256 * 2;
+        let kv_layer_stride = 2u64 * (max_seq as u64) * (self.kv_token_bytes as u64);
         let layer_k_va = self.k_cache_va + qsa_idx * kv_layer_stride;
         let layer_v_va = self.v_cache_va + qsa_idx * kv_layer_stride;
 
@@ -1108,7 +1118,7 @@ impl Qwen4Engine {
         let sb = self.scratch_va;
         let bp = sb + scratch::SCALAR_BATCH;
         let max_seq = self.max_seq_len;
-        let kv_layer_stride = 2u64 * (max_seq as u64) * 256 * 2;
+        let kv_layer_stride = 2u64 * (max_seq as u64) * (self.kv_token_bytes as u64);
         let layer_k_va = self.k_cache_va + qsa_idx * kv_layer_stride;
         let layer_v_va = self.v_cache_va + qsa_idx * kv_layer_stride;
 
@@ -2488,9 +2498,14 @@ impl Qwen4Engine {
         Ok(())
     }
 
-    /// Return `(num_prefix_slots, max_seq_len, kv_token_bytes)` for host prefix cache discovery.
-    pub fn cache_info(&self) -> (u32, u32, u32) {
-        (self.num_prefix_slots as u32, self.max_seq_len, self.kv_token_bytes)
+    /// Return `(num_prefix_slots, max_seq_len, kv_token_bytes, prefix_max_seq)` for host discovery.
+    pub fn cache_info(&self) -> (u32, u32, u32, u32) {
+        (
+            self.num_prefix_slots as u32,
+            self.max_seq_len,
+            self.kv_token_bytes,
+            self.prefix_max_seq,
+        )
     }
 
     fn copy_prefix_state(
@@ -2532,14 +2547,16 @@ impl Qwen4Engine {
             push_op(self.df_va + df::V_RING, slot.df_v_ring_va, df_ring_len);
         }
 
-        let head_stride = (self.max_seq_len as u64) * (self.kv_token_bytes as u64);
+        let active_head_stride = (self.max_seq_len as u64) * (self.kv_token_bytes as u64);
+        let slot_head_stride = (self.prefix_max_seq as u64) * (self.kv_token_bytes as u64);
         let copy_len = (pos as u64) * (self.kv_token_bytes as u64);
         if copy_len > 0 {
             let n_heads = n_qsa * 2;
             for h in 0..n_heads {
-                let off = (h as u64) * head_stride;
-                push_op(self.k_cache_va + off, slot.k_cache_va + off, copy_len);
-                push_op(self.v_cache_va + off, slot.v_cache_va + off, copy_len);
+                let a_off = (h as u64) * active_head_stride;
+                let s_off = (h as u64) * slot_head_stride;
+                push_op(self.k_cache_va + a_off, slot.k_cache_va + s_off, copy_len);
+                push_op(self.v_cache_va + a_off, slot.v_cache_va + s_off, copy_len);
             }
         }
 
@@ -2556,7 +2573,11 @@ impl Qwen4Engine {
         slot_id: u32,
     ) -> Result<(u32, u64), ExecError> {
         let idx = slot_id as usize;
-        if !self.graph_ready || idx >= self.num_prefix_slots || self.pos == 0 {
+        if !self.graph_ready
+            || idx >= self.num_prefix_slots
+            || self.pos == 0
+            || self.pos > self.prefix_max_seq
+        {
             return Err(ExecError::MissingStaticInfo);
         }
         let pos = self.pos;

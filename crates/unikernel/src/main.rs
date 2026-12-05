@@ -749,11 +749,12 @@ fn ipc_poll_loop(
                                 }
                             }
                             inference::kernels::STEP_MODE_CACHE_INFO => {
-                                let (slots, max_seq, kv_tok_bytes) = eng.cache_info();
-                                let mut out = [0u8; 12];
+                                let (slots, max_seq, kv_tok_bytes, prefix_max_seq) = eng.cache_info();
+                                let mut out = [0u8; 16];
                                 out[0..4].copy_from_slice(&slots.to_le_bytes());
                                 out[4..8].copy_from_slice(&max_seq.to_le_bytes());
                                 out[8..12].copy_from_slice(&kv_tok_bytes.to_le_bytes());
+                                out[12..16].copy_from_slice(&prefix_max_seq.to_le_bytes());
                                 push_reply(shm, Message::new(MsgType::ModelAck, msg.seq, &out));
                             }
                             _ => {

@@ -196,7 +196,7 @@ fn main() -> ExitCode {
     let mut tokenizer_path: Option<PathBuf> = None;
     let mut listen = DEFAULT_LISTEN.to_string();
     let mut model_name = DEFAULT_MODEL_NAME.to_string();
-    let mut max_seq: u32 = 16_384;
+    let mut max_seq: u32 = 131_072;
     let mut loop_depth: u32 = 0; // 0 = auto (use adapter num_passes if present, else 1)
     let mut skip_load = false;
     let mut regraph = false;
@@ -246,7 +246,7 @@ fn main() -> ExitCode {
             }
             "--max-seq" => {
                 i += 1;
-                max_seq = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(16_384);
+                max_seq = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(131_072);
             }
             "--loop-depth" => {
                 i += 1;

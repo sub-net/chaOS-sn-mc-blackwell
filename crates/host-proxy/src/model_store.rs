@@ -194,6 +194,7 @@ pub struct ShmClient {
     prefix_slots: Vec<Option<PrefixEntry>>,
     prefix_clock: u64,
     max_seq_len: u32,
+    prefix_max_seq: usize,
 }
 
 // SAFETY: Synchronized externally behind a `Mutex<ShmClient>` for serialized GPU access.
@@ -214,7 +215,8 @@ impl ShmClient {
             seq: AtomicU64::new(100),
             prefix_slots: Vec::new(),
             prefix_clock: 0,
-            max_seq_len: 16_384,
+            max_seq_len: 131_072,
+            prefix_max_seq: 32_768,
         })
     }
 
@@ -237,9 +239,15 @@ impl ShmClient {
         let slots = u32::from_le_bytes(rp[0..4].try_into().unwrap()) as usize;
         let max_seq = u32::from_le_bytes(rp[4..8].try_into().unwrap());
         let kv_tok_bytes = u32::from_le_bytes(rp[8..12].try_into().unwrap());
+        let prefix_max_seq = if rp.len() >= 16 {
+            u32::from_le_bytes(rp[12..16].try_into().unwrap()) as usize
+        } else {
+            max_seq as usize
+        };
         self.prefix_slots = vec![None; slots];
         self.prefix_clock = 0;
         self.max_seq_len = max_seq.max(256);
+        self.prefix_max_seq = prefix_max_seq.max(256);
         Ok((slots, self.max_seq_len, kv_tok_bytes))
     }
 
@@ -399,7 +407,10 @@ impl ShmClient {
         prev2: u32,
         prev1: u32,
     ) -> Result<u64, String> {
-        if self.prefix_slots.is_empty() || tokens.len() < 32 {
+        if self.prefix_slots.is_empty()
+            || tokens.len() < 32
+            || tokens.len() > self.prefix_max_seq
+        {
             return Ok(0);
         }
         // If an identical `(tokens, loop_depth)` is already cached, just refresh LRU.
@@ -570,21 +581,22 @@ impl ShmClient {
                 (0, eos_id, eos_id, 0, 0)
             };
 
-        // 2. Build sorted checkpoint boundaries strictly inside `(cur_pos .. n_tok)`.
+        // 2. Build sorted checkpoint boundaries strictly inside `(cur_pos .. n_tok)` within `prefix_max_seq`.
         let mut cps: Vec<usize> = Vec::new();
-        if !self.prefix_slots.is_empty() && n_tok >= 32 {
+        let cp_cap = (n_tok - 1).min(self.prefix_max_seq);
+        if !self.prefix_slots.is_empty() && n_tok >= 32 && cp_cap > cur_pos {
             for &sp in split_points {
-                if sp >= 64 && sp > cur_pos && sp < n_tok {
+                if sp >= 64 && sp > cur_pos && sp <= cp_cap {
                     cps.push(sp);
                 }
             }
             let mut blk = ((cur_pos / 2048) + 1) * 2048;
-            while blk < n_tok - 1 {
+            while blk < cp_cap {
                 cps.push(blk);
                 blk += 2048;
             }
-            if n_tok - 1 > cur_pos && n_tok - 1 >= 32 {
-                cps.push(n_tok - 1);
+            if cp_cap >= 32 && cp_cap > cur_pos {
+                cps.push(cp_cap);
             }
             cps.sort_unstable();
             cps.dedup();

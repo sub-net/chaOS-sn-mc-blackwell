@@ -141,6 +141,47 @@ __device__ __forceinline__ __half2 e2m1x2_to_h2(uint32_t byte_pair) {
     return *reinterpret_cast<const __half2 *>(&h2_bits);
 }
 
+// Native sm_120a single-instruction f32x2 -> NVFP4 E2M1x2 (lo in low nibble, hi in high nibble)
+__device__ __forceinline__ uint8_t f32x2_to_e2m1x2(float lo, float hi) {
+    uint32_t out;
+    asm("{ .reg .b8 r; cvt.rn.satfinite.e2m1x2.f32 r, %2, %1; cvt.u32.u8 %0, r; }"
+        : "=r"(out) : "f"(lo), "f"(hi));
+    return static_cast<uint8_t>(out);
+}
+
+// 16-lane sub-warp max reduction (zero shared memory, 4 warp shuffles)
+__device__ __forceinline__ float block16_max(float v) {
+    v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 8));
+    v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 4));
+    v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 2));
+    v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 1));
+    return v;
+}
+
+// NVFP4 KV cache row stride per (kv_head, token) for head_dim=256:
+//   [0..128)   128 B packed e2m1x2 (32 x u32, 8 nibbles per warp lane)
+//   [128..160)  32 B FP16 block scales (16 x __half, 1 per 16 elements)
+static constexpr uint64_t KV_NVFP4_ROW_BYTES = 160u;
+
+__device__ __forceinline__ void store_kv_nvfp4_row(
+    uint8_t *__restrict__ row,
+    uint32_t d,
+    float val
+) {
+    float amax = block16_max(fabsf(val));
+    float sc = fmaxf(amax * (1.0f / 6.0f), 1e-7f);
+    __half sc_h = __float2half(sc);
+    float inv_sc = 1.0f / __half2float(sc_h);
+    float q = val * inv_sc;
+    float q_hi = __shfl_down_sync(0xFFFFFFFFu, q, 1);
+    if ((d & 1u) == 0u) {
+        row[d >> 1] = f32x2_to_e2m1x2(q, q_hi);
+    }
+    if ((d & 15u) == 0u) {
+        reinterpret_cast<__half *>(row + 128u)[d >> 4] = sc_h;
+    }
+}
+
 __device__ __forceinline__ float dot16_h2_u4(
     __half2 w0, __half2 w1, __half2 w2, __half2 w3,
     __half2 w4, __half2 w5, __half2 w6, __half2 w7,
@@ -962,8 +1003,8 @@ extern "C" __global__ void k_qsa_qkv_proj(
 extern "C" __global__ void k_qsa_qk_rope_cache(
     float *__restrict__ q_out,
     float *__restrict__ gate_out,
-    uint16_t *__restrict__ k_cache,
-    uint16_t *__restrict__ v_cache,
+    uint8_t *__restrict__ k_cache,
+    uint8_t *__restrict__ v_cache,
     const float *__restrict__ q_gate_raw,
     const float *__restrict__ k_raw,
     const float *__restrict__ v_raw,
@@ -1040,14 +1081,14 @@ extern "C" __global__ void k_qsa_qk_rope_cache(
             float x1 = s_x[pair + 32u];
             res = (d < 32u) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
         }
-        uint64_t idx = (static_cast<uint64_t>(kh) * max_seq_len + pos) * 256u + d;
-        k_cache[idx] = f32_to_bf16(res);
-        v_cache[idx] = f32_to_bf16(vv);
+        uint64_t row_off = (static_cast<uint64_t>(kh) * max_seq_len + pos) * KV_NVFP4_ROW_BYTES;
+        store_kv_nvfp4_row(k_cache + row_off, d, res);
+        store_kv_nvfp4_row(v_cache + row_off, d, vv);
     }
 }
 
 // ---------------------------------------------------------------------------
-// 13. QSA 8-Warp Parallel FlashDecoding + Sigmoid Gate + per-head INT8 quant
+// 13. QSA 8-Warp Parallel FlashDecoding (NVFP4 KV) + Sigmoid Gate + per-head INT8 quant
 //     Grid: (16, 1, 1), Block: (256, 1, 1) — writes ATTN_MID_I8 + ATTN_MID_SC[16]!
 // ---------------------------------------------------------------------------
 extern "C" __global__ void k_qsa_gqa_decode(
@@ -1055,8 +1096,8 @@ extern "C" __global__ void k_qsa_gqa_decode(
     float *__restrict__ attn_out_sc,
     const float *__restrict__ q,
     const float *__restrict__ gate,
-    const uint16_t *__restrict__ k_cache,
-    const uint16_t *__restrict__ v_cache,
+    const uint8_t *__restrict__ k_cache,
+    const uint8_t *__restrict__ v_cache,
     const uint32_t *__restrict__ pos_ptr,
     uint32_t max_seq_len
 ) {
@@ -1075,11 +1116,14 @@ extern "C" __global__ void k_qsa_gqa_decode(
     float4 qa = q4[lane * 2u];
     float4 qb = q4[lane * 2u + 1u];
     const float sc = 0.0625f;
-    qa.x *= sc; qa.y *= sc; qa.z *= sc; qa.w *= sc;
-    qb.x *= sc; qb.y *= sc; qb.z *= sc; qb.w *= sc;
+    __half2 qh0 = __floats2half2_rn(qa.x * sc, qa.y * sc);
+    __half2 qh1 = __floats2half2_rn(qa.z * sc, qa.w * sc);
+    __half2 qh2 = __floats2half2_rn(qb.x * sc, qb.y * sc);
+    __half2 qh3 = __floats2half2_rn(qb.z * sc, qb.w * sc);
 
-    const uint16_t *k_head = k_cache + static_cast<uint64_t>(kh) * max_seq_len * 256u;
-    const uint16_t *v_head = v_cache + static_cast<uint64_t>(kh) * max_seq_len * 256u;
+    const uint8_t *k_head = k_cache + static_cast<uint64_t>(kh) * max_seq_len * KV_NVFP4_ROW_BYTES;
+    const uint8_t *v_head = v_cache + static_cast<uint64_t>(kh) * max_seq_len * KV_NVFP4_ROW_BYTES;
+    const uint32_t blk_idx = lane >> 1;
 
     float m = -1e30f;
     float l = 0.0f;
@@ -1087,12 +1131,18 @@ extern "C" __global__ void k_qsa_gqa_decode(
     float o4 = 0.0f, o5 = 0.0f, o6 = 0.0f, o7 = 0.0f;
 
     for (uint32_t t = warp_id; t < seq_len; t += 8u) {
-        const uint4 *k8p = reinterpret_cast<const uint4 *>(k_head + static_cast<uint64_t>(t) * 256u);
-        const uint4 *v8p = reinterpret_cast<const uint4 *>(v_head + static_cast<uint64_t>(t) * 256u);
-        uint4 k8 = __ldg(k8p + lane);
-        uint4 v8 = __ldg(v8p + lane);
+        const uint8_t *k_row = k_head + static_cast<uint64_t>(t) * KV_NVFP4_ROW_BYTES;
+        const uint8_t *v_row = v_head + static_cast<uint64_t>(t) * KV_NVFP4_ROW_BYTES;
+        uint32_t k_pk = __ldg(reinterpret_cast<const uint32_t *>(k_row) + lane);
+        uint32_t v_pk = __ldg(reinterpret_cast<const uint32_t *>(v_row) + lane);
+        float k_sc = __half2float(__ldg(reinterpret_cast<const __half *>(k_row + 128u) + blk_idx));
+        float v_sc = __half2float(__ldg(reinterpret_cast<const __half *>(v_row + 128u) + blk_idx));
 
-        float dot = dot8_bf16(k8, qa, qb, 0.0f);
+        __half2 kacc = __hmul2(e2m1x2_to_h2(k_pk & 0xFFu), qh0);
+        kacc = __hfma2(e2m1x2_to_h2((k_pk >> 8) & 0xFFu), qh1, kacc);
+        kacc = __hfma2(e2m1x2_to_h2((k_pk >> 16) & 0xFFu), qh2, kacc);
+        kacc = __hfma2(e2m1x2_to_h2((k_pk >> 24) & 0xFFu), qh3, kacc);
+        float dot = (__low2float(kacc) + __high2float(kacc)) * k_sc;
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
@@ -1101,14 +1151,19 @@ extern "C" __global__ void k_qsa_gqa_decode(
         float m_new = fmaxf(m, dot);
         float alpha = expf(m - m_new);
         float p = expf(dot - m_new);
-        o0 = fmaf(o0, alpha, p * bf16_to_f32(static_cast<uint16_t>(v8.x & 0xFFFFu)));
-        o1 = fmaf(o1, alpha, p * bf16_to_f32(static_cast<uint16_t>(v8.x >> 16)));
-        o2 = fmaf(o2, alpha, p * bf16_to_f32(static_cast<uint16_t>(v8.y & 0xFFFFu)));
-        o3 = fmaf(o3, alpha, p * bf16_to_f32(static_cast<uint16_t>(v8.y >> 16)));
-        o4 = fmaf(o4, alpha, p * bf16_to_f32(static_cast<uint16_t>(v8.z & 0xFFFFu)));
-        o5 = fmaf(o5, alpha, p * bf16_to_f32(static_cast<uint16_t>(v8.z >> 16)));
-        o6 = fmaf(o6, alpha, p * bf16_to_f32(static_cast<uint16_t>(v8.w & 0xFFFFu)));
-        o7 = fmaf(o7, alpha, p * bf16_to_f32(static_cast<uint16_t>(v8.w >> 16)));
+        float pv = p * v_sc;
+        __half2 v01 = e2m1x2_to_h2(v_pk & 0xFFu);
+        __half2 v23 = e2m1x2_to_h2((v_pk >> 8) & 0xFFu);
+        __half2 v45 = e2m1x2_to_h2((v_pk >> 16) & 0xFFu);
+        __half2 v67 = e2m1x2_to_h2((v_pk >> 24) & 0xFFu);
+        o0 = fmaf(o0, alpha, pv * __low2float(v01));
+        o1 = fmaf(o1, alpha, pv * __high2float(v01));
+        o2 = fmaf(o2, alpha, pv * __low2float(v23));
+        o3 = fmaf(o3, alpha, pv * __high2float(v23));
+        o4 = fmaf(o4, alpha, pv * __low2float(v45));
+        o5 = fmaf(o5, alpha, pv * __high2float(v45));
+        o6 = fmaf(o6, alpha, pv * __low2float(v67));
+        o7 = fmaf(o7, alpha, pv * __high2float(v67));
         l = l * alpha + p;
         m = m_new;
     }
@@ -2496,8 +2551,8 @@ extern "C" __global__ void k_b_qsa_qkv_proj(
 extern "C" __global__ void k_b_qsa_qk_rope_cache(
     float *__restrict__ q_out,
     float *__restrict__ gate_out,
-    uint16_t *__restrict__ k_cache,
-    uint16_t *__restrict__ v_cache,
+    uint8_t *__restrict__ k_cache,
+    uint8_t *__restrict__ v_cache,
     const float *__restrict__ q_gate_raw,
     const float *__restrict__ k_raw,
     const float *__restrict__ v_raw,
@@ -2579,14 +2634,14 @@ extern "C" __global__ void k_b_qsa_qk_rope_cache(
             float x1 = s_x[pair + 32u];
             res = (d < 32u) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
         }
-        uint64_t idx = (static_cast<uint64_t>(kh) * max_seq_len + pos) * 256u + d;
-        k_cache[idx] = f32_to_bf16(res);
-        v_cache[idx] = f32_to_bf16(vv);
+        uint64_t row_off = (static_cast<uint64_t>(kh) * max_seq_len + pos) * KV_NVFP4_ROW_BYTES;
+        store_kv_nvfp4_row(k_cache + row_off, d, res);
+        store_kv_nvfp4_row(v_cache + row_off, d, vv);
     }
 }
 
 // ---------------------------------------------------------------------------
-// 32. Batched Causal QSA FlashDecoding (GQA 16:2, head_dim=256) + Sigmoid Gate
+// 32. Batched Causal QSA FlashDecoding (NVFP4 KV, GQA 16:2, head_dim=256) + Sigmoid Gate
 //     Grid: (16, 16, 1), Block: (256, 1, 1) — 256 blocks saturate all 170 SMs!
 // ---------------------------------------------------------------------------
 extern "C" __global__ void k_b_qsa_gqa_prefill(
@@ -2594,8 +2649,8 @@ extern "C" __global__ void k_b_qsa_gqa_prefill(
     float *__restrict__ attn_out_sc,
     const float *__restrict__ q,
     const float *__restrict__ gate,
-    const uint16_t *__restrict__ k_cache,
-    const uint16_t *__restrict__ v_cache,
+    const uint8_t *__restrict__ k_cache,
+    const uint8_t *__restrict__ v_cache,
     const uint32_t *__restrict__ pos_ptr,
     uint32_t max_seq_len,
     const uint32_t *__restrict__ batch_ptr
@@ -2618,11 +2673,14 @@ extern "C" __global__ void k_b_qsa_gqa_prefill(
     float4 qa = q4[lane * 2u];
     float4 qb = q4[lane * 2u + 1u];
     const float sc = 0.0625f;
-    qa.x *= sc; qa.y *= sc; qa.z *= sc; qa.w *= sc;
-    qb.x *= sc; qb.y *= sc; qb.z *= sc; qb.w *= sc;
+    __half2 qh0 = __floats2half2_rn(qa.x * sc, qa.y * sc);
+    __half2 qh1 = __floats2half2_rn(qa.z * sc, qa.w * sc);
+    __half2 qh2 = __floats2half2_rn(qb.x * sc, qb.y * sc);
+    __half2 qh3 = __floats2half2_rn(qb.z * sc, qb.w * sc);
 
-    const uint16_t *k_head = k_cache + static_cast<uint64_t>(kh) * max_seq_len * 256u;
-    const uint16_t *v_head = v_cache + static_cast<uint64_t>(kh) * max_seq_len * 256u;
+    const uint8_t *k_head = k_cache + static_cast<uint64_t>(kh) * max_seq_len * KV_NVFP4_ROW_BYTES;
+    const uint8_t *v_head = v_cache + static_cast<uint64_t>(kh) * max_seq_len * KV_NVFP4_ROW_BYTES;
+    const uint32_t blk_idx = lane >> 1;
 
     float m = -1e30f;
     float l = 0.0f;
@@ -2630,12 +2688,18 @@ extern "C" __global__ void k_b_qsa_gqa_prefill(
     float o4 = 0.0f, o5 = 0.0f, o6 = 0.0f, o7 = 0.0f;
 
     for (uint32_t t = warp_id; t < seq_len; t += 8u) {
-        const uint4 *k8p = reinterpret_cast<const uint4 *>(k_head + static_cast<uint64_t>(t) * 256u);
-        const uint4 *v8p = reinterpret_cast<const uint4 *>(v_head + static_cast<uint64_t>(t) * 256u);
-        uint4 k8 = __ldg(k8p + lane);
-        uint4 v8 = __ldg(v8p + lane);
+        const uint8_t *k_row = k_head + static_cast<uint64_t>(t) * KV_NVFP4_ROW_BYTES;
+        const uint8_t *v_row = v_head + static_cast<uint64_t>(t) * KV_NVFP4_ROW_BYTES;
+        uint32_t k_pk = __ldg(reinterpret_cast<const uint32_t *>(k_row) + lane);
+        uint32_t v_pk = __ldg(reinterpret_cast<const uint32_t *>(v_row) + lane);
+        float k_sc = __half2float(__ldg(reinterpret_cast<const __half *>(k_row + 128u) + blk_idx));
+        float v_sc = __half2float(__ldg(reinterpret_cast<const __half *>(v_row + 128u) + blk_idx));
 
-        float dot = dot8_bf16(k8, qa, qb, 0.0f);
+        __half2 kacc = __hmul2(e2m1x2_to_h2(k_pk & 0xFFu), qh0);
+        kacc = __hfma2(e2m1x2_to_h2((k_pk >> 8) & 0xFFu), qh1, kacc);
+        kacc = __hfma2(e2m1x2_to_h2((k_pk >> 16) & 0xFFu), qh2, kacc);
+        kacc = __hfma2(e2m1x2_to_h2((k_pk >> 24) & 0xFFu), qh3, kacc);
+        float dot = (__low2float(kacc) + __high2float(kacc)) * k_sc;
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
@@ -2644,14 +2708,19 @@ extern "C" __global__ void k_b_qsa_gqa_prefill(
         float m_new = fmaxf(m, dot);
         float alpha = expf(m - m_new);
         float p = expf(dot - m_new);
-        o0 = fmaf(o0, alpha, p * bf16_to_f32(static_cast<uint16_t>(v8.x & 0xFFFFu)));
-        o1 = fmaf(o1, alpha, p * bf16_to_f32(static_cast<uint16_t>(v8.x >> 16)));
-        o2 = fmaf(o2, alpha, p * bf16_to_f32(static_cast<uint16_t>(v8.y & 0xFFFFu)));
-        o3 = fmaf(o3, alpha, p * bf16_to_f32(static_cast<uint16_t>(v8.y >> 16)));
-        o4 = fmaf(o4, alpha, p * bf16_to_f32(static_cast<uint16_t>(v8.z & 0xFFFFu)));
-        o5 = fmaf(o5, alpha, p * bf16_to_f32(static_cast<uint16_t>(v8.z >> 16)));
-        o6 = fmaf(o6, alpha, p * bf16_to_f32(static_cast<uint16_t>(v8.w & 0xFFFFu)));
-        o7 = fmaf(o7, alpha, p * bf16_to_f32(static_cast<uint16_t>(v8.w >> 16)));
+        float pv = p * v_sc;
+        __half2 v01 = e2m1x2_to_h2(v_pk & 0xFFu);
+        __half2 v23 = e2m1x2_to_h2((v_pk >> 8) & 0xFFu);
+        __half2 v45 = e2m1x2_to_h2((v_pk >> 16) & 0xFFu);
+        __half2 v67 = e2m1x2_to_h2((v_pk >> 24) & 0xFFu);
+        o0 = fmaf(o0, alpha, pv * __low2float(v01));
+        o1 = fmaf(o1, alpha, pv * __high2float(v01));
+        o2 = fmaf(o2, alpha, pv * __low2float(v23));
+        o3 = fmaf(o3, alpha, pv * __high2float(v23));
+        o4 = fmaf(o4, alpha, pv * __low2float(v45));
+        o5 = fmaf(o5, alpha, pv * __high2float(v45));
+        o6 = fmaf(o6, alpha, pv * __low2float(v67));
+        o7 = fmaf(o7, alpha, pv * __high2float(v67));
         l = l * alpha + p;
         m = m_new;
     }
