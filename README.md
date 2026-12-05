@@ -1,6 +1,6 @@
 # chaOS-sn-mc-blackwell
 
-Bare-metal Ring-0 Rust LLM inference engine for **Qwen4-35B-A3B NVFP4**, **DFlash2** block speculative decoding, and **Looped-Qwen4 (`T=3`)** running directly on an **NVIDIA Blackwell GB202 (RTX 5090 / RTX PRO 6000)** via [chaOS](https://github.com/sub-net/chaOS).
+Bare-metal Ring-0 Rust LLM inference engine for **Qwen4-35B-A3B NVFP4**, **DFlash2** block speculative decoding, and **Looped-Qwen4 (`T=3`)** running directly on an **NVIDIA Blackwell GB202 (RTX 5090 / RTX PRO 6000)** via [chaOS](https://github.com/sub-net/chaOS), built by [Sub-Net](https://sub-net.at).
 
 No Linux guest OS. No NVIDIA kernel module inside the VM. No CUDA runtime. No Python at serving time.
 
@@ -20,28 +20,13 @@ Single RTX 5090 (32 GiB GDDR7) via PCIe VFIO passthrough into a direct-boot PVH 
 
 ## Architecture
 
-```
-HTTP/SSE OpenAI client (Open WebUI, agents, curl)
-        |  POST /v1/chat/completions
-        v
-  host-proxy (Linux, pure Rust)
-   - Qwen4 tiktoken tokenizer, <think> split, OpenAI tool_calls parser
-   - mmap CHQ4NVF4 v5: MADV_WILLNEED embed_tokens (969 MiB) + MADV_RANDOM 19 GiB PLE table
-   - Lock-free ivshmem-plain SPSC rings + 8 MiB bulk window (/dev/shm)
-        |
-        v  Zero-copy PCIe BAR2 ivshmem
-  chaOS Ring-0 Unikernel (BOOTX64 PVH ELF, no_std Rust, 1 GiB huge pages)
-   - Direct PCIe ECAM + VFIO BAR0/BAR1 mapping
-   - GB202 FSP Chain-of-Trust -> GSP-RM R620 MSGQ bring-up
-   - Async Copy Engine (0xCAB5) + Compute Channel (0xCEC0) on shared 57-bit MMU V3 VASpace
-   - GDDR7-resident QMD v5.0 & CB0 rings (8,192 slots) with SKED DEPENDENT_QMD0 chaining
-   - 66 zero-spill sm_120a kernels:
-       * HMMA.16816.F32 Tensor Core expert-grouped NVFP4 MoE (LDG.128 + e2m1x2/e4m3x2 PTX)
-       * IDP.4A / IMMA.16832 row-wise INT8 dense projections, lm_head, Hyper-Connections
-       * Fused per-head INT8 quantization inside Gated DeltaNet (GDN) and QSA GQA
-       * DFlash2 5-layer sliding-window block drafter + single-launch GDN/PLE verify-commit
-       * Looped-Qwen4 Open-Channel v4 workspace entry + 4 QSA cross-pass mixers (54 GDN / 18 KV slots)
-```
+![chaOS-sn-mc-blackwell Bare-Metal Ring-0 Architecture](docs/architecture.svg)
+
+*Source: [`docs/architecture.d2`](docs/architecture.d2), rendered to self-contained SVG via [d.sub-net.at](https://d.sub-net.at/llms.txt) (`D2 + ELK`).*
+
+- **Host proxy (`crates/host-proxy`):** 641 KiB pure Rust OpenAI HTTP/SSE server with Qwen4 `tiktoken` tokenizer, `<think>` separation, OpenAI `tool_calls` parsing, `MADV_WILLNEED` embeddings (`969 MiB`), `MADV_RANDOM` PLE table (`19.1 GiB`), and lock-free `ivshmem-plain` SPSC rings + `8 MiB` bulk window.
+- **`chaOS` Ring-0 unikernel (`crates/unikernel`):** 829 KiB `no_std` PVH ELF (~60 ms cold boot, `1 GiB` identity huge pages). Uses `chaos-drv-gb202` for VFIO BAR0/BAR1 mapping, FSP Chain-of-Trust -> GSP-RM R620 MSGQ bring-up, Async Copy Engine (`0xCAB5`, `19.58 GiB` in `4.22 s`), and Compute Channel (`0xCEC0`, `8,192`-slot GDDR7 QMD v5.0 / CB0 rings with `4,183` SKED `DEPENDENT_QMD0` chains).
+- **RTX 5090 `sm_120a` kernels (`kernels/qwen4_sm120a.cu`):** 66 zero-spill kernels — `HMMA.16816.F32` Tensor Core expert-grouped NVFP4 MoE (`LDG.128` + `e2m1x2`/`e4m3x2`), `IDP.4A`/`IMMA.16832` INT8 dense layers, fused per-head INT8 quantization inside GDN + QSA (`54` GDN / `18` KV slots for `T=3`), `DFlash2` 5-layer sliding-window drafter with exact `temperature >= 0` Gumbel-max verification, and `Looped-Qwen4` Open-Channel v4 (`22.8 MB`).
 
 ## Repository Layout
 
@@ -124,4 +109,4 @@ host-proxy shutdown
 ## Credits & Licensing
 
 - **Clean-room MIT source code only.** Do not commit NVIDIA firmware (`gsp_*.bin`, `fmc.bin`), compiled `.cubin`/`qwen4_kernels.bin` blobs, or model weights.
-- Built on [chaOS](https://github.com/sub-net/chaOS). Supports `Qwen4-35B-A3B-NVFP4`, `DFlash2` block speculative drafting, and [Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) (MIT, Jason Titus / `loopedqwen-next`).
+- Built by [Sub-Net](https://sub-net.at) on [chaOS](https://github.com/sub-net/chaOS). Supports `Qwen4-35B-A3B-NVFP4`, `DFlash2` block speculative drafting, and [Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) (MIT, Jason Titus / `loopedqwen-next`).

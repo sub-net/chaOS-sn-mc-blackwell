@@ -1,0 +1,243 @@
+# chaOS-sn-mc-blackwell — Bare-Metal Ring-0 RTX 5090 + Qwen4-35B-A3B Architecture
+# Regenerate via Sub-Net Kroki / D2:
+#   curl -fsS -X POST -H 'Content-Type: text/plain' --data-binary @docs/architecture.d2 \
+#     "https://d.sub-net.at/d2/svg?layout=elk" > docs/architecture.svg
+
+vars: {
+  d2-config: {
+    pad: 28
+  }
+}
+
+style: {
+  fill: "#151C24"
+}
+
+direction: right
+grid-rows: 2
+grid-gap: 24
+
+classes: {
+  zone-host: {
+    style: {
+      fill: "#1E2A36"
+      stroke: "#48637D"
+      stroke-width: 2
+      font-size: 22
+      font-color: "#DCE6F0"
+      bold: true
+      border-radius: 10
+    }
+  }
+  zone-chaos: {
+    style: {
+      fill: "#162A22"
+      stroke: "#27AE60"
+      stroke-width: 3
+      font-size: 22
+      font-color: "#2ECC71"
+      bold: true
+      border-radius: 10
+    }
+  }
+  zone-gpu: {
+    style: {
+      fill: "#1B2531"
+      stroke: "#5DADE2"
+      stroke-width: 2
+      font-size: 22
+      font-color: "#85C1E9"
+      bold: true
+      border-radius: 10
+    }
+  }
+  zone-base: {
+    style: {
+      fill: "#19222C"
+      stroke: "#27AE60"
+      stroke-width: 2
+      stroke-dash: 4
+      font-size: 20
+      font-color: "#A9DFBF"
+      bold: true
+      border-radius: 10
+    }
+  }
+  card: {
+    style: {
+      fill: "#243342"
+      stroke: "#48637D"
+      stroke-width: 2
+      font-size: 18
+      font-color: "#F0F4F8"
+      border-radius: 8
+    }
+  }
+  card-green: {
+    style: {
+      fill: "#1B3B2B"
+      stroke: "#27AE60"
+      stroke-width: 2
+      font-size: 18
+      font-color: "#EAFAF1"
+      border-radius: 8
+    }
+  }
+  card-dark: {
+    style: {
+      fill: "#151C24"
+      stroke: "#27AE60"
+      stroke-width: 2
+      font-size: 18
+      font-color: "#F0F4F8"
+      border-radius: 8
+    }
+  }
+  card-blue: {
+    style: {
+      fill: "#1B2E40"
+      stroke: "#5DADE2"
+      stroke-width: 2
+      font-size: 18
+      font-color: "#EBF5FB"
+      border-radius: 8
+    }
+  }
+  client: {
+    style: {
+      fill: "#2C3E50"
+      stroke: "#27AE60"
+      stroke-width: 2
+      font-size: 18
+      font-color: "#FFFFFF"
+      bold: true
+      border-radius: 10
+    }
+  }
+  edge-main: {
+    style: {
+      stroke: "#27AE60"
+      stroke-width: 3
+      font-size: 18
+      font-color: "#A9DFBF"
+      bold: true
+      italic: false
+    }
+  }
+  edge-base: {
+    style: {
+      stroke: "#27AE60"
+      stroke-width: 2
+      stroke-dash: 4
+      font-size: 17
+      font-color: "#A9DFBF"
+      italic: false
+    }
+  }
+}
+
+# ---------- TOP PIPELINE (LEFT -> RIGHT) ----------
+pipeline: "Request & Bare-Metal Inference Path  ·  sub-net.at  ·  github.com/sub-net" {
+  style: {
+    fill: transparent
+    stroke: transparent
+    font-size: 24
+    font-color: "#8599AD"
+    bold: true
+  }
+  direction: right
+
+  clients: "1. OpenAI Clients" {
+    class: zone-host
+    grid-columns: 1
+    grid-gap: 14
+
+    api: "Open WebUI · Agents · curl\nPOST /v1/chat/completions (SSE)" {
+      class: client
+    }
+    mode_t3: "local-qwen4-38b (-loop)\nT=3 Looped (72L) · 439 tok/s" {
+      class: card-green
+    }
+    mode_t1: "local-qwen4-38b-fast\nT=1 Stock (40L) · 734 tok/s\n0 ms per-request switch" {
+      class: card-dark
+    }
+  }
+
+  host: "2. Linux Host Proxy (Pure Rust)" {
+    class: zone-host
+    grid-columns: 1
+    grid-gap: 14
+
+    proxy: "host-proxy (641 KiB)\nHTTP/SSE · Qwen4 Tiktoken\n<think> split · OpenAI tool_calls" {
+      class: card
+    }
+    mmap: "CHQ4NVF4 v5 mmap (39.6 GiB)\n969 MiB embed (MADV_WILLNEED)\n19.1 GiB PLE (MADV_RANDOM)" {
+      class: card
+    }
+    ivshm: "ivshmem-plain (/dev/shm)\nLock-Free SPSC Rings\n8 MiB Zero-Copy Bulk Window" {
+      class: card-dark
+    }
+  }
+
+  vm: "3. chaOS Ring-0 Unikernel (PVH)" {
+    class: zone-chaos
+    grid-columns: 1
+    grid-gap: 14
+
+    boot: "BOOTX64 PVH ELF (829 KiB · ~60 ms Boot)\nNo Linux · No CUDA · No Python\n1 GiB Identity Huge Pages (512 GiB)" {
+      class: card-dark
+    }
+    gsp: "chaos-drv-gb202 (Clean-Room MIT)\nVFIO BAR0/BAR1 · FSP Chain-of-Trust\nGSP-RM R620 MSGQ · 57-bit MMU V3" {
+      class: card-green
+    }
+    dma: "Copy Engine (0xCAB5) · 8 MiB DMA\n19.58 GiB Weight Load in 4.22 s\nCompute (0xCEC0) · 4,183 SKED QMDs" {
+      class: card-green
+    }
+  }
+
+  gpu: "4. NVIDIA RTX 5090 (GB202 · 32 GiB)" {
+    class: zone-gpu
+    grid-columns: 1
+    grid-gap: 14
+
+    moe: "HMMA.16816.F32 Tensor Core MoE\n256 NVFP4 Experts (LDG.128)\nIDP.4A / IMMA.16832 INT8 Dense" {
+      class: card-blue
+    }
+    attn: "Fused Hybrid Attention (66 Kernels)\n54 GDN + 18 QSA Slots (T=3)\nFused Per-Head INT8 · 0 Spills" {
+      class: card-blue
+    }
+    spec: "DFlash2 + Looped-Qwen4 v4\n5L Draft · Gumbel-Max (temp >= 0)\n14/14 Parity · 1..8 Tokens / Step" {
+      class: card-green
+    }
+  }
+
+  clients <-> host: "HTTP / SSE\nTokens" {class: edge-main}
+  host <-> vm: "PCIe BAR2 ivshmem\nZero-Copy SPSC" {class: edge-main}
+  vm <-> gpu: "1 MMIO Doorbell\nper Decode Graph" {class: edge-main}
+}
+
+# ---------- BOTTOM CRATE STACK ----------
+foundation: "Built on chaOS Ring-0 Workspace (MIT · github.com/sub-net/chaOS)" {
+  class: zone-base
+  grid-columns: 4
+  grid-gap: 24
+
+  c1: "chaos + chaos-mm\nPVH / UEFI · GDT/IDT · APIC\n1 GiB Identity Paging (512 GiB)" {
+    class: card-dark
+    width: 530
+  }
+  c2: "chaos-pci + ivshmem\nDirect PCIe ECAM · MSI-X\nBAR0 / BAR1 / BAR2 Zero-Copy" {
+    class: card-dark
+    width: 530
+  }
+  c3: "chaos-drv-gb202\nFSP Chain-of-Trust · GSP-RM R620\nCE 0xCAB5 · Compute 0xCEC0" {
+    class: card-green
+    width: 530
+  }
+  c4: "chaOS-sn-mc-blackwell\ninference · unikernel · host-proxy\n66 Zero-Spill sm_120a Kernels" {
+    class: card-green
+    width: 530
+  }
+}
+
+# End of diagram
