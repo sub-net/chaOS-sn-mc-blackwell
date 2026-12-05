@@ -634,7 +634,8 @@ fn ipc_poll_loop(
                         let mode = u32::from_le_bytes(p[4..8].try_into().unwrap());
                         match mode {
                             inference::kernels::STEP_MODE_DF_MASK_INIT => {
-                                if let Some(bulk) = shm_bulk_slice(shm, 4096) {
+                                let embed_bytes = eng.embed_bytes();
+                                if let Some(bulk) = shm_bulk_slice(shm, embed_bytes) {
                                     match eng.set_df_mask(bar0, bar1.as_ref(), bulk) {
                                         Ok(()) => push_reply(shm, Message::new(MsgType::ModelAck, msg.seq, &[])),
                                         Err(_) => send_error(shm, msg.seq, 13),
@@ -644,7 +645,8 @@ fn ipc_poll_loop(
                                 }
                             }
                             inference::kernels::STEP_MODE_DF_DRAFT => {
-                                if let Some(bulk) = shm_bulk_slice(shm, 4096) {
+                                let embed_bytes = eng.embed_bytes();
+                                if let Some(bulk) = shm_bulk_slice(shm, embed_bytes) {
                                     match eng.step_draft(bar0, bar1.as_ref(), arg0, bulk) {
                                         Ok((draft_ids, gpu_ns)) => {
                                             let mut out = [0u8; 36];
@@ -664,7 +666,7 @@ fn ipc_poll_loop(
                                 }
                             }
                             inference::kernels::STEP_MODE_DF_VERIFY => {
-                                let byte_len = (arg0 as usize).saturating_mul(8192);
+                                let byte_len = (arg0 as usize).saturating_mul(eng.pair_bytes());
                                 if p.len() >= 36
                                     && let Some(bulk) = shm_bulk_slice(shm, byte_len)
                                 {
@@ -839,7 +841,8 @@ fn ipc_poll_loop(
                                 if b >= 1
                                     && b <= inference::kernels::MAX_BATCH_SLOTS
                                     && p.len() >= 12 + b * 4
-                                    && let Some(bulk) = shm_bulk_slice(shm, b * 8192)
+                                    && let Some(bulk) =
+                                        shm_bulk_slice(shm, b.saturating_mul(eng.pair_bytes()))
                                 {
                                     let mut slots = [0u32; inference::kernels::MAX_BATCH_SLOTS];
                                     for bi in 0..b {
@@ -885,7 +888,8 @@ fn ipc_poll_loop(
                             _ => {
                                 let tok_count = arg0;
                                 let want_sample = mode != 0;
-                                let byte_len = (tok_count as usize).saturating_mul(8192);
+                                let byte_len =
+                                    (tok_count as usize).saturating_mul(eng.pair_bytes());
                                 if let Some(bulk) = shm_bulk_slice(shm, byte_len) {
                                     match eng.step_tokens(bar0, bar1.as_ref(), bulk, tok_count, want_sample) {
                                         Ok((tok_id, gpu_ns)) => {

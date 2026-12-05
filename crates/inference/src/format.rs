@@ -4,9 +4,10 @@
 use core::mem::{align_of, size_of};
 
 pub const MODEL_MAGIC: [u8; 8] = *b"CHQ4NVF4";
-pub const MODEL_VERSION: u32 = 5;
-pub const NUM_LAYERS: usize = 40;
-pub const NUM_EXPERTS: usize = 256;
+pub const MODEL_VERSION: u32 = 6;
+/// Maximum decoder layers supported in a single 16 KiB `CHQ4NVF4` v6 header
+/// (covers 40L `Qwen4-35B-A3B` and 48L `Qwen3.8-Flash-Next`, up to 64L).
+pub const MAX_LAYERS: usize = 64;
 pub const LOOP_MAX_PASSES: usize = 3;
 pub const LOOP_EXTRA_PASSES: usize = LOOP_MAX_PASSES - 1;
 pub const LOOP_NUM_MIXERS: usize = 4;
@@ -14,7 +15,6 @@ pub const LOOP_NUM_MIXERS: usize = 4;
 pub const DF2_NUM_LAYERS: usize = 5;
 pub const DF2_BLOCK_SIZE: usize = 8;
 pub const DF2_NUM_TAPS: usize = 5;
-pub const DF2_TARGET_LAYERS: [usize; DF2_NUM_TAPS] = [19, 23, 27, 31, 35];
 pub const DF2_WINDOW: u32 = 2048;
 pub const DF2_RING_CAP: u32 = 2112;
 pub const DF2_MASK_TOKEN_ID: u32 = 248_077;
@@ -46,6 +46,14 @@ pub struct DFlash2LayerOffsets {
 pub struct DFlash2Offsets {
     pub present: u32,
     pub mask_token_id: u32,
+    pub hidden_size: u32,
+    pub intermediate_size: u32,
+    pub num_q_heads: u32,
+    pub num_kv_heads: u32,
+    pub head_dim: u32,
+    pub rope_theta: f32,
+    pub target_layers: [u32; DF2_NUM_TAPS],
+    pub _pad: u32,
     pub fc: u64,
     pub hidden_norm: u64,
     pub norm: u64,
@@ -90,15 +98,9 @@ pub struct LoopOffsets {
     pub one_plus_dkappa_tanh: [[u64; LOOP_NUM_MIXERS]; LOOP_EXTRA_PASSES],
 }
 
-/// Expert weight/scale stride constants for Qwen4-35B-A3B-NVFP4 (`hidden=2048, moe_inter=512`).
-pub const EXP_GATE_UP_W_BYTES: u64 = 512 * 1024; // [512, 1024] U8
-pub const EXP_GATE_UP_S_BYTES: u64 = 512 * 128; // [512, 128] F8_E4M3
-pub const EXP_DOWN_W_BYTES: u64 = 2048 * 256; // [2048, 256] U8
-pub const EXP_DOWN_S_BYTES: u64 = 2048 * 32; // [2048, 32] F8_E4M3
-
 /// Offsets (relative to GPU `vram_base_va`) for one decoder layer's weights.
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct LayerOffsets {
     pub attn_hc_norm: u64,
     pub attn_hc_down: u64,
@@ -121,37 +123,10 @@ pub struct LayerOffsets {
     pub shared_down_proj: u64,
     pub shared_expert_gate: u64,
 
-    /// Contiguous `[256]` NVFP4 stacks: `[w_u8][s_fp8][s2_f32]` for gate, up, and down.
+    /// Contiguous `[num_experts]` NVFP4 stacks: `[w_u8][s_fp8][s2_f32]` for gate, up, and down.
     pub exp_gate_base: u64,
     pub exp_up_base: u64,
     pub exp_down_base: u64,
-}
-
-impl LayerOffsets {
-    #[inline]
-    pub const fn exp_gate_s_off(&self) -> u64 {
-        self.exp_gate_base + (NUM_EXPERTS as u64) * EXP_GATE_UP_W_BYTES
-    }
-    #[inline]
-    pub const fn exp_gate_s2_off(&self) -> u64 {
-        self.exp_gate_s_off() + (NUM_EXPERTS as u64) * EXP_GATE_UP_S_BYTES
-    }
-    #[inline]
-    pub const fn exp_up_s_off(&self) -> u64 {
-        self.exp_up_base + (NUM_EXPERTS as u64) * EXP_GATE_UP_W_BYTES
-    }
-    #[inline]
-    pub const fn exp_up_s2_off(&self) -> u64 {
-        self.exp_up_s_off() + (NUM_EXPERTS as u64) * EXP_GATE_UP_S_BYTES
-    }
-    #[inline]
-    pub const fn exp_down_s_off(&self) -> u64 {
-        self.exp_down_base + (NUM_EXPERTS as u64) * EXP_DOWN_W_BYTES
-    }
-    #[inline]
-    pub const fn exp_down_s2_off(&self) -> u64 {
-        self.exp_down_s_off() + (NUM_EXPERTS as u64) * EXP_DOWN_S_BYTES
-    }
 }
 
 /// Fixed 16 KiB-bounded header at byte 0 of `qwen4-35b-a3b-nvfp4.chaosbin`.
@@ -207,7 +182,7 @@ pub struct ModelHeader {
     pub ple_table_file_off: u64,
     pub ple_table_rows: u64,
     pub _reserved: u64,
-    pub layers: [LayerOffsets; NUM_LAYERS],
+    pub layers: [LayerOffsets; MAX_LAYERS],
     pub dflash2: DFlash2Offsets,
     pub loop_adapter: LoopOffsets,
 }
@@ -215,7 +190,7 @@ pub struct ModelHeader {
 const _: () = {
     assert!(size_of::<LayerOffsets>() == 200);
     assert!(size_of::<DFlash2LayerOffsets>() == 120);
-    assert!(size_of::<DFlash2Offsets>() == 656);
+    assert!(size_of::<DFlash2Offsets>() == 704);
     assert!(size_of::<LoopOffsets>() == 328);
     assert!(size_of::<ModelHeader>() <= 16384);
     assert!(align_of::<ModelHeader>() == 8);
@@ -232,7 +207,30 @@ impl ModelHeader {
         }
         // SAFETY: Alignment and length checked; `ModelHeader` is plain POD integers/floats.
         let hdr = unsafe { &*(bytes.as_ptr() as *const Self) };
-        if hdr.magic != MODEL_MAGIC || hdr.version != MODEL_VERSION || hdr.num_layers as usize != NUM_LAYERS {
+        if hdr.magic != MODEL_MAGIC || hdr.version != MODEL_VERSION {
+            return None;
+        }
+        let nl = hdr.num_layers as usize;
+        if nl == 0 || nl > MAX_LAYERS {
+            return None;
+        }
+        if hdr.hidden_size < 512
+            || hdr.hidden_size > 4096
+            || (hdr.hidden_size & 255) != 0
+            || hdr.hc_count != 4
+            || hdr.hc_lowrank == 0
+            || hdr.hc_lowrank > 512
+            || (hdr.hc_lowrank & 31) != 0
+            || hdr.num_experts == 0
+            || hdr.num_experts > 512
+            || hdr.num_experts_per_tok == 0
+            || hdr.num_experts_per_tok > 16
+            || hdr.linear_num_k_heads == 0
+            || hdr.linear_num_v_heads == 0
+            || (hdr.linear_num_v_heads % hdr.linear_num_k_heads) != 0
+            || hdr.num_kv_heads == 0
+            || (hdr.num_attn_heads % hdr.num_kv_heads) != 0
+        {
             return None;
         }
         Some(hdr)
@@ -240,7 +238,72 @@ impl ModelHeader {
 
     #[inline]
     pub const fn is_full_attn(&self, layer: usize) -> bool {
-        ((self.layer_is_full_attn >> layer) & 1) != 0
+        layer < 64 && ((self.layer_is_full_attn >> layer) & 1) != 0
+    }
+
+    #[inline]
+    pub const fn hc_dim(&self) -> u32 {
+        self.hc_count * self.hidden_size
+    }
+
+    #[inline]
+    pub const fn embed_bytes(&self) -> usize {
+        (self.hidden_size as usize) * 2
+    }
+
+    #[inline]
+    pub const fn pair_bytes(&self) -> usize {
+        (self.hidden_size as usize) * 4
+    }
+
+    #[inline]
+    pub const fn ple_head_dim(&self) -> usize {
+        (self.hidden_size as usize) / 16
+    }
+
+    #[inline]
+    pub const fn gdn_qkv_dim(&self) -> u32 {
+        (2 * self.linear_num_k_heads + self.linear_num_v_heads) * self.linear_head_dim
+    }
+
+    #[inline]
+    pub const fn gdn_v_dim(&self) -> u32 {
+        self.linear_num_v_heads * self.linear_head_dim
+    }
+
+    #[inline]
+    pub const fn gdn_v_per_k(&self) -> u32 {
+        self.linear_num_v_heads / self.linear_num_k_heads
+    }
+
+    #[inline]
+    pub const fn qsa_q_dim(&self) -> u32 {
+        self.num_attn_heads * self.head_dim
+    }
+
+    #[inline]
+    pub const fn qsa_kv_dim(&self) -> u32 {
+        self.num_kv_heads * self.head_dim
+    }
+
+    #[inline]
+    pub const fn qsa_q_per_kv(&self) -> u32 {
+        self.num_attn_heads / self.num_kv_heads
+    }
+
+    #[inline]
+    pub const fn df2_ring_layer_stride(&self) -> u64 {
+        let kv = if self.dflash2.num_kv_heads != 0 {
+            self.dflash2.num_kv_heads as u64
+        } else {
+            2
+        };
+        let hd = if self.dflash2.head_dim != 0 {
+            self.dflash2.head_dim as u64
+        } else {
+            128
+        };
+        (DF2_RING_CAP as u64) * kv * hd * 2
     }
 }
 
@@ -316,7 +379,7 @@ pub fn build_ple_lut(weight_scale: f32) -> [u16; 256] {
     lut
 }
 
-/// Fast LUT-accelerated Layer 1 PLE lookup directly into a 4096-byte little-endian BF16 buffer.
+/// Fast LUT-accelerated Layer 1 PLE lookup directly into a `hidden_size * 2` little-endian BF16 buffer.
 pub fn ple_lookup_bf16_bytes(
     hdr: &ModelHeader,
     pmem: &[u8],
@@ -324,16 +387,18 @@ pub fn ple_lookup_bf16_bytes(
     prev2: u32,
     prev1: u32,
     cur_tok: u32,
-    out_4096: &mut [u8],
+    out_bf16_bytes: &mut [u8],
 ) {
     let mut rows = [0u64; 16];
     ple_ngram_rows(hdr, prev2, prev1, cur_tok, &mut rows);
     let table_base = hdr.ple_table_file_off as usize;
+    let hdim = hdr.ple_head_dim();
+    let dst_head_bytes = hdim * 2;
     for (h, &row) in rows.iter().enumerate() {
-        let src_off = table_base + (row as usize) * 128;
-        let src = &pmem[src_off..src_off + 128];
-        let dst = &mut out_4096[h * 256..(h + 1) * 256];
-        for i in 0..128 {
+        let src_off = table_base + (row as usize) * hdim;
+        let src = &pmem[src_off..src_off + hdim];
+        let dst = &mut out_bf16_bytes[h * dst_head_bytes..(h + 1) * dst_head_bytes];
+        for i in 0..hdim {
             let v = lut[src[i] as usize].to_le_bytes();
             dst[i * 2] = v[0];
             dst[i * 2 + 1] = v[1];
@@ -341,24 +406,25 @@ pub fn ple_lookup_bf16_bytes(
     }
 }
 
-/// Lookup one token's `[2048]` BF16 PLE embedding directly from the host-RAM `virtio-pmem` F8_E4M3 table.
+/// Lookup one token's `[hidden_size]` BF16 PLE embedding directly from the host-RAM `virtio-pmem` F8_E4M3 table.
 pub fn ple_lookup_bf16(
     hdr: &ModelHeader,
     pmem: &[u8],
     prev2: u32,
     prev1: u32,
     cur_tok: u32,
-    out_bf16: &mut [u16; 2048],
+    out_bf16: &mut [u16],
 ) {
     let mut rows = [0u64; 16];
     ple_ngram_rows(hdr, prev2, prev1, cur_tok, &mut rows);
     let table_base = hdr.ple_table_file_off as usize;
     let scale = hdr.ple_weight_scale;
+    let hdim = hdr.ple_head_dim();
     for (h, &row) in rows.iter().enumerate() {
-        let src_off = table_base + (row as usize) * 128;
-        let src = &pmem[src_off..src_off + 128];
-        let dst = &mut out_bf16[h * 128..(h + 1) * 128];
-        for i in 0..128 {
+        let src_off = table_base + (row as usize) * hdim;
+        let src = &pmem[src_off..src_off + hdim];
+        let dst = &mut out_bf16[h * hdim..(h + 1) * hdim];
+        for i in 0..hdim {
             dst[i] = f32_to_bf16(fp8_e4m3_to_f32(src[i]) * scale);
         }
     }

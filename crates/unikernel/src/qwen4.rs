@@ -10,9 +10,7 @@ use chaos::gb202::exec::ExecError;
 use chaos::gb202::runtime::{BlackwellRuntime, GraphSlice};
 use chaos::kprintln;
 use chaos::pci::MmioRegion;
-use inference::format::{
-    DF2_NUM_LAYERS, DF2_TARGET_LAYERS, LOOP_MAX_PASSES, LayerOffsets, ModelHeader, NUM_LAYERS,
-};
+use inference::format::{DF2_NUM_LAYERS, LOOP_MAX_PASSES, LayerOffsets, ModelHeader};
 use inference::kernels::{
     KernelBundle, KernelId, KernelMeta, MAX_BATCH_SLOTS, MbBatchDesc, NUM_KERNELS,
     PREFILL_MAX_BATCH, PBArgmaxS1, PBArgmaxS2, PBBf16Gemm, PBBf16GemmHcCombine, PBGdnConvSilu,
@@ -76,7 +74,47 @@ struct PrefixSlot {
 struct HeaderStorage([u8; size_of::<ModelHeader>()]);
 static mut HEADER_BUF: HeaderStorage = HeaderStorage([0u8; size_of::<ModelHeader>()]);
 
-/// Active Qwen4 model allocations & pre-recorded compute graphs on RTX 5090 GDDR7.
+/// Pure `no_std` `1.0 / sqrt(x)` accurate to full FP32 precision via Newton-Raphson in `f64`.
+fn inv_sqrt_f32(x: f32) -> f32 {
+    let xd = x as f64;
+    if xd <= 0.0 {
+        return 0.0;
+    }
+    // Initial guess from half-exponent
+    let mut y = f64::from_bits(0x5FE6_EB50_C7B5_37A9u64.wrapping_sub(xd.to_bits() >> 1));
+    for _ in 0..5 {
+        y = y * (1.5 - 0.5 * xd * y * y);
+    }
+    y as f32
+}
+
+/// Pure `no_std` natural logarithm `ln(x)` accurate to full FP32 precision via range reduction + atanh series in `f64`.
+fn ln_f32(x: f32) -> f32 {
+    let mut m = x as f64;
+    if m <= 0.0 {
+        return 0.0;
+    }
+    let mut k = 0i32;
+    while m >= 2.0 {
+        m *= 0.5;
+        k += 1;
+    }
+    while m < 1.0 {
+        m *= 2.0;
+        k -= 1;
+    }
+    let y = (m - 1.0) / (m + 1.0);
+    let y2 = y * y;
+    let mut term = y;
+    let mut sum = 0.0f64;
+    for d in [1.0, 3.0, 5.0, 7.0, 9.0, 11.0, 13.0, 15.0] {
+        sum += term / d;
+        term *= y2;
+    }
+    ((k as f64) * core::f64::consts::LN_2 + 2.0 * sum) as f32
+}
+
+/// Active Qwen4 model allocations & pre-recorded compute graphs on Blackwell GDDR7.
 pub struct Qwen4Engine {
     pub rt: BlackwellRuntime,
     kernels_meta: [KernelMeta; NUM_KERNELS],
@@ -89,8 +127,10 @@ pub struct Qwen4Engine {
     scratch_va: u64,
     gdn_s_va: u64,
     gdn_s_bytes: u64,
+    gdn_layer_s_bytes: u64,
     gdn_conv_va: u64,
     gdn_conv_bytes: u64,
+    gdn_layer_conv_bytes: u64,
     ple_conv_va: u64,
     ple_conv_bytes: u64,
     k_cache_va: u64,
@@ -101,6 +141,9 @@ pub struct Qwen4Engine {
     n_qsa_t1: u32,
     kv_token_bytes: u32,
     df_va: u64,
+    df_k_ring_va: u64,
+    df_v_ring_va: u64,
+    df_ring_layer_stride: u64,
     df_enabled: bool,
     loop_depth: u32,
     n_gdn_active: u32,
@@ -136,7 +179,17 @@ pub struct Qwen4Engine {
 }
 
 impl Qwen4Engine {
-    /// Upload the `CHQ4KERN` `sm_120a` shader bundle into GDDR7 and allocate the 16 MiB scratch arena.
+    #[inline]
+    pub fn embed_bytes(&self) -> usize {
+        self.header.as_ref().map_or(4096, |h| h.embed_bytes())
+    }
+
+    #[inline]
+    pub fn pair_bytes(&self) -> usize {
+        self.header.as_ref().map_or(8192, |h| h.pair_bytes())
+    }
+
+    /// Upload the `CHQ4KERN` `sm_120a` shader bundle into GDDR7 and allocate the 24 MiB scratch arena.
     pub fn new(
         mut rt: BlackwellRuntime,
         bar0: &MmioRegion,
@@ -178,8 +231,10 @@ impl Qwen4Engine {
             scratch_va,
             gdn_s_va: 0,
             gdn_s_bytes: 0,
+            gdn_layer_s_bytes: 0,
             gdn_conv_va: 0,
             gdn_conv_bytes: 0,
+            gdn_layer_conv_bytes: 0,
             ple_conv_va: 0,
             ple_conv_bytes: 0,
             k_cache_va: 0,
@@ -190,9 +245,12 @@ impl Qwen4Engine {
             n_qsa_t1: 0,
             kv_token_bytes: KV_NVFP4_ROW_BYTES as u32,
             df_va: 0,
+            df_k_ring_va: 0,
+            df_v_ring_va: 0,
+            df_ring_layer_stride: 0,
             df_enabled: false,
             loop_depth: 1,
-            n_gdn_active: 30,
+            n_gdn_active: 0,
             prefix_slots: [PrefixSlot::default(); MAX_PREFIX_SLOTS],
             num_prefix_slots: 0,
             prefix_max_seq: PREFIX_SLOT_MAX_SEQ,
@@ -237,6 +295,7 @@ impl Qwen4Engine {
             &PInitResHc {
                 res_hc: scratch_va + scratch::RES_HC,
                 embed_bf16: scratch_va + scratch::EMBED_BF16,
+                hidden_size: 2048,
             },
             true,
         )?;
@@ -250,6 +309,7 @@ impl Qwen4Engine {
                 x_norm_sc: scratch_va + scratch::X_NORM_SC,
                 res_hc: scratch_va + scratch::RES_HC,
                 w_bf16: scratch_va + scratch::HC_GATE,
+                hidden_size: 2048,
             },
             true,
         )?;
@@ -309,9 +369,10 @@ impl Qwen4Engine {
             let (_, weights_va) =
                 self.rt.alloc_vram_mapped_deferred(bar0, w_bytes, 2 * 1024 * 1024)?;
 
+            let num_layers = hdr.num_layers as usize;
             let mut n_gdn = 0u64;
             let mut n_qsa = 0u64;
-            for l in 0..NUM_LAYERS {
+            for l in 0..num_layers {
                 if hdr.is_full_attn(l) {
                     n_qsa += 1;
                 } else {
@@ -322,7 +383,7 @@ impl Qwen4Engine {
             let n_qsa_t1 = n_qsa as u32;
             if max_supported_passes > 1 {
                 let cs = hdr.loop_adapter.core_start as usize;
-                let ce = (hdr.loop_adapter.core_end as usize).min(NUM_LAYERS);
+                let ce = (hdr.loop_adapter.core_end as usize).min(num_layers);
                 let mut core_gdn = 0u64;
                 let mut core_qsa = 0u64;
                 for l in cs..ce {
@@ -337,26 +398,36 @@ impl Qwen4Engine {
                 n_qsa += core_qsa * extra;
             }
 
-            let gdn_s_bytes = n_gdn * 32 * 128 * 128 * 4;
+            let gdn_layer_s_bytes = (hdr.linear_num_v_heads as u64) * 128 * 128 * 4;
+            let gdn_s_bytes = n_gdn * gdn_layer_s_bytes;
             let (_, gdn_s_va) =
                 self.rt.alloc_vram_mapped_deferred(bar0, gdn_s_bytes, 2 * 1024 * 1024)?;
 
-            let gdn_conv_bytes = n_gdn * 8192 * 3 * 4;
+            let gdn_layer_conv_bytes = (hdr.gdn_qkv_dim() as u64) * 3 * 4;
+            let gdn_conv_bytes = n_gdn * gdn_layer_conv_bytes;
             let (_, gdn_conv_va) =
                 self.rt.alloc_vram_mapped_deferred(bar0, gdn_conv_bytes, 2 * 1024 * 1024)?;
 
-            let ple_conv_bytes = 9 * 8192 * 4;
+            let ple_conv_bytes = 9 * (hdr.hc_dim() as u64) * 4;
             let (_, ple_conv_va) =
                 self.rt.alloc_vram_mapped_deferred(bar0, ple_conv_bytes, 0x1000)?;
 
             let kv_tok_bytes = KV_NVFP4_ROW_BYTES;
-            let kv_bytes = n_qsa * 2 * (max_seq as u64) * kv_tok_bytes;
+            let kv_heads = hdr.num_kv_heads as u64;
+            let kv_bytes = n_qsa * kv_heads * (max_seq as u64) * kv_tok_bytes;
             let (_, k_cache_va) =
                 self.rt.alloc_vram_mapped_deferred(bar0, kv_bytes, 2 * 1024 * 1024)?;
             let (_, v_cache_va) =
                 self.rt.alloc_vram_mapped_deferred(bar0, kv_bytes, 2 * 1024 * 1024)?;
+
+            let df_ring_layer_stride = hdr.df2_ring_layer_stride();
+            let df_ring_bytes = (DF2_NUM_LAYERS as u64) * df_ring_layer_stride;
+            let df_ring_aligned = (df_ring_bytes + 0xF_FFFF) & !0xF_FFFF;
+            let df_arena_bytes = df::RING_BASE + 2 * df_ring_aligned;
             let (_, df_va) =
-                self.rt.alloc_vram_mapped_deferred(bar0, df::ARENA_BYTES, 2 * 1024 * 1024)?;
+                self.rt.alloc_vram_mapped_deferred(bar0, df_arena_bytes, 2 * 1024 * 1024)?;
+            let df_k_ring_va = df_va + df::RING_BASE;
+            let df_v_ring_va = df_k_ring_va + df_ring_aligned;
 
             // Active concurrent sequence slot 0 aliases the primary buffers (full max_seq).
             self.active_slots[0] = ActiveSlot {
@@ -375,7 +446,7 @@ impl Qwen4Engine {
             let align2m = |x: u64| (x + (2 * 1024 * 1024 - 1)) & !(2 * 1024 * 1024 - 1);
             // Allocate extra concurrent active batch slots 1..MAX_BATCH_SLOTS (32K NVFP4 KV each).
             let batch_max_seq = max_seq.min(BATCH_SLOT_MAX_SEQ);
-            let batch_kv_bytes = n_qsa * 2 * (batch_max_seq as u64) * kv_tok_bytes;
+            let batch_kv_bytes = n_qsa * kv_heads * (batch_max_seq as u64) * kv_tok_bytes;
             let batch_slot_est = align2m(gdn_s_bytes)
                 + align2m(gdn_conv_bytes)
                 + align2m(ple_conv_bytes)
@@ -414,8 +485,7 @@ impl Qwen4Engine {
 
             // Allocate GDDR7 prefix-cache checkpoint slots from remaining spare VRAM (leaving >= 1 GiB headroom).
             let prefix_max_seq = max_seq.min(PREFIX_SLOT_MAX_SEQ);
-            let slot_kv_bytes = n_qsa * 2 * (prefix_max_seq as u64) * kv_tok_bytes;
-            let df_ring_bytes = (DF2_NUM_LAYERS as u64) * df::RING_LAYER_STRIDE;
+            let slot_kv_bytes = n_qsa * kv_heads * (prefix_max_seq as u64) * kv_tok_bytes;
             let slot_est = align2m(gdn_s_bytes)
                 + align2m(gdn_conv_bytes)
                 + align2m(ple_conv_bytes)
@@ -463,8 +533,10 @@ impl Qwen4Engine {
             self.weights_bytes = w_bytes;
             self.gdn_s_va = gdn_s_va;
             self.gdn_s_bytes = gdn_s_bytes;
+            self.gdn_layer_s_bytes = gdn_layer_s_bytes;
             self.gdn_conv_va = gdn_conv_va;
             self.gdn_conv_bytes = gdn_conv_bytes;
+            self.gdn_layer_conv_bytes = gdn_layer_conv_bytes;
             self.ple_conv_va = ple_conv_va;
             self.ple_conv_bytes = ple_conv_bytes;
             self.k_cache_va = k_cache_va;
@@ -475,15 +547,22 @@ impl Qwen4Engine {
             self.n_qsa_t1 = n_qsa_t1;
             self.kv_token_bytes = kv_tok_bytes as u32;
             self.df_va = df_va;
+            self.df_k_ring_va = df_k_ring_va;
+            self.df_v_ring_va = df_v_ring_va;
+            self.df_ring_layer_stride = df_ring_layer_stride;
             self.max_seq_len = max_seq;
 
             self.rt.memset_vram_dma(bar0, bar1, gdn_s_va, gdn_s_bytes, 0)?;
             self.rt.memset_vram_dma(bar0, bar1, gdn_conv_va, gdn_conv_bytes, 0)?;
             self.rt.memset_vram_dma(bar0, bar1, ple_conv_va, ple_conv_bytes, 0)?;
-            self.rt.memset_vram_dma(bar0, bar1, df_va, df::ARENA_BYTES, 0)?;
+            self.rt.memset_vram_dma(bar0, bar1, df_va, df_arena_bytes, 0)?;
 
             kprintln!(
-                "[q4]   VRAM mapped: weights={} MiB @ {:#x} | GDN({} slots)={} MiB | KV({} slots, {} tok)={} MiB | DF2={} MiB | BatchSlots={} | PrefixCache={} slots ({} MiB free) (df2={} loop_T={}/{})",
+                "[q4]   VRAM mapped ({}L/H={}/{}E/K={}): weights={} MiB @ {:#x} | GDN({} slots)={} MiB | KV({} slots, {} tok)={} MiB | DF2={} MiB | BatchSlots={} | PrefixCache={} slots ({} MiB free) (df2={} loop_T={}/{})",
+                hdr.num_layers,
+                hdr.hidden_size,
+                hdr.num_experts,
+                hdr.num_experts_per_tok,
                 w_bytes / (1024 * 1024),
                 weights_va,
                 n_gdn,
@@ -491,7 +570,7 @@ impl Qwen4Engine {
                 n_qsa,
                 max_seq,
                 (kv_bytes * 2) / (1024 * 1024),
-                df::ARENA_BYTES / (1024 * 1024),
+                df_arena_bytes / (1024 * 1024),
                 n_active,
                 allocated_slots,
                 self.rt.free_vram_bytes() / (1024 * 1024),
@@ -672,7 +751,7 @@ impl Qwen4Engine {
             act_mode,
             batch_ptr,
         };
-        if m <= 6144 {
+        if m <= 16384 {
             let (warps_per_blk, block_x): (u32, u16) = if m <= 512 { (1, 32) } else { (4, 128) };
             let grid_x = m.div_ceil(warps_per_blk);
             self.push_k(KernelId::BI8Gemm1W, [grid_x, 1, 1], [block_x, 1, 1], &p, wait_after)
@@ -764,12 +843,15 @@ impl Qwen4Engine {
 
     fn record_hc_block(
         &mut self,
+        hdr: &ModelHeader,
         w_norm: u64,
         w_down: u64,
         w_up: u64,
         w_inject: Option<u64>,
     ) -> Result<usize, ExecError> {
         let sb = self.scratch_va;
+        let h = hdr.hidden_size;
+        let hc_lo = hdr.hc_lowrank;
         self.push_k(
             KernelId::HcNorm,
             [4, 1, 1],
@@ -780,12 +862,13 @@ impl Qwen4Engine {
                 x_norm_sc: sb + scratch::X_NORM_SC,
                 res_hc: sb + scratch::RES_HC,
                 w_bf16: w_norm,
+                hidden_size: h,
             },
             true,
         )?;
         let (grid_down, w_inj_va) = match w_inject {
-            Some(v) => (260, v),
-            None => (256, w_down),
+            Some(v) => (hc_lo + 4, v),
+            None => (hc_lo, w_down),
         };
         self.push_k(
             KernelId::HcDownInject,
@@ -799,12 +882,14 @@ impl Qwen4Engine {
                 x_norm: sb + scratch::X_NORM,
                 x_norm_i8: sb + scratch::X_NORM_I8,
                 x_norm_sc: sb + scratch::X_NORM_SC,
+                hidden_size: h,
+                hc_lowrank: hc_lo,
             },
             true,
         )?;
         self.push_k(
             KernelId::HcUpMix,
-            [128, 1, 1],
+            [h / 16, 1, 1],
             [256, 1, 1],
             &PHcUpMix {
                 cur: sb + scratch::CUR,
@@ -813,18 +898,26 @@ impl Qwen4Engine {
                 w_up,
                 lo: sb + scratch::HC_LO,
                 x_norm: sb + scratch::X_NORM,
+                hidden_size: h,
+                hc_lowrank: hc_lo,
             },
             true,
         )?;
         Ok(3)
     }
 
-    fn record_gdn_attn(&mut self, l: &LayerOffsets, gdn_idx: u64) -> Result<usize, ExecError> {
+    fn record_gdn_attn(&mut self, hdr: &ModelHeader, l: &LayerOffsets, gdn_idx: u64) -> Result<usize, ExecError> {
         let wb = self.weights_va;
         let sb = self.scratch_va;
+        let h = hdr.hidden_size;
+        let gdn_qkv = hdr.gdn_qkv_dim();
+        let gdn_v_dim = hdr.gdn_v_dim();
+        let gdn_k_heads = hdr.linear_num_k_heads;
+        let gdn_v_heads = hdr.linear_num_v_heads;
+        let total_in_rows = gdn_qkv + gdn_v_dim + 2 * gdn_v_heads;
         self.push_k(
             KernelId::GdnInProj,
-            [3088, 1, 1],
+            [total_in_rows.div_ceil(4), 1, 1],
             [128, 1, 1],
             &PGdnInProj {
                 out_qkv: sb + scratch::QKV,
@@ -838,25 +931,30 @@ impl Qwen4Engine {
                 x: sb + scratch::CUR,
                 x_i8: sb + scratch::CUR_I8,
                 x_sc_ptr: sb + scratch::CUR_SC,
+                hidden_size: h,
+                gdn_qkv,
+                gdn_v_dim,
+                gdn_v_heads,
             },
             true,
         )?;
-        let layer_conv_va = self.gdn_conv_va + gdn_idx * (8192 * 3 * 4);
-        let layer_s_va = self.gdn_s_va + gdn_idx * (32 * 128 * 128 * 4);
+        let layer_conv_va = self.gdn_conv_va + gdn_idx * self.gdn_layer_conv_bytes;
+        let layer_s_va = self.gdn_s_va + gdn_idx * self.gdn_layer_s_bytes;
         self.push_k(
             KernelId::GdnConvSilu,
-            [32, 1, 1],
+            [gdn_qkv.div_ceil(256), 1, 1],
             [256, 1, 1],
             &PGdnConvSilu {
                 qkv: sb + scratch::QKV,
                 conv_w: wb + l.attn[4],
                 conv_state: layer_conv_va,
+                gdn_qkv,
             },
             true,
         )?;
         self.push_k(
             KernelId::GdnDeltaRule,
-            [32, 1, 1],
+            [gdn_v_heads, 1, 1],
             [128, 1, 1],
             &PGdnDeltaRule {
                 out_i8: sb + scratch::ATTN_MID_I8,
@@ -869,12 +967,14 @@ impl Qwen4Engine {
                 dt_bias: wb + l.attn[6],
                 norm_w: wb + l.attn[7],
                 state_s: layer_s_va,
+                gdn_k_heads,
+                gdn_v_heads,
             },
             true,
         )?;
         self.push_k(
             KernelId::Bf16MatvecHcCombine,
-            [512, 1, 1],
+            [h / 4, 1, 1],
             [128, 1, 1],
             &PBf16MatvecHcCombine {
                 res_hc: sb + scratch::RES_HC,
@@ -882,25 +982,32 @@ impl Qwen4Engine {
                 x_i8: sb + scratch::ATTN_MID_I8,
                 x_scales: sb + scratch::ATTN_MID_SC,
                 inject: sb + scratch::HC_INJECT,
-                k: 4096,
+                k: gdn_v_dim,
                 head_shift: 7,
+                hidden_size: h,
             },
             true,
         )?;
         Ok(4)
     }
 
-    fn record_qsa_attn(&mut self, l: &LayerOffsets, qsa_idx: u64) -> Result<usize, ExecError> {
+    fn record_qsa_attn(&mut self, hdr: &ModelHeader, l: &LayerOffsets, qsa_idx: u64) -> Result<usize, ExecError> {
         let wb = self.weights_va;
         let sb = self.scratch_va;
+        let h = hdr.hidden_size;
+        let q_heads = hdr.num_attn_heads;
+        let kv_heads = hdr.num_kv_heads;
+        let q_dim = hdr.qsa_q_dim();
+        let q_rows = q_dim * 2;
+        let kv_rows = hdr.qsa_kv_dim();
         let max_seq = self.max_seq_len;
-        let kv_layer_stride = 2u64 * (max_seq as u64) * (self.kv_token_bytes as u64);
+        let kv_layer_stride = (kv_heads as u64) * (max_seq as u64) * (self.kv_token_bytes as u64);
         let layer_k_va = self.k_cache_va + qsa_idx * kv_layer_stride;
         let layer_v_va = self.v_cache_va + qsa_idx * kv_layer_stride;
 
         self.push_k(
             KernelId::QsaQkvProj,
-            [2304, 1, 1],
+            [(q_rows + 2 * kv_rows).div_ceil(4), 1, 1],
             [128, 1, 1],
             &PQsaQkvProj {
                 out_q: sb + scratch::QKV,
@@ -911,12 +1018,15 @@ impl Qwen4Engine {
                 w_v: wb + l.attn[2],
                 x_i8: sb + scratch::CUR_I8,
                 x_sc_ptr: sb + scratch::CUR_SC,
+                hidden_size: h,
+                q_rows,
+                kv_rows,
             },
             true,
         )?;
         self.push_k(
             KernelId::QsaQkRopeCache,
-            [18, 1, 1],
+            [q_heads + kv_heads, 1, 1],
             [256, 1, 1],
             &PQsaQkRopeCache {
                 q_out: sb + scratch::Z_BUF,
@@ -930,12 +1040,13 @@ impl Qwen4Engine {
                 k_norm_w: wb + l.attn[5],
                 pos_ptr: sb + scratch::SCALAR_POS,
                 max_seq_len: max_seq,
+                q_heads,
             },
             true,
         )?;
         self.push_k(
             KernelId::QsaGqaDecode,
-            [16, 1, 1],
+            [q_heads, 1, 1],
             [256, 1, 1],
             &PQsaGqaDecode {
                 attn_out_i8: sb + scratch::ATTN_MID_I8,
@@ -946,12 +1057,13 @@ impl Qwen4Engine {
                 v_cache: layer_v_va,
                 pos_ptr: sb + scratch::SCALAR_POS,
                 max_seq_len: max_seq,
+                q_per_kv: hdr.qsa_q_per_kv(),
             },
             true,
         )?;
         self.push_k(
             KernelId::Bf16MatvecHcCombine,
-            [512, 1, 1],
+            [h / 4, 1, 1],
             [128, 1, 1],
             &PBf16MatvecHcCombine {
                 res_hc: sb + scratch::RES_HC,
@@ -959,23 +1071,29 @@ impl Qwen4Engine {
                 x_i8: sb + scratch::ATTN_MID_I8,
                 x_scales: sb + scratch::ATTN_MID_SC,
                 inject: sb + scratch::HC_INJECT,
-                k: 4096,
+                k: q_dim,
                 head_shift: 8,
+                hidden_size: h,
             },
             true,
         )?;
         Ok(4)
     }
 
-    fn record_moe_block(&mut self, l: &LayerOffsets) -> Result<usize, ExecError> {
+    fn record_moe_block(&mut self, hdr: &ModelHeader, l: &LayerOffsets) -> Result<usize, ExecError> {
         let wb = self.weights_va;
         let sb = self.scratch_va;
+        let h = hdr.hidden_size;
+        let num_experts = hdr.num_experts;
+        let top_k = hdr.num_experts_per_tok;
+        let moe_inter = hdr.moe_intermediate_size;
+        let shared_inter = hdr.shared_intermediate_size;
 
         // 1. BF16 router logits + fused INT8 shared gate/up/quant run concurrently (1 WFI)!
-        self.push_matvec(sb + scratch::ROUTER_LOGITS, wb + l.router, sb + scratch::CUR, 256, 2048, 1.0, 0, false)?;
+        self.push_matvec(sb + scratch::ROUTER_LOGITS, wb + l.router, sb + scratch::CUR, num_experts, h, 1.0, 0, false)?;
         self.push_k(
             KernelId::SharedGateUpSilu,
-            [33, 1, 1],
+            [shared_inter / 16 + 1, 1, 1],
             [256, 1, 1],
             &PSharedGateUpSilu {
                 out_mid_i8: sb + scratch::SH_MID_I8,
@@ -987,11 +1105,13 @@ impl Qwen4Engine {
                 x: sb + scratch::CUR,
                 x_i8: sb + scratch::CUR_I8,
                 x_sc: sb + scratch::CUR_SC,
+                hidden_size: h,
+                shared_inter,
             },
             true,
         )?;
 
-        // 2. Top-8 router selection & shared INT8 down projection run concurrently (1 WFI)!
+        // 2. Top-K router selection & shared INT8 down projection run concurrently (1 WFI)!
         self.push_k(
             KernelId::MoeRouterTopk8,
             [1, 1, 1],
@@ -1000,6 +1120,8 @@ impl Qwen4Engine {
                 top_ids: sb + scratch::TOP_IDS,
                 top_weights: sb + scratch::TOP_WEIGHTS,
                 logits: sb + scratch::ROUTER_LOGITS,
+                num_experts,
+                top_k,
             },
             false,
         )?;
@@ -1008,8 +1130,8 @@ impl Qwen4Engine {
             wb + l.shared_down_proj,
             sb + scratch::SH_MID_I8,
             sb + scratch::SH_MID_SC,
-            2048,
-            512,
+            h,
+            shared_inter,
             1.0,
             0,
             true,
@@ -1018,7 +1140,7 @@ impl Qwen4Engine {
         // 3. NVFP4 Gate+Up -> Fused NVFP4 Down + Shared Add + HC Combine!
         self.push_k(
             KernelId::MoeNvfp4GateUp,
-            [64, 8, 1],
+            [moe_inter / 8, top_k, 1],
             [256, 1, 1],
             &PMoeNvfp4GateUp {
                 act_out: sb + scratch::MOE_ACT,
@@ -1026,6 +1148,9 @@ impl Qwen4Engine {
                 up_base: wb + l.exp_up_base,
                 x: sb + scratch::CUR,
                 top_ids: sb + scratch::TOP_IDS,
+                hidden_size: h,
+                moe_inter,
+                num_experts,
             },
             true,
         )?;
@@ -1033,7 +1158,7 @@ impl Qwen4Engine {
         // 4. Fused NVFP4 Down + Shared Add + HC Combine!
         self.push_k(
             KernelId::MoeNvfp4DownHc,
-            [512, 1, 1],
+            [h / 4, 1, 1],
             [128, 1, 1],
             &PMoeNvfp4DownHc {
                 res_hc: sb + scratch::RES_HC,
@@ -1044,6 +1169,10 @@ impl Qwen4Engine {
                 sh_out: sb + scratch::SH_OUT,
                 sh_scalar: sb + scratch::SH_SCALAR,
                 inject: sb + scratch::HC_INJECT,
+                hidden_size: h,
+                moe_inter,
+                num_experts,
+                top_k,
             },
             true,
         )?;
@@ -1052,6 +1181,7 @@ impl Qwen4Engine {
 
     fn record_b_hc_block(
         &mut self,
+        hdr: &ModelHeader,
         w_norm: u64,
         w_down: u64,
         w_up: u64,
@@ -1059,6 +1189,8 @@ impl Qwen4Engine {
     ) -> Result<usize, ExecError> {
         let sb = self.scratch_va;
         let bp = sb + scratch::SCALAR_BATCH;
+        let h = hdr.hidden_size;
+        let hc_lo = hdr.hc_lowrank;
         self.push_k(
             KernelId::BHcNorm,
             [4, PREFILL_MAX_BATCH as u32, 1],
@@ -1070,12 +1202,13 @@ impl Qwen4Engine {
                 res_hc: sb + scratch::B_RES_HC,
                 w_bf16: w_norm,
                 batch_ptr: bp,
+                hidden_size: h,
             },
             true,
         )?;
         let (grid_down, w_inj_va) = match w_inject {
-            Some(v) => (260, v),
-            None => (256, w_down),
+            Some(v) => (hc_lo + 4, v),
+            None => (hc_lo, w_down),
         };
         self.push_k(
             KernelId::BHcDownInject,
@@ -1090,12 +1223,14 @@ impl Qwen4Engine {
                 x_norm_i8: sb + scratch::B_X_NORM_I8,
                 x_norm_sc: sb + scratch::B_X_NORM_SC,
                 batch_ptr: bp,
+                hidden_size: h,
+                hc_lowrank: hc_lo,
             },
             true,
         )?;
         self.push_k(
             KernelId::BHcUpMix,
-            [128, 1, 1],
+            [h / 16, 1, 1],
             [512, 1, 1],
             &PBHcUpMix {
                 cur: sb + scratch::B_CUR,
@@ -1105,21 +1240,29 @@ impl Qwen4Engine {
                 lo: sb + scratch::B_HC_LO,
                 x_norm: sb + scratch::B_X_NORM,
                 batch_ptr: bp,
+                hidden_size: h,
+                hc_lowrank: hc_lo,
             },
             true,
         )?;
         Ok(3)
     }
 
-    fn record_b_gdn_attn(&mut self, l: &LayerOffsets, gdn_idx: u64) -> Result<usize, ExecError> {
+    fn record_b_gdn_attn(&mut self, hdr: &ModelHeader, l: &LayerOffsets, gdn_idx: u64) -> Result<usize, ExecError> {
         let wb = self.weights_va;
         let sb = self.scratch_va;
         let db = self.df_va;
         let bp = sb + scratch::SCALAR_BATCH;
         let vmp = sb + scratch::SCALAR_VERIFY_MODE;
+        let h = hdr.hidden_size;
+        let gdn_qkv = hdr.gdn_qkv_dim();
+        let gdn_v_dim = hdr.gdn_v_dim();
+        let gdn_k_heads = hdr.linear_num_k_heads;
+        let gdn_v_heads = hdr.linear_num_v_heads;
+        let total_in_rows = gdn_qkv + gdn_v_dim + 2 * gdn_v_heads;
         self.push_k(
             KernelId::BGdnInProj,
-            [3088, 1, 1],
+            [total_in_rows.div_ceil(4), 1, 1],
             [128, 1, 1],
             &PBGdnInProj {
                 out_qkv: sb + scratch::B_QKV,
@@ -1134,17 +1277,23 @@ impl Qwen4Engine {
                 x_i8: sb + scratch::B_CUR_I8,
                 x_sc: sb + scratch::B_CUR_SC_P16,
                 batch_ptr: bp,
+                hidden_size: h,
+                gdn_qkv,
+                gdn_v_dim,
+                gdn_v_heads,
             },
             true,
         )?;
-        let layer_conv_va = self.gdn_conv_va + gdn_idx * (8192 * 3 * 4);
-        let layer_s_va = self.gdn_s_va + gdn_idx * (32 * 128 * 128 * 4);
-        let save_conv_in = db + df::GDN_SAVE_CONV_IN + gdn_idx * df::GDN_SAVE_LAYER_QKV_BYTES;
-        let save_qkv = db + df::GDN_SAVE_QKV + gdn_idx * df::GDN_SAVE_LAYER_QKV_BYTES;
-        let save_ab = db + df::GDN_SAVE_AB + gdn_idx * df::GDN_SAVE_LAYER_AB_BYTES;
+        let layer_conv_va = self.gdn_conv_va + gdn_idx * self.gdn_layer_conv_bytes;
+        let layer_s_va = self.gdn_s_va + gdn_idx * self.gdn_layer_s_bytes;
+        let save_layer_qkv_bytes = 8u64 * (gdn_qkv as u64) * 4;
+        let save_layer_ab_bytes = 8u64 * (2 * gdn_v_heads as u64) * 4;
+        let save_conv_in = db + df::GDN_SAVE_CONV_IN + gdn_idx * save_layer_qkv_bytes;
+        let save_qkv = db + df::GDN_SAVE_QKV + gdn_idx * save_layer_qkv_bytes;
+        let save_ab = db + df::GDN_SAVE_AB + gdn_idx * save_layer_ab_bytes;
         self.push_k(
             KernelId::BGdnConvSilu,
-            [32, 1, 1],
+            [gdn_qkv.div_ceil(256), 1, 1],
             [256, 1, 1],
             &PBGdnConvSilu {
                 qkv: sb + scratch::B_QKV,
@@ -1154,12 +1303,13 @@ impl Qwen4Engine {
                 verify_mode_ptr: vmp,
                 save_conv_in,
                 save_qkv,
+                gdn_qkv,
             },
             true,
         )?;
         self.push_k(
             KernelId::BGdnDeltaRule,
-            [32, 1, 1],
+            [gdn_v_heads, 1, 1],
             [512, 1, 1],
             &PBGdnDeltaRule {
                 out_i8: sb + scratch::B_ATTN_MID_I8,
@@ -1175,12 +1325,15 @@ impl Qwen4Engine {
                 batch_ptr: bp,
                 verify_mode_ptr: vmp,
                 save_ab,
+                gdn_qkv,
+                gdn_k_heads,
+                gdn_v_heads,
             },
             true,
         )?;
         self.push_k(
             KernelId::BBf16GemmHcCombine,
-            [512, 1, 1],
+            [h / 4, 1, 1],
             [128, 1, 1],
             &PBBf16GemmHcCombine {
                 res_hc: sb + scratch::B_RES_HC,
@@ -1188,27 +1341,34 @@ impl Qwen4Engine {
                 x_i8: sb + scratch::B_ATTN_MID_I8,
                 x_sc: sb + scratch::B_ATTN_MID_SC,
                 inject: sb + scratch::B_HC_INJECT,
-                k: 4096,
+                k: gdn_v_dim,
                 head_shift: 7,
                 batch_ptr: bp,
+                hidden_size: h,
             },
             true,
         )?;
         Ok(4)
     }
 
-    fn record_b_qsa_attn(&mut self, l: &LayerOffsets, qsa_idx: u64) -> Result<usize, ExecError> {
+    fn record_b_qsa_attn(&mut self, hdr: &ModelHeader, l: &LayerOffsets, qsa_idx: u64) -> Result<usize, ExecError> {
         let wb = self.weights_va;
         let sb = self.scratch_va;
         let bp = sb + scratch::SCALAR_BATCH;
+        let h = hdr.hidden_size;
+        let q_heads = hdr.num_attn_heads;
+        let kv_heads = hdr.num_kv_heads;
+        let q_dim = hdr.qsa_q_dim();
+        let q_rows = q_dim * 2;
+        let kv_rows = hdr.qsa_kv_dim();
         let max_seq = self.max_seq_len;
-        let kv_layer_stride = 2u64 * (max_seq as u64) * (self.kv_token_bytes as u64);
+        let kv_layer_stride = (kv_heads as u64) * (max_seq as u64) * (self.kv_token_bytes as u64);
         let layer_k_va = self.k_cache_va + qsa_idx * kv_layer_stride;
         let layer_v_va = self.v_cache_va + qsa_idx * kv_layer_stride;
 
         self.push_k(
             KernelId::BQsaQkvProj,
-            [2304, 1, 1],
+            [(q_rows + 2 * kv_rows).div_ceil(4), 1, 1],
             [128, 1, 1],
             &PBQsaQkvProj {
                 out_q: sb + scratch::B_QKV,
@@ -1220,12 +1380,15 @@ impl Qwen4Engine {
                 x_i8: sb + scratch::B_CUR_I8,
                 x_sc: sb + scratch::B_CUR_SC_P16,
                 batch_ptr: bp,
+                hidden_size: h,
+                q_rows,
+                kv_rows,
             },
             true,
         )?;
         self.push_k(
             KernelId::BQsaQkRopeCache,
-            [18, PREFILL_MAX_BATCH as u32, 1],
+            [q_heads + kv_heads, PREFILL_MAX_BATCH as u32, 1],
             [256, 1, 1],
             &PBQsaQkRopeCache {
                 q_out: sb + scratch::B_Z_BUF,
@@ -1239,14 +1402,14 @@ impl Qwen4Engine {
                 k_norm_w: wb + l.attn[5],
                 pos_ptr: sb + scratch::SCALAR_POS,
                 max_seq_len: max_seq,
-                _pad: 0,
+                q_heads,
                 batch_ptr: bp,
             },
             true,
         )?;
         self.push_k(
             KernelId::BQsaGqaPrefill,
-            [16, PREFILL_MAX_BATCH as u32, 1],
+            [q_heads, PREFILL_MAX_BATCH as u32, 1],
             [256, 1, 1],
             &PBQsaGqaPrefill {
                 attn_out_i8: sb + scratch::B_ATTN_MID_I8,
@@ -1257,14 +1420,15 @@ impl Qwen4Engine {
                 v_cache: layer_v_va,
                 pos_ptr: sb + scratch::SCALAR_POS,
                 max_seq_len: max_seq,
-                _pad: 0,
+                q_heads,
                 batch_ptr: bp,
+                q_per_kv: hdr.qsa_q_per_kv(),
             },
             true,
         )?;
         self.push_k(
             KernelId::BBf16GemmHcCombine,
-            [512, 1, 1],
+            [h / 4, 1, 1],
             [128, 1, 1],
             &PBBf16GemmHcCombine {
                 res_hc: sb + scratch::B_RES_HC,
@@ -1272,24 +1436,30 @@ impl Qwen4Engine {
                 x_i8: sb + scratch::B_ATTN_MID_I8,
                 x_sc: sb + scratch::B_ATTN_MID_SC,
                 inject: sb + scratch::B_HC_INJECT,
-                k: 4096,
+                k: q_dim,
                 head_shift: 8,
                 batch_ptr: bp,
+                hidden_size: h,
             },
             true,
         )?;
         Ok(4)
     }
 
-    fn record_b_moe_block(&mut self, l: &LayerOffsets) -> Result<usize, ExecError> {
+    fn record_b_moe_block(&mut self, hdr: &ModelHeader, l: &LayerOffsets) -> Result<usize, ExecError> {
         let wb = self.weights_va;
         let sb = self.scratch_va;
         let bp = sb + scratch::SCALAR_BATCH;
+        let h = hdr.hidden_size;
+        let num_experts = hdr.num_experts;
+        let top_k = hdr.num_experts_per_tok;
+        let moe_inter = hdr.moe_intermediate_size;
+        let shared_inter = hdr.shared_intermediate_size;
 
-        self.push_b_gemm(sb + scratch::B_ROUTER_LOGITS, wb + l.router, sb + scratch::B_CUR, 256, 2048, 1.0, 0, true)?;
+        self.push_b_gemm(sb + scratch::B_ROUTER_LOGITS, wb + l.router, sb + scratch::B_CUR, num_experts, h, 1.0, 0, true)?;
         self.push_k(
             KernelId::BSharedGateUpSilu,
-            [513, 1, 1],
+            [shared_inter + 1, 1, 1],
             [32, 1, 1],
             &PBSharedGateUpSilu {
                 out_mid: sb + scratch::B_SH_MID,
@@ -1301,6 +1471,8 @@ impl Qwen4Engine {
                 x_i8: sb + scratch::B_CUR_I8,
                 x_sc: sb + scratch::B_CUR_SC_P16,
                 batch_ptr: bp,
+                hidden_size: h,
+                shared_inter,
             },
             true,
         )?;
@@ -1313,17 +1485,19 @@ impl Qwen4Engine {
                 top_weights: sb + scratch::B_TOP_WEIGHTS,
                 logits: sb + scratch::B_ROUTER_LOGITS,
                 batch_ptr: bp,
+                num_experts,
+                top_k,
             },
             false,
         )?;
-        self.push_b_quant_i8(sb + scratch::B_SH_MID_I8, sb + scratch::B_SH_MID_SC, sb + scratch::B_SH_MID, 512, true)?;
+        self.push_b_quant_i8(sb + scratch::B_SH_MID_I8, sb + scratch::B_SH_MID_SC, sb + scratch::B_SH_MID, shared_inter, true)?;
         self.push_b_i8_gemm(
             sb + scratch::B_SH_OUT,
             wb + l.shared_down_proj,
             sb + scratch::B_SH_MID_I8,
             sb + scratch::B_SH_MID_SC,
-            2048,
-            512,
+            h,
+            shared_inter,
             1.0,
             0,
             false,
@@ -1341,12 +1515,15 @@ impl Qwen4Engine {
                 x_f32: sb + scratch::B_CUR,
                 top_ids: sb + scratch::B_TOP_IDS,
                 batch_ptr: bp,
+                hidden_size: h,
+                num_experts,
+                top_k,
             },
             true,
         )?;
         self.push_k(
             KernelId::BMoeNvfp4GateUp,
-            [16, 32, 1],
+            [moe_inter / 32, 32, 1],
             [64, 1, 1],
             &PBMoeNvfp4GateUp {
                 act_out_h16: sb + scratch::B_MOE_ACT,
@@ -1357,12 +1534,16 @@ impl Qwen4Engine {
                 exp_counts: sb + scratch::B_MOE_EXP_COUNTS,
                 exp_pairs: sb + scratch::B_MOE_EXP_PAIRS,
                 active_cnt: sb + scratch::B_MOE_ACTIVE_CNT,
+                hidden_size: h,
+                moe_inter,
+                num_experts,
+                top_k,
             },
             true,
         )?;
         self.push_k(
             KernelId::BMoeNvfp4DownHc,
-            [32, 16, 1],
+            [h / 64, 16, 1],
             [128, 1, 1],
             &PBMoeNvfp4DownHc {
                 partial_out: sb + scratch::B_MOE_PARTIAL,
@@ -1372,12 +1553,16 @@ impl Qwen4Engine {
                 exp_counts: sb + scratch::B_MOE_EXP_COUNTS,
                 exp_pairs: sb + scratch::B_MOE_EXP_PAIRS,
                 active_cnt: sb + scratch::B_MOE_ACTIVE_CNT,
+                hidden_size: h,
+                moe_inter,
+                num_experts,
+                top_k,
             },
             true,
         )?;
         self.push_k(
             KernelId::BMoeReduceHc,
-            [8, PREFILL_MAX_BATCH as u32, 1],
+            [h.div_ceil(256), PREFILL_MAX_BATCH as u32, 1],
             [256, 1, 1],
             &PBMoeReduceHc {
                 res_hc: sb + scratch::B_RES_HC,
@@ -1387,6 +1572,8 @@ impl Qwen4Engine {
                 sh_scalar: sb + scratch::B_SH_SCALAR,
                 inject: sb + scratch::B_HC_INJECT,
                 batch_ptr: bp,
+                hidden_size: h,
+                top_k,
             },
             true,
         )?;
@@ -1395,19 +1582,22 @@ impl Qwen4Engine {
 
     fn record_loop_copy_hc(
         &mut self,
+        hdr: &ModelHeader,
         dst: u64,
         src: u64,
         batch_ptr: u64,
         max_b: u32,
     ) -> Result<usize, ExecError> {
+        let h = hdr.hidden_size;
         self.push_k(
             KernelId::LoopCopyHc,
-            [8, max_b, 1],
+            [h.div_ceil(256), max_b, 1],
             [256, 1, 1],
             &PLoopCopyHc {
                 dst,
                 src,
                 batch_ptr,
+                hidden_size: h,
             },
             true,
         )?;
@@ -1424,6 +1614,8 @@ impl Qwen4Engine {
         let wb = self.weights_va;
         let sb = self.scratch_va;
         let la = &hdr.loop_adapter;
+        let h = hdr.hidden_size;
+        let hc_dim = hdr.hc_dim();
         let (bp, max_b) = if batched {
             (sb + scratch::SCALAR_BATCH, PREFILL_MAX_BATCH as u32)
         } else {
@@ -1443,15 +1635,16 @@ impl Qwen4Engine {
                 norm_a_1p: wb + la.norm_a_1p,
                 norm_s_1p: wb + la.norm_s_1p,
                 batch_ptr: bp,
+                hidden_size: h,
             },
             true,
         )?;
         if batched {
-            self.push_b_gemm(sb + scratch::LOOP_MID, wb + la.entry_a, sb + scratch::LOOP_CAT, rank, 16384, 1.0, 0, true)?;
-            self.push_b_gemm(sb + scratch::LOOP_DELTA, wb + la.entry_b, sb + scratch::LOOP_MID, 8192, rank, 1.0, 0, true)?;
+            self.push_b_gemm(sb + scratch::LOOP_MID, wb + la.entry_a, sb + scratch::LOOP_CAT, rank, hc_dim * 2, 1.0, 0, true)?;
+            self.push_b_gemm(sb + scratch::LOOP_DELTA, wb + la.entry_b, sb + scratch::LOOP_MID, hc_dim, rank, 1.0, 0, true)?;
         } else {
-            self.push_matvec(sb + scratch::LOOP_MID, wb + la.entry_a, sb + scratch::LOOP_CAT, rank, 16384, 1.0, 0, true)?;
-            self.push_matvec(sb + scratch::LOOP_DELTA, wb + la.entry_b, sb + scratch::LOOP_MID, 8192, rank, 1.0, 0, true)?;
+            self.push_matvec(sb + scratch::LOOP_MID, wb + la.entry_a, sb + scratch::LOOP_CAT, rank, hc_dim * 2, 1.0, 0, true)?;
+            self.push_matvec(sb + scratch::LOOP_DELTA, wb + la.entry_b, sb + scratch::LOOP_MID, hc_dim, rank, 1.0, 0, true)?;
         }
         self.push_k(
             KernelId::LoopEntryFinish,
@@ -1466,6 +1659,7 @@ impl Qwen4Engine {
                 gs_tanh: wb + la.gs_tanh[extra_pass],
                 gm_tanh: wb + la.gm_tanh[extra_pass],
                 batch_ptr: bp,
+                hidden_size: h,
             },
             true,
         )?;
@@ -1483,6 +1677,8 @@ impl Qwen4Engine {
         let wb = self.weights_va;
         let sb = self.scratch_va;
         let la = &hdr.loop_adapter;
+        let h = hdr.hidden_size;
+        let hc_dim = hdr.hc_dim();
         let (bp, max_b) = if batched {
             (sb + scratch::SCALAR_BATCH, PREFILL_MAX_BATCH as u32)
         } else {
@@ -1498,15 +1694,16 @@ impl Qwen4Engine {
                 s_prev: sb + scratch::LOOP_S_PREV,
                 mix_norm_1p: wb + la.mix_norm_1p[m_idx],
                 batch_ptr: bp,
+                hidden_size: h,
             },
             true,
         )?;
         if batched {
-            self.push_b_gemm(sb + scratch::LOOP_MID, wb + la.mix_a[m_idx], sb + scratch::LOOP_CAT, rank, 8192, 1.0, 0, true)?;
-            self.push_b_gemm(sb + scratch::LOOP_DELTA, wb + la.mix_b[m_idx], sb + scratch::LOOP_MID, 8192, rank, 1.0, 0, true)?;
+            self.push_b_gemm(sb + scratch::LOOP_MID, wb + la.mix_a[m_idx], sb + scratch::LOOP_CAT, rank, hc_dim, 1.0, 0, true)?;
+            self.push_b_gemm(sb + scratch::LOOP_DELTA, wb + la.mix_b[m_idx], sb + scratch::LOOP_MID, hc_dim, rank, 1.0, 0, true)?;
         } else {
-            self.push_matvec(sb + scratch::LOOP_MID, wb + la.mix_a[m_idx], sb + scratch::LOOP_CAT, rank, 8192, 1.0, 0, true)?;
-            self.push_matvec(sb + scratch::LOOP_DELTA, wb + la.mix_b[m_idx], sb + scratch::LOOP_MID, 8192, rank, 1.0, 0, true)?;
+            self.push_matvec(sb + scratch::LOOP_MID, wb + la.mix_a[m_idx], sb + scratch::LOOP_CAT, rank, hc_dim, 1.0, 0, true)?;
+            self.push_matvec(sb + scratch::LOOP_DELTA, wb + la.mix_b[m_idx], sb + scratch::LOOP_MID, hc_dim, rank, 1.0, 0, true)?;
         }
         self.push_k(
             KernelId::LoopMixerFinish,
@@ -1518,6 +1715,7 @@ impl Qwen4Engine {
                 gamma_tanh: wb + la.gamma_tanh[extra_pass][m_idx],
                 one_plus_dkappa_tanh: wb + la.one_plus_dkappa_tanh[extra_pass][m_idx],
                 batch_ptr: bp,
+                hidden_size: h,
             },
             true,
         )?;
@@ -1547,23 +1745,26 @@ impl Qwen4Engine {
         let wb = self.weights_va;
         let sb = self.scratch_va;
         let db = self.df_va;
+        let h = hdr.hidden_size;
+        let hc_dim = hdr.hc_dim();
+        let inv_sqrt_h = inv_sqrt_f32(h as f32);
         let l = &hdr.layers[li];
         let mut q = 0usize;
 
         if li as u32 == hdr.ple_layer_idx {
             self.push_k(
                 KernelId::Bf16ToF32,
-                [8, 1, 1],
+                [h.div_ceil(256), 1, 1],
                 [256, 1, 1],
                 &PBf16ToF32 {
                     dst: sb + scratch::PLE_EMB,
-                    src: sb + scratch::PLE_BF16,
-                    n: 2048,
+                    src: sb + scratch::EMBED_BF16 + (hdr.embed_bytes() as u64),
+                    n: h,
                 },
                 true,
             )?;
-            self.push_matvec(sb + scratch::PLE_K_RAW, wb + hdr.ple_key_proj, sb + scratch::PLE_EMB, 8192, 2048, 1.0, 0, false)?;
-            self.push_matvec(sb + scratch::PLE_V, wb + hdr.ple_value_proj, sb + scratch::PLE_EMB, 2048, 2048, 1.0, 0, true)?;
+            self.push_matvec(sb + scratch::PLE_K_RAW, wb + hdr.ple_key_proj, sb + scratch::PLE_EMB, hc_dim, h, 1.0, 0, false)?;
+            self.push_matvec(sb + scratch::PLE_V, wb + hdr.ple_value_proj, sb + scratch::PLE_EMB, h, h, 1.0, 0, true)?;
             self.push_k(
                 KernelId::PleFused,
                 [4, 1, 1],
@@ -1578,6 +1779,8 @@ impl Qwen4Engine {
                     conv_w: wb + hdr.ple_conv1d,
                     conv_state: self.ple_conv_va,
                     pos_ptr: sb + scratch::SCALAR_POS,
+                    hidden_size: h,
+                    inv_sqrt_h,
                 },
                 true,
             )?;
@@ -1585,6 +1788,7 @@ impl Qwen4Engine {
         }
 
         q += self.record_hc_block(
+            hdr,
             wb + l.attn_hc_norm,
             wb + l.attn_hc_down,
             wb + l.attn_hc_up,
@@ -1592,17 +1796,17 @@ impl Qwen4Engine {
         )?;
         if self.df_enabled
             && is_final_pass
-            && let Some(slot) = Self::tap_slot_for_layer(li)
+            && let Some(slot) = Self::tap_slot_for_layer(hdr, li)
         {
             self.push_k(
                 KernelId::BTapCopy,
-                [8, 1, 1],
+                [h.div_ceil(256), 1, 1],
                 [256, 1, 1],
                 &PBTapCopy {
                     df_taps: db + df::TAPS,
                     cur: sb + scratch::CUR,
                     slot,
-                    _pad: 0,
+                    hidden_size: h,
                     batch_ptr: sb + scratch::SCALAR_ONE,
                 },
                 true,
@@ -1610,20 +1814,21 @@ impl Qwen4Engine {
             q += 1;
         }
         if !hdr.is_full_attn(li) {
-            q += self.record_gdn_attn(l, *gdn_idx)?;
+            q += self.record_gdn_attn(hdr, l, *gdn_idx)?;
             *gdn_idx += 1;
         } else {
-            q += self.record_qsa_attn(l, *qsa_idx)?;
+            q += self.record_qsa_attn(hdr, l, *qsa_idx)?;
             *qsa_idx += 1;
         }
 
         q += self.record_hc_block(
+            hdr,
             wb + l.mlp_hc_norm,
             wb + l.mlp_hc_down,
             wb + l.mlp_hc_up,
             Some(wb + l.mlp_hc_inject),
         )?;
-        q += self.record_moe_block(l)?;
+        q += self.record_moe_block(hdr, l)?;
         Ok(q)
     }
 
@@ -1640,12 +1845,15 @@ impl Qwen4Engine {
         let db = self.df_va;
         let bp = sb + scratch::SCALAR_BATCH;
         let vmp = sb + scratch::SCALAR_VERIFY_MODE;
+        let h = hdr.hidden_size;
+        let hc_dim = hdr.hc_dim();
+        let inv_sqrt_h = inv_sqrt_f32(h as f32);
         let l = &hdr.layers[li];
         let mut q = 0usize;
 
         if li as u32 == hdr.ple_layer_idx {
-            self.push_b_gemm(sb + scratch::B_PLE_K_RAW, wb + hdr.ple_key_proj, sb + scratch::B_PLE_EMB, 8192, 2048, 1.0, 0, false)?;
-            self.push_b_gemm(sb + scratch::B_PLE_V, wb + hdr.ple_value_proj, sb + scratch::B_PLE_EMB, 2048, 2048, 1.0, 0, true)?;
+            self.push_b_gemm(sb + scratch::B_PLE_K_RAW, wb + hdr.ple_key_proj, sb + scratch::B_PLE_EMB, hc_dim, h, 1.0, 0, false)?;
+            self.push_b_gemm(sb + scratch::B_PLE_V, wb + hdr.ple_value_proj, sb + scratch::B_PLE_EMB, h, h, 1.0, 0, true)?;
             self.push_k(
                 KernelId::BPleFused,
                 [4, 1, 1],
@@ -1664,6 +1872,8 @@ impl Qwen4Engine {
                     verify_mode_ptr: vmp,
                     conv_backup: db + df::PLE_BACKUP,
                     ple_gvn_save: db + df::PLE_GVN_SAVE,
+                    hidden_size: h,
+                    inv_sqrt_h,
                 },
                 true,
             )?;
@@ -1671,6 +1881,7 @@ impl Qwen4Engine {
         }
 
         q += self.record_b_hc_block(
+            hdr,
             wb + l.attn_hc_norm,
             wb + l.attn_hc_down,
             wb + l.attn_hc_up,
@@ -1678,17 +1889,17 @@ impl Qwen4Engine {
         )?;
         if self.df_enabled
             && is_final_pass
-            && let Some(slot) = Self::tap_slot_for_layer(li)
+            && let Some(slot) = Self::tap_slot_for_layer(hdr, li)
         {
             self.push_k(
                 KernelId::BTapCopy,
-                [8, PREFILL_MAX_BATCH as u32, 1],
+                [h.div_ceil(256), PREFILL_MAX_BATCH as u32, 1],
                 [256, 1, 1],
                 &PBTapCopy {
                     df_taps: db + df::TAPS,
                     cur: sb + scratch::B_CUR,
                     slot,
-                    _pad: 0,
+                    hidden_size: h,
                     batch_ptr: bp,
                 },
                 true,
@@ -1696,31 +1907,38 @@ impl Qwen4Engine {
             q += 1;
         }
         if !hdr.is_full_attn(li) {
-            q += self.record_b_gdn_attn(l, *b_gdn_idx)?;
+            q += self.record_b_gdn_attn(hdr, l, *b_gdn_idx)?;
             *b_gdn_idx += 1;
         } else {
-            q += self.record_b_qsa_attn(l, *b_qsa_idx)?;
+            q += self.record_b_qsa_attn(hdr, l, *b_qsa_idx)?;
             *b_qsa_idx += 1;
         }
 
         q += self.record_b_hc_block(
+            hdr,
             wb + l.mlp_hc_norm,
             wb + l.mlp_hc_down,
             wb + l.mlp_hc_up,
             Some(wb + l.mlp_hc_inject),
         )?;
-        q += self.record_b_moe_block(l)?;
+        q += self.record_b_moe_block(hdr, l)?;
         Ok(q)
     }
 
-    fn record_mb_gdn_attn(&mut self, l: &LayerOffsets, gdn_idx: u32) -> Result<usize, ExecError> {
+    fn record_mb_gdn_attn(&mut self, hdr: &ModelHeader, l: &LayerOffsets, gdn_idx: u32) -> Result<usize, ExecError> {
         let wb = self.weights_va;
         let sb = self.scratch_va;
         let bp = sb + scratch::SCALAR_BATCH;
         let desc = sb + scratch::MB_DESC;
+        let h = hdr.hidden_size;
+        let gdn_qkv = hdr.gdn_qkv_dim();
+        let gdn_v_dim = hdr.gdn_v_dim();
+        let gdn_k_heads = hdr.linear_num_k_heads;
+        let gdn_v_heads = hdr.linear_num_v_heads;
+        let total_in_rows = gdn_qkv + gdn_v_dim + 2 * gdn_v_heads;
         self.push_k(
             KernelId::BGdnInProj,
-            [3088, 1, 1],
+            [total_in_rows.div_ceil(4), 1, 1],
             [128, 1, 1],
             &PBGdnInProj {
                 out_qkv: sb + scratch::B_QKV,
@@ -1735,24 +1953,29 @@ impl Qwen4Engine {
                 x_i8: sb + scratch::B_CUR_I8,
                 x_sc: sb + scratch::B_CUR_SC_P16,
                 batch_ptr: bp,
+                hidden_size: h,
+                gdn_qkv,
+                gdn_v_dim,
+                gdn_v_heads,
             },
             true,
         )?;
         self.push_k(
             KernelId::MbGdnConvSilu,
-            [32, MAX_BATCH_SLOTS as u32, 1],
+            [gdn_qkv.div_ceil(256), MAX_BATCH_SLOTS as u32, 1],
             [256, 1, 1],
             &PMbGdnConvSilu {
                 qkv: sb + scratch::B_QKV,
                 conv_w: wb + l.attn[4],
                 desc,
                 gdn_idx,
+                gdn_qkv,
             },
             true,
         )?;
         self.push_k(
             KernelId::MbGdnDeltaRule,
-            [32, MAX_BATCH_SLOTS as u32, 1],
+            [gdn_v_heads, MAX_BATCH_SLOTS as u32, 1],
             [512, 1, 1],
             &PMbGdnDeltaRule {
                 out_i8: sb + scratch::B_ATTN_MID_I8,
@@ -1766,12 +1989,15 @@ impl Qwen4Engine {
                 norm_w: wb + l.attn[7],
                 desc,
                 gdn_idx,
+                gdn_qkv,
+                gdn_k_heads,
+                gdn_v_heads,
             },
             true,
         )?;
         self.push_k(
             KernelId::BBf16GemmHcCombine,
-            [512, 1, 1],
+            [h / 4, 1, 1],
             [128, 1, 1],
             &PBBf16GemmHcCombine {
                 res_hc: sb + scratch::B_RES_HC,
@@ -1779,23 +2005,30 @@ impl Qwen4Engine {
                 x_i8: sb + scratch::B_ATTN_MID_I8,
                 x_sc: sb + scratch::B_ATTN_MID_SC,
                 inject: sb + scratch::B_HC_INJECT,
-                k: 4096,
+                k: gdn_v_dim,
                 head_shift: 7,
                 batch_ptr: bp,
+                hidden_size: h,
             },
             true,
         )?;
         Ok(4)
     }
 
-    fn record_mb_qsa_attn(&mut self, l: &LayerOffsets, qsa_idx: u32) -> Result<usize, ExecError> {
+    fn record_mb_qsa_attn(&mut self, hdr: &ModelHeader, l: &LayerOffsets, qsa_idx: u32) -> Result<usize, ExecError> {
         let wb = self.weights_va;
         let sb = self.scratch_va;
         let bp = sb + scratch::SCALAR_BATCH;
         let desc = sb + scratch::MB_DESC;
+        let h = hdr.hidden_size;
+        let q_heads = hdr.num_attn_heads;
+        let kv_heads = hdr.num_kv_heads;
+        let q_dim = hdr.qsa_q_dim();
+        let q_rows = q_dim * 2;
+        let kv_rows = hdr.qsa_kv_dim();
         self.push_k(
             KernelId::BQsaQkvProj,
-            [2304, 1, 1],
+            [(q_rows + 2 * kv_rows).div_ceil(4), 1, 1],
             [128, 1, 1],
             &PBQsaQkvProj {
                 out_q: sb + scratch::B_QKV,
@@ -1807,12 +2040,15 @@ impl Qwen4Engine {
                 x_i8: sb + scratch::B_CUR_I8,
                 x_sc: sb + scratch::B_CUR_SC_P16,
                 batch_ptr: bp,
+                hidden_size: h,
+                q_rows,
+                kv_rows,
             },
             true,
         )?;
         self.push_k(
             KernelId::MbQsaQkRopeCache,
-            [18, MAX_BATCH_SLOTS as u32, 1],
+            [q_heads + kv_heads, MAX_BATCH_SLOTS as u32, 1],
             [256, 1, 1],
             &PMbQsaQkRopeCache {
                 q_out: sb + scratch::B_Z_BUF,
@@ -1824,12 +2060,13 @@ impl Qwen4Engine {
                 k_norm_w: wb + l.attn[5],
                 desc,
                 qsa_idx,
+                q_heads,
             },
             true,
         )?;
         self.push_k(
             KernelId::MbQsaGqaDecode,
-            [16, MAX_BATCH_SLOTS as u32, 1],
+            [q_heads, MAX_BATCH_SLOTS as u32, 1],
             [256, 1, 1],
             &PMbQsaGqaDecode {
                 attn_out_i8: sb + scratch::B_ATTN_MID_I8,
@@ -1838,12 +2075,14 @@ impl Qwen4Engine {
                 gate: sb + scratch::B_QSA_GATE,
                 desc,
                 qsa_idx,
+                q_heads,
+                q_per_kv: hdr.qsa_q_per_kv(),
             },
             true,
         )?;
         self.push_k(
             KernelId::BBf16GemmHcCombine,
-            [512, 1, 1],
+            [h / 4, 1, 1],
             [128, 1, 1],
             &PBBf16GemmHcCombine {
                 res_hc: sb + scratch::B_RES_HC,
@@ -1851,9 +2090,10 @@ impl Qwen4Engine {
                 x_i8: sb + scratch::B_ATTN_MID_I8,
                 x_sc: sb + scratch::B_ATTN_MID_SC,
                 inject: sb + scratch::B_HC_INJECT,
-                k: 4096,
+                k: q_dim,
                 head_shift: 8,
                 batch_ptr: bp,
+                hidden_size: h,
             },
             true,
         )?;
@@ -1870,12 +2110,15 @@ impl Qwen4Engine {
         let wb = self.weights_va;
         let sb = self.scratch_va;
         let desc = sb + scratch::MB_DESC;
+        let h = hdr.hidden_size;
+        let hc_dim = hdr.hc_dim();
+        let inv_sqrt_h = inv_sqrt_f32(h as f32);
         let l = &hdr.layers[li];
         let mut q = 0usize;
 
         if li as u32 == hdr.ple_layer_idx {
-            self.push_b_gemm(sb + scratch::B_PLE_K_RAW, wb + hdr.ple_key_proj, sb + scratch::B_PLE_EMB, 8192, 2048, 1.0, 0, false)?;
-            self.push_b_gemm(sb + scratch::B_PLE_V, wb + hdr.ple_value_proj, sb + scratch::B_PLE_EMB, 2048, 2048, 1.0, 0, true)?;
+            self.push_b_gemm(sb + scratch::B_PLE_K_RAW, wb + hdr.ple_key_proj, sb + scratch::B_PLE_EMB, hc_dim, h, 1.0, 0, false)?;
+            self.push_b_gemm(sb + scratch::B_PLE_V, wb + hdr.ple_value_proj, sb + scratch::B_PLE_EMB, h, h, 1.0, 0, true)?;
             self.push_k(
                 KernelId::MbPleFused,
                 [4, MAX_BATCH_SLOTS as u32, 1],
@@ -1889,6 +2132,8 @@ impl Qwen4Engine {
                     norm_conv: wb + hdr.ple_norm_conv,
                     conv_w: wb + hdr.ple_conv1d,
                     desc,
+                    hidden_size: h,
+                    inv_sqrt_h,
                 },
                 true,
             )?;
@@ -1896,33 +2141,35 @@ impl Qwen4Engine {
         }
 
         q += self.record_b_hc_block(
+            hdr,
             wb + l.attn_hc_norm,
             wb + l.attn_hc_down,
             wb + l.attn_hc_up,
             Some(wb + l.attn_hc_inject),
         )?;
         if !hdr.is_full_attn(li) {
-            q += self.record_mb_gdn_attn(l, *mb_gdn_idx)?;
+            q += self.record_mb_gdn_attn(hdr, l, *mb_gdn_idx)?;
             *mb_gdn_idx += 1;
         } else {
-            q += self.record_mb_qsa_attn(l, *mb_qsa_idx)?;
+            q += self.record_mb_qsa_attn(hdr, l, *mb_qsa_idx)?;
             *mb_qsa_idx += 1;
         }
 
         q += self.record_b_hc_block(
+            hdr,
             wb + l.mlp_hc_norm,
             wb + l.mlp_hc_down,
             wb + l.mlp_hc_up,
             Some(wb + l.mlp_hc_inject),
         )?;
-        q += self.record_b_moe_block(l)?;
+        q += self.record_b_moe_block(hdr, l)?;
         Ok(q)
     }
 
     #[inline]
-    fn tap_slot_for_layer(li: usize) -> Option<u32> {
-        for (slot, &tl) in DF2_TARGET_LAYERS.iter().enumerate() {
-            if tl + 1 == li {
+    fn tap_slot_for_layer(hdr: &ModelHeader, li: usize) -> Option<u32> {
+        for (slot, &tl) in hdr.dflash2.target_layers.iter().enumerate() {
+            if (tl as usize) + 1 == li {
                 return Some(slot as u32);
             }
         }
@@ -1966,6 +2213,11 @@ impl Qwen4Engine {
         let wb = self.weights_va;
         let sb = self.scratch_va;
         let db = self.df_va;
+        let num_layers = hdr.num_layers as usize;
+        let h = hdr.hidden_size;
+        let gdn_qkv = hdr.gdn_qkv_dim();
+        let gdn_k_heads = hdr.linear_num_k_heads;
+        let gdn_v_heads = hdr.linear_num_v_heads;
         let loop_depth = self.loop_depth as usize;
         let core_start = if loop_depth > 1 {
             hdr.loop_adapter.core_start as usize
@@ -1973,17 +2225,17 @@ impl Qwen4Engine {
             0
         };
         let core_end = if loop_depth > 1 {
-            (hdr.loop_adapter.core_end as usize).min(NUM_LAYERS)
+            (hdr.loop_adapter.core_end as usize).min(num_layers)
         } else {
-            NUM_LAYERS
+            num_layers
         };
 
         // Upload active GDN (a_log_va, dt_bias_va) pointer table in exact pass/layer execution order
-        // for single-launch verify commit (30 for T=1, 42 for T=2, 54 for T=3).
-        let mut gdn_ptrs = [0u8; 54 * 16];
+        // for single-launch verify commit (30 for 35B T=1, 54 for 35B T=3, 36 for Flash-Next 48L).
+        let mut gdn_ptrs = [0u8; 64 * 16];
         let mut gi = 0usize;
         let mut push_gdn_ptr = |li: usize| {
-            if !hdr.is_full_attn(li) && gi < 54 {
+            if !hdr.is_full_attn(li) && gi < 64 {
                 let a_va = wb + hdr.layers[li].attn[5];
                 let d_va = wb + hdr.layers[li].attn[6];
                 gdn_ptrs[gi * 16..gi * 16 + 8].copy_from_slice(&a_va.to_le_bytes());
@@ -1999,19 +2251,19 @@ impl Qwen4Engine {
                 push_gdn_ptr(li);
             }
         }
-        for li in core_end..NUM_LAYERS {
+        for li in core_end..num_layers {
             push_gdn_ptr(li);
         }
         self.n_gdn_active = gi as u32;
         self.rt.upload_vram_dma(bar0, bar1, db + df::GDN_PARAM_PTRS, &gdn_ptrs[..gi * 16])?;
 
-        // Also upload T=1 30-entry GDN pointer table when pre-recording dual T=1 + T=3 graphs!
+        // Also upload T=1 GDN pointer table when pre-recording dual T=1 + T=3 graphs!
         let dual_t1 = loop_depth > 1;
         if dual_t1 {
-            let mut gdn_ptrs_t1 = [0u8; 30 * 16];
+            let mut gdn_ptrs_t1 = [0u8; 64 * 16];
             let mut g1 = 0usize;
-            for li in 0..NUM_LAYERS {
-                if !hdr.is_full_attn(li) && g1 < 30 {
+            for li in 0..num_layers {
+                if !hdr.is_full_attn(li) && g1 < 64 {
                     let a_va = wb + hdr.layers[li].attn[5];
                     let d_va = wb + hdr.layers[li].attn[6];
                     gdn_ptrs_t1[g1 * 16..g1 * 16 + 8].copy_from_slice(&a_va.to_le_bytes());
@@ -2019,21 +2271,22 @@ impl Qwen4Engine {
                     g1 += 1;
                 }
             }
-            self.rt.upload_vram_dma(bar0, bar1, db + df::GDN_PARAM_PTRS_T1, &gdn_ptrs_t1)?;
+            self.rt.upload_vram_dma(bar0, bar1, db + df::GDN_PARAM_PTRS_T1, &gdn_ptrs_t1[..g1 * 16])?;
         }
 
         self.rt.begin_compute_batch();
         let mut qmd_count = 0usize;
 
-        // --- Slice 1: `decode_body` (40 layers, optionally looped T=2/3, SKED-chained!) ---
+        // --- Slice 1: `decode_body` (num_layers, optionally looped T=2/3, SKED-chained!) ---
         let body_start = self.rt.begin_chained_graph_slice();
         self.push_k(
             KernelId::InitResHc,
-            [8, 1, 1],
+            [h.div_ceil(256), 1, 1],
             [256, 1, 1],
             &PInitResHc {
                 res_hc: sb + scratch::RES_HC,
                 embed_bf16: sb + scratch::EMBED_BF16,
+                hidden_size: h,
             },
             true,
         )?;
@@ -2047,6 +2300,7 @@ impl Qwen4Engine {
         }
         if loop_depth > 1 {
             qmd_count += self.record_loop_copy_hc(
+                hdr,
                 sb + scratch::LOOP_ANCHOR,
                 sb + scratch::RES_HC,
                 sb + scratch::SCALAR_ONE,
@@ -2068,6 +2322,7 @@ impl Qwen4Engine {
             }
             if pass + 1 < loop_depth {
                 qmd_count += self.record_loop_copy_hc(
+                    hdr,
                     sb + scratch::LOOP_S_PREV,
                     sb + scratch::RES_HC,
                     sb + scratch::SCALAR_ONE,
@@ -2075,7 +2330,7 @@ impl Qwen4Engine {
                 )?;
             }
         }
-        for li in core_end..NUM_LAYERS {
+        for li in core_end..num_layers {
             qmd_count += self.record_decode_layer(hdr, li, true, &mut gdn_idx, &mut qsa_idx)?;
         }
         self.decode_body = self.rt.end_chained_graph_slice(body_start)?;
@@ -2083,6 +2338,7 @@ impl Qwen4Engine {
         // --- Slice 2: `decode_head` (final HC + lm_head + sampler) ---
         let head_start = self.rt.begin_chained_graph_slice();
         qmd_count += self.record_hc_block(
+            hdr,
             wb + hdr.final_hc_norm,
             wb + hdr.final_hc_down,
             wb + hdr.final_hc_up,
@@ -2094,7 +2350,7 @@ impl Qwen4Engine {
             sb + scratch::CUR_I8,
             sb + scratch::CUR_SC,
             hdr.vocab_size,
-            2048,
+            h,
             1.0,
             0,
             true,
@@ -2128,18 +2384,19 @@ impl Qwen4Engine {
         qmd_count += 3;
         self.decode_head = self.rt.end_chained_graph_slice(head_start)?;
 
-        // --- Slice 3: `prefill_batch` (40-layer dynamic B=1..16 prefill & DFlash2 B=8 verify!) ---
+        // --- Slice 3: `prefill_batch` (dynamic B=1..16 prefill & DFlash2 B=8 verify!) ---
         let prefill_start = self.rt.begin_chained_graph_slice();
         let bp = sb + scratch::SCALAR_BATCH;
         self.push_k(
             KernelId::BInitResHc,
-            [8, PREFILL_MAX_BATCH as u32, 1],
+            [h.div_ceil(256), PREFILL_MAX_BATCH as u32, 1],
             [256, 1, 1],
             &PBInitResHc {
                 res_hc: sb + scratch::B_RES_HC,
                 ple_emb: sb + scratch::B_PLE_EMB,
                 pairs_bf16: sb + scratch::B_PAIRS_BF16,
                 batch_ptr: bp,
+                hidden_size: h,
             },
             true,
         )?;
@@ -2153,6 +2410,7 @@ impl Qwen4Engine {
         }
         if loop_depth > 1 {
             qmd_count += self.record_loop_copy_hc(
+                hdr,
                 sb + scratch::LOOP_ANCHOR,
                 sb + scratch::B_RES_HC,
                 bp,
@@ -2174,6 +2432,7 @@ impl Qwen4Engine {
             }
             if pass + 1 < loop_depth {
                 qmd_count += self.record_loop_copy_hc(
+                    hdr,
                     sb + scratch::LOOP_S_PREV,
                     sb + scratch::B_RES_HC,
                     bp,
@@ -2181,30 +2440,42 @@ impl Qwen4Engine {
                 )?;
             }
         }
-        for li in core_end..NUM_LAYERS {
+        for li in core_end..num_layers {
             qmd_count += self.record_prefill_layer(hdr, li, true, &mut b_gdn_idx, &mut b_qsa_idx)?;
         }
         self.prefill_batch = self.rt.end_chained_graph_slice(prefill_start)?;
 
         if self.df_enabled {
             let dfh = &hdr.dflash2;
+            let df_h = if dfh.hidden_size != 0 { dfh.hidden_size } else { h };
+            let df_inter = if dfh.intermediate_size != 0 { dfh.intermediate_size } else { 6144 };
+            let df_q_heads = if dfh.num_q_heads != 0 { dfh.num_q_heads } else { 16 };
+            let df_kv_heads = if dfh.num_kv_heads != 0 { dfh.num_kv_heads } else { 2 };
+            let df_hd = if dfh.head_dim != 0 { dfh.head_dim } else { 128 };
+            let df_q_dim = df_q_heads * df_hd;
+            let df_kv_dim = df_kv_heads * df_hd;
+            let df_dyn_dim = (df_h / 16) * 4;
+            let df_taps_dim = df_h * 5;
+            let df_rope_theta = if dfh.rope_theta > 1.0 { dfh.rope_theta } else { 10_000_000.0 };
+            let df_rope_inv_step = ln_f32(df_rope_theta) / (df_hd as f32);
 
             // --- Slice 4: `verify_head` (batched final HC + lm_head + greedy argmax for B<=8) ---
             let vh_start = self.rt.begin_chained_graph_slice();
             qmd_count += self.record_b_hc_block(
+                hdr,
                 wb + hdr.final_hc_norm,
                 wb + hdr.final_hc_down,
                 wb + hdr.final_hc_up,
                 None,
             )?;
-            self.push_b_quant_i8_bp(sb + scratch::B_CUR_I8, sb + scratch::B_CUR_SC, sb + scratch::B_CUR, 2048, bp, 8, true)?;
+            self.push_b_quant_i8_bp(sb + scratch::B_CUR_I8, sb + scratch::B_CUR_SC, sb + scratch::B_CUR, h, bp, 8, true)?;
             self.push_b_i8_gemm_bp(
                 db + df::LOGITS_B8,
                 wb + hdr.lm_head,
                 sb + scratch::B_CUR_I8,
                 sb + scratch::B_CUR_SC,
                 hdr.vocab_size,
-                2048,
+                h,
                 1.0,
                 0,
                 bp,
@@ -2246,18 +2517,19 @@ impl Qwen4Engine {
             let n_gdn_y = self.n_gdn_active;
             self.push_k(
                 KernelId::GdnCommitConvAll,
-                [32, n_gdn_y, 1],
+                [gdn_qkv.div_ceil(256), n_gdn_y, 1],
                 [256, 1, 1],
                 &PGdnCommitConvAll {
                     gdn_conv_base: self.gdn_conv_va,
                     save_conv_in_base: db + df::GDN_SAVE_CONV_IN,
                     accept_len_ptr: acc_p,
+                    gdn_qkv,
                 },
                 true,
             )?;
             self.push_k(
                 KernelId::GdnCommitSAll,
-                [32, n_gdn_y, 1],
+                [gdn_v_heads, n_gdn_y, 1],
                 [512, 1, 1],
                 &PGdnCommitSAll {
                     gdn_s_base: self.gdn_s_va,
@@ -2265,6 +2537,9 @@ impl Qwen4Engine {
                     save_ab_base: db + df::GDN_SAVE_AB,
                     gdn_param_ptrs: db + df::GDN_PARAM_PTRS,
                     accept_len_ptr: acc_p,
+                    gdn_qkv,
+                    gdn_k_heads,
+                    gdn_v_heads,
                 },
                 true,
             )?;
@@ -2278,6 +2553,7 @@ impl Qwen4Engine {
                     ple_gvn_save: db + df::PLE_GVN_SAVE,
                     pos_ptr: sb + scratch::SCALAR_POS,
                     accept_len_ptr: acc_p,
+                    hidden_size: h,
                 },
                 true,
             )?;
@@ -2287,8 +2563,8 @@ impl Qwen4Engine {
             // --- Slice 6: `df_commit` (project SCALAR_DF_BATCH tap rows into 5-layer KV rings) ---
             let dc_start = self.rt.begin_chained_graph_slice();
             let df_bp = sb + scratch::SCALAR_DF_BATCH;
-            self.push_b_quant_i8_bp(db + df::TAPS_I8, db + df::TAPS_SC, db + df::TAPS, 10240, df_bp, 16, true)?;
-            self.push_b_i8_gemm_bp(db + df::CTX_F32, wb + dfh.fc, db + df::TAPS_I8, db + df::TAPS_SC, 2048, 10240, 1.0, 0, df_bp, true)?;
+            self.push_b_quant_i8_bp(db + df::TAPS_I8, db + df::TAPS_SC, db + df::TAPS, df_taps_dim, df_bp, 16, true)?;
+            self.push_b_i8_gemm_bp(db + df::CTX_F32, wb + dfh.fc, db + df::TAPS_I8, db + df::TAPS_SC, df_h, df_taps_dim, 1.0, 0, df_bp, true)?;
             self.push_k(
                 KernelId::DfRmsNormQuant,
                 [16, 1, 1],
@@ -2300,7 +2576,7 @@ impl Qwen4Engine {
                     src: db + df::CTX_F32,
                     w_bf16: wb + dfh.hidden_norm,
                     row_offset: 0,
-                    _pad: 0,
+                    hidden_size: df_h,
                     batch_ptr: df_bp,
                 },
                 true,
@@ -2308,13 +2584,13 @@ impl Qwen4Engine {
             qmd_count += 3;
             for dl in 0..DF2_NUM_LAYERS {
                 let dlo = &dfh.layers[dl];
-                let kr = db + df::K_RING + (dl as u64) * df::RING_LAYER_STRIDE;
-                let vr = db + df::V_RING + (dl as u64) * df::RING_LAYER_STRIDE;
-                self.push_b_i8_gemm_bp(db + df::K_RAW, wb + dlo.k_proj, db + df::CTX_I8, db + df::CTX_SC, 256, 2048, 1.0, 0, df_bp, true)?;
-                self.push_b_i8_gemm_bp(db + df::V_RAW, wb + dlo.v_proj, db + df::CTX_I8, db + df::CTX_SC, 256, 2048, 1.0, 0, df_bp, true)?;
+                let kr = self.df_k_ring_va + (dl as u64) * self.df_ring_layer_stride;
+                let vr = self.df_v_ring_va + (dl as u64) * self.df_ring_layer_stride;
+                self.push_b_i8_gemm_bp(db + df::K_RAW, wb + dlo.k_proj, db + df::CTX_I8, db + df::CTX_SC, df_kv_dim, df_h, 1.0, 0, df_bp, true)?;
+                self.push_b_i8_gemm_bp(db + df::V_RAW, wb + dlo.v_proj, db + df::CTX_I8, db + df::CTX_SC, df_kv_dim, df_h, 1.0, 0, df_bp, true)?;
                 self.push_k(
                     KernelId::DfQkRopeRing,
-                    [2, 16, 1],
+                    [df_kv_heads, 16, 1],
                     [128, 1, 1],
                     &PDfQkRopeRing {
                         q_out: 0,
@@ -2328,6 +2604,9 @@ impl Qwen4Engine {
                         pos_ptr: sb + scratch::SCALAR_POS,
                         batch_ptr: df_bp,
                         has_q: 0,
+                        df_q_heads,
+                        df_kv_heads,
+                        rope_inv_step: df_rope_inv_step,
                     },
                     true,
                 )?;
@@ -2347,6 +2626,7 @@ impl Qwen4Engine {
                     x_out: db + df::X,
                     anchor_bf16: db + df::ANCHOR_BF16,
                     mask_bf16: db + df::MASK_BF16,
+                    hidden_size: df_h,
                 },
                 true,
             )?;
@@ -2354,8 +2634,8 @@ impl Qwen4Engine {
 
             for dl in 0..DF2_NUM_LAYERS {
                 let dlo = &dfh.layers[dl];
-                let kr = db + df::K_RING + (dl as u64) * df::RING_LAYER_STRIDE;
-                let vr = db + df::V_RING + (dl as u64) * df::RING_LAYER_STRIDE;
+                let kr = self.df_k_ring_va + (dl as u64) * self.df_ring_layer_stride;
+                let vr = self.df_v_ring_va + (dl as u64) * self.df_ring_layer_stride;
 
                 // Attention sublayer wrapped in 2-tap group-16 dynamic conv
                 self.push_k(
@@ -2369,12 +2649,12 @@ impl Qwen4Engine {
                         src: db + df::X,
                         w_bf16: wb + dlo.input_layernorm,
                         row_offset: 0,
-                        _pad: 0,
+                        hidden_size: df_h,
                         batch_ptr: bp8,
                     },
                     true,
                 )?;
-                self.push_b_i8_gemm_bp(db + df::DYN, wb + dlo.attn_conv_proj, db + df::XN_I8, db + df::XN_SC, 512, 2048, 1.0, 0, bp8, true)?;
+                self.push_b_i8_gemm_bp(db + df::DYN, wb + dlo.attn_conv_proj, db + df::XN_I8, db + df::XN_SC, df_dyn_dim, df_h, 1.0, 0, bp8, true)?;
                 self.push_k(
                     KernelId::DfConv2PreQuant,
                     [8, 1, 1],
@@ -2385,15 +2665,16 @@ impl Qwen4Engine {
                         z: db + df::XN,
                         dyn_in: db + df::DYN,
                         base_k: wb + dlo.attn_conv_base,
+                        hidden_size: df_h,
                     },
                     true,
                 )?;
-                self.push_b_i8_gemm_bp(db + df::Q_RAW, wb + dlo.q_proj, db + df::CONV_I8, db + df::CONV_SC, 2048, 2048, 1.0, 0, bp8, true)?;
-                self.push_b_i8_gemm_bp(db + df::K_RAW, wb + dlo.k_proj, db + df::CONV_I8, db + df::CONV_SC, 256, 2048, 1.0, 0, bp8, true)?;
-                self.push_b_i8_gemm_bp(db + df::V_RAW, wb + dlo.v_proj, db + df::CONV_I8, db + df::CONV_SC, 256, 2048, 1.0, 0, bp8, true)?;
+                self.push_b_i8_gemm_bp(db + df::Q_RAW, wb + dlo.q_proj, db + df::CONV_I8, db + df::CONV_SC, df_q_dim, df_h, 1.0, 0, bp8, true)?;
+                self.push_b_i8_gemm_bp(db + df::K_RAW, wb + dlo.k_proj, db + df::CONV_I8, db + df::CONV_SC, df_kv_dim, df_h, 1.0, 0, bp8, true)?;
+                self.push_b_i8_gemm_bp(db + df::V_RAW, wb + dlo.v_proj, db + df::CONV_I8, db + df::CONV_SC, df_kv_dim, df_h, 1.0, 0, bp8, true)?;
                 self.push_k(
                     KernelId::DfQkRopeRing,
-                    [18, 8, 1],
+                    [df_q_heads + df_kv_heads, 8, 1],
                     [128, 1, 1],
                     &PDfQkRopeRing {
                         q_out: db + df::Q_ROT,
@@ -2407,12 +2688,15 @@ impl Qwen4Engine {
                         pos_ptr: sb + scratch::SCALAR_POS,
                         batch_ptr: bp8,
                         has_q: 1,
+                        df_q_heads,
+                        df_kv_heads,
+                        rope_inv_step: df_rope_inv_step,
                     },
                     true,
                 )?;
                 self.push_k(
                     KernelId::DfWindowGqa,
-                    [16, 8, 1],
+                    [df_q_heads, 8, 1],
                     [128, 1, 1],
                     &PDfWindowGqa {
                         attn_out: db + df::ATTN_OUT,
@@ -2420,11 +2704,13 @@ impl Qwen4Engine {
                         k_ring: kr,
                         v_ring: vr,
                         pos_ptr: sb + scratch::SCALAR_POS,
+                        df_q_heads,
+                        df_kv_heads,
                     },
                     true,
                 )?;
-                self.push_b_quant_i8_bp(db + df::CONV_I8, db + df::CONV_SC, db + df::ATTN_OUT, 2048, bp8, 8, true)?;
-                self.push_b_i8_gemm_bp(db + df::TMP, wb + dlo.o_proj, db + df::CONV_I8, db + df::CONV_SC, 2048, 2048, 1.0, 0, bp8, true)?;
+                self.push_b_quant_i8_bp(db + df::CONV_I8, db + df::CONV_SC, db + df::ATTN_OUT, df_q_dim, bp8, 8, true)?;
+                self.push_b_i8_gemm_bp(db + df::TMP, wb + dlo.o_proj, db + df::CONV_I8, db + df::CONV_SC, df_h, df_q_dim, 1.0, 0, bp8, true)?;
                 self.push_k(
                     KernelId::DfConv2PostAdd,
                     [8, 1, 1],
@@ -2434,6 +2720,7 @@ impl Qwen4Engine {
                         z: db + df::TMP,
                         dyn_in: db + df::DYN,
                         base_k: wb + dlo.attn_conv_base,
+                        hidden_size: df_h,
                     },
                     true,
                 )?;
@@ -2450,12 +2737,12 @@ impl Qwen4Engine {
                         src: db + df::X,
                         w_bf16: wb + dlo.post_attention_layernorm,
                         row_offset: 0,
-                        _pad: 0,
+                        hidden_size: df_h,
                         batch_ptr: bp8,
                     },
                     true,
                 )?;
-                self.push_b_i8_gemm_bp(db + df::DYN, wb + dlo.mlp_conv_proj, db + df::XN_I8, db + df::XN_SC, 512, 2048, 1.0, 0, bp8, true)?;
+                self.push_b_i8_gemm_bp(db + df::DYN, wb + dlo.mlp_conv_proj, db + df::XN_I8, db + df::XN_SC, df_dyn_dim, df_h, 1.0, 0, bp8, true)?;
                 self.push_k(
                     KernelId::DfConv2PreQuant,
                     [8, 1, 1],
@@ -2466,11 +2753,12 @@ impl Qwen4Engine {
                         z: db + df::XN,
                         dyn_in: db + df::DYN,
                         base_k: wb + dlo.mlp_conv_base,
+                        hidden_size: df_h,
                     },
                     true,
                 )?;
-                self.push_b_i8_gemm_bp(db + df::GATE, wb + dlo.gate_proj, db + df::CONV_I8, db + df::CONV_SC, 6144, 2048, 1.0, 0, bp8, true)?;
-                self.push_b_i8_gemm_bp(db + df::UP, wb + dlo.up_proj, db + df::CONV_I8, db + df::CONV_SC, 6144, 2048, 1.0, 0, bp8, true)?;
+                self.push_b_i8_gemm_bp(db + df::GATE, wb + dlo.gate_proj, db + df::CONV_I8, db + df::CONV_SC, df_inter, df_h, 1.0, 0, bp8, true)?;
+                self.push_b_i8_gemm_bp(db + df::UP, wb + dlo.up_proj, db + df::CONV_I8, db + df::CONV_SC, df_inter, df_h, 1.0, 0, bp8, true)?;
                 self.push_k(
                     KernelId::DfSwigluQuant,
                     [8, 1, 1],
@@ -2480,10 +2768,11 @@ impl Qwen4Engine {
                         h_sc: db + df::H_SC,
                         gate: db + df::GATE,
                         up: db + df::UP,
+                        df_inter,
                     },
                     true,
                 )?;
-                self.push_b_i8_gemm_bp(db + df::TMP, wb + dlo.down_proj, db + df::H_I8, db + df::H_SC, 2048, 6144, 1.0, 0, bp8, true)?;
+                self.push_b_i8_gemm_bp(db + df::TMP, wb + dlo.down_proj, db + df::H_I8, db + df::H_SC, df_h, df_inter, 1.0, 0, bp8, true)?;
                 self.push_k(
                     KernelId::DfConv2PostAdd,
                     [8, 1, 1],
@@ -2493,6 +2782,7 @@ impl Qwen4Engine {
                         z: db + df::TMP,
                         dyn_in: db + df::DYN,
                         base_k: wb + dlo.mlp_conv_base,
+                        hidden_size: df_h,
                     },
                     true,
                 )?;
@@ -2511,7 +2801,7 @@ impl Qwen4Engine {
                     src: db + df::X,
                     w_bf16: wb + dfh.norm,
                     row_offset: 1,
-                    _pad: 0,
+                    hidden_size: df_h,
                     batch_ptr: bp7,
                 },
                 true,
@@ -2522,7 +2812,7 @@ impl Qwen4Engine {
                 db + df::XN_I8,
                 db + df::XN_SC,
                 hdr.vocab_size,
-                2048,
+                df_h,
                 1.0,
                 0,
                 bp7,
@@ -2559,7 +2849,7 @@ impl Qwen4Engine {
                 wb + dfh.sel_hidden_proj,
                 db + df::XN,
                 256,
-                2048,
+                df_h,
                 1.0,
                 0,
                 bp7,
@@ -2589,18 +2879,19 @@ impl Qwen4Engine {
             let b1_start = self.rt.begin_chained_graph_slice();
             self.push_k(
                 KernelId::InitResHc,
-                [8, 1, 1],
+                [h.div_ceil(256), 1, 1],
                 [256, 1, 1],
                 &PInitResHc {
                     res_hc: sb + scratch::RES_HC,
                     embed_bf16: sb + scratch::EMBED_BF16,
+                    hidden_size: h,
                 },
                 true,
             )?;
             qmd_count += 1;
             let mut g1 = 0u64;
             let mut q1 = 0u64;
-            for li in 0..NUM_LAYERS {
+            for li in 0..num_layers {
                 qmd_count += self.record_decode_layer(hdr, li, true, &mut g1, &mut q1)?;
             }
             self.decode_body_t1 = self.rt.end_chained_graph_slice(b1_start)?;
@@ -2608,20 +2899,21 @@ impl Qwen4Engine {
             let p1_start = self.rt.begin_chained_graph_slice();
             self.push_k(
                 KernelId::BInitResHc,
-                [8, PREFILL_MAX_BATCH as u32, 1],
+                [h.div_ceil(256), PREFILL_MAX_BATCH as u32, 1],
                 [256, 1, 1],
                 &PBInitResHc {
                     res_hc: sb + scratch::B_RES_HC,
                     ple_emb: sb + scratch::B_PLE_EMB,
                     pairs_bf16: sb + scratch::B_PAIRS_BF16,
                     batch_ptr: bp,
+                    hidden_size: h,
                 },
                 true,
             )?;
             qmd_count += 1;
             let mut bg1 = 0u64;
             let mut bq1 = 0u64;
-            for li in 0..NUM_LAYERS {
+            for li in 0..num_layers {
                 qmd_count += self.record_prefill_layer(hdr, li, true, &mut bg1, &mut bq1)?;
             }
             self.prefill_batch_t1 = self.rt.end_chained_graph_slice(p1_start)?;
@@ -2629,20 +2921,22 @@ impl Qwen4Engine {
             if self.df_enabled {
                 let vc1_start = self.rt.begin_chained_graph_slice();
                 let acc_p = sb + scratch::SCALAR_ACCEPT_LEN;
+                let n_gdn_t1 = self.n_gdn_t1;
                 self.push_k(
                     KernelId::GdnCommitConvAll,
-                    [32, 30, 1],
+                    [gdn_qkv.div_ceil(256), n_gdn_t1, 1],
                     [256, 1, 1],
                     &PGdnCommitConvAll {
                         gdn_conv_base: self.gdn_conv_va,
                         save_conv_in_base: db + df::GDN_SAVE_CONV_IN,
                         accept_len_ptr: acc_p,
+                        gdn_qkv,
                     },
                     true,
                 )?;
                 self.push_k(
                     KernelId::GdnCommitSAll,
-                    [32, 30, 1],
+                    [gdn_v_heads, n_gdn_t1, 1],
                     [512, 1, 1],
                     &PGdnCommitSAll {
                         gdn_s_base: self.gdn_s_va,
@@ -2650,6 +2944,9 @@ impl Qwen4Engine {
                         save_ab_base: db + df::GDN_SAVE_AB,
                         gdn_param_ptrs: db + df::GDN_PARAM_PTRS_T1,
                         accept_len_ptr: acc_p,
+                        gdn_qkv,
+                        gdn_k_heads,
+                        gdn_v_heads,
                     },
                     true,
                 )?;
@@ -2663,6 +2960,7 @@ impl Qwen4Engine {
                         ple_gvn_save: db + df::PLE_GVN_SAVE,
                         pos_ptr: sb + scratch::SCALAR_POS,
                         accept_len_ptr: acc_p,
+                        hidden_size: h,
                     },
                     true,
                 )?;
@@ -2680,13 +2978,14 @@ impl Qwen4Engine {
             let mb_start = self.rt.begin_chained_graph_slice();
             self.push_k(
                 KernelId::BInitResHc,
-                [8, MAX_BATCH_SLOTS as u32, 1],
+                [h.div_ceil(256), MAX_BATCH_SLOTS as u32, 1],
                 [256, 1, 1],
                 &PBInitResHc {
                     res_hc: sb + scratch::B_RES_HC,
                     ple_emb: sb + scratch::B_PLE_EMB,
                     pairs_bf16: sb + scratch::B_PAIRS_BF16,
                     batch_ptr: bp,
+                    hidden_size: h,
                 },
                 true,
             )?;
@@ -2698,6 +2997,7 @@ impl Qwen4Engine {
             }
             if loop_depth > 1 {
                 qmd_count += self.record_loop_copy_hc(
+                    hdr,
                     sb + scratch::LOOP_ANCHOR,
                     sb + scratch::B_RES_HC,
                     bp,
@@ -2718,6 +3018,7 @@ impl Qwen4Engine {
                 }
                 if pass + 1 < loop_depth {
                     qmd_count += self.record_loop_copy_hc(
+                        hdr,
                         sb + scratch::LOOP_S_PREV,
                         sb + scratch::B_RES_HC,
                         bp,
@@ -2725,7 +3026,7 @@ impl Qwen4Engine {
                     )?;
                 }
             }
-            for li in core_end..NUM_LAYERS {
+            for li in core_end..num_layers {
                 qmd_count += self.record_mb_layer(hdr, li, &mut mg, &mut mq)?;
             }
             self.mb_decode = self.rt.end_chained_graph_slice(mb_start)?;
@@ -2734,20 +3035,21 @@ impl Qwen4Engine {
                 let mb1_start = self.rt.begin_chained_graph_slice();
                 self.push_k(
                     KernelId::BInitResHc,
-                    [8, MAX_BATCH_SLOTS as u32, 1],
+                    [h.div_ceil(256), MAX_BATCH_SLOTS as u32, 1],
                     [256, 1, 1],
                     &PBInitResHc {
                         res_hc: sb + scratch::B_RES_HC,
                         ple_emb: sb + scratch::B_PLE_EMB,
                         pairs_bf16: sb + scratch::B_PAIRS_BF16,
                         batch_ptr: bp,
+                        hidden_size: h,
                     },
                     true,
                 )?;
                 qmd_count += 1;
                 let mut mg1 = 0u32;
                 let mut mq1 = 0u32;
-                for li in 0..NUM_LAYERS {
+                for li in 0..num_layers {
                     qmd_count += self.record_mb_layer(hdr, li, &mut mg1, &mut mq1)?;
                 }
                 self.mb_decode_t1 = self.rt.end_chained_graph_slice(mb1_start)?;
@@ -2755,6 +3057,7 @@ impl Qwen4Engine {
 
             let mh_start = self.rt.begin_chained_graph_slice();
             qmd_count += self.record_b_hc_block(
+                hdr,
                 wb + hdr.final_hc_norm,
                 wb + hdr.final_hc_down,
                 wb + hdr.final_hc_up,
@@ -2764,7 +3067,7 @@ impl Qwen4Engine {
                 sb + scratch::B_CUR_I8,
                 sb + scratch::B_CUR_SC,
                 sb + scratch::B_CUR,
-                2048,
+                h,
                 bp,
                 MAX_BATCH_SLOTS as u32,
                 true,
@@ -2775,7 +3078,7 @@ impl Qwen4Engine {
                 sb + scratch::B_CUR_I8,
                 sb + scratch::B_CUR_SC,
                 hdr.vocab_size,
-                2048,
+                h,
                 1.0,
                 0,
                 bp,
@@ -3011,8 +3314,8 @@ impl Qwen4Engine {
 
         let n_gdn = if want_t1 { self.n_gdn_t1 } else { self.n_gdn_total } as u64;
         let n_qsa = if want_t1 { self.n_qsa_t1 } else { self.n_qsa_total } as usize;
-        let gdn_s_len = n_gdn * 32 * 128 * 128 * 4;
-        let gdn_conv_len = n_gdn * 8192 * 3 * 4;
+        let gdn_s_len = n_gdn * self.gdn_layer_s_bytes;
+        let gdn_conv_len = n_gdn * self.gdn_layer_conv_bytes;
         let ple_len = self.ple_conv_bytes;
 
         let mut ops = [(0u64, 0u64, 0u64); 128];
@@ -3060,8 +3363,10 @@ impl Qwen4Engine {
         lane_slots: &[u32],
         use_t1: bool,
     ) -> Result<([u32; MAX_BATCH_SLOTS], u64), ExecError> {
+        let hdr = self.header.ok_or(ExecError::MissingStaticInfo)?;
+        let pair_sz = hdr.pair_bytes();
         let b = lane_slots.len();
-        if !self.graph_ready || b == 0 || b > MAX_BATCH_SLOTS || pairs_bytes.len() < b * 8192 {
+        if !self.graph_ready || b == 0 || b > MAX_BATCH_SLOTS || pairs_bytes.len() < b * pair_sz {
             return Err(ExecError::MissingStaticInfo);
         }
         let mut desc = MbBatchDesc {
@@ -3088,7 +3393,7 @@ impl Qwen4Engine {
             desc.v_cache_base[bi] = sl.v_cache_va;
         }
 
-        self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::B_PAIRS_BF16, &pairs_bytes[..b * 8192])?;
+        self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::B_PAIRS_BF16, &pairs_bytes[..b * pair_sz])?;
         let pkt = Self::make_scalar_pkt(0, 0.0, 1, b as u32, 0, 0, b as u32, 0);
         self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
         self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::MB_DESC, param_bytes(&desc))?;
@@ -3129,10 +3434,10 @@ impl Qwen4Engine {
         let slot = self.prefix_slots[slot_idx];
         let n_gdn = if use_t1 { self.n_gdn_t1 } else { self.n_gdn_total } as u64;
         let n_qsa = if use_t1 { self.n_qsa_t1 } else { self.n_qsa_total } as usize;
-        let gdn_s_len = n_gdn * 32 * 128 * 128 * 4;
-        let gdn_conv_len = n_gdn * 8192 * 3 * 4;
+        let gdn_s_len = n_gdn * self.gdn_layer_s_bytes;
+        let gdn_conv_len = n_gdn * self.gdn_layer_conv_bytes;
         let ple_len = self.ple_conv_bytes;
-        let df_ring_len = (DF2_NUM_LAYERS as u64) * df::RING_LAYER_STRIDE;
+        let df_ring_len = (DF2_NUM_LAYERS as u64) * self.df_ring_layer_stride;
 
         // 2 (gdn_s, gdn_conv) + 1 (ple) + 2 (df rings) + up to 24*2*2 (QSA K/V heads) <= 104 ops.
         let mut ops = [(0u64, 0u64, 0u64); 128];
@@ -3149,8 +3454,8 @@ impl Qwen4Engine {
         push_op(self.gdn_conv_va, slot.gdn_conv_va, gdn_conv_len);
         push_op(self.ple_conv_va, slot.ple_conv_va, ple_len);
         if self.df_enabled {
-            push_op(self.df_va + df::K_RING, slot.df_k_ring_va, df_ring_len);
-            push_op(self.df_va + df::V_RING, slot.df_v_ring_va, df_ring_len);
+            push_op(self.df_k_ring_va, slot.df_k_ring_va, df_ring_len);
+            push_op(self.df_v_ring_va, slot.df_v_ring_va, df_ring_len);
         }
 
         let active_head_stride = (self.max_seq_len as u64) * (self.kv_token_bytes as u64);
@@ -3222,20 +3527,22 @@ impl Qwen4Engine {
         Ok((slot.saved_pos, dt_ns))
     }
 
-    /// Upload the static `<|MASK|>` BF16 embedding row (4096 B) once for DFlash2 drafting.
+    /// Upload the static `<|MASK|>` BF16 embedding row (`hidden_size * 2` B) once for DFlash2 drafting.
     pub fn set_df_mask(
         &mut self,
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
         mask_bf16: &[u8],
     ) -> Result<(), ExecError> {
-        if !self.graph_ready || !self.df_enabled || mask_bf16.len() < 4096 {
+        let hdr = self.header.ok_or(ExecError::MissingStaticInfo)?;
+        let emb_bytes = hdr.embed_bytes();
+        if !self.graph_ready || !self.df_enabled || mask_bf16.len() < emb_bytes {
             return Err(ExecError::MissingStaticInfo);
         }
-        self.rt.upload_vram_dma(bar0, bar1, self.df_va + df::MASK_BF16, &mask_bf16[..4096])
+        self.rt.upload_vram_dma(bar0, bar1, self.df_va + df::MASK_BF16, &mask_bf16[..emb_bytes])
     }
 
-    /// Draft 7 candidate tokens from `anchor_id` (`anchor_bf16`, 4096 B) at `self.pos`.
+    /// Draft 7 candidate tokens from `anchor_id` (`anchor_bf16`, `hidden_size * 2` B) at `self.pos`.
     pub fn step_draft(
         &mut self,
         bar0: &MmioRegion,
@@ -3243,10 +3550,12 @@ impl Qwen4Engine {
         anchor_id: u32,
         anchor_bf16: &[u8],
     ) -> Result<([u32; 7], u64), ExecError> {
-        if !self.graph_ready || !self.df_enabled || anchor_bf16.len() < 4096 {
+        let hdr = self.header.ok_or(ExecError::MissingStaticInfo)?;
+        let emb_bytes = hdr.embed_bytes();
+        if !self.graph_ready || !self.df_enabled || anchor_bf16.len() < emb_bytes {
             return Err(ExecError::MissingStaticInfo);
         }
-        self.rt.upload_vram_dma(bar0, bar1, self.df_va + df::ANCHOR_BF16, &anchor_bf16[..4096])?;
+        self.rt.upload_vram_dma(bar0, bar1, self.df_va + df::ANCHOR_BF16, &anchor_bf16[..emb_bytes])?;
         let pkt = Self::make_scalar_pkt(self.pos, self.inv_temp, self.rng_seed, 8, 0, 0, 8, anchor_id);
         self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
 
@@ -3271,10 +3580,11 @@ impl Qwen4Engine {
         batch: u32,
         draft_ids: &[u32; 7],
     ) -> Result<(u32, [u32; 8], u64), ExecError> {
+        let hdr = self.header.ok_or(ExecError::MissingStaticInfo)?;
         if !self.graph_ready || !self.df_enabled || batch < 2 || batch > 8 {
             return Err(ExecError::MissingStaticInfo);
         }
-        let byte_len = (batch as usize) * 8192;
+        let byte_len = (batch as usize) * hdr.pair_bytes();
         if pairs_bytes.len() < byte_len {
             return Err(ExecError::DmaOutOfMemory);
         }
@@ -3328,7 +3638,7 @@ impl Qwen4Engine {
         Ok((accept_len, target_toks, dt1.saturating_add(dt2)))
     }
 
-    /// Execute one or more tokens from the bulk `(embed_bf16[4096 B], ple_bf16[4096 B])` array.
+    /// Execute one or more tokens from the bulk `(embed_bf16[2*H B], ple_bf16[2*H B])` array.
     pub fn step_tokens(
         &mut self,
         bar0: &MmioRegion,
@@ -3337,10 +3647,11 @@ impl Qwen4Engine {
         token_count: u32,
         want_sample: bool,
     ) -> Result<(u32, u64), ExecError> {
+        let hdr = self.header.ok_or(ExecError::MissingStaticInfo)?;
         if !self.graph_ready || token_count == 0 {
             return Err(ExecError::MissingStaticInfo);
         }
-        let pair_sz = 8192usize;
+        let pair_sz = hdr.pair_bytes();
         let total = token_count as usize;
         if pairs_bytes.len() < total * pair_sz {
             return Err(ExecError::DmaOutOfMemory);

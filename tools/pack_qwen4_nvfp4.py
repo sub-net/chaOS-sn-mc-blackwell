@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
-"""Pack a Qwen4-35B-A3B NVFP4 safetensors checkpoint (plus optional DFlash2 drafter
-and Looped-Qwen4 Open-Channel v4 adapter) into a single 4 KiB-aligned chaOS
-zero-copy binary image (`CHQ4NVF4` v5).
+"""Pack a Qwen4 / Qwen3.8-Flash-Next NVFP4 safetensors checkpoint (plus optional
+DFlash2 drafter and Looped-Qwen4 Open-Channel v4 adapter) into a single
+4 KiB-aligned chaOS zero-copy binary image (`CHQ4NVF4` v6).
+
+Supports both:
+  - Qwen4-35B-A3B        (40L, hidden=2048, 256E, top_k=8,  moe_inter=512)
+  - Qwen3.8-Flash-Next   (48L, hidden=2560, 512E, top_k=10, moe_inter=640)
+  - Any Qwen4-family model up to 64L / 4096H / 512E / top_k<=16
 
 Layout:
-  0x0000 .. 0x4000 : ModelHeader + LayerOffsets[40] + DFlash2Offsets + LoopOffsets (16 KiB)
-  0x10000 ..       : Region A — GDDR7 backbone (~19.58 GiB, 256 B aligned tensors,
+  0x0000 .. 0x4000 : ModelHeader + LayerOffsets[64] + DFlash2Offsets + LoopOffsets (<= 16 KiB)
+  0x10000 ..       : Region A — GDDR7 backbone (256 B aligned tensors,
                      row-wise INT8 dense weights, pre-folded 1+w RMSNorm weights,
-                     contiguous [256, ...] NVFP4 experts, DFlash2, Looped-Qwen4)
+                     contiguous [num_experts, ...] NVFP4 experts, DFlash2, Looped-Qwen4)
   Region B         : Host mmap tables (embed_tokens BF16 + 128-shard PLE F8_E4M3)
 """
 
@@ -22,44 +27,41 @@ import time
 from pathlib import Path
 
 MAGIC = b"CHQ4NVF4"
-VERSION = 5
+VERSION = 6
 HEADER_BYTES = 16384
 VRAM_REGION_OFFSET = 65536
 TENSOR_ALIGN = 256
 PAGE_ALIGN = 4096
-NUM_LAYERS = 40
-NUM_EXPERTS = 256
+MAX_LAYERS = 64
+V5_NUM_LAYERS = 40
 DF2_NUM_LAYERS = 5
+DF2_NUM_TAPS = 5
 LOOP_EXTRA_PASSES = 2
 LOOP_NUM_MIXERS = 4
 
-# LayerOffsets: 25 x u64 = 200 bytes (40 * 200 = 8000 bytes, fits inside 16 KiB header)
+# LayerOffsets: 25 x u64 = 200 bytes (64 * 200 = 12800 bytes)
 LAYER_OFFSETS_FMT = "<25Q"
-# DFlash2LayerOffsets: 15 x u64 = 120 bytes; DFlash2Offsets prefix: 2 x u32 + 6 x u64 = 56 bytes
+# DFlash2LayerOffsets: 15 x u64 = 120 bytes
 DF2_LAYER_FMT = "<15Q"
-DF2_PREFIX_FMT = "<2I6Q"
+# v6 DFlash2Offsets prefix:
+#   present u32, mask_token_id u32, hidden_size u32, intermediate_size u32,
+#   num_q_heads u32, num_kv_heads u32, head_dim u32, rope_theta f32,
+#   target_layers[5] u32, _pad u32,
+#   fc, hidden_norm, norm, sel_hidden_proj, sel_pred_codebook, sel_succ_codebook (6 x u64)
+DF2_PREFIX_FMT = "<7If6I6Q"
+DF2_PREFIX_V5_FMT = "<2I6Q"
 # LoopOffsets: 10 x u32 + 36 x u64 = 328 bytes
 LOOP_OFFSETS_FMT = "<10I36Q"
-# Fixed header prefix before layers[40]:
-# magic[8], version u32, num_layers u32, hidden_size u32, hc_count u32, hc_lowrank u32,
-# vocab_size u32, num_experts u32, num_experts_per_tok u32, moe_inter u32, shared_inter u32,
-# num_attn_heads u32, num_kv_heads u32, head_dim u32, rotary_dim u32,
-# lin_k_heads u32, lin_v_heads u32, lin_head_dim u32, lin_conv_k u32,
-# ple_layer_idx u32, ple_ngram_size u32, ple_heads_per_ngram u32, ple_conv_k u32,
-# ple_eos_token_id u32, _pad0 u32,
-# rms_norm_eps f32, rope_theta f32, ple_weight_scale f32, _pad1 u32,
-# layer_is_full_attn u64,
-# ple_multipliers[3] i64, ple_head_offsets[16] i64, ple_head_vocab_sizes[16] i64,
-# vram_file_off u64, vram_total_bytes u64,
-# final_hc_norm u64, final_hc_down u64, final_hc_up u64, lm_head u64,
-# ple_key_proj u64, ple_value_proj u64, ple_norm_key u64, ple_norm_query u64,
-# ple_norm_conv u64, ple_conv1d u64,
-# embed_tokens_file_off u64, ple_table_file_off u64, ple_table_rows u64, _reserved u64
+# Fixed header prefix before layers[MAX_LAYERS]:
 HEADER_PREFIX_FMT = "<8s24I3fIQ3q16q16q16Q"
 
 
 def align_up(v: int, a: int) -> int:
     return (v + a - 1) & ~(a - 1)
+
+
+def bf16_u16_to_f32(u16: int) -> float:
+    return struct.unpack("<f", struct.pack("<I", (u16 & 0xFFFF) << 16))[0]
 
 
 def bf16_bytes_add_one(raw: bytes) -> bytes:
@@ -70,7 +72,6 @@ def bf16_bytes_add_one(raw: bytes) -> bytes:
     for i, h in enumerate(u16s):
         f = struct.unpack("<f", struct.pack("<I", h << 16))[0] + 1.0
         bits = struct.unpack("<I", struct.pack("<f", f))[0]
-        # round-to-nearest-even to BF16
         lsb = (bits >> 16) & 1
         bits = (bits + 0x7FFF + lsb) >> 16
         struct.pack_into("<H", out, i * 2, bits & 0xFFFF)
@@ -103,6 +104,12 @@ def bf16_transpose_2d(raw: bytes, shape: list[int]) -> bytes:
     return np.ascontiguousarray(arr.T).tobytes()
 
 
+def i8_matrix_packed_bytes(shape: list[int]) -> int:
+    assert len(shape) == 2, f"expected 2D matrix, got {shape}"
+    m, k = int(shape[0]), int(shape[1])
+    return align_up(m * k, 64) + 4 * m
+
+
 def bf16_matrix_to_rowwise_i8(raw: bytes, shape: list[int]) -> bytes:
     """Quantize a 2D BF16 matrix [M, K] into row-wise INT8 (S8) + trailing FP32 scales.
 
@@ -127,24 +134,41 @@ def bf16_matrix_to_rowwise_i8(raw: bytes, shape: list[int]) -> bytes:
 class SafetensorsReader:
     def __init__(self, model_dir: Path) -> None:
         self.model_dir = model_dir
-        idx = json.loads((model_dir / "model.safetensors.index.json").read_text())
-        self.weight_map: dict[str, str] = idx["weight_map"]
+        idx_path = model_dir / "model.safetensors.index.json"
+        if idx_path.exists():
+            idx = json.loads(idx_path.read_text())
+            self.weight_map: dict[str, str] = idx["weight_map"]
+            files = sorted(set(self.weight_map.values()))
+        else:
+            single = "model.safetensors"
+            files = [single]
+            self.weight_map = {}
         self.headers: dict[str, tuple[int, dict]] = {}
         self.fds: dict[str, any] = {}
-        for fn in sorted(set(self.weight_map.values())):
+        for fn in files:
             fp = open(model_dir / fn, "rb")
             hlen = struct.unpack("<Q", fp.read(8))[0]
             hdr = json.loads(fp.read(hlen))
             self.headers[fn] = (8 + hlen, hdr)
             self.fds[fn] = fp
+            if not self.weight_map:
+                for k in hdr:
+                    if k != "__metadata__":
+                        self.weight_map[k] = fn
 
     def close(self) -> None:
         for fp in self.fds.values():
             fp.close()
 
     def meta(self, name: str) -> dict:
+        if name not in self.weight_map:
+            raise KeyError(f"missing tensor in safetensors: {name}")
         fn = self.weight_map[name]
         return self.headers[fn][1][name]
+
+    def byte_size(self, name: str) -> int:
+        s, e = self.meta(name)["data_offsets"]
+        return int(e - s)
 
     def read_raw(self, name: str) -> bytes:
         fn = self.weight_map[name]
@@ -175,49 +199,204 @@ class SafetensorsReader:
         return written
 
 
+def read_scalar_f32(reader: SafetensorsReader, name: str) -> float:
+    m = reader.meta(name)
+    raw = reader.read_raw(name)
+    dtype = m["dtype"]
+    if dtype == "F32":
+        return struct.unpack("<f", raw)[0]
+    if dtype == "BF16":
+        return bf16_u16_to_f32(struct.unpack("<H", raw)[0])
+    raise ValueError(f"unsupported scalar dtype {dtype} for {name}")
+
+
+def load_text_config(model_dir: Path) -> dict:
+    raw = json.loads((model_dir / "config.json").read_text())
+    return raw.get("text_config", raw)
+
+
+def resolve_rope_theta(cfg: dict, default: float = 10_000_000.0) -> float:
+    rp = cfg.get("rope_parameters") or {}
+    if "rope_theta" in rp:
+        return float(rp["rope_theta"])
+    if "rope_theta" in cfg:
+        return float(cfg["rope_theta"])
+    return float(default)
+
+
+def print_vram_budget(
+    cfg: dict,
+    vram_backbone_bytes: int,
+    region_b_bytes: int,
+    has_dflash2: bool,
+    has_loop: bool,
+    df2_cfg: dict | None,
+) -> None:
+    num_layers = int(cfg["num_hidden_layers"])
+    hidden = int(cfg["hidden_size"])
+    n_qsa = sum(1 for lt in cfg["layer_types"] if lt == "full_attention")
+    n_gdn = num_layers - n_qsa
+    qsa_kv_heads = int(cfg["num_key_value_heads"])
+    qsa_head_dim = int(cfg["head_dim"])
+    lin_k = int(cfg["linear_num_key_heads"])
+    lin_v = int(cfg["linear_num_value_heads"])
+    lin_d = int(cfg["linear_value_head_dim"])
+    lin_conv_k = int(cfg["linear_conv_kernel_dim"])
+    ple_conv_k = int(cfg["ple_conv_kernel_size"])
+
+    # Per-slot state sizes (matches crates/unikernel/src/qwen4.rs)
+    gdn_s_per_layer = lin_v * lin_d * lin_d * 2  # BF16 [V, D, D]
+    gdn_qkv_dim = (2 * lin_k + lin_v) * lin_d
+    gdn_conv_per_layer = (lin_conv_k - 1) * gdn_qkv_dim * 2
+    gdn_passes = 3 if has_loop else 1
+    # Core GDN slots: for T=1 = n_gdn; for T=3 approximate full extra passes
+    gdn_slots = n_gdn + (2 * int(n_gdn * 0.8) if has_loop else 0)
+    qsa_slots = n_qsa + (2 * int(n_qsa * 0.8) if has_loop else 0)
+    gdn_state_bytes = gdn_slots * (gdn_s_per_layer + gdn_conv_per_layer)
+    ple_conv_bytes = (ple_conv_k - 1) * hidden * 2
+    # NVFP4 QSA KV: 32-byte aligned (head_dim/2 nibbles + head_dim/16 E4M3 scales = 160 B for d=256)
+    kv_per_head_tok = align_up((qsa_head_dim // 2) + (qsa_head_dim // 16), 32)
+    kv_per_tok_all_slots = qsa_slots * 2 * qsa_kv_heads * kv_per_head_tok
+
+    # Scratch + DF2 runtime arena (~96 MiB base)
+    scratch_bytes = 24 * 1024 * 1024 + (48 * 1024 * 1024 if has_dflash2 else 0) + 64 * 1024 * 1024
+    # GSP / BAR1 / driver overhead reserve (~1.1 GiB on RTX 5090, ~1.5 GiB on RTX PRO 6000)
+    print("\n=== CHQ4NVF4 v6 Memory & VRAM Budget ===", flush=True)
+    print(
+        f"  Model dims : {num_layers}L ({n_gdn} GDN + {n_qsa} QSA), H={hidden}, "
+        f"E={cfg['num_experts']}, top_k={cfg['num_experts_per_tok']}, "
+        f"moe_inter={cfg['moe_intermediate_size']}, shared_inter={cfg['shared_expert_intermediate_size']}",
+        flush=True,
+    )
+    print(
+        f"  Attention  : QSA {cfg['num_attention_heads']}Q/{qsa_kv_heads}KV d={qsa_head_dim} "
+        f"(NVFP4 KV={kv_per_head_tok} B/head/tok, {kv_per_tok_all_slots / 1024:.2f} KiB/tok across {qsa_slots} QSA slots)",
+        flush=True,
+    )
+    print(
+        f"  GDN state  : {lin_k}K/{lin_v}V d={lin_d} -> {gdn_s_per_layer / (1 << 20):.2f} MiB/layer "
+        f"({gdn_state_bytes / (1 << 20):.1f} MiB/slot, passes={gdn_passes})",
+        flush=True,
+    )
+    if df2_cfg is not None:
+        print(
+            f"  DFlash2    : 5L H={df2_cfg['hidden_size']} inter={df2_cfg['intermediate_size']} "
+            f"{df2_cfg['num_attention_heads']}Q/{df2_cfg['num_key_value_heads']}KV "
+            f"theta={resolve_rope_theta(df2_cfg, 1e7):.0f} taps={df2_cfg['dflash_config']['target_layer_ids']}",
+            flush=True,
+        )
+    print(
+        f"  Region A   : {vram_backbone_bytes / (1 << 30):.3f} GiB (GDDR7 backbone, 256 B aligned)",
+        flush=True,
+    )
+    print(
+        f"  Region B   : {region_b_bytes / (1 << 30):.3f} GiB (host mmap embed_tokens + 128-shard PLE)",
+        flush=True,
+    )
+
+    for gpu_name, total_gib, reserve_gib, slot0_ctx, aux_ctx, aux_slots, pref_ctx in [
+        ("RTX 5090 (32 GiB)", 32.0, 1.2, 131_072, 32_768, 3, 16_384),
+        ("RTX PRO 6000 (96 GiB)", 96.0, 1.5, 524_288, 131_072, 3, 65_536),
+    ]:
+        usable = int((total_gib - reserve_gib) * (1 << 30))
+        slot0_bytes = gdn_state_bytes + ple_conv_bytes + slot0_ctx * kv_per_tok_all_slots
+        aux_bytes = aux_slots * (gdn_state_bytes + ple_conv_bytes + aux_ctx * kv_per_tok_all_slots)
+        base_used = vram_backbone_bytes + scratch_bytes + slot0_bytes + aux_bytes
+        rem = usable - base_used
+        pref_slot_bytes = gdn_state_bytes + ple_conv_bytes + pref_ctx * kv_per_tok_all_slots
+        if rem < 0:
+            print(
+                f"  [{gpu_name}] EXCEEDS VRAM by {-rem / (1 << 30):.2f} GiB "
+                f"(backbone={vram_backbone_bytes / (1 << 30):.2f} GiB > usable={usable / (1 << 30):.2f} GiB)",
+                flush=True,
+            )
+        else:
+            n_pref = rem // pref_slot_bytes
+            free_after = rem - n_pref * pref_slot_bytes
+            print(
+                f"  [{gpu_name}] FITS: backbone={vram_backbone_bytes / (1 << 30):.2f} GiB, "
+                f"slot0({slot0_ctx // 1024}K)={slot0_bytes / (1 << 30):.2f} GiB, "
+                f"{aux_slots}x aux({aux_ctx // 1024}K)={aux_bytes / (1 << 30):.2f} GiB, "
+                f"prefix_slots={n_pref}x({pref_ctx // 1024}K, {pref_slot_bytes / (1 << 20):.0f} MiB each), "
+                f"headroom={free_after / (1 << 30):.2f} GiB",
+                flush=True,
+            )
+
+
 def pack_model(
     model_dir: Path,
-    out_path: Path,
+    out_path: Path | None,
     dflash2_dir: Path | None = None,
     loop_adapter_dir: Path | None = None,
+    dry_run: bool = False,
 ) -> None:
     t0 = time.monotonic()
-    cfg = json.loads((model_dir / "config.json").read_text())["text_config"]
-    assert cfg["num_hidden_layers"] == NUM_LAYERS
-    assert cfg["num_experts"] == NUM_EXPERTS
+    cfg = load_text_config(model_dir)
+    num_layers = int(cfg["num_hidden_layers"])
+    hidden_size = int(cfg["hidden_size"])
+    num_experts = int(cfg["num_experts"])
+    top_k = int(cfg["num_experts_per_tok"])
+    moe_inter = int(cfg["moe_intermediate_size"])
+    shared_inter = int(cfg["shared_expert_intermediate_size"])
+    assert 1 <= num_layers <= MAX_LAYERS, f"unsupported num_layers={num_layers} (max {MAX_LAYERS})"
+    assert 1 <= num_experts <= 512, f"unsupported num_experts={num_experts}"
+    assert 1 <= top_k <= 16, f"unsupported top_k={top_k}"
+    assert hidden_size % 256 == 0, f"hidden_size={hidden_size} must be a multiple of 256"
 
     reader = SafetensorsReader(model_dir)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if not dry_run:
+        assert out_path is not None, "--out is required unless --dry-run is set"
+        out_path.parent.mkdir(parents=True, exist_ok=True)
 
     layer_is_full_attn = 0
     for i, lt in enumerate(cfg["layer_types"]):
         if lt == "full_attention":
             layer_is_full_attn |= 1 << i
 
-    ple_layer_idx = cfg["ple_layer_ids"][0] - 1  # 1-indexed -> 0-indexed (layer 1)
+    ple_layer_idx = int(cfg["ple_layer_ids"][0]) - 1  # 1-indexed -> 0-indexed (layer 1)
     ple_pref = f"model.language_model.layers.{ple_layer_idx}.ple."
 
     ple_mults = struct.unpack("<3q", reader.read_raw(ple_pref + "ple_embedding.layer_multipliers"))
     ple_offsets = struct.unpack("<16q", reader.read_raw(ple_pref + "ple_embedding.ngram_heads_offsets"))
     ple_vocabs = struct.unpack("<16q", reader.read_raw(ple_pref + "ple_embedding.ngram_heads_vocab_sizes"))
-    ple_weight_scale = struct.unpack("<f", reader.read_raw(ple_pref + "ple_embedding.ngram_embedding.weight_scale"))[0]
+    ple_weight_scale = read_scalar_f32(reader, ple_pref + "ple_embedding.ngram_embedding.weight_scale")
 
-    with open(out_path, "wb") as out:
-        out.write(b"\x00" * VRAM_REGION_OFFSET)
+    exp_gu_w_bytes = num_experts * moe_inter * (hidden_size // 2)
+    exp_gu_s_bytes = num_experts * moe_inter * (hidden_size // 16)
+    exp_d_w_bytes = num_experts * hidden_size * (moe_inter // 2)
+    exp_d_s_bytes = num_experts * hidden_size * (moe_inter // 16)
+
+    out = None if dry_run else open(out_path, "wb")
+    tensors_checked = 0
+    df_cfg_parsed: dict | None = None
+    try:
+        if out is not None:
+            out.write(b"\x00" * VRAM_REGION_OFFSET)
         vram_cur = 0
 
         def write_vram_bytes(data: bytes) -> int:
             nonlocal vram_cur
             off = align_up(vram_cur, TENSOR_ALIGN)
-            if off > vram_cur:
-                out.write(b"\x00" * (off - vram_cur))
-            out.write(data)
+            if out is not None:
+                if off > vram_cur:
+                    out.write(b"\x00" * (off - vram_cur))
+                out.write(data)
             vram_cur = off + len(data)
             return off
 
-        def write_vram_tensor(name: str, transform=None) -> int:
+        def account_vram_size(nbytes: int) -> int:
+            nonlocal vram_cur
+            off = align_up(vram_cur, TENSOR_ALIGN)
+            vram_cur = off + nbytes
+            return off
+
+        def write_vram_tensor(name: str, transform=None, scale_factor: int = 1) -> int:
+            nonlocal vram_cur, tensors_checked
+            tensors_checked += 1
+            if dry_run:
+                n = reader.byte_size(name) * scale_factor
+                return account_vram_size(n)
             if transform is None:
-                nonlocal vram_cur
                 off = align_up(vram_cur, TENSOR_ALIGN)
                 if off > vram_cur:
                     out.write(b"\x00" * (off - vram_cur))
@@ -227,23 +406,35 @@ def pack_model(
             return write_vram_bytes(transform(reader.read_raw(name)))
 
         def write_vram_expert_stack(layer_idx: int, proj: str, suffix: str) -> int:
-            nonlocal vram_cur
+            nonlocal vram_cur, tensors_checked
             off = align_up(vram_cur, TENSOR_ALIGN)
-            if off > vram_cur:
+            if out is not None and off > vram_cur:
                 out.write(b"\x00" * (off - vram_cur))
             total = 0
-            for e in range(NUM_EXPERTS):
+            for e in range(num_experts):
                 k = f"model.language_model.layers.{layer_idx}.mlp.experts.{e}.{proj}.{suffix}"
-                total += reader.copy_to(k, out)
+                tensors_checked += 1
+                if dry_run:
+                    total += reader.byte_size(k)
+                else:
+                    total += reader.copy_to(k, out)
             vram_cur = off + total
             return off
 
         def write_vram_i8(name: str) -> int:
+            nonlocal tensors_checked
+            tensors_checked += 1
             meta = reader.meta(name)
+            if dry_run:
+                return account_vram_size(i8_matrix_packed_bytes(meta["shape"]))
             return write_vram_bytes(bf16_matrix_to_rowwise_i8(reader.read_raw(name), meta["shape"]))
 
-        # 1. Global final mixer + lm_head (row-wise INT8) + Layer 1 PLE (BF16)
-        print("[pack] writing global & PLE projection tensors (row-wise INT8 dense) ...", flush=True)
+        mode_str = "DRY-RUN validating" if dry_run else "packing"
+        print(
+            f"[pack] {mode_str} {num_layers}L / H={hidden_size} / {num_experts}E / top_k={top_k} "
+            f"(row-wise INT8 dense + NVFP4 experts) ...",
+            flush=True,
+        )
         final_hc_norm = write_vram_tensor(
             "model.language_model.hyper_connection_mixer.hc_norm.weight", bf16_bytes_add_one
         )
@@ -258,9 +449,8 @@ def pack_model(
         ple_norm_conv = write_vram_tensor(ple_pref + "norm_conv.weight", bf16_bytes_add_one)
         ple_conv1d = write_vram_tensor(ple_pref + "conv1d.weight")
 
-        # 2. All 40 decoder layers
         layer_records: list[tuple[int, ...]] = []
-        for li in range(NUM_LAYERS):
+        for li in range(num_layers):
             lp = f"model.language_model.layers.{li}."
             is_full = bool((layer_is_full_attn >> li) & 1)
 
@@ -275,7 +465,6 @@ def pack_model(
             mlp_hc_inject = write_vram_tensor(lp + "mlp_hyper_connection.block_inject_weight.weight")
 
             if is_full:
-                # QSA full attention: slot a0..a8
                 a0 = write_vram_i8(lp + "self_attn.q_proj.weight")
                 a1 = write_vram_i8(lp + "self_attn.k_proj.weight")
                 a2 = write_vram_i8(lp + "self_attn.v_proj.weight")
@@ -286,45 +475,39 @@ def pack_model(
                 a7 = 0
                 a8 = 0
             else:
-                # GDN linear attention: qkv/z/out_proj INT8; tiny a/b decay gates stay BF16!
                 a0 = write_vram_i8(lp + "linear_attn.in_proj_qkv.weight")
                 a1 = write_vram_i8(lp + "linear_attn.in_proj_z.weight")
                 a2 = write_vram_tensor(lp + "linear_attn.in_proj_a.weight")
                 a3 = write_vram_tensor(lp + "linear_attn.in_proj_b.weight")
                 a4 = write_vram_tensor(lp + "linear_attn.conv1d.weight")
-                a5 = write_vram_tensor(lp + "linear_attn.A_log", bf16_bytes_to_f32)
-                a6 = write_vram_tensor(lp + "linear_attn.dt_bias", bf16_bytes_to_f32)
-                a7 = write_vram_tensor(lp + "linear_attn.norm.weight")  # already ~1.0, no +1!
+                a5 = write_vram_tensor(lp + "linear_attn.A_log", bf16_bytes_to_f32, scale_factor=2)
+                a6 = write_vram_tensor(lp + "linear_attn.dt_bias", bf16_bytes_to_f32, scale_factor=2)
+                a7 = write_vram_tensor(lp + "linear_attn.norm.weight")
                 a8 = write_vram_i8(lp + "linear_attn.out_proj.weight")
 
-            # Keep router & 1-row shared_expert_gate in BF16 for exact top-8 routing parity!
             router = write_vram_tensor(lp + "mlp.gate.weight")
             sh_gate = write_vram_i8(lp + "mlp.shared_expert.gate_proj.weight")
             sh_up = write_vram_i8(lp + "mlp.shared_expert.up_proj.weight")
             sh_down = write_vram_i8(lp + "mlp.shared_expert.down_proj.weight")
             sh_s_gate = write_vram_tensor(lp + "mlp.shared_expert_gate.weight")
 
-            # Pack all 256 NVFP4 experts contiguously:
-            # gate: [w, s, s2], up: [w, s, s2], down: [w, s, s2] -> pack w/s/s2 cleanly per proj
-            # Store 3 base offsets (exp_gate_base, exp_up_base, exp_down_base) where each block is:
-            #   [256 * w_bytes] + [256 * s_bytes] + [256 * 4 B s2] (all 256-aligned!)
             eg_w = write_vram_expert_stack(li, "gate_proj", "weight")
             eg_s = write_vram_expert_stack(li, "gate_proj", "weight_scale")
             eg_s2 = write_vram_expert_stack(li, "gate_proj", "weight_scale_2")
-            assert eg_s - eg_w == NUM_EXPERTS * 512 * 1024
-            assert eg_s2 - eg_s == NUM_EXPERTS * 512 * 128
+            assert eg_s - eg_w == exp_gu_w_bytes, f"L{li} gate w stride {eg_s - eg_w} != {exp_gu_w_bytes}"
+            assert eg_s2 - eg_s == exp_gu_s_bytes, f"L{li} gate s stride {eg_s2 - eg_s} != {exp_gu_s_bytes}"
 
             eu_w = write_vram_expert_stack(li, "up_proj", "weight")
             eu_s = write_vram_expert_stack(li, "up_proj", "weight_scale")
             eu_s2 = write_vram_expert_stack(li, "up_proj", "weight_scale_2")
-            assert eu_s - eu_w == NUM_EXPERTS * 512 * 1024
-            assert eu_s2 - eu_s == NUM_EXPERTS * 512 * 128
+            assert eu_s - eu_w == exp_gu_w_bytes, f"L{li} up w stride {eu_s - eu_w} != {exp_gu_w_bytes}"
+            assert eu_s2 - eu_s == exp_gu_s_bytes, f"L{li} up s stride {eu_s2 - eu_s} != {exp_gu_s_bytes}"
 
             ed_w = write_vram_expert_stack(li, "down_proj", "weight")
             ed_s = write_vram_expert_stack(li, "down_proj", "weight_scale")
             ed_s2 = write_vram_expert_stack(li, "down_proj", "weight_scale_2")
-            assert ed_s - ed_w == NUM_EXPERTS * 2048 * 256
-            assert ed_s2 - ed_s == NUM_EXPERTS * 2048 * 32
+            assert ed_s - ed_w == exp_d_w_bytes, f"L{li} down w stride {ed_s - ed_w} != {exp_d_w_bytes}"
+            assert ed_s2 - ed_s == exp_d_s_bytes, f"L{li} down s stride {ed_s2 - ed_s} != {exp_d_s_bytes}"
 
             layer_records.append((
                 attn_hc_norm, attn_hc_down, attn_hc_up, attn_hc_inject,
@@ -333,20 +516,32 @@ def pack_model(
                 router, sh_gate, sh_up, sh_down, sh_s_gate,
                 eg_w, eu_w, ed_w,
             ))
-            if (li + 1) % 8 == 0 or li == 0:
+            if (li + 1) % 8 == 0 or li == 0 or li == num_layers - 1:
                 print(
-                    f"[pack] layer {li + 1:2d}/{NUM_LAYERS} done  vram={vram_cur / (1 << 30):.3f} GiB  "
+                    f"[pack] layer {li + 1:2d}/{num_layers} done  vram={vram_cur / (1 << 30):.3f} GiB  "
                     f"({time.monotonic() - t0:.1f}s)",
                     flush=True,
                 )
 
-        # Optional embedded DFlash2 block speculative drafter (inside VRAM Region A)
+        # Pad unused LayerOffsets slots up to MAX_LAYERS (64)
+        while len(layer_records) < MAX_LAYERS:
+            layer_records.append((0,) * 25)
+
+        # Optional embedded DFlash2 block speculative drafter
         df2_present = 0
         df2_mask_id = 248077
+        df2_hidden = 0
+        df2_inter = 0
+        df2_q_heads = 0
+        df2_kv_heads = 0
+        df2_head_dim = 0
+        df2_rope_theta = 10_000_000.0
+        df2_taps = [0] * DF2_NUM_TAPS
         df2_top = (0, 0, 0, 0, 0, 0)
         df2_layers: list[tuple[int, ...]] = [(0,) * 15 for _ in range(DF2_NUM_LAYERS)]
         if dflash2_dir is not None:
             df_cfg = json.loads((dflash2_dir / "config.json").read_text())
+            df_cfg_parsed = df_cfg
             df_st_path = dflash2_dir / "model.safetensors"
             with df_st_path.open("rb") as df_f:
                 hlen = struct.unpack("<Q", df_f.read(8))[0]
@@ -354,22 +549,46 @@ def pack_model(
                 df_base = 8 + hlen
 
                 def df_read_raw(name: str) -> tuple[bytes, list[int]]:
+                    if name not in df_hdr:
+                        raise KeyError(f"missing DFlash2 tensor: {name}")
                     m = df_hdr[name]
                     lo, hi = m["data_offsets"]
                     df_f.seek(df_base + lo)
                     return df_f.read(hi - lo), m["shape"]
 
                 def write_df_bf16(name: str) -> int:
+                    nonlocal tensors_checked
+                    tensors_checked += 1
+                    if name not in df_hdr:
+                        raise KeyError(f"missing DFlash2 tensor: {name}")
+                    if dry_run:
+                        lo, hi = df_hdr[name]["data_offsets"]
+                        return account_vram_size(hi - lo)
                     raw, _ = df_read_raw(name)
                     return write_vram_bytes(raw)
 
                 def write_df_i8(name: str) -> int:
+                    nonlocal tensors_checked
+                    tensors_checked += 1
+                    if name not in df_hdr:
+                        raise KeyError(f"missing DFlash2 tensor: {name}")
+                    if dry_run:
+                        return account_vram_size(i8_matrix_packed_bytes(df_hdr[name]["shape"]))
                     raw, shape = df_read_raw(name)
                     return write_vram_bytes(bf16_matrix_to_rowwise_i8(raw, shape))
 
-                print(f"[pack] packing DFlash2 drafter from {dflash2_dir} ...", flush=True)
+                print(f"[pack] {mode_str} DFlash2 drafter from {dflash2_dir} ...", flush=True)
                 df2_present = 1
                 df2_mask_id = int(df_cfg["dflash_config"]["mask_token_id"])
+                df2_hidden = int(df_cfg["hidden_size"])
+                df2_inter = int(df_cfg["intermediate_size"])
+                df2_q_heads = int(df_cfg["num_attention_heads"])
+                df2_kv_heads = int(df_cfg["num_key_value_heads"])
+                df2_head_dim = int(df_cfg.get("head_dim", df2_hidden // df2_q_heads))
+                df2_rope_theta = resolve_rope_theta(df_cfg, 10_000_000.0)
+                df2_taps = [int(x) for x in df_cfg["dflash_config"]["target_layer_ids"]]
+                assert len(df2_taps) == DF2_NUM_TAPS, f"expected 5 target_layer_ids, got {df2_taps}"
+                assert df2_hidden == hidden_size, f"DFlash2 hidden {df2_hidden} != backbone {hidden_size}"
                 df2_top = (
                     write_df_i8("fc.weight"),
                     write_df_bf16("hidden_norm.weight"),
@@ -399,11 +618,11 @@ def pack_model(
                         write_df_i8(f"{dp}mlp_conv.kernel_projection.weight"),
                     ))
                 print(
-                    f"[pack] DFlash2 packed: total vram={vram_cur / (1 << 30):.3f} GiB ({time.monotonic() - t0:.1f}s)",
+                    f"[pack] DFlash2 checked: total vram={vram_cur / (1 << 30):.3f} GiB ({time.monotonic() - t0:.1f}s)",
                     flush=True,
                 )
 
-        # Optional embedded Looped-Qwen4 Open-Channel (v4) recurrence adapter (inside VRAM Region A)
+        # Optional embedded Looped-Qwen4 Open-Channel (v4) recurrence adapter
         loop_fields = [0] * (10 + 36)
         if loop_adapter_dir is not None:
             meta_path = loop_adapter_dir / "loop_adapter_mlx.json"
@@ -428,30 +647,35 @@ def pack_model(
                     return lf.read(hi - lo), m["shape"], m["dtype"]
 
                 def write_loop_bf16_t(name: str) -> int:
-                    raw, shape, dtype = loop_read(name)
-                    assert dtype == "BF16", f"{name} expected BF16, got {dtype}"
+                    nonlocal tensors_checked
+                    tensors_checked += 1
+                    m = lhdr[name]
+                    assert m["dtype"] == "BF16", f"{name} expected BF16, got {m['dtype']}"
+                    if dry_run:
+                        lo, hi = m["data_offsets"]
+                        return account_vram_size(hi - lo)
+                    raw, shape, _ = loop_read(name)
                     return write_vram_bytes(bf16_transpose_2d(raw, shape))
 
                 def write_loop_f32(name: str, add_one: bool = False) -> int:
-                    raw, _, dtype = loop_read(name)
-                    assert dtype == "F32", f"{name} expected F32, got {dtype}"
+                    nonlocal tensors_checked
+                    tensors_checked += 1
+                    m = lhdr[name]
+                    assert m["dtype"] == "F32", f"{name} expected F32, got {m['dtype']}"
+                    if dry_run:
+                        lo, hi = m["data_offsets"]
+                        return account_vram_size(hi - lo)
+                    raw, _, _ = loop_read(name)
                     return write_vram_bytes(f32_bytes_add_one(raw) if add_one else raw)
 
-                print(f"[pack] packing Looped-Qwen4 adapter from {loop_adapter_dir} ...", flush=True)
-                _, ea_shape, _ = loop_read("workspace_entry.entry_a_t")
-                rank = int(ea_shape[1])
+                print(f"[pack] {mode_str} Looped-Qwen4 adapter from {loop_adapter_dir} ...", flush=True)
+                rank = int(lhdr["workspace_entry.entry_a_t"]["shape"][1])
                 entry_a = write_loop_bf16_t("workspace_entry.entry_a_t")
                 entry_b = write_loop_bf16_t("workspace_entry.entry_b_t")
                 norm_a_1p = write_loop_f32("workspace_entry.norm_a.weight", add_one=True)
                 norm_s_1p = write_loop_f32("workspace_entry.norm_s.weight", add_one=True)
-                gs_tanh = [
-                    write_loop_f32(f"pass.{p}.workspace_entry.gs_tanh")
-                    for p in range(1, 1 + LOOP_EXTRA_PASSES)
-                ]
-                gm_tanh = [
-                    write_loop_f32(f"pass.{p}.workspace_entry.gm_tanh")
-                    for p in range(1, 1 + LOOP_EXTRA_PASSES)
-                ]
+                gs_tanh = [write_loop_f32(f"pass.{p}.workspace_entry.gs_tanh") for p in range(1, 1 + LOOP_EXTRA_PASSES)]
+                gm_tanh = [write_loop_f32(f"pass.{p}.workspace_entry.gm_tanh") for p in range(1, 1 + LOOP_EXTRA_PASSES)]
                 mix_a = [write_loop_bf16_t(f"mixer.{lid}.mix_a_t") for lid in mixer_layers]
                 mix_b = [write_loop_bf16_t(f"mixer.{lid}.mix_b_t") for lid in mixer_layers]
                 mix_norm_1p = [write_loop_f32(f"mixer.{lid}.norm.weight", add_one=True) for lid in mixer_layers]
@@ -485,76 +709,80 @@ def pack_model(
                     *gamma_tanh,
                     *one_plus_dkappa_tanh,
                 ]
-                print(
-                    f"[pack] Looped-Qwen4 adapter packed (rank={rank}, mixers={mixer_layers}): "
-                    f"total vram={vram_cur / (1 << 30):.3f} GiB ({time.monotonic() - t0:.1f}s)",
-                    flush=True,
-                )
 
         # Pad Region A to 4 KiB boundary
         vram_total_bytes = align_up(vram_cur, PAGE_ALIGN)
-        if vram_total_bytes > vram_cur:
+        if out is not None and vram_total_bytes > vram_cur:
             out.write(b"\x00" * (vram_total_bytes - vram_cur))
         file_pos = VRAM_REGION_OFFSET + vram_total_bytes
 
-        # 3. Region B: host virtio-pmem resident tables (embed_tokens BF16 + PLE 128-shard F8_E4M3)
+        # 3. Region B: host mmap resident tables (embed_tokens BF16 + PLE 128-shard F8_E4M3)
         embed_tokens_file_off = align_up(file_pos, PAGE_ALIGN)
-        if embed_tokens_file_off > file_pos:
+        if out is not None and embed_tokens_file_off > file_pos:
             out.write(b"\x00" * (embed_tokens_file_off - file_pos))
-        print(f"[pack] writing embed_tokens @ file {embed_tokens_file_off / (1 << 30):.3f} GiB ...", flush=True)
-        n_emb = reader.copy_to("model.language_model.embed_tokens.weight", out)
+        tensors_checked += 1
+        if dry_run:
+            n_emb = reader.byte_size("model.language_model.embed_tokens.weight")
+        else:
+            print(f"[pack] writing embed_tokens @ file {embed_tokens_file_off / (1 << 30):.3f} GiB ...", flush=True)
+            n_emb = reader.copy_to("model.language_model.embed_tokens.weight", out)
         file_pos = embed_tokens_file_off + n_emb
 
         ple_table_file_off = align_up(file_pos, PAGE_ALIGN)
-        if ple_table_file_off > file_pos:
+        if out is not None and ple_table_file_off > file_pos:
             out.write(b"\x00" * (ple_table_file_off - file_pos))
-        print(f"[pack] writing 128-shard PLE F8_E4M3 table @ file {ple_table_file_off / (1 << 30):.3f} GiB ...", flush=True)
+        if not dry_run:
+            print(f"[pack] writing 128-shard PLE F8_E4M3 table @ file {ple_table_file_off / (1 << 30):.3f} GiB ...", flush=True)
         ple_rows = 0
+        ple_bytes = 0
         for s in range(128):
             k = f"{ple_pref}ple_embedding.ngram_embedding.shard_{s}.weight"
+            tensors_checked += 1
             m = reader.meta(k)
-            ple_rows += m["shape"][0]
-            reader.copy_to(k, out)
-            if (s + 1) % 32 == 0:
-                print(f"[pack]   PLE shard {s + 1}/128 ({time.monotonic() - t0:.1f}s)", flush=True)
+            ple_rows += int(m["shape"][0])
+            if dry_run:
+                ple_bytes += reader.byte_size(k)
+            else:
+                ple_bytes += reader.copy_to(k, out)
+                if (s + 1) % 32 == 0:
+                    print(f"[pack]   PLE shard {s + 1}/128 ({time.monotonic() - t0:.1f}s)", flush=True)
 
-        # Align total file size to 2 MiB for QEMU virtio-pmem align=2M!
-        end_pos = out.tell()
+        end_pos = ple_table_file_off + ple_bytes
         aligned_end = align_up(end_pos, 2 * 1024 * 1024)
-        if aligned_end > end_pos:
+        if out is not None and aligned_end > end_pos:
             out.write(b"\x00" * (aligned_end - end_pos))
 
-        # 4. Write header at offset 0
+        # 4. Pack & validate CHQ4NVF4 v6 header
         rotary_dim = int(cfg["head_dim"] * cfg["partial_rotary_factor"])
         prefix = struct.pack(
             HEADER_PREFIX_FMT,
             MAGIC,
             VERSION,
-            NUM_LAYERS,
-            cfg["hidden_size"],
-            cfg["hc_count"],
-            cfg["hc_lowrank"],
-            cfg["vocab_size"],
-            NUM_EXPERTS,
-            cfg["num_experts_per_tok"],
-            cfg["moe_intermediate_size"],
-            cfg["shared_expert_intermediate_size"],
-            cfg["num_attention_heads"],
-            cfg["num_key_value_heads"],
-            cfg["head_dim"],
+            num_layers,
+            hidden_size,
+            int(cfg["hc_count"]),
+            int(cfg["hc_lowrank"]),
+            int(cfg["vocab_size"]),
+            num_experts,
+            top_k,
+            moe_inter,
+            shared_inter,
+            int(cfg["num_attention_heads"]),
+            int(cfg["num_key_value_heads"]),
+            int(cfg["head_dim"]),
             rotary_dim,
-            cfg["linear_num_key_heads"],
-            cfg["linear_num_value_heads"],
-            cfg["linear_value_head_dim"],
-            cfg["linear_conv_kernel_dim"],
+            int(cfg["linear_num_key_heads"]),
+            int(cfg["linear_num_value_heads"]),
+            int(cfg["linear_value_head_dim"]),
+            int(cfg["linear_conv_kernel_dim"]),
             ple_layer_idx,
-            cfg["ngram_size"],
-            cfg["heads_per_ngram"],
-            cfg["ple_conv_kernel_size"],
-            cfg["eos_token_id"],
+            int(cfg["ngram_size"]),
+            int(cfg["heads_per_ngram"]),
+            int(cfg["ple_conv_kernel_size"]),
+            int(cfg["eos_token_id"]),
             0,  # _pad0
             float(cfg["rms_norm_eps"]),
-            float(cfg["rope_parameters"]["rope_theta"]),
+            resolve_rope_theta(cfg),
             float(ple_weight_scale),
             0,  # _pad1
             layer_is_full_attn,
@@ -579,34 +807,150 @@ def pack_model(
             0,  # _reserved
         )
         layers_blob = b"".join(struct.pack(LAYER_OFFSETS_FMT, *rec) for rec in layer_records)
-        df2_blob = struct.pack(DF2_PREFIX_FMT, df2_present, df2_mask_id, *df2_top) + b"".join(
-            struct.pack(DF2_LAYER_FMT, *rec) for rec in df2_layers
-        )
+        df2_blob = struct.pack(
+            DF2_PREFIX_FMT,
+            df2_present,
+            df2_mask_id,
+            df2_hidden,
+            df2_inter,
+            df2_q_heads,
+            df2_kv_heads,
+            df2_head_dim,
+            float(df2_rope_theta),
+            *df2_taps,
+            0,  # _pad
+            *df2_top,
+        ) + b"".join(struct.pack(DF2_LAYER_FMT, *rec) for rec in df2_layers)
         loop_blob = struct.pack(LOOP_OFFSETS_FMT, *loop_fields)
         hdr_blob = prefix + layers_blob + df2_blob + loop_blob
-        assert len(hdr_blob) <= HEADER_BYTES, f"header too big: {len(hdr_blob)}"
-        out.seek(0)
-        out.write(hdr_blob)
-        out.flush()
+        assert len(hdr_blob) <= HEADER_BYTES, f"header too big: {len(hdr_blob)} > {HEADER_BYTES}"
+        if out is not None:
+            out.seek(0)
+            out.write(hdr_blob)
+            out.flush()
+    finally:
+        if out is not None:
+            out.close()
+        reader.close()
 
-    reader.close()
     dt = time.monotonic() - t0
-    print(
-        f"[pack] DONE: {out_path} ({aligned_end / (1 << 30):.3f} GiB total, "
-        f"VRAM backbone={vram_total_bytes / (1 << 30):.3f} GiB, "
-        f"PLE rows={ple_rows}, hdr={len(hdr_blob)} B) in {dt:.1f}s",
-        flush=True,
+    print_vram_budget(
+        cfg,
+        vram_total_bytes,
+        n_emb + ple_bytes,
+        has_dflash2=df2_present != 0,
+        has_loop=loop_adapter_dir is not None,
+        df2_cfg=df_cfg_parsed,
     )
+    if dry_run:
+        print(
+            f"\n[pack] DRY-RUN OK: validated {tensors_checked} tensors, "
+            f"image={aligned_end / (1 << 30):.3f} GiB, hdr={len(hdr_blob)}/{HEADER_BYTES} B in {dt:.2f}s",
+            flush=True,
+        )
+    else:
+        print(
+            f"\n[pack] DONE: {out_path} ({aligned_end / (1 << 30):.3f} GiB total, "
+            f"VRAM backbone={vram_total_bytes / (1 << 30):.3f} GiB, "
+            f"PLE rows={ple_rows}, hdr={len(hdr_blob)} B) in {dt:.1f}s",
+            flush=True,
+        )
+
+
+def upgrade_v5_to_v6(path: Path, backup_header: Path | None = None) -> None:
+    """In-place upgrade of a CHQ4NVF4 v5 16 KiB header to v6 (Region A/B untouched)."""
+    p_sz = struct.calcsize(HEADER_PREFIX_FMT)
+    l_sz = struct.calcsize(LAYER_OFFSETS_FMT)
+    df5_p_sz = struct.calcsize(DF2_PREFIX_V5_FMT)
+    df_l_sz = struct.calcsize(DF2_LAYER_FMT)
+    loop_sz = struct.calcsize(LOOP_OFFSETS_FMT)
+
+    with open(path, "r+b") as fp:
+        raw_hdr = fp.read(HEADER_BYTES)
+        if len(raw_hdr) != HEADER_BYTES:
+            raise RuntimeError(f"{path} is smaller than {HEADER_BYTES} bytes")
+        prefix = list(struct.unpack_from(HEADER_PREFIX_FMT, raw_hdr, 0))
+        if prefix[0] != MAGIC:
+            raise RuntimeError(f"bad magic {prefix[0]!r}")
+        ver = prefix[1]
+        if ver == VERSION:
+            print(f"[upgrade] {path} is already CHQ4NVF4 v{VERSION}; no changes made.", flush=True)
+            return
+        if ver != 5:
+            raise RuntimeError(f"expected CHQ4NVF4 v5, got v{ver}")
+
+        if backup_header is not None:
+            backup_header.parent.mkdir(parents=True, exist_ok=True)
+            backup_header.write_bytes(raw_hdr)
+            print(f"[upgrade] backed up v5 16 KiB header -> {backup_header}", flush=True)
+
+        off = p_sz
+        v5_layers_blob = raw_hdr[off : off + V5_NUM_LAYERS * l_sz]
+        off += V5_NUM_LAYERS * l_sz
+        df5_prefix = struct.unpack_from(DF2_PREFIX_V5_FMT, raw_hdr, off)
+        off += df5_p_sz
+        df_layers_blob = raw_hdr[off : off + DF2_NUM_LAYERS * df_l_sz]
+        off += DF2_NUM_LAYERS * df_l_sz
+        loop_blob = raw_hdr[off : off + loop_sz]
+
+        prefix[1] = VERSION
+        new_prefix = struct.pack(HEADER_PREFIX_FMT, *prefix)
+        new_layers = v5_layers_blob + (b"\x00" * ((MAX_LAYERS - V5_NUM_LAYERS) * l_sz))
+
+        df_present, df_mask_id, *df_top = df5_prefix
+        if df_present:
+            # Qwen4-35B-A3B DFlash2 canonical dimensions
+            df_meta = (2048, 6144, 16, 2, 128, 10_000_000.0, 19, 23, 27, 31, 35, 0)
+        else:
+            df_meta = (0, 0, 0, 0, 0, 0.0, 0, 0, 0, 0, 0, 0)
+        new_df_prefix = struct.pack(DF2_PREFIX_FMT, df_present, df_mask_id, *df_meta, *df_top)
+        new_hdr = new_prefix + new_layers + new_df_prefix + df_layers_blob + loop_blob
+        assert len(new_hdr) <= HEADER_BYTES, f"v6 header overflow: {len(new_hdr)}"
+        padded = new_hdr + b"\x00" * (HEADER_BYTES - len(new_hdr))
+
+        fp.seek(0)
+        fp.write(padded)
+        fp.flush()
+        os.fsync(fp.fileno())
+        print(
+            f"[upgrade] upgraded {path} from CHQ4NVF4 v5 -> v6 "
+            f"(hdr={len(new_hdr)}/{HEADER_BYTES} B, dflash2={bool(df_present)})",
+            flush=True,
+        )
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Pack Qwen4-35B-A3B NVFP4 checkpoint into chaOS binary image")
-    ap.add_argument("--src", type=Path, required=True, help="Source HuggingFace safetensors directory")
-    ap.add_argument("--out", type=Path, required=True, help="Output .chaosbin path")
+    ap = argparse.ArgumentParser(description="Pack Qwen4 / Qwen3.8-Flash-Next NVFP4 checkpoint into CHQ4NVF4 v6")
+    ap.add_argument("--src", type=Path, default=None, help="Source HuggingFace safetensors directory")
+    ap.add_argument("--out", type=Path, default=None, help="Output .chaosbin path")
     ap.add_argument("--dflash2", type=Path, default=None, help="Optional DFlash2 drafter directory")
     ap.add_argument("--loop-adapter", type=Path, default=None, help="Optional Looped-Qwen4 MLX sidecar directory")
+    ap.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate all safetensors keys/shapes and print exact VRAM budgets without writing output",
+    )
+    ap.add_argument(
+        "--upgrade-v5-to-v6",
+        type=Path,
+        default=None,
+        help="Upgrade an existing CHQ4NVF4 v5 .chaosbin header in-place to v6",
+    )
+    ap.add_argument(
+        "--backup-header",
+        type=Path,
+        default=None,
+        help="Optional backup path for the original 16 KiB v5 header when using --upgrade-v5-to-v6",
+    )
     args = ap.parse_args()
-    pack_model(args.src, args.out, args.dflash2, args.loop_adapter)
+    if args.upgrade_v5_to_v6 is not None:
+        upgrade_v5_to_v6(args.upgrade_v5_to_v6, args.backup_header)
+        return 0
+    if args.src is None:
+        ap.error("--src is required (or use --upgrade-v5-to-v6)")
+    if not args.dry_run and args.out is None:
+        ap.error("--out is required unless --dry-run is set")
+    pack_model(args.src, args.out, args.dflash2, args.loop_adapter, dry_run=args.dry_run)
     return 0
 
 

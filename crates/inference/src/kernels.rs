@@ -154,15 +154,15 @@ impl<'a> KernelBundle<'a> {
     }
 }
 
-/// Fixed offsets inside the single 16 MiB GDDR7 activation scratch arena.
-/// Single-token decode buffers occupy 0..4 MiB; batched prefill (B<=16) occupies 4..9 MiB.
+/// Fixed offsets inside the single 24 MiB GDDR7 activation scratch arena.
+/// Sized for up to `hidden_size=2560`, `hc_dim=10240`, `qsa_q_gate=12288`, `num_experts=512`, `top_k=10`.
 pub mod scratch {
-    pub const ARENA_BYTES: u64 = 16 * 1024 * 1024;
+    pub const ARENA_BYTES: u64 = 24 * 1024 * 1024;
 
     // --- Scalars & Single-Token Decode Arena (0x0000_0000..0x003F_FFFF) ---
-    pub const EMBED_BF16: u64 = 0x0000_0000;      // 4 KiB  [2048] BF16
-    pub const PLE_BF16: u64 = 0x0000_1000;        // 4 KiB  [2048] BF16
-    pub const SCALARS: u64 = 0x0000_2000;         // 256 B scalar control block
+    pub const EMBED_BF16: u64 = 0x0000_0000;      // 8 KiB  [<=2560] BF16
+    pub const PLE_BF16: u64 = 0x0000_2000;        // 8 KiB  [<=2560] BF16
+    pub const SCALARS: u64 = 0x0000_4000;         // 256 B scalar control block
     pub const SCALAR_POS: u64 = SCALARS;          // u32
     pub const SCALAR_INV_TEMP: u64 = SCALARS + 4; // f32
     pub const SCALAR_SEED: u64 = SCALARS + 8;     // u64
@@ -175,154 +175,151 @@ pub mod scratch {
     pub const SCALAR_DF_BATCH_8: u64 = SCALARS + 40;  // u32 (constant 8)
     pub const SCALAR_DF_BATCH_7: u64 = SCALARS + 44;  // u32 (constant 7)
     pub const SCALAR_ONE: u64 = SCALARS + 48;         // u32 (constant 1)
-    pub const MB_DESC: u64 = 0x0000_2400;             // 248 B MbBatchDesc for multi-slot batching
+    pub const MB_DESC: u64 = 0x0000_4400;             // 248 B MbBatchDesc for multi-slot batching
 
-    pub const RES_HC: u64 = 0x0001_0000;          // 32 KiB [4, 2048] F32
-    pub const X_NORM: u64 = 0x0001_8000;          // 32 KiB [4, 2048] F32
-    pub const HC_LO: u64 = 0x0002_0000;           // 1 KiB  [256] F32
-    pub const HC_GATE: u64 = 0x0002_1000;         // 32 KiB [4, 2048] F32
-    pub const HC_INJECT: u64 = 0x0002_9000;       // 256 B  [4] F32
-    pub const CUR: u64 = 0x0002_A000;             // 8 KiB  [2048] F32
+    pub const RES_HC: u64 = 0x0001_0000;          // 64 KiB [4, <=2560] F32
+    pub const X_NORM: u64 = 0x0002_0000;          // 64 KiB [4, <=2560] F32
+    pub const HC_LO: u64 = 0x0003_0000;           // 4 KiB  [<=512] F32
+    pub const HC_GATE: u64 = 0x0003_1000;         // 64 KiB [4, <=2560] F32
+    pub const HC_INJECT: u64 = 0x0004_1000;       // 4 KiB  [4] F32
+    pub const CUR: u64 = 0x0004_2000;             // 16 KiB [<=2560] F32
 
-    pub const PLE_EMB: u64 = 0x0003_0000;         // 8 KiB  [2048] F32
-    pub const PLE_K_RAW: u64 = 0x0003_2000;       // 32 KiB [8192] F32
-    pub const PLE_V: u64 = 0x0003_A000;           // 8 KiB  [2048] F32
+    pub const PLE_EMB: u64 = 0x0004_6000;         // 16 KiB [<=2560] F32
+    pub const PLE_K_RAW: u64 = 0x0004_A000;       // 64 KiB [<=10240] F32
+    pub const PLE_V: u64 = 0x0005_A000;           // 16 KiB [<=2560] F32
 
-    pub const QKV: u64 = 0x0004_0000;             // 32 KiB [8192] F32
-    pub const Z_BUF: u64 = 0x0004_8000;           // 16 KiB [4096] F32
-    pub const A_BUF: u64 = 0x0004_C000;           // 1 KiB  [32] F32
-    pub const B_BUF: u64 = 0x0004_D000;           // 1 KiB  [32] F32
-    pub const ATTN_MID: u64 = 0x0005_0000;        // 16 KiB [4096] F32
-    pub const QSA_GATE: u64 = 0x0005_8000;        // 16 KiB [4096] F32
-    pub const QSA_K_RAW: u64 = 0x0005_C000;       // 2 KiB  [512] F32
-    pub const QSA_V_RAW: u64 = 0x0005_D000;       // 2 KiB  [512] F32
+    pub const QKV: u64 = 0x0006_0000;             // 64 KiB [<=12288] F32
+    pub const Z_BUF: u64 = 0x0007_0000;           // 32 KiB [<=6144] F32
+    pub const A_BUF: u64 = 0x0007_8000;           // 4 KiB  [<=48] F32
+    pub const B_BUF: u64 = 0x0007_9000;           // 4 KiB  [<=48] F32
+    pub const ATTN_MID: u64 = 0x0008_0000;        // 32 KiB [<=6144] F32
+    pub const QSA_GATE: u64 = 0x0008_8000;        // 32 KiB [<=6144] F32
+    pub const QSA_K_RAW: u64 = 0x0009_0000;       // 4 KiB  [512] F32
+    pub const QSA_V_RAW: u64 = 0x0009_1000;       // 4 KiB  [512] F32
 
-    pub const ROUTER_LOGITS: u64 = 0x0006_0000;   // 1 KiB  [256] F32
-    pub const TOP_IDS: u64 = 0x0006_1000;         // 256 B  [8] U32
-    pub const TOP_WEIGHTS: u64 = 0x0006_2000;     // 256 B  [8] F32
-    pub const MOE_ACT: u64 = 0x0006_4000;         // 16 KiB [8, 512] F32
-    pub const SH_MID: u64 = 0x0006_A000;          // 2 KiB  [512] F32
-    pub const SH_SCALAR: u64 = 0x0006_B000;       // 256 B  [1] F32
-    pub const SH_OUT: u64 = 0x0006_C000;          // 8 KiB  [2048] F32
+    pub const ROUTER_LOGITS: u64 = 0x0009_2000;   // 4 KiB  [<=512] F32
+    pub const TOP_IDS: u64 = 0x0009_3000;         // 4 KiB  [<=16] U32
+    pub const TOP_WEIGHTS: u64 = 0x0009_4000;     // 4 KiB  [<=16] F32
+    pub const MOE_ACT: u64 = 0x0009_8000;         // 64 KiB [<=16, <=640] F32
+    pub const SH_MID: u64 = 0x000A_8000;          // 4 KiB  [<=640] F32
+    pub const SH_SCALAR: u64 = 0x000A_9000;       // 4 KiB  [1] F32
+    pub const SH_OUT: u64 = 0x000A_A000;          // 16 KiB [<=2560] F32
 
-    pub const SAMPLE_VALS: u64 = 0x0007_0000;     // 1 KiB  [256] F32
-    pub const SAMPLE_IDS: u64 = 0x0007_1000;      // 1 KiB  [256] U32
-    pub const X_NORM_I8: u64 = 0x0007_2000;       // 8 KiB  [4, 2048] S8
-    pub const X_NORM_SC: u64 = 0x0007_4000;       // 256 B  [4] F32
-    pub const CUR_I8: u64 = 0x0007_5000;          // 2 KiB  [2048] S8
-    pub const CUR_SC: u64 = 0x0007_6000;          // 256 B  [1] F32
-    pub const ATTN_MID_I8: u64 = 0x0007_7000;     // 4 KiB  [4096] S8
-    pub const ATTN_MID_SC: u64 = 0x0007_8000;     // 256 B  [32] F32
-    pub const SH_MID_I8: u64 = 0x0007_9000;       // 512 B  [512] S8
-    pub const SH_MID_SC: u64 = 0x0007_A000;       // 256 B  [1] F32
+    pub const SAMPLE_VALS: u64 = 0x000B_0000;     // 4 KiB  [256] F32
+    pub const SAMPLE_IDS: u64 = 0x000B_1000;      // 4 KiB  [256] U32
+    pub const X_NORM_I8: u64 = 0x000B_2000;       // 16 KiB [4, <=2560] S8
+    pub const X_NORM_SC: u64 = 0x000B_6000;       // 4 KiB  [4] F32
+    pub const CUR_I8: u64 = 0x000B_7000;          // 4 KiB  [<=2560] S8
+    pub const CUR_SC: u64 = 0x000B_8000;          // 4 KiB  [<=160] F32
+    pub const ATTN_MID_I8: u64 = 0x000B_9000;     // 8 KiB  [<=6144] S8
+    pub const ATTN_MID_SC: u64 = 0x000B_B000;     // 4 KiB  [<=48] F32
+    pub const SH_MID_I8: u64 = 0x000B_C000;       // 4 KiB  [<=640] S8
+    pub const SH_MID_SC: u64 = 0x000B_D000;       // 4 KiB  [<=40] F32
     pub const LOGITS: u64 = 0x0010_0000;          // ~1 MiB [248320] F32
 
-    // --- Batched Prefill Arena (B <= 16, 0x0040_0000..0x008F_FFFF) ---
-    pub const B_PAIRS_BF16: u64 = 0x0040_0000;    // 128 KiB [16, 4096] BF16 (embed + ple pairs)
-    pub const B_RES_HC: u64 = 0x0042_0000;        // 512 KiB [16, 8192] F32
-    pub const B_X_NORM: u64 = 0x004A_0000;        // 512 KiB [16, 8192] F32
-    pub const B_HC_LO: u64 = 0x0052_0000;         // 16 KiB  [16, 256] F32
-    pub const B_HC_INJECT: u64 = 0x0052_4000;     // 256 B   [16, 4] F32
-    pub const B_CUR: u64 = 0x0052_5000;           // 128 KiB [16, 2048] F32
+    // --- Batched Prefill Arena (B <= 16, 0x0040_0000..0x017F_FFFF) ---
+    pub const B_PAIRS_BF16: u64 = 0x0040_0000;    // 256 KiB [16, <=5120] BF16 (embed + ple pairs)
+    pub const B_RES_HC: u64 = 0x0044_0000;        // 768 KiB [16, <=10240] F32
+    pub const B_X_NORM: u64 = 0x0050_0000;        // 768 KiB [16, <=10240] F32
+    pub const B_HC_LO: u64 = 0x005C_0000;         // 32 KiB  [16, <=512] F32
+    pub const B_HC_INJECT: u64 = 0x005C_8000;     // 4 KiB   [16, 4] F32
+    pub const B_CUR: u64 = 0x005D_0000;           // 256 KiB [16, <=2560] F32
 
-    pub const B_PLE_EMB: u64 = 0x0054_5000;       // 128 KiB [16, 2048] F32
-    pub const B_PLE_K_RAW: u64 = 0x0056_5000;     // 512 KiB [16, 8192] F32
-    pub const B_PLE_V: u64 = 0x005E_5000;         // 128 KiB [16, 2048] F32
+    pub const B_PLE_EMB: u64 = 0x0061_0000;       // 256 KiB [16, <=2560] F32
+    pub const B_PLE_K_RAW: u64 = 0x0065_0000;     // 768 KiB [16, <=10240] F32
+    pub const B_PLE_V: u64 = 0x0071_0000;         // 256 KiB [16, <=2560] F32
 
-    pub const B_QKV: u64 = 0x0060_5000;           // 512 KiB [16, 8192] F32
-    pub const B_Z_BUF: u64 = 0x0068_5000;         // 256 KiB [16, 4096] F32
-    pub const B_A_BUF: u64 = 0x006C_5000;         // 2 KiB   [16, 32] F32
-    pub const B_B_BUF: u64 = 0x006C_6000;         // 2 KiB   [16, 32] F32
-    pub const B_ATTN_MID: u64 = 0x006C_7000;      // 256 KiB [16, 4096] F32
-    pub const B_QSA_GATE: u64 = 0x0070_7000;      // 256 KiB [16, 4096] F32
-    pub const B_QSA_K_RAW: u64 = 0x0074_7000;     // 32 KiB  [16, 512] F32
-    pub const B_QSA_V_RAW: u64 = 0x0074_F000;     // 32 KiB  [16, 512] F32
+    pub const B_QKV: u64 = 0x0075_0000;           // 1 MiB   [16, <=12288] F32
+    pub const B_Z_BUF: u64 = 0x0085_0000;         // 512 KiB [16, <=6144] F32
+    pub const B_A_BUF: u64 = 0x008D_0000;         // 4 KiB   [16, <=48] F32
+    pub const B_B_BUF: u64 = 0x008D_1000;         // 4 KiB   [16, <=48] F32
+    pub const B_ATTN_MID: u64 = 0x008E_0000;      // 512 KiB [16, <=6144] F32
+    pub const B_QSA_GATE: u64 = 0x0096_0000;      // 512 KiB [16, <=6144] F32
+    pub const B_QSA_K_RAW: u64 = 0x009E_0000;     // 32 KiB  [16, 512] F32
+    pub const B_QSA_V_RAW: u64 = 0x009E_8000;     // 32 KiB  [16, 512] F32
 
-    pub const B_ROUTER_LOGITS: u64 = 0x0075_7000; // 16 KiB  [16, 256] F32
-    pub const B_TOP_IDS: u64 = 0x0075_B000;       // 512 B   [16, 8] U32
-    pub const B_TOP_WEIGHTS: u64 = 0x0075_C000;   // 512 B   [16, 8] F32
-    pub const B_MOE_ACT: u64 = 0x0075_D000;       // 256 KiB [16, 8, 512] F32
-    pub const B_SH_MID: u64 = 0x0079_D000;        // 32 KiB  [16, 512] F32
-    pub const B_SH_SCALAR: u64 = 0x007A_5000;     // 64 B    [16] F32
-    pub const B_SH_OUT: u64 = 0x007A_6000;        // 128 KiB [16, 2048] F32
-    pub const B_X_NORM_I8: u64 = 0x0080_0000;     // 128 KiB [16, 8192] S8
-    pub const B_X_NORM_SC: u64 = 0x0082_0000;     // 256 B   [16, 4] F32
-    pub const B_CUR_I8: u64 = 0x0082_1000;        // 32 KiB  [16, 2048] S8
-    pub const B_CUR_SC: u64 = 0x0082_9000;        // 256 B   [16] F32
-    pub const B_ATTN_MID_I8: u64 = 0x0082_A000;   // 64 KiB  [16, 4096] S8
-    pub const B_ATTN_MID_SC: u64 = 0x0083_A000;   // 2 KiB   [16, 32] F32 (per-head scales for GDN/QSA)
-    pub const B_SH_MID_I8: u64 = 0x0083_B000;     // 8 KiB   [16, 512] S8
-    pub const B_SH_MID_SC: u64 = 0x0083_D000;     // 256 B   [16] F32
-    pub const B_MOE_EXP_IDS: u64 = 0x0084_0000;   // 512 B   [128] U32
-    pub const B_MOE_EXP_COUNTS: u64 = 0x0084_0400;// 512 B   [128] U32
-    pub const B_MOE_ACTIVE_CNT: u64 = 0x0084_0800;// 256 B   [1] U32
-    pub const B_MOE_EXP_PAIRS: u64 = 0x0084_1000; // 8 KiB   [128, 16] U32
-    pub const B_MOE_X_H16: u64 = 0x0084_3000;     // 64 KiB  [16, 2048] F16 (scaled 0.25x)
-    pub const B_MOE_PARTIAL: u64 = 0x0086_0000;   // 1 MiB   [16, 8, 2048] F32
-    pub const B_CUR_SC_P16: u64 = 0x0096_0000;    // 8 KiB   [16, 128] F32 (per-16 scales for B_CUR_I8)
+    pub const B_ROUTER_LOGITS: u64 = 0x009F_0000; // 64 KiB  [16, <=512] F32
+    pub const B_TOP_IDS: u64 = 0x00A0_0000;       // 4 KiB   [16, <=16] U32
+    pub const B_TOP_WEIGHTS: u64 = 0x00A0_1000;   // 4 KiB   [16, <=16] F32
+    pub const B_MOE_ACT: u64 = 0x00A1_0000;       // 512 KiB [16, <=10, <=640] F16/F32
+    pub const B_SH_MID: u64 = 0x00A9_0000;        // 64 KiB  [16, <=640] F32
+    pub const B_SH_SCALAR: u64 = 0x00AA_0000;     // 4 KiB   [16] F32
+    pub const B_SH_OUT: u64 = 0x00AA_4000;        // 256 KiB [16, <=2560] F32
+    pub const B_X_NORM_I8: u64 = 0x00AF_0000;     // 256 KiB [16, <=10240] S8
+    pub const B_X_NORM_SC: u64 = 0x00B3_0000;     // 4 KiB   [16, 4] F32
+    pub const B_CUR_I8: u64 = 0x00B3_4000;        // 64 KiB  [16, <=2560] S8
+    pub const B_CUR_SC: u64 = 0x00B4_4000;        // 4 KiB   [16] F32
+    pub const B_ATTN_MID_I8: u64 = 0x00B4_8000;   // 128 KiB [16, <=6144] S8
+    pub const B_ATTN_MID_SC: u64 = 0x00B6_8000;   // 4 KiB   [16, <=48] F32
+    pub const B_SH_MID_I8: u64 = 0x00B6_C000;     // 16 KiB  [16, <=640] S8
+    pub const B_SH_MID_SC: u64 = 0x00B7_0000;     // 4 KiB   [16] F32
+    pub const B_MOE_EXP_IDS: u64 = 0x00B7_4000;   // 4 KiB   [<=256] U32
+    pub const B_MOE_EXP_COUNTS: u64 = 0x00B7_5000;// 4 KiB   [<=256] U32
+    pub const B_MOE_ACTIVE_CNT: u64 = 0x00B7_6000;// 4 KiB   [1] U32
+    pub const B_MOE_EXP_PAIRS: u64 = 0x00B7_8000; // 16 KiB  [<=256, 16] U32
+    pub const B_MOE_X_H16: u64 = 0x00B8_0000;     // 128 KiB [16, <=2560] F16 (scaled 0.25x)
+    pub const B_MOE_PARTIAL: u64 = 0x00BA_0000;   // 2 MiB   [16, <=10, <=2560] F32
+    pub const B_CUR_SC_P16: u64 = 0x00DA_0000;    // 16 KiB  [16, <=160] F32 (per-16 scales for B_CUR_I8)
 
-    // --- Looped-Qwen4 Workspace & Mixer Scratch (0x0098_0000..0x00CA_0000) ---
-    pub const LOOP_ANCHOR: u64 = 0x0098_0000;     // 512 KiB [16, 8192] F32
-    pub const LOOP_S_PREV: u64 = 0x00A0_0000;     // 512 KiB [16, 8192] F32
-    pub const LOOP_S_HAT: u64 = 0x00A8_0000;      // 512 KiB [16, 8192] F32
-    pub const LOOP_CAT: u64 = 0x00B0_0000;        // 1 MiB   [16, 16384] F32 (reused as mixer u [16, 8192])
-    pub const LOOP_MID: u64 = 0x00C0_0000;        // 64 KiB  [16, 128] F32
-    pub const LOOP_DELTA: u64 = 0x00C1_0000;      // 512 KiB [16, 8192] F32
-    pub const LOOP_A_RMS: u64 = 0x00C9_0000;      // 4 KiB   [16, 4] F32
+    // --- Looped-Qwen4 Workspace & Mixer Scratch (0x00E0_0000..0x012A_0000) ---
+    pub const LOOP_ANCHOR: u64 = 0x00E0_0000;     // 768 KiB [16, <=10240] F32
+    pub const LOOP_S_PREV: u64 = 0x00EC_0000;     // 768 KiB [16, <=10240] F32
+    pub const LOOP_S_HAT: u64 = 0x00F8_0000;      // 768 KiB [16, <=10240] F32
+    pub const LOOP_CAT: u64 = 0x0104_0000;        // 1.5 MiB [16, <=20480] F32
+    pub const LOOP_MID: u64 = 0x011C_0000;        // 64 KiB  [16, <=256] F32
+    pub const LOOP_DELTA: u64 = 0x011D_0000;      // 768 KiB [16, <=10240] F32
+    pub const LOOP_A_RMS: u64 = 0x0129_0000;      // 4 KiB   [16, 4] F32
 }
 
-/// Fixed offsets inside the 56 MiB GDDR7 DFlash2 + Verify workspace arena (supports up to 54 GDN slots).
+/// Fixed offsets inside the GDDR7 DFlash2 + Verify workspace arena.
+/// `K_RING` starts at `RING_BASE` (`0x02A0_0000`); `V_RING` follows immediately at
+/// `RING_BASE + align_up(5 * hdr.df2_ring_layer_stride(), 1 MiB)`.
 pub mod df {
-    pub const ARENA_BYTES: u64 = 56 * 1024 * 1024;
-    pub const RING_LAYER_STRIDE: u64 = 2112 * 2 * 128 * 2; // 1,081,344 B per layer per K/V
-    pub const GDN_SAVE_LAYER_QKV_BYTES: u64 = 8 * 8192 * 4;
-    pub const GDN_SAVE_LAYER_AB_BYTES: u64 = 8 * 64 * 4;
+    pub const RING_BASE: u64 = 0x02A0_0000;
 
-    pub const GDN_PARAM_PTRS: u64 = 0x0000_0000;   // 2 KiB  [54, 2] U64 (T=3)
-    pub const GDN_PARAM_PTRS_T1: u64 = 0x0000_0800;// 2 KiB  [30, 2] U64 (T=1)
-    pub const MASK_BF16: u64 = 0x0000_1000;        // 4 KiB  [2048] BF16
-    pub const ANCHOR_BF16: u64 = 0x0000_2000;      // 4 KiB  [2048] BF16
-    pub const OUT_ARGMAX: u64 = 0x0000_3000;       // 4 KiB  [8] U32
-    pub const DRAFT_IDS: u64 = 0x0000_4000;        // 4 KiB  [8] U32
-    pub const CAND_VALS: u64 = 0x0000_5000;        // 4 KiB  [8, 16] F32
-    pub const CAND_IDS: u64 = 0x0000_6000;         // 4 KiB  [8, 16] U32
-    pub const SEL_G: u64 = 0x0000_7000;            // 8 KiB  [8, 256] F32
+    pub const GDN_PARAM_PTRS: u64 = 0x0000_0000;   // 2 KiB  [<=64, 2] U64 (T=3 / active)
+    pub const GDN_PARAM_PTRS_T1: u64 = 0x0000_0800;// 2 KiB  [<=64, 2] U64 (T=1)
+    pub const MASK_BF16: u64 = 0x0000_1000;        // 8 KiB  [<=2560] BF16
+    pub const ANCHOR_BF16: u64 = 0x0000_3000;      // 8 KiB  [<=2560] BF16
+    pub const OUT_ARGMAX: u64 = 0x0000_5000;       // 4 KiB  [8] U32
+    pub const DRAFT_IDS: u64 = 0x0000_6000;        // 4 KiB  [8] U32
+    pub const CAND_VALS: u64 = 0x0000_7000;        // 4 KiB  [8, 16] F32
+    pub const CAND_IDS: u64 = 0x0000_8000;         // 4 KiB  [8, 16] U32
+    pub const SEL_G: u64 = 0x0000_9000;            // 8 KiB  [8, 256] F32
     pub const PART_VALS: u64 = 0x0001_0000;        // 32 KiB [8, 64, 16] F32
     pub const PART_IDS: u64 = 0x0001_8000;         // 32 KiB [8, 64, 16] U32
 
-    pub const TAPS: u64 = 0x0002_0000;             // 640 KiB [16, 10240] F32
-    pub const TAPS_I8: u64 = 0x000C_0000;          // 160 KiB [16, 10240] S8
-    pub const TAPS_SC: u64 = 0x000E_8000;          // 4 KiB   [16] F32
-    pub const CTX_F32: u64 = 0x000F_0000;          // 128 KiB [16, 2048] F32
-    pub const CTX_I8: u64 = 0x0011_0000;           // 32 KiB  [16, 2048] S8
-    pub const CTX_SC: u64 = 0x0011_8000;           // 4 KiB   [16] F32
+    pub const TAPS: u64 = 0x0002_0000;             // 896 KiB [16, <=12800] F32
+    pub const TAPS_I8: u64 = 0x0010_0000;          // 256 KiB [16, <=12800] S8
+    pub const TAPS_SC: u64 = 0x0014_0000;          // 4 KiB   [16] F32
+    pub const CTX_F32: u64 = 0x0015_0000;          // 256 KiB [16, <=2560] F32
+    pub const CTX_I8: u64 = 0x0019_0000;           // 64 KiB  [16, <=2560] S8
+    pub const CTX_SC: u64 = 0x001A_0000;           // 4 KiB   [16] F32
 
-    pub const X: u64 = 0x0012_0000;                // 64 KiB [8, 2048] F32
-    pub const XN: u64 = 0x0013_0000;               // 64 KiB [8, 2048] F32
-    pub const XN_I8: u64 = 0x0014_0000;            // 16 KiB [8, 2048] S8
-    pub const XN_SC: u64 = 0x0014_4000;            // 4 KiB  [8] F32
-    pub const DYN: u64 = 0x0014_5000;              // 16 KiB [8, 512] F32
-    pub const CONV_I8: u64 = 0x0014_9000;          // 16 KiB [8, 2048] S8
-    pub const CONV_SC: u64 = 0x0014_D000;          // 4 KiB  [8] F32
-    pub const Q_RAW: u64 = 0x0015_0000;            // 64 KiB [8, 2048] F32
-    pub const Q_ROT: u64 = 0x0016_0000;            // 64 KiB [8, 2048] F32
-    pub const K_RAW: u64 = 0x0017_0000;            // 16 KiB [16, 256] F32
-    pub const V_RAW: u64 = 0x0017_4000;            // 16 KiB [16, 256] F32
-    pub const ATTN_OUT: u64 = 0x0018_0000;         // 64 KiB [8, 2048] F32
-    pub const TMP: u64 = 0x0019_0000;              // 64 KiB [8, 2048] F32
-    pub const GATE: u64 = 0x001A_0000;             // 192 KiB [8, 6144] F32
-    pub const UP: u64 = 0x001D_0000;               // 192 KiB [8, 6144] F32
-    pub const H_I8: u64 = 0x0020_0000;             // 48 KiB [8, 6144] S8
-    pub const H_SC: u64 = 0x0020_C000;             // 4 KiB  [8] F32
+    pub const X: u64 = 0x001B_0000;                // 128 KiB [8, <=2560] F32
+    pub const XN: u64 = 0x001D_0000;               // 128 KiB [8, <=2560] F32
+    pub const XN_I8: u64 = 0x001F_0000;            // 32 KiB  [8, <=2560] S8
+    pub const XN_SC: u64 = 0x001F_8000;            // 4 KiB   [8] F32
+    pub const DYN: u64 = 0x0020_0000;              // 32 KiB  [8, <=640] F32
+    pub const CONV_I8: u64 = 0x0020_8000;          // 32 KiB  [8, <=2560] S8
+    pub const CONV_SC: u64 = 0x0021_0000;          // 4 KiB   [8] F32
+    pub const Q_RAW: u64 = 0x0022_0000;            // 128 KiB [8, <=4096] F32
+    pub const Q_ROT: u64 = 0x0024_0000;            // 128 KiB [8, <=4096] F32
+    pub const K_RAW: u64 = 0x0026_0000;            // 64 KiB  [16, <=1024] F32
+    pub const V_RAW: u64 = 0x0027_0000;            // 64 KiB  [16, <=1024] F32
+    pub const ATTN_OUT: u64 = 0x0028_0000;         // 128 KiB [8, <=4096] F32
+    pub const TMP: u64 = 0x002A_0000;              // 128 KiB [8, <=2560] F32
+    pub const GATE: u64 = 0x002C_0000;             // 256 KiB [8, <=7680] F32
+    pub const UP: u64 = 0x0030_0000;               // 256 KiB [8, <=7680] F32
+    pub const H_I8: u64 = 0x0034_0000;             // 64 KiB  [8, <=7680] S8
+    pub const H_SC: u64 = 0x0035_0000;             // 4 KiB   [8] F32
 
-    pub const PLE_BACKUP: u64 = 0x0021_0000;       // 288 KiB [9, 8192] F32
-    pub const PLE_GVN_SAVE: u64 = 0x0026_0000;     // 256 KiB [8, 8192] F32
-    pub const GDN_SAVE_AB: u64 = 0x002A_0000;      // 108 KiB [54, 8, 64] F32
-    pub const GDN_SAVE_CONV_IN: u64 = 0x0030_0000; // 13.5 MiB [54, 8, 8192] F32
-    pub const GDN_SAVE_QKV: u64 = 0x0110_0000;     // 13.5 MiB [54, 8, 8192] F32
-    pub const LOGITS_B8: u64 = 0x01F0_0000;        // 7.58 MiB [8, 248320] F32
-    pub const K_RING: u64 = 0x0280_0000;           // 5.16 MiB [5, 2112, 2, 128] BF16
-    pub const V_RING: u64 = 0x02E0_0000;           // 5.16 MiB [5, 2112, 2, 128] BF16
+    pub const PLE_BACKUP: u64 = 0x0036_0000;       // 384 KiB [9, <=10240] F32
+    pub const PLE_GVN_SAVE: u64 = 0x003C_0000;     // 384 KiB [8, <=10240] F32
+    pub const GDN_SAVE_AB: u64 = 0x0042_0000;      // 256 KiB [<=54, 8, <=96] F32
+    pub const GDN_SAVE_CONV_IN: u64 = 0x0046_0000; // 14 MiB  [<=54, 8, <=10240] F32
+    pub const GDN_SAVE_QKV: u64 = 0x0126_0000;     // 14 MiB  [<=54, 8, <=10240] F32
+    pub const LOGITS_B8: u64 = 0x0206_0000;        // 8 MiB   [8, 248320] F32
 }
 
 #[inline]
@@ -337,6 +334,7 @@ pub fn param_bytes<T: Copy>(val: &T) -> &[u8] {
 pub struct PInitResHc {
     pub res_hc: u64,
     pub embed_bf16: u64,
+    pub hidden_size: u32,
 }
 
 #[repr(C)]
@@ -355,6 +353,7 @@ pub struct PHcNorm {
     pub x_norm_sc: u64,
     pub res_hc: u64,
     pub w_bf16: u64,
+    pub hidden_size: u32,
 }
 
 #[repr(C)]
@@ -379,6 +378,8 @@ pub struct PHcDownInject {
     pub x_norm: u64,
     pub x_norm_i8: u64,
     pub x_norm_sc: u64,
+    pub hidden_size: u32,
+    pub hc_lowrank: u32,
 }
 
 #[repr(C)]
@@ -390,6 +391,8 @@ pub struct PHcUpMix {
     pub w_up: u64,
     pub lo: u64,
     pub x_norm: u64,
+    pub hidden_size: u32,
+    pub hc_lowrank: u32,
 }
 
 #[repr(C)]
@@ -402,6 +405,7 @@ pub struct PBf16MatvecHcCombine {
     pub inject: u64,
     pub k: u32,
     pub head_shift: u32,
+    pub hidden_size: u32,
 }
 
 #[repr(C)]
@@ -416,6 +420,8 @@ pub struct PPleFused {
     pub conv_w: u64,
     pub conv_state: u64,
     pub pos_ptr: u64,
+    pub hidden_size: u32,
+    pub inv_sqrt_h: f32,
 }
 
 #[repr(C)]
@@ -432,6 +438,10 @@ pub struct PGdnInProj {
     pub x: u64,
     pub x_i8: u64,
     pub x_sc_ptr: u64,
+    pub hidden_size: u32,
+    pub gdn_qkv: u32,
+    pub gdn_v_dim: u32,
+    pub gdn_v_heads: u32,
 }
 
 #[repr(C)]
@@ -440,6 +450,7 @@ pub struct PGdnConvSilu {
     pub qkv: u64,
     pub conv_w: u64,
     pub conv_state: u64,
+    pub gdn_qkv: u32,
 }
 
 #[repr(C)]
@@ -455,6 +466,8 @@ pub struct PGdnDeltaRule {
     pub dt_bias: u64,
     pub norm_w: u64,
     pub state_s: u64,
+    pub gdn_k_heads: u32,
+    pub gdn_v_heads: u32,
 }
 
 #[repr(C)]
@@ -468,6 +481,9 @@ pub struct PQsaQkvProj {
     pub w_v: u64,
     pub x_i8: u64,
     pub x_sc_ptr: u64,
+    pub hidden_size: u32,
+    pub q_rows: u32,
+    pub kv_rows: u32,
 }
 
 #[repr(C)]
@@ -484,6 +500,7 @@ pub struct PQsaQkRopeCache {
     pub k_norm_w: u64,
     pub pos_ptr: u64,
     pub max_seq_len: u32,
+    pub q_heads: u32,
 }
 
 #[repr(C)]
@@ -497,6 +514,7 @@ pub struct PQsaGqaDecode {
     pub v_cache: u64,
     pub pos_ptr: u64,
     pub max_seq_len: u32,
+    pub q_per_kv: u32,
 }
 
 #[repr(C)]
@@ -505,6 +523,8 @@ pub struct PMoeRouterTopk8 {
     pub top_ids: u64,
     pub top_weights: u64,
     pub logits: u64,
+    pub num_experts: u32,
+    pub top_k: u32,
 }
 
 #[repr(C)]
@@ -515,6 +535,9 @@ pub struct PMoeNvfp4GateUp {
     pub up_base: u64,
     pub x: u64,
     pub top_ids: u64,
+    pub hidden_size: u32,
+    pub moe_inter: u32,
+    pub num_experts: u32,
 }
 
 #[repr(C)]
@@ -528,6 +551,10 @@ pub struct PMoeNvfp4DownHc {
     pub sh_out: u64,
     pub sh_scalar: u64,
     pub inject: u64,
+    pub hidden_size: u32,
+    pub moe_inter: u32,
+    pub num_experts: u32,
+    pub top_k: u32,
 }
 
 #[repr(C)]
@@ -542,6 +569,8 @@ pub struct PSharedGateUpSilu {
     pub x: u64,
     pub x_i8: u64,
     pub x_sc: u64,
+    pub hidden_size: u32,
+    pub shared_inter: u32,
 }
 
 #[repr(C)]
@@ -573,6 +602,7 @@ pub struct PBInitResHc {
     pub ple_emb: u64,
     pub pairs_bf16: u64,
     pub batch_ptr: u64,
+    pub hidden_size: u32,
 }
 
 #[repr(C)]
@@ -584,6 +614,7 @@ pub struct PBHcNorm {
     pub res_hc: u64,
     pub w_bf16: u64,
     pub batch_ptr: u64,
+    pub hidden_size: u32,
 }
 
 #[repr(C)]
@@ -610,6 +641,8 @@ pub struct PBHcDownInject {
     pub x_norm_i8: u64,
     pub x_norm_sc: u64,
     pub batch_ptr: u64,
+    pub hidden_size: u32,
+    pub hc_lowrank: u32,
 }
 
 #[repr(C)]
@@ -622,6 +655,8 @@ pub struct PBHcUpMix {
     pub lo: u64,
     pub x_norm: u64,
     pub batch_ptr: u64,
+    pub hidden_size: u32,
+    pub hc_lowrank: u32,
 }
 
 #[repr(C)]
@@ -635,6 +670,7 @@ pub struct PBBf16GemmHcCombine {
     pub k: u32,
     pub head_shift: u32,
     pub batch_ptr: u64,
+    pub hidden_size: u32,
 }
 
 #[repr(C)]
@@ -653,6 +689,8 @@ pub struct PBPleFused {
     pub verify_mode_ptr: u64,
     pub conv_backup: u64,
     pub ple_gvn_save: u64,
+    pub hidden_size: u32,
+    pub inv_sqrt_h: f32,
 }
 
 #[repr(C)]
@@ -670,6 +708,10 @@ pub struct PBGdnInProj {
     pub x_i8: u64,
     pub x_sc: u64,
     pub batch_ptr: u64,
+    pub hidden_size: u32,
+    pub gdn_qkv: u32,
+    pub gdn_v_dim: u32,
+    pub gdn_v_heads: u32,
 }
 
 #[repr(C)]
@@ -682,6 +724,7 @@ pub struct PBGdnConvSilu {
     pub verify_mode_ptr: u64,
     pub save_conv_in: u64,
     pub save_qkv: u64,
+    pub gdn_qkv: u32,
 }
 
 #[repr(C)]
@@ -700,6 +743,9 @@ pub struct PBGdnDeltaRule {
     pub batch_ptr: u64,
     pub verify_mode_ptr: u64,
     pub save_ab: u64,
+    pub gdn_qkv: u32,
+    pub gdn_k_heads: u32,
+    pub gdn_v_heads: u32,
 }
 
 #[repr(C)]
@@ -714,6 +760,9 @@ pub struct PBQsaQkvProj {
     pub x_i8: u64,
     pub x_sc: u64,
     pub batch_ptr: u64,
+    pub hidden_size: u32,
+    pub q_rows: u32,
+    pub kv_rows: u32,
 }
 
 #[repr(C)]
@@ -730,7 +779,7 @@ pub struct PBQsaQkRopeCache {
     pub k_norm_w: u64,
     pub pos_ptr: u64,
     pub max_seq_len: u32,
-    pub _pad: u32,
+    pub q_heads: u32,
     pub batch_ptr: u64,
 }
 
@@ -745,8 +794,9 @@ pub struct PBQsaGqaPrefill {
     pub v_cache: u64,
     pub pos_ptr: u64,
     pub max_seq_len: u32,
-    pub _pad: u32,
+    pub q_heads: u32,
     pub batch_ptr: u64,
+    pub q_per_kv: u32,
 }
 
 #[repr(C)]
@@ -756,6 +806,8 @@ pub struct PBMoeRouterTopk8 {
     pub top_weights: u64,
     pub logits: u64,
     pub batch_ptr: u64,
+    pub num_experts: u32,
+    pub top_k: u32,
 }
 
 #[repr(C)]
@@ -769,6 +821,9 @@ pub struct PBMoeGroupExperts {
     pub x_f32: u64,
     pub top_ids: u64,
     pub batch_ptr: u64,
+    pub hidden_size: u32,
+    pub num_experts: u32,
+    pub top_k: u32,
 }
 
 #[repr(C)]
@@ -782,6 +837,10 @@ pub struct PBMoeNvfp4GateUp {
     pub exp_counts: u64,
     pub exp_pairs: u64,
     pub active_cnt: u64,
+    pub hidden_size: u32,
+    pub moe_inter: u32,
+    pub num_experts: u32,
+    pub top_k: u32,
 }
 
 #[repr(C)]
@@ -794,6 +853,10 @@ pub struct PBMoeNvfp4DownHc {
     pub exp_counts: u64,
     pub exp_pairs: u64,
     pub active_cnt: u64,
+    pub hidden_size: u32,
+    pub moe_inter: u32,
+    pub num_experts: u32,
+    pub top_k: u32,
 }
 
 #[repr(C)]
@@ -806,6 +869,8 @@ pub struct PBMoeReduceHc {
     pub sh_scalar: u64,
     pub inject: u64,
     pub batch_ptr: u64,
+    pub hidden_size: u32,
+    pub top_k: u32,
 }
 
 #[repr(C)]
@@ -820,6 +885,8 @@ pub struct PBSharedGateUpSilu {
     pub x_i8: u64,
     pub x_sc: u64,
     pub batch_ptr: u64,
+    pub hidden_size: u32,
+    pub shared_inter: u32,
 }
 
 #[repr(C)]
@@ -877,7 +944,7 @@ pub struct PBTapCopy {
     pub df_taps: u64,
     pub cur: u64,
     pub slot: u32,
-    pub _pad: u32,
+    pub hidden_size: u32,
     pub batch_ptr: u64,
 }
 
@@ -887,6 +954,7 @@ pub struct PGdnCommitConvAll {
     pub gdn_conv_base: u64,
     pub save_conv_in_base: u64,
     pub accept_len_ptr: u64,
+    pub gdn_qkv: u32,
 }
 
 #[repr(C)]
@@ -897,6 +965,9 @@ pub struct PGdnCommitSAll {
     pub save_ab_base: u64,
     pub gdn_param_ptrs: u64,
     pub accept_len_ptr: u64,
+    pub gdn_qkv: u32,
+    pub gdn_k_heads: u32,
+    pub gdn_v_heads: u32,
 }
 
 #[repr(C)]
@@ -907,6 +978,7 @@ pub struct PPleCommitConv {
     pub ple_gvn_save: u64,
     pub pos_ptr: u64,
     pub accept_len_ptr: u64,
+    pub hidden_size: u32,
 }
 
 #[repr(C)]
@@ -915,6 +987,7 @@ pub struct PDfInitBlock {
     pub x_out: u64,
     pub anchor_bf16: u64,
     pub mask_bf16: u64,
+    pub hidden_size: u32,
 }
 
 #[repr(C)]
@@ -926,7 +999,7 @@ pub struct PDfRmsNormQuant {
     pub src: u64,
     pub w_bf16: u64,
     pub row_offset: u32,
-    pub _pad: u32,
+    pub hidden_size: u32,
     pub batch_ptr: u64,
 }
 
@@ -938,6 +1011,7 @@ pub struct PDfConv2PreQuant {
     pub z: u64,
     pub dyn_in: u64,
     pub base_k: u64,
+    pub hidden_size: u32,
 }
 
 #[repr(C)]
@@ -947,6 +1021,7 @@ pub struct PDfConv2PostAdd {
     pub z: u64,
     pub dyn_in: u64,
     pub base_k: u64,
+    pub hidden_size: u32,
 }
 
 #[repr(C)]
@@ -963,6 +1038,9 @@ pub struct PDfQkRopeRing {
     pub pos_ptr: u64,
     pub batch_ptr: u64,
     pub has_q: u32,
+    pub df_q_heads: u32,
+    pub df_kv_heads: u32,
+    pub rope_inv_step: f32,
 }
 
 #[repr(C)]
@@ -973,6 +1051,8 @@ pub struct PDfWindowGqa {
     pub k_ring: u64,
     pub v_ring: u64,
     pub pos_ptr: u64,
+    pub df_q_heads: u32,
+    pub df_kv_heads: u32,
 }
 
 #[repr(C)]
@@ -982,6 +1062,7 @@ pub struct PDfSwigluQuant {
     pub h_sc: u64,
     pub gate: u64,
     pub up: u64,
+    pub df_inter: u32,
 }
 
 #[repr(C)]
@@ -1043,6 +1124,7 @@ pub struct PLoopCopyHc {
     pub dst: u64,
     pub src: u64,
     pub batch_ptr: u64,
+    pub hidden_size: u32,
 }
 
 #[repr(C)]
@@ -1056,6 +1138,7 @@ pub struct PLoopEntryPrep {
     pub norm_a_1p: u64,
     pub norm_s_1p: u64,
     pub batch_ptr: u64,
+    pub hidden_size: u32,
 }
 
 #[repr(C)]
@@ -1069,6 +1152,7 @@ pub struct PLoopEntryFinish {
     pub gs_tanh: u64,
     pub gm_tanh: u64,
     pub batch_ptr: u64,
+    pub hidden_size: u32,
 }
 
 #[repr(C)]
@@ -1078,6 +1162,7 @@ pub struct PLoopMixerPrep {
     pub s_prev: u64,
     pub mix_norm_1p: u64,
     pub batch_ptr: u64,
+    pub hidden_size: u32,
 }
 
 #[repr(C)]
@@ -1088,6 +1173,7 @@ pub struct PLoopMixerFinish {
     pub gamma_tanh: u64,
     pub one_plus_dkappa_tanh: u64,
     pub batch_ptr: u64,
+    pub hidden_size: u32,
 }
 
 /// Multi-slot continuous batch descriptor placed at `scratch::MB_DESC` (248 B).
@@ -1122,6 +1208,8 @@ pub struct PMbPleFused {
     pub norm_conv: u64,
     pub conv_w: u64,
     pub desc: u64,
+    pub hidden_size: u32,
+    pub inv_sqrt_h: f32,
 }
 
 #[repr(C)]
@@ -1131,6 +1219,7 @@ pub struct PMbGdnConvSilu {
     pub conv_w: u64,
     pub desc: u64,
     pub gdn_idx: u32,
+    pub gdn_qkv: u32,
 }
 
 #[repr(C)]
@@ -1147,6 +1236,9 @@ pub struct PMbGdnDeltaRule {
     pub norm_w: u64,
     pub desc: u64,
     pub gdn_idx: u32,
+    pub gdn_qkv: u32,
+    pub gdn_k_heads: u32,
+    pub gdn_v_heads: u32,
 }
 
 #[repr(C)]
@@ -1161,6 +1253,7 @@ pub struct PMbQsaQkRopeCache {
     pub k_norm_w: u64,
     pub desc: u64,
     pub qsa_idx: u32,
+    pub q_heads: u32,
 }
 
 #[repr(C)]
@@ -1172,6 +1265,8 @@ pub struct PMbQsaGqaDecode {
     pub gate: u64,
     pub desc: u64,
     pub qsa_idx: u32,
+    pub q_heads: u32,
+    pub q_per_kv: u32,
 }
 
 #[repr(C)]

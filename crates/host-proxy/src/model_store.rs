@@ -78,9 +78,9 @@ impl MappedModel {
             Some(h) => (
                 h.ple_weight_scale,
                 h.embed_tokens_file_off as usize,
-                (h.vocab_size as usize) * 4096,
+                (h.vocab_size as usize) * h.embed_bytes(),
                 h.ple_table_file_off as usize,
-                (h.ple_table_rows as usize) * 128,
+                (h.ple_table_rows as usize) * h.ple_head_dim(),
             ),
             None => {
                 return Err(format!(
@@ -150,22 +150,25 @@ impl MappedModel {
         self.header().is_some_and(|h| h.loop_adapter.present != 0)
     }
 
-    /// Copy one raw 4 KiB BF16 embedding row for `tok_id`.
-    pub fn fill_embed_only(&self, tok_id: u32, out_4096: &mut [u8]) {
+    /// Copy one raw BF16 embedding row (`hidden_size * 2` bytes) for `tok_id`.
+    pub fn fill_embed_only(&self, tok_id: u32, out_embed: &mut [u8]) {
         let bytes = self.as_bytes();
         let hdr = self.header().expect("validated header");
+        let eb = hdr.embed_bytes();
         let tok = (tok_id as usize).min((hdr.vocab_size as usize) - 1);
-        let emb_off = (hdr.embed_tokens_file_off as usize) + tok * 4096;
-        out_4096[0..4096].copy_from_slice(&bytes[emb_off..emb_off + 4096]);
+        let emb_off = (hdr.embed_tokens_file_off as usize) + tok * eb;
+        out_embed[0..eb].copy_from_slice(&bytes[emb_off..emb_off + eb]);
     }
 
-    /// Build the 8 KiB `(embed_bf16[4096 B], ple_bf16[4096 B])` pair for one token.
-    pub fn fill_token_pair(&self, prev2: u32, prev1: u32, cur_tok: u32, out_8192: &mut [u8]) {
+    /// Build the `(embed_bf16[H*2 B], ple_bf16[H*2 B])` pair for one token.
+    pub fn fill_token_pair(&self, prev2: u32, prev1: u32, cur_tok: u32, out_pair: &mut [u8]) {
         let bytes = self.as_bytes();
         let hdr = self.header().expect("validated header");
+        let eb = hdr.embed_bytes();
+        let pb = hdr.pair_bytes();
         let tok = (cur_tok as usize).min((hdr.vocab_size as usize) - 1);
-        let emb_off = (hdr.embed_tokens_file_off as usize) + tok * 4096;
-        out_8192[0..4096].copy_from_slice(&bytes[emb_off..emb_off + 4096]);
+        let emb_off = (hdr.embed_tokens_file_off as usize) + tok * eb;
+        out_pair[0..eb].copy_from_slice(&bytes[emb_off..emb_off + eb]);
 
         ple_lookup_bf16_bytes(
             hdr,
@@ -174,7 +177,7 @@ impl MappedModel {
             prev2,
             prev1,
             cur_tok,
-            &mut out_8192[4096..8192],
+            &mut out_pair[eb..pb],
         );
     }
 }
@@ -370,8 +373,9 @@ impl ShmClient {
         };
         if hdr.dflash2.present != 0 {
             let mask_id = hdr.dflash2.mask_token_id;
+            let eb = hdr.embed_bytes();
             {
-                let bulk = self.bulk_mut(4096);
+                let bulk = self.bulk_mut(eb);
                 model.fill_embed_only(mask_id, bulk);
             }
             let mut mp = [0u8; 8];
@@ -490,18 +494,24 @@ impl ShmClient {
         mut prev1: u32,
         want_sample_last: bool,
     ) -> Result<(u32, u64, u32, u32), String> {
-        const BATCH_MAX: usize = 512; // 512 * 8 KiB = 4 MiB (< 8 MiB bulk buffer)
+        let pair_bytes = model.header().expect("validated header").pair_bytes();
+        let batch_max = (4 * 1024 * 1024) / pair_bytes; // <= 4 MiB (< 8 MiB bulk buffer)
         let mut total_gpu_ns = 0u64;
         let mut sampled = 0u32;
         let mut i = 0usize;
         while i < tokens.len() {
-            let n = (tokens.len() - i).min(BATCH_MAX);
+            let n = (tokens.len() - i).min(batch_max);
             let is_last = want_sample_last && (i + n == tokens.len());
             {
-                let bulk = self.bulk_mut(n * 8192);
+                let bulk = self.bulk_mut(n * pair_bytes);
                 for k in 0..n {
                     let cur = tokens[i + k];
-                    model.fill_token_pair(prev2, prev1, cur, &mut bulk[k * 8192..(k + 1) * 8192]);
+                    model.fill_token_pair(
+                        prev2,
+                        prev1,
+                        cur,
+                        &mut bulk[k * pair_bytes..(k + 1) * pair_bytes],
+                    );
                     if cur == eos_id {
                         prev2 = eos_id;
                         prev1 = eos_id;
@@ -667,7 +677,8 @@ impl ShmClient {
         if tokens.is_empty() {
             return Err("empty prompt".into());
         }
-        const BATCH_MAX: usize = 512; // 512 * 8 KiB = 4 MiB (< 8 MiB bulk buffer)
+        let pair_bytes = model.header().expect("validated header").pair_bytes();
+        let batch_max = (4 * 1024 * 1024) / pair_bytes; // <= 4 MiB (< 8 MiB bulk buffer)
         let mut prev2 = eos_id;
         let mut prev1 = eos_id;
         let mut total_gpu_ns = 0u64;
@@ -675,13 +686,18 @@ impl ShmClient {
 
         let mut i = 0usize;
         while i < tokens.len() {
-            let n = (tokens.len() - i).min(BATCH_MAX);
+            let n = (tokens.len() - i).min(batch_max);
             let is_last = i + n == tokens.len();
             {
-                let bulk = self.bulk_mut(n * 8192);
+                let bulk = self.bulk_mut(n * pair_bytes);
                 for k in 0..n {
                     let cur = tokens[i + k];
-                    model.fill_token_pair(prev2, prev1, cur, &mut bulk[k * 8192..(k + 1) * 8192]);
+                    model.fill_token_pair(
+                        prev2,
+                        prev1,
+                        cur,
+                        &mut bulk[k * pair_bytes..(k + 1) * pair_bytes],
+                    );
                     if cur == eos_id {
                         prev2 = eos_id;
                         prev1 = eos_id;
@@ -715,8 +731,9 @@ impl ShmClient {
         cur_tok: u32,
         eos_id: u32,
     ) -> Result<(u32, u64, u32, u32), String> {
+        let pair_bytes = model.header().expect("validated header").pair_bytes();
         {
-            let bulk = self.bulk_mut(8192);
+            let bulk = self.bulk_mut(pair_bytes);
             model.fill_token_pair(prev2, prev1, cur_tok, bulk);
         }
         let mut p = [0u8; 8];
@@ -750,9 +767,13 @@ impl ShmClient {
     ) -> Result<(Vec<u32>, u64, u32, u32), String> {
         let batch = max_emit.clamp(2, 8);
 
+        let hdr = model.header().expect("validated header");
+        let embed_bytes = hdr.embed_bytes();
+        let pair_bytes = hdr.pair_bytes();
+
         // 1. Draft 7 candidate tokens from `anchor`
         {
-            let bulk = self.bulk_mut(4096);
+            let bulk = self.bulk_mut(embed_bytes);
             model.fill_embed_only(anchor, bulk);
         }
         let mut dp = [0u8; 8];
@@ -772,12 +793,17 @@ impl ShmClient {
         // 2. Build (embed, ple) pairs for [anchor, draft_ids[0..batch-1]] and record rolling PLE history
         let mut hist_after = [(eos_id, eos_id); 8];
         {
-            let bulk = self.bulk_mut(batch * 8192);
+            let bulk = self.bulk_mut(batch * pair_bytes);
             let mut p2 = prev2;
             let mut p1 = prev1;
             for k in 0..batch {
                 let tok = if k == 0 { anchor } else { draft_ids[k - 1] };
-                model.fill_token_pair(p2, p1, tok, &mut bulk[k * 8192..(k + 1) * 8192]);
+                model.fill_token_pair(
+                    p2,
+                    p1,
+                    tok,
+                    &mut bulk[k * pair_bytes..(k + 1) * pair_bytes],
+                );
                 if tok == eos_id {
                     p2 = eos_id;
                     p1 = eos_id;
@@ -896,10 +922,16 @@ impl ShmClient {
         if b == 0 || b > MAX_BATCH_SLOTS {
             return Err(format!("invalid multi-batch size {b}"));
         }
+        let pair_bytes = model.header().expect("validated header").pair_bytes();
         {
-            let bulk = self.bulk_mut(b * 8192);
+            let bulk = self.bulk_mut(b * pair_bytes);
             for (bi, &(_sid, p2, p1, cur)) in lanes.iter().enumerate() {
-                model.fill_token_pair(p2, p1, cur, &mut bulk[bi * 8192..(bi + 1) * 8192]);
+                model.fill_token_pair(
+                    p2,
+                    p1,
+                    cur,
+                    &mut bulk[bi * pair_bytes..(bi + 1) * pair_bytes],
+                );
             }
         }
         let mut p = [0u8; 12 + MAX_BATCH_SLOTS * 4];
