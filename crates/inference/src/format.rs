@@ -4,9 +4,12 @@
 use core::mem::{align_of, size_of};
 
 pub const MODEL_MAGIC: [u8; 8] = *b"CHQ4NVF4";
-pub const MODEL_VERSION: u32 = 4;
+pub const MODEL_VERSION: u32 = 5;
 pub const NUM_LAYERS: usize = 40;
 pub const NUM_EXPERTS: usize = 256;
+pub const LOOP_MAX_PASSES: usize = 3;
+pub const LOOP_EXTRA_PASSES: usize = LOOP_MAX_PASSES - 1;
+pub const LOOP_NUM_MIXERS: usize = 4;
 
 pub const DF2_NUM_LAYERS: usize = 5;
 pub const DF2_BLOCK_SIZE: usize = 8;
@@ -50,6 +53,41 @@ pub struct DFlash2Offsets {
     pub sel_pred_codebook: u64,
     pub sel_succ_codebook: u64,
     pub layers: [DFlash2LayerOffsets; DF2_NUM_LAYERS],
+}
+
+/// Optional embedded Looped-Qwen4 Open-Channel (`v4`) recurrence adapter inside VRAM backbone.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LoopOffsets {
+    pub present: u32,
+    pub num_passes: u32,
+    pub core_start: u32,
+    pub core_end: u32,
+    pub rank: u32,
+    pub num_mixers: u32,
+    pub mixer_layers: [u32; LOOP_NUM_MIXERS],
+    /// `[128, 16384]` BF16 row-major (`workspace_entry.entry_a_t` transposed).
+    pub entry_a: u64,
+    /// `[8192, 128]` BF16 row-major (`workspace_entry.entry_b_t` transposed).
+    pub entry_b: u64,
+    /// `[4, 2048]` F32 pre-folded `1.0 + norm_a.weight`.
+    pub norm_a_1p: u64,
+    /// `[4, 2048]` F32 pre-folded `1.0 + norm_s.weight`.
+    pub norm_s_1p: u64,
+    /// `[4, 2048]` F32 `tanh(gs)` per extra pass `p = 1..=2`.
+    pub gs_tanh: [u64; LOOP_EXTRA_PASSES],
+    /// `[4, 2048]` F32 `tanh(gm)` per extra pass `p = 1..=2`.
+    pub gm_tanh: [u64; LOOP_EXTRA_PASSES],
+    /// `[128, 8192]` BF16 row-major (`mixer.{lid}.mix_a_t` transposed).
+    pub mix_a: [u64; LOOP_NUM_MIXERS],
+    /// `[8192, 128]` BF16 row-major (`mixer.{lid}.mix_b_t` transposed).
+    pub mix_b: [u64; LOOP_NUM_MIXERS],
+    /// `[4, 2048]` F32 pre-folded `1.0 + mixer.{lid}.norm.weight`.
+    pub mix_norm_1p: [u64; LOOP_NUM_MIXERS],
+    /// `[4, 2048]` F32 `tanh(gamma)` per extra pass `p = 1..=2`, per mixer `m = 0..4`.
+    pub gamma_tanh: [[u64; LOOP_NUM_MIXERS]; LOOP_EXTRA_PASSES],
+    /// `[4, 2048]` F32 `1.0 + tanh(dkappa)` per extra pass `p = 1..=2`, per mixer `m = 0..4`.
+    pub one_plus_dkappa_tanh: [[u64; LOOP_NUM_MIXERS]; LOOP_EXTRA_PASSES],
 }
 
 /// Expert weight/scale stride constants for Qwen4-35B-A3B-NVFP4 (`hidden=2048, moe_inter=512`).
@@ -171,12 +209,14 @@ pub struct ModelHeader {
     pub _reserved: u64,
     pub layers: [LayerOffsets; NUM_LAYERS],
     pub dflash2: DFlash2Offsets,
+    pub loop_adapter: LoopOffsets,
 }
 
 const _: () = {
     assert!(size_of::<LayerOffsets>() == 200);
     assert!(size_of::<DFlash2LayerOffsets>() == 120);
     assert!(size_of::<DFlash2Offsets>() == 656);
+    assert!(size_of::<LoopOffsets>() == 328);
     assert!(size_of::<ModelHeader>() <= 16384);
     assert!(align_of::<ModelHeader>() == 8);
 };

@@ -11,7 +11,9 @@ use chaos::gb202::exec::ExecError;
 use chaos::gb202::runtime::{BlackwellRuntime, GraphSlice};
 use chaos::kprintln;
 use chaos::pci::MmioRegion;
-use inference::format::{DF2_NUM_LAYERS, DF2_TARGET_LAYERS, LayerOffsets, ModelHeader, NUM_LAYERS};
+use inference::format::{
+    DF2_NUM_LAYERS, DF2_TARGET_LAYERS, LOOP_MAX_PASSES, LayerOffsets, ModelHeader, NUM_LAYERS,
+};
 use inference::kernels::{
     KernelBundle, KernelId, KernelMeta, NUM_KERNELS, PREFILL_MAX_BATCH, PBArgmaxS2, PBBf16Gemm,
     PBBf16GemmHcCombine, PBGdnConvSilu, PBGdnDeltaRule, PBGdnInProj, PBHcDownInject, PBHcNorm,
@@ -21,7 +23,8 @@ use inference::kernels::{
     PBTapCopy, PBf16Matvec, PBf16MatvecHcCombine, PBf16ToF32, PDfConv2PostAdd, PDfConv2PreQuant,
     PDfInitBlock, PDfQkRopeRing, PDfRmsNormQuant, PDfSelectPath, PDfSwigluQuant, PDfTop16Stage1,
     PDfTop16Stage2, PDfWindowGqa, PGdnCommitConvAll, PGdnCommitSAll, PGdnConvSilu, PGdnDeltaRule,
-    PGdnInProj, PHcDownInject, PHcNorm, PHcUpMix, PI8Matvec, PInitResHc, PMoeNvfp4DownHc,
+    PGdnInProj, PHcDownInject, PHcNorm, PHcUpMix, PI8Matvec, PInitResHc, PLoopCopyHc,
+    PLoopEntryFinish, PLoopEntryPrep, PLoopMixerFinish, PLoopMixerPrep, PMoeNvfp4DownHc,
     PMoeNvfp4GateUp, PMoeRouterTopk8, PPleCommitConv, PPleFused, PQsaGqaDecode, PQsaQkRopeCache,
     PQsaQkvProj, PSampleStage1, PSampleStage2, PSharedGateUpSilu, df, param_bytes, scratch,
 };
@@ -55,6 +58,8 @@ pub struct Qwen4Engine {
     v_cache_va: u64,
     df_va: u64,
     df_enabled: bool,
+    loop_depth: u32,
+    n_gdn_active: u32,
 
     decode_body: GraphSlice,
     decode_head: GraphSlice,
@@ -122,6 +127,8 @@ impl Qwen4Engine {
             v_cache_va: 0,
             df_va: 0,
             df_enabled: false,
+            loop_depth: 1,
+            n_gdn_active: 30,
             decode_body: GraphSlice::default(),
             decode_head: GraphSlice::default(),
             prefill_batch: GraphSlice::default(),
@@ -191,6 +198,7 @@ impl Qwen4Engine {
         bar1: Option<&MmioRegion>,
         hdr_bytes: &[u8],
         requested_max_seq: u32,
+        requested_loop_depth: u32,
     ) -> Result<(), ExecError> {
         if hdr_bytes.len() < size_of::<ModelHeader>() {
             return Err(ExecError::MissingStaticInfo);
@@ -208,6 +216,17 @@ impl Qwen4Engine {
             DEFAULT_MAX_SEQ_LEN
         };
 
+        let max_supported_passes = if hdr.loop_adapter.present != 0 {
+            hdr.loop_adapter.num_passes.clamp(1, LOOP_MAX_PASSES as u32)
+        } else {
+            1
+        };
+        let active_loop_depth = if requested_loop_depth == 0 {
+            max_supported_passes
+        } else {
+            requested_loop_depth.clamp(1, max_supported_passes)
+        };
+
         if self.weights_va == 0 {
             let w_bytes = hdr.vram_total_bytes;
             let (_, weights_va) =
@@ -221,6 +240,22 @@ impl Qwen4Engine {
                 } else {
                     n_gdn += 1;
                 }
+            }
+            if max_supported_passes > 1 {
+                let cs = hdr.loop_adapter.core_start as usize;
+                let ce = (hdr.loop_adapter.core_end as usize).min(NUM_LAYERS);
+                let mut core_gdn = 0u64;
+                let mut core_qsa = 0u64;
+                for l in cs..ce {
+                    if hdr.is_full_attn(l) {
+                        core_qsa += 1;
+                    } else {
+                        core_gdn += 1;
+                    }
+                }
+                let extra = (max_supported_passes - 1) as u64;
+                n_gdn += core_gdn * extra;
+                n_qsa += core_qsa * extra;
             }
 
             let gdn_s_bytes = n_gdn * 32 * 128 * 128 * 4;
@@ -264,19 +299,24 @@ impl Qwen4Engine {
             self.rt.memset_vram_dma(bar0, bar1, df_va, df::ARENA_BYTES, 0)?;
 
             kprintln!(
-                "[q4]   VRAM mapped: weights={} MiB @ {:#x} | GDN={} MiB | KV({} tok)={} MiB | DF2={} MiB (enabled={})",
+                "[q4]   VRAM mapped: weights={} MiB @ {:#x} | GDN({} slots)={} MiB | KV({} slots, {} tok)={} MiB | DF2={} MiB (df2={} loop_T={}/{})",
                 w_bytes / (1024 * 1024),
                 weights_va,
+                n_gdn,
                 (gdn_s_bytes + gdn_conv_bytes) / (1024 * 1024),
+                n_qsa,
                 max_seq,
                 (kv_bytes * 2) / (1024 * 1024),
                 df::ARENA_BYTES / (1024 * 1024),
                 hdr.dflash2.present != 0,
+                active_loop_depth,
+                max_supported_passes,
             );
         }
 
         self.header = Some(hdr);
         self.df_enabled = hdr.dflash2.present != 0;
+        self.loop_depth = active_loop_depth;
         self.graph_ready = false;
         Ok(())
     }
@@ -1178,6 +1218,326 @@ impl Qwen4Engine {
         Ok(9)
     }
 
+    fn record_loop_copy_hc(
+        &mut self,
+        dst: u64,
+        src: u64,
+        batch_ptr: u64,
+        max_b: u32,
+    ) -> Result<usize, ExecError> {
+        self.push_k(
+            KernelId::LoopCopyHc,
+            [8, max_b, 1],
+            [256, 1, 1],
+            &PLoopCopyHc {
+                dst,
+                src,
+                batch_ptr,
+            },
+            true,
+        )?;
+        Ok(1)
+    }
+
+    fn record_loop_workspace_entry(
+        &mut self,
+        hdr: &ModelHeader,
+        extra_pass: usize,
+        res_hc: u64,
+        batched: bool,
+    ) -> Result<usize, ExecError> {
+        let wb = self.weights_va;
+        let sb = self.scratch_va;
+        let la = &hdr.loop_adapter;
+        let (bp, max_b) = if batched {
+            (sb + scratch::SCALAR_BATCH, PREFILL_MAX_BATCH as u32)
+        } else {
+            (sb + scratch::SCALAR_ONE, 1u32)
+        };
+        let rank = la.rank;
+        self.push_k(
+            KernelId::LoopEntryPrep,
+            [4, max_b, 1],
+            [256, 1, 1],
+            &PLoopEntryPrep {
+                cat_out: sb + scratch::LOOP_CAT,
+                s_hat_out: sb + scratch::LOOP_S_HAT,
+                anchor_rms_out: sb + scratch::LOOP_A_RMS,
+                anchor: sb + scratch::LOOP_ANCHOR,
+                s_prev: sb + scratch::LOOP_S_PREV,
+                norm_a_1p: wb + la.norm_a_1p,
+                norm_s_1p: wb + la.norm_s_1p,
+                batch_ptr: bp,
+            },
+            true,
+        )?;
+        if batched {
+            self.push_b_gemm(sb + scratch::LOOP_MID, wb + la.entry_a, sb + scratch::LOOP_CAT, rank, 16384, 1.0, 0, true)?;
+            self.push_b_gemm(sb + scratch::LOOP_DELTA, wb + la.entry_b, sb + scratch::LOOP_MID, 8192, rank, 1.0, 0, true)?;
+        } else {
+            self.push_matvec(sb + scratch::LOOP_MID, wb + la.entry_a, sb + scratch::LOOP_CAT, rank, 16384, 1.0, 0, true)?;
+            self.push_matvec(sb + scratch::LOOP_DELTA, wb + la.entry_b, sb + scratch::LOOP_MID, 8192, rank, 1.0, 0, true)?;
+        }
+        self.push_k(
+            KernelId::LoopEntryFinish,
+            [4, max_b, 1],
+            [256, 1, 1],
+            &PLoopEntryFinish {
+                res_hc,
+                anchor: sb + scratch::LOOP_ANCHOR,
+                s_hat: sb + scratch::LOOP_S_HAT,
+                delta: sb + scratch::LOOP_DELTA,
+                anchor_rms: sb + scratch::LOOP_A_RMS,
+                gs_tanh: wb + la.gs_tanh[extra_pass],
+                gm_tanh: wb + la.gm_tanh[extra_pass],
+                batch_ptr: bp,
+            },
+            true,
+        )?;
+        Ok(4)
+    }
+
+    fn record_loop_mixer(
+        &mut self,
+        hdr: &ModelHeader,
+        extra_pass: usize,
+        m_idx: usize,
+        res_hc: u64,
+        batched: bool,
+    ) -> Result<usize, ExecError> {
+        let wb = self.weights_va;
+        let sb = self.scratch_va;
+        let la = &hdr.loop_adapter;
+        let (bp, max_b) = if batched {
+            (sb + scratch::SCALAR_BATCH, PREFILL_MAX_BATCH as u32)
+        } else {
+            (sb + scratch::SCALAR_ONE, 1u32)
+        };
+        let rank = la.rank;
+        self.push_k(
+            KernelId::LoopMixerPrep,
+            [4, max_b, 1],
+            [256, 1, 1],
+            &PLoopMixerPrep {
+                u_out: sb + scratch::LOOP_CAT,
+                s_prev: sb + scratch::LOOP_S_PREV,
+                mix_norm_1p: wb + la.mix_norm_1p[m_idx],
+                batch_ptr: bp,
+            },
+            true,
+        )?;
+        if batched {
+            self.push_b_gemm(sb + scratch::LOOP_MID, wb + la.mix_a[m_idx], sb + scratch::LOOP_CAT, rank, 8192, 1.0, 0, true)?;
+            self.push_b_gemm(sb + scratch::LOOP_DELTA, wb + la.mix_b[m_idx], sb + scratch::LOOP_MID, 8192, rank, 1.0, 0, true)?;
+        } else {
+            self.push_matvec(sb + scratch::LOOP_MID, wb + la.mix_a[m_idx], sb + scratch::LOOP_CAT, rank, 8192, 1.0, 0, true)?;
+            self.push_matvec(sb + scratch::LOOP_DELTA, wb + la.mix_b[m_idx], sb + scratch::LOOP_MID, 8192, rank, 1.0, 0, true)?;
+        }
+        self.push_k(
+            KernelId::LoopMixerFinish,
+            [4, max_b, 1],
+            [256, 1, 1],
+            &PLoopMixerFinish {
+                res_hc,
+                delta: sb + scratch::LOOP_DELTA,
+                gamma_tanh: wb + la.gamma_tanh[extra_pass][m_idx],
+                one_plus_dkappa_tanh: wb + la.one_plus_dkappa_tanh[extra_pass][m_idx],
+                batch_ptr: bp,
+            },
+            true,
+        )?;
+        Ok(4)
+    }
+
+    #[inline]
+    fn mixer_slot_for_layer(hdr: &ModelHeader, li: usize) -> Option<usize> {
+        let la = &hdr.loop_adapter;
+        let cnt = (la.num_mixers as usize).min(la.mixer_layers.len());
+        for m in 0..cnt {
+            if la.mixer_layers[m] as usize == li {
+                return Some(m);
+            }
+        }
+        None
+    }
+
+    fn record_decode_layer(
+        &mut self,
+        hdr: &ModelHeader,
+        li: usize,
+        is_final_pass: bool,
+        gdn_idx: &mut u64,
+        qsa_idx: &mut u64,
+    ) -> Result<usize, ExecError> {
+        let wb = self.weights_va;
+        let sb = self.scratch_va;
+        let db = self.df_va;
+        let l = &hdr.layers[li];
+        let mut q = 0usize;
+
+        if li as u32 == hdr.ple_layer_idx {
+            self.push_k(
+                KernelId::Bf16ToF32,
+                [8, 1, 1],
+                [256, 1, 1],
+                &PBf16ToF32 {
+                    dst: sb + scratch::PLE_EMB,
+                    src: sb + scratch::PLE_BF16,
+                    n: 2048,
+                },
+                true,
+            )?;
+            self.push_matvec(sb + scratch::PLE_K_RAW, wb + hdr.ple_key_proj, sb + scratch::PLE_EMB, 8192, 2048, 1.0, 0, false)?;
+            self.push_matvec(sb + scratch::PLE_V, wb + hdr.ple_value_proj, sb + scratch::PLE_EMB, 2048, 2048, 1.0, 0, true)?;
+            self.push_k(
+                KernelId::PleFused,
+                [4, 1, 1],
+                [256, 1, 1],
+                &PPleFused {
+                    res_hc: sb + scratch::RES_HC,
+                    ple_k_raw: sb + scratch::PLE_K_RAW,
+                    ple_v: sb + scratch::PLE_V,
+                    norm_key: wb + hdr.ple_norm_key,
+                    norm_query: wb + hdr.ple_norm_query,
+                    norm_conv: wb + hdr.ple_norm_conv,
+                    conv_w: wb + hdr.ple_conv1d,
+                    conv_state: self.ple_conv_va,
+                    pos_ptr: sb + scratch::SCALAR_POS,
+                },
+                true,
+            )?;
+            q += 4;
+        }
+
+        q += self.record_hc_block(
+            wb + l.attn_hc_norm,
+            wb + l.attn_hc_down,
+            wb + l.attn_hc_up,
+            Some(wb + l.attn_hc_inject),
+        )?;
+        if self.df_enabled
+            && is_final_pass
+            && let Some(slot) = Self::tap_slot_for_layer(li)
+        {
+            self.push_k(
+                KernelId::BTapCopy,
+                [8, 1, 1],
+                [256, 1, 1],
+                &PBTapCopy {
+                    df_taps: db + df::TAPS,
+                    cur: sb + scratch::CUR,
+                    slot,
+                    _pad: 0,
+                    batch_ptr: sb + scratch::SCALAR_ONE,
+                },
+                true,
+            )?;
+            q += 1;
+        }
+        if !hdr.is_full_attn(li) {
+            q += self.record_gdn_attn(l, *gdn_idx)?;
+            *gdn_idx += 1;
+        } else {
+            q += self.record_qsa_attn(l, *qsa_idx)?;
+            *qsa_idx += 1;
+        }
+
+        q += self.record_hc_block(
+            wb + l.mlp_hc_norm,
+            wb + l.mlp_hc_down,
+            wb + l.mlp_hc_up,
+            Some(wb + l.mlp_hc_inject),
+        )?;
+        q += self.record_moe_block(l)?;
+        Ok(q)
+    }
+
+    fn record_prefill_layer(
+        &mut self,
+        hdr: &ModelHeader,
+        li: usize,
+        is_final_pass: bool,
+        b_gdn_idx: &mut u64,
+        b_qsa_idx: &mut u64,
+    ) -> Result<usize, ExecError> {
+        let wb = self.weights_va;
+        let sb = self.scratch_va;
+        let db = self.df_va;
+        let bp = sb + scratch::SCALAR_BATCH;
+        let vmp = sb + scratch::SCALAR_VERIFY_MODE;
+        let l = &hdr.layers[li];
+        let mut q = 0usize;
+
+        if li as u32 == hdr.ple_layer_idx {
+            self.push_b_gemm(sb + scratch::B_PLE_K_RAW, wb + hdr.ple_key_proj, sb + scratch::B_PLE_EMB, 8192, 2048, 1.0, 0, false)?;
+            self.push_b_gemm(sb + scratch::B_PLE_V, wb + hdr.ple_value_proj, sb + scratch::B_PLE_EMB, 2048, 2048, 1.0, 0, true)?;
+            self.push_k(
+                KernelId::BPleFused,
+                [4, 1, 1],
+                [256, 1, 1],
+                &PBPleFused {
+                    res_hc: sb + scratch::B_RES_HC,
+                    ple_k_raw: sb + scratch::B_PLE_K_RAW,
+                    ple_v: sb + scratch::B_PLE_V,
+                    norm_key: wb + hdr.ple_norm_key,
+                    norm_query: wb + hdr.ple_norm_query,
+                    norm_conv: wb + hdr.ple_norm_conv,
+                    conv_w: wb + hdr.ple_conv1d,
+                    conv_state: self.ple_conv_va,
+                    pos_ptr: sb + scratch::SCALAR_POS,
+                    batch_ptr: bp,
+                    verify_mode_ptr: vmp,
+                    conv_backup: db + df::PLE_BACKUP,
+                    ple_gvn_save: db + df::PLE_GVN_SAVE,
+                },
+                true,
+            )?;
+            q += 3;
+        }
+
+        q += self.record_b_hc_block(
+            wb + l.attn_hc_norm,
+            wb + l.attn_hc_down,
+            wb + l.attn_hc_up,
+            Some(wb + l.attn_hc_inject),
+        )?;
+        if self.df_enabled
+            && is_final_pass
+            && let Some(slot) = Self::tap_slot_for_layer(li)
+        {
+            self.push_k(
+                KernelId::BTapCopy,
+                [8, PREFILL_MAX_BATCH as u32, 1],
+                [256, 1, 1],
+                &PBTapCopy {
+                    df_taps: db + df::TAPS,
+                    cur: sb + scratch::B_CUR,
+                    slot,
+                    _pad: 0,
+                    batch_ptr: bp,
+                },
+                true,
+            )?;
+            q += 1;
+        }
+        if !hdr.is_full_attn(li) {
+            q += self.record_b_gdn_attn(l, *b_gdn_idx)?;
+            *b_gdn_idx += 1;
+        } else {
+            q += self.record_b_qsa_attn(l, *b_qsa_idx)?;
+            *b_qsa_idx += 1;
+        }
+
+        q += self.record_b_hc_block(
+            wb + l.mlp_hc_norm,
+            wb + l.mlp_hc_down,
+            wb + l.mlp_hc_up,
+            Some(wb + l.mlp_hc_inject),
+        )?;
+        q += self.record_b_moe_block(l)?;
+        Ok(q)
+    }
+
     #[inline]
     fn tap_slot_for_layer(li: usize) -> Option<u32> {
         for (slot, &tl) in DF2_TARGET_LAYERS.iter().enumerate() {
@@ -1225,25 +1585,49 @@ impl Qwen4Engine {
         let wb = self.weights_va;
         let sb = self.scratch_va;
         let db = self.df_va;
+        let loop_depth = self.loop_depth as usize;
+        let core_start = if loop_depth > 1 {
+            hdr.loop_adapter.core_start as usize
+        } else {
+            0
+        };
+        let core_end = if loop_depth > 1 {
+            (hdr.loop_adapter.core_end as usize).min(NUM_LAYERS)
+        } else {
+            NUM_LAYERS
+        };
 
-        // Upload 30-entry GDN (a_log_va, dt_bias_va) pointer table for single-launch verify commit.
-        let mut gdn_ptrs = [0u8; 30 * 16];
+        // Upload active GDN (a_log_va, dt_bias_va) pointer table in exact pass/layer execution order
+        // for single-launch verify commit (30 for T=1, 42 for T=2, 54 for T=3).
+        let mut gdn_ptrs = [0u8; 54 * 16];
         let mut gi = 0usize;
-        for li in 0..NUM_LAYERS {
-            if !hdr.is_full_attn(li) && gi < 30 {
+        let mut push_gdn_ptr = |li: usize| {
+            if !hdr.is_full_attn(li) && gi < 54 {
                 let a_va = wb + hdr.layers[li].attn[5];
                 let d_va = wb + hdr.layers[li].attn[6];
                 gdn_ptrs[gi * 16..gi * 16 + 8].copy_from_slice(&a_va.to_le_bytes());
                 gdn_ptrs[gi * 16 + 8..gi * 16 + 16].copy_from_slice(&d_va.to_le_bytes());
                 gi += 1;
             }
+        };
+        for li in 0..core_start {
+            push_gdn_ptr(li);
         }
-        self.rt.upload_vram_dma(bar0, bar1, db + df::GDN_PARAM_PTRS, &gdn_ptrs)?;
+        for _pass in 0..loop_depth {
+            for li in core_start..core_end {
+                push_gdn_ptr(li);
+            }
+        }
+        for li in core_end..NUM_LAYERS {
+            push_gdn_ptr(li);
+        }
+        self.n_gdn_active = gi as u32;
+        self.rt.upload_vram_dma(bar0, bar1, db + df::GDN_PARAM_PTRS, &gdn_ptrs[..gi * 16])?;
 
         self.rt.begin_compute_batch();
         let mut qmd_count = 0usize;
 
-        // --- Slice 1: `decode_body` (40 layers, hardware-chained via SKED DEPENDENT_QMD0!) ---
+        // --- Slice 1: `decode_body` (40 layers, optionally looped T=2/3, SKED-chained!) ---
         let body_start = self.rt.begin_chained_graph_slice();
         self.push_k(
             KernelId::InitResHc,
@@ -1260,82 +1644,41 @@ impl Qwen4Engine {
         let mut gdn_idx = 0u64;
         let mut qsa_idx = 0u64;
 
-        for li in 0..NUM_LAYERS {
-            let l = &hdr.layers[li];
-
-            if li as u32 == hdr.ple_layer_idx {
-                self.push_k(
-                    KernelId::Bf16ToF32,
-                    [8, 1, 1],
-                    [256, 1, 1],
-                    &PBf16ToF32 {
-                        dst: sb + scratch::PLE_EMB,
-                        src: sb + scratch::PLE_BF16,
-                        n: 2048,
-                    },
-                    true,
-                )?;
-                self.push_matvec(sb + scratch::PLE_K_RAW, wb + hdr.ple_key_proj, sb + scratch::PLE_EMB, 8192, 2048, 1.0, 0, false)?;
-                self.push_matvec(sb + scratch::PLE_V, wb + hdr.ple_value_proj, sb + scratch::PLE_EMB, 2048, 2048, 1.0, 0, true)?;
-                self.push_k(
-                    KernelId::PleFused,
-                    [4, 1, 1],
-                    [256, 1, 1],
-                    &PPleFused {
-                        res_hc: sb + scratch::RES_HC,
-                        ple_k_raw: sb + scratch::PLE_K_RAW,
-                        ple_v: sb + scratch::PLE_V,
-                        norm_key: wb + hdr.ple_norm_key,
-                        norm_query: wb + hdr.ple_norm_query,
-                        norm_conv: wb + hdr.ple_norm_conv,
-                        conv_w: wb + hdr.ple_conv1d,
-                        conv_state: self.ple_conv_va,
-                        pos_ptr: sb + scratch::SCALAR_POS,
-                    },
-                    true,
-                )?;
-                qmd_count += 4;
-            }
-
-            qmd_count += self.record_hc_block(
-                wb + l.attn_hc_norm,
-                wb + l.attn_hc_down,
-                wb + l.attn_hc_up,
-                Some(wb + l.attn_hc_inject),
+        for li in 0..core_start {
+            qmd_count += self.record_decode_layer(hdr, li, true, &mut gdn_idx, &mut qsa_idx)?;
+        }
+        if loop_depth > 1 {
+            qmd_count += self.record_loop_copy_hc(
+                sb + scratch::LOOP_ANCHOR,
+                sb + scratch::RES_HC,
+                sb + scratch::SCALAR_ONE,
+                1,
             )?;
-            if self.df_enabled
-                && let Some(slot) = Self::tap_slot_for_layer(li)
-            {
-                self.push_k(
-                    KernelId::BTapCopy,
-                    [8, 1, 1],
-                    [256, 1, 1],
-                    &PBTapCopy {
-                        df_taps: db + df::TAPS,
-                        cur: sb + scratch::CUR,
-                        slot,
-                        _pad: 0,
-                        batch_ptr: sb + scratch::SCALAR_ONE,
-                    },
-                    true,
+        }
+        for pass in 0..loop_depth {
+            if pass > 0 {
+                qmd_count += self.record_loop_workspace_entry(hdr, pass - 1, sb + scratch::RES_HC, false)?;
+            }
+            let is_final = pass + 1 == loop_depth;
+            for li in core_start..core_end {
+                if pass > 0
+                    && let Some(m_idx) = Self::mixer_slot_for_layer(hdr, li)
+                {
+                    qmd_count += self.record_loop_mixer(hdr, pass - 1, m_idx, sb + scratch::RES_HC, false)?;
+                }
+                qmd_count += self.record_decode_layer(hdr, li, is_final, &mut gdn_idx, &mut qsa_idx)?;
+            }
+            if pass + 1 < loop_depth {
+                qmd_count += self.record_loop_copy_hc(
+                    sb + scratch::LOOP_S_PREV,
+                    sb + scratch::RES_HC,
+                    sb + scratch::SCALAR_ONE,
+                    1,
                 )?;
-                qmd_count += 1;
             }
-            if !hdr.is_full_attn(li) {
-                qmd_count += self.record_gdn_attn(l, gdn_idx)?;
-                gdn_idx += 1;
-            } else {
-                qmd_count += self.record_qsa_attn(l, qsa_idx)?;
-                qsa_idx += 1;
-            }
-
-            qmd_count += self.record_hc_block(
-                wb + l.mlp_hc_norm,
-                wb + l.mlp_hc_down,
-                wb + l.mlp_hc_up,
-                Some(wb + l.mlp_hc_inject),
-            )?;
-            qmd_count += self.record_moe_block(l)?;
+        }
+        for li in core_end..NUM_LAYERS {
+            qmd_count += self.record_decode_layer(hdr, li, true, &mut gdn_idx, &mut qsa_idx)?;
         }
         self.decode_body = self.rt.end_chained_graph_slice(body_start)?;
 
@@ -1390,7 +1733,6 @@ impl Qwen4Engine {
         // --- Slice 3: `prefill_batch` (40-layer dynamic B=1..16 prefill & DFlash2 B=8 verify!) ---
         let prefill_start = self.rt.begin_chained_graph_slice();
         let bp = sb + scratch::SCALAR_BATCH;
-        let vmp = sb + scratch::SCALAR_VERIFY_MODE;
         self.push_k(
             KernelId::BInitResHc,
             [8, PREFILL_MAX_BATCH as u32, 1],
@@ -1408,75 +1750,41 @@ impl Qwen4Engine {
         let mut b_gdn_idx = 0u64;
         let mut b_qsa_idx = 0u64;
 
-        for li in 0..NUM_LAYERS {
-            let l = &hdr.layers[li];
-
-            if li as u32 == hdr.ple_layer_idx {
-                self.push_b_gemm(sb + scratch::B_PLE_K_RAW, wb + hdr.ple_key_proj, sb + scratch::B_PLE_EMB, 8192, 2048, 1.0, 0, false)?;
-                self.push_b_gemm(sb + scratch::B_PLE_V, wb + hdr.ple_value_proj, sb + scratch::B_PLE_EMB, 2048, 2048, 1.0, 0, true)?;
-                self.push_k(
-                    KernelId::BPleFused,
-                    [4, 1, 1],
-                    [256, 1, 1],
-                    &PBPleFused {
-                        res_hc: sb + scratch::B_RES_HC,
-                        ple_k_raw: sb + scratch::B_PLE_K_RAW,
-                        ple_v: sb + scratch::B_PLE_V,
-                        norm_key: wb + hdr.ple_norm_key,
-                        norm_query: wb + hdr.ple_norm_query,
-                        norm_conv: wb + hdr.ple_norm_conv,
-                        conv_w: wb + hdr.ple_conv1d,
-                        conv_state: self.ple_conv_va,
-                        pos_ptr: sb + scratch::SCALAR_POS,
-                        batch_ptr: bp,
-                        verify_mode_ptr: vmp,
-                        conv_backup: db + df::PLE_BACKUP,
-                        ple_gvn_save: db + df::PLE_GVN_SAVE,
-                    },
-                    true,
-                )?;
-                qmd_count += 3;
-            }
-
-            qmd_count += self.record_b_hc_block(
-                wb + l.attn_hc_norm,
-                wb + l.attn_hc_down,
-                wb + l.attn_hc_up,
-                Some(wb + l.attn_hc_inject),
+        for li in 0..core_start {
+            qmd_count += self.record_prefill_layer(hdr, li, true, &mut b_gdn_idx, &mut b_qsa_idx)?;
+        }
+        if loop_depth > 1 {
+            qmd_count += self.record_loop_copy_hc(
+                sb + scratch::LOOP_ANCHOR,
+                sb + scratch::B_RES_HC,
+                bp,
+                PREFILL_MAX_BATCH as u32,
             )?;
-            if self.df_enabled
-                && let Some(slot) = Self::tap_slot_for_layer(li)
-            {
-                self.push_k(
-                    KernelId::BTapCopy,
-                    [8, PREFILL_MAX_BATCH as u32, 1],
-                    [256, 1, 1],
-                    &PBTapCopy {
-                        df_taps: db + df::TAPS,
-                        cur: sb + scratch::B_CUR,
-                        slot,
-                        _pad: 0,
-                        batch_ptr: bp,
-                    },
-                    true,
+        }
+        for pass in 0..loop_depth {
+            if pass > 0 {
+                qmd_count += self.record_loop_workspace_entry(hdr, pass - 1, sb + scratch::B_RES_HC, true)?;
+            }
+            let is_final = pass + 1 == loop_depth;
+            for li in core_start..core_end {
+                if pass > 0
+                    && let Some(m_idx) = Self::mixer_slot_for_layer(hdr, li)
+                {
+                    qmd_count += self.record_loop_mixer(hdr, pass - 1, m_idx, sb + scratch::B_RES_HC, true)?;
+                }
+                qmd_count += self.record_prefill_layer(hdr, li, is_final, &mut b_gdn_idx, &mut b_qsa_idx)?;
+            }
+            if pass + 1 < loop_depth {
+                qmd_count += self.record_loop_copy_hc(
+                    sb + scratch::LOOP_S_PREV,
+                    sb + scratch::B_RES_HC,
+                    bp,
+                    PREFILL_MAX_BATCH as u32,
                 )?;
-                qmd_count += 1;
             }
-            if !hdr.is_full_attn(li) {
-                qmd_count += self.record_b_gdn_attn(l, b_gdn_idx)?;
-                b_gdn_idx += 1;
-            } else {
-                qmd_count += self.record_b_qsa_attn(l, b_qsa_idx)?;
-                b_qsa_idx += 1;
-            }
-
-            qmd_count += self.record_b_hc_block(
-                wb + l.mlp_hc_norm,
-                wb + l.mlp_hc_down,
-                wb + l.mlp_hc_up,
-                Some(wb + l.mlp_hc_inject),
-            )?;
-            qmd_count += self.record_b_moe_block(l)?;
+        }
+        for li in core_end..NUM_LAYERS {
+            qmd_count += self.record_prefill_layer(hdr, li, true, &mut b_gdn_idx, &mut b_qsa_idx)?;
         }
         self.prefill_batch = self.rt.end_chained_graph_slice(prefill_start)?;
 
@@ -1534,9 +1842,10 @@ impl Qwen4Engine {
             // --- Slice 5: `verify_commit` (commit accept_len tokens to GDN conv/S + PLE conv) ---
             let vc_start = self.rt.begin_chained_graph_slice();
             let acc_p = sb + scratch::SCALAR_ACCEPT_LEN;
+            let n_gdn_y = self.n_gdn_active;
             self.push_k(
                 KernelId::GdnCommitConvAll,
-                [32, 30, 1],
+                [32, n_gdn_y, 1],
                 [256, 1, 1],
                 &PGdnCommitConvAll {
                     gdn_conv_base: self.gdn_conv_va,
@@ -1547,7 +1856,7 @@ impl Qwen4Engine {
             )?;
             self.push_k(
                 KernelId::GdnCommitSAll,
-                [32, 30, 1],
+                [32, n_gdn_y, 1],
                 [512, 1, 1],
                 &PGdnCommitSAll {
                     gdn_s_base: self.gdn_s_va,
@@ -1901,9 +2210,11 @@ impl Qwen4Engine {
         self.rt.memset_vram_dma(bar0, bar1, self.ple_conv_va, self.ple_conv_bytes, 0)?;
 
         kprintln!(
-            "[q4]   pre-recorded Qwen4+DF2 graphs: {} sm_120a QMDs (SKED-chained, df2={})",
+            "[q4]   pre-recorded Qwen4+DF2 graphs: {} sm_120a QMDs (SKED-chained, df2={}, loop_T={}, gdn_slots={})",
             qmd_count,
             self.df_enabled,
+            self.loop_depth,
+            self.n_gdn_active,
         );
         kprintln!(
             "[q4]   GPU profile: dec1={}us ({} tok/s) | pf16={}us | ver8={}+{}us + commit={}us | df2_draft={}us",

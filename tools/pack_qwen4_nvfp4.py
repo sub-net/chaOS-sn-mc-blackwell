@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 
 MAGIC = b"CHQ4NVF4"
-VERSION = 4
+VERSION = 5
 HEADER_BYTES = 16384
 VRAM_REGION_OFFSET = 65536
 TENSOR_ALIGN = 256
@@ -28,12 +28,16 @@ PAGE_ALIGN = 4096
 NUM_LAYERS = 40
 NUM_EXPERTS = 256
 DF2_NUM_LAYERS = 5
+LOOP_EXTRA_PASSES = 2
+LOOP_NUM_MIXERS = 4
 
 # LayerOffsets: 25 x u64 = 200 bytes (40 * 200 = 8000 bytes, fits inside 16 KiB header)
 LAYER_OFFSETS_FMT = "<25Q"
 # DFlash2LayerOffsets: 15 x u64 = 120 bytes; DFlash2Offsets prefix: 2 x u32 + 6 x u64 = 56 bytes
 DF2_LAYER_FMT = "<15Q"
 DF2_PREFIX_FMT = "<2I6Q"
+# LoopOffsets: 10 x u32 + 36 x u64 = 328 bytes
+LOOP_OFFSETS_FMT = "<10I36Q"
 # Fixed header prefix before layers[40]:
 # magic[8], version u32, num_layers u32, hidden_size u32, hc_count u32, hc_lowrank u32,
 # vocab_size u32, num_experts u32, num_experts_per_tok u32, moe_inter u32, shared_inter u32,
@@ -78,6 +82,23 @@ def bf16_bytes_to_f32(raw: bytes) -> bytes:
     for i, h in enumerate(u16s):
         struct.pack_into("<I", out, i * 4, h << 16)
     return bytes(out)
+
+
+def f32_bytes_add_one(raw: bytes) -> bytes:
+    """Fold `1.0 + w` into FP32 zero-centered RMSNorm weights."""
+    n = len(raw) // 4
+    vals = struct.unpack(f"<{n}f", raw)
+    return struct.pack(f"<{n}f", *(v + 1.0 for v in vals))
+
+
+def bf16_transpose_2d(raw: bytes, shape: list[int]) -> bytes:
+    """Transpose a 2D BF16 matrix `[K, M]` into row-major `[M, K]` BF16."""
+    import numpy as np
+
+    assert len(shape) == 2, f"expected 2D BF16 matrix, got {shape}"
+    k, m = int(shape[0]), int(shape[1])
+    arr = np.frombuffer(raw, dtype=np.uint16).reshape(k, m)
+    return np.ascontiguousarray(arr.T).tobytes()
 
 
 def bf16_matrix_to_rowwise_i8(raw: bytes, shape: list[int]) -> bytes:
@@ -152,7 +173,12 @@ class SafetensorsReader:
         return written
 
 
-def pack_model(model_dir: Path, out_path: Path, dflash2_dir: Path | None = None) -> None:
+def pack_model(
+    model_dir: Path,
+    out_path: Path,
+    dflash2_dir: Path | None = None,
+    loop_adapter_dir: Path | None = None,
+) -> None:
     t0 = time.monotonic()
     cfg = json.loads((model_dir / "config.json").read_text())["text_config"]
     assert cfg["num_hidden_layers"] == NUM_LAYERS
@@ -375,6 +401,94 @@ def pack_model(model_dir: Path, out_path: Path, dflash2_dir: Path | None = None)
                     flush=True,
                 )
 
+        # Optional embedded Looped-Qwen4 Open-Channel (v4) recurrence adapter (inside VRAM Region A)
+        loop_fields = [0] * (10 + 36)
+        if loop_adapter_dir is not None:
+            meta_path = loop_adapter_dir / "loop_adapter_mlx.json"
+            st_path = loop_adapter_dir / "loop_adapter_mlx.safetensors"
+            lmeta = json.loads(meta_path.read_text())
+            assert int(lmeta["num_passes"]) == 3, f"expected num_passes=3, got {lmeta['num_passes']}"
+            assert lmeta["mixer_source"] == "core_exit", f"unsupported mixer_source={lmeta['mixer_source']}"
+            assert lmeta["s_hat_mode"] == "rms_match", f"unsupported s_hat_mode={lmeta['s_hat_mode']}"
+            assert bool(lmeta["delta_rms_match"]), "expected delta_rms_match=true"
+            mixer_layers = [int(x) for x in lmeta["mixer_layers"]]
+            assert len(mixer_layers) == LOOP_NUM_MIXERS, f"expected 4 mixers, got {mixer_layers}"
+
+            with st_path.open("rb") as lf:
+                hlen = struct.unpack("<Q", lf.read(8))[0]
+                lhdr = json.loads(lf.read(hlen))
+                lbase = 8 + hlen
+
+                def loop_read(name: str) -> tuple[bytes, list[int], str]:
+                    m = lhdr[name]
+                    lo, hi = m["data_offsets"]
+                    lf.seek(lbase + lo)
+                    return lf.read(hi - lo), m["shape"], m["dtype"]
+
+                def write_loop_bf16_t(name: str) -> int:
+                    raw, shape, dtype = loop_read(name)
+                    assert dtype == "BF16", f"{name} expected BF16, got {dtype}"
+                    return write_vram_bytes(bf16_transpose_2d(raw, shape))
+
+                def write_loop_f32(name: str, add_one: bool = False) -> int:
+                    raw, _, dtype = loop_read(name)
+                    assert dtype == "F32", f"{name} expected F32, got {dtype}"
+                    return write_vram_bytes(f32_bytes_add_one(raw) if add_one else raw)
+
+                print(f"[pack] packing Looped-Qwen4 adapter from {loop_adapter_dir} ...", flush=True)
+                _, ea_shape, _ = loop_read("workspace_entry.entry_a_t")
+                rank = int(ea_shape[1])
+                entry_a = write_loop_bf16_t("workspace_entry.entry_a_t")
+                entry_b = write_loop_bf16_t("workspace_entry.entry_b_t")
+                norm_a_1p = write_loop_f32("workspace_entry.norm_a.weight", add_one=True)
+                norm_s_1p = write_loop_f32("workspace_entry.norm_s.weight", add_one=True)
+                gs_tanh = [
+                    write_loop_f32(f"pass.{p}.workspace_entry.gs_tanh")
+                    for p in range(1, 1 + LOOP_EXTRA_PASSES)
+                ]
+                gm_tanh = [
+                    write_loop_f32(f"pass.{p}.workspace_entry.gm_tanh")
+                    for p in range(1, 1 + LOOP_EXTRA_PASSES)
+                ]
+                mix_a = [write_loop_bf16_t(f"mixer.{lid}.mix_a_t") for lid in mixer_layers]
+                mix_b = [write_loop_bf16_t(f"mixer.{lid}.mix_b_t") for lid in mixer_layers]
+                mix_norm_1p = [write_loop_f32(f"mixer.{lid}.norm.weight", add_one=True) for lid in mixer_layers]
+                gamma_tanh = [
+                    write_loop_f32(f"pass.{p}.mixer.{lid}.gamma_tanh")
+                    for p in range(1, 1 + LOOP_EXTRA_PASSES)
+                    for lid in mixer_layers
+                ]
+                one_plus_dkappa_tanh = [
+                    write_loop_f32(f"pass.{p}.mixer.{lid}.one_plus_dkappa_tanh")
+                    for p in range(1, 1 + LOOP_EXTRA_PASSES)
+                    for lid in mixer_layers
+                ]
+                loop_fields = [
+                    1,
+                    int(lmeta["num_passes"]),
+                    int(lmeta["core_start"]),
+                    int(lmeta["core_end"]),
+                    rank,
+                    LOOP_NUM_MIXERS,
+                    *mixer_layers,
+                    entry_a,
+                    entry_b,
+                    norm_a_1p,
+                    norm_s_1p,
+                    *gs_tanh,
+                    *gm_tanh,
+                    *mix_a,
+                    *mix_b,
+                    *mix_norm_1p,
+                    *gamma_tanh,
+                    *one_plus_dkappa_tanh,
+                ]
+                print(
+                    f"[pack] Looped-Qwen4 adapter packed (rank={rank}, mixers={mixer_layers}): "
+                    f"total vram={vram_cur / (1 << 30):.3f} GiB ({time.monotonic() - t0:.1f}s)",
+                    flush=True,
+                )
+
         # Pad Region A to 4 KiB boundary
         vram_total_bytes = align_up(vram_cur, PAGE_ALIGN)
         if vram_total_bytes > vram_cur:
@@ -466,7 +580,8 @@ def pack_model(model_dir: Path, out_path: Path, dflash2_dir: Path | None = None)
         df2_blob = struct.pack(DF2_PREFIX_FMT, df2_present, df2_mask_id, *df2_top) + b"".join(
             struct.pack(DF2_LAYER_FMT, *rec) for rec in df2_layers
         )
-        hdr_blob = prefix + layers_blob + df2_blob
+        loop_blob = struct.pack(LOOP_OFFSETS_FMT, *loop_fields)
+        hdr_blob = prefix + layers_blob + df2_blob + loop_blob
         assert len(hdr_blob) <= HEADER_BYTES, f"header too big: {len(hdr_blob)}"
         out.seek(0)
         out.write(hdr_blob)
@@ -487,8 +602,9 @@ def main() -> int:
     ap.add_argument("--src", type=Path, required=True, help="Source HuggingFace safetensors directory")
     ap.add_argument("--out", type=Path, required=True, help="Output .chaosbin path")
     ap.add_argument("--dflash2", type=Path, default=None, help="Optional DFlash2 drafter directory")
+    ap.add_argument("--loop-adapter", type=Path, default=None, help="Optional Looped-Qwen4 MLX sidecar directory")
     args = ap.parse_args()
-    pack_model(args.src, args.out, args.dflash2)
+    pack_model(args.src, args.out, args.dflash2, args.loop_adapter)
     return 0
 
 

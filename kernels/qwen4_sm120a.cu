@@ -4274,3 +4274,331 @@ extern "C" __global__ void k_b_moe_reduce_hc(
     rh[2u * 2048u + row] += b * inj[2];
     rh[3u * 2048u + row] += b * inj[3];
 }
+
+// ---------------------------------------------------------------------------
+// 61. Looped-Qwen4 Residual HC Copy (anchor / s_prev save)
+//     Grid: (8, max_B, 1), Block: (256, 1, 1)
+// ---------------------------------------------------------------------------
+extern "C" __global__ void k_loop_copy_hc(
+    float *__restrict__ dst,
+    const float *__restrict__ src,
+    const uint32_t *__restrict__ batch_ptr
+) {
+    uint32_t bi = blockIdx.y;
+    if (bi >= *batch_ptr) return;
+    uint32_t idx = blockIdx.x * 256u + threadIdx.x;
+    if (idx >= 2048u) return;
+    const float4 *s4 = reinterpret_cast<const float4 *>(src + static_cast<uint64_t>(bi) * 8192u);
+    float4 *d4 = reinterpret_cast<float4 *>(dst + static_cast<uint64_t>(bi) * 8192u);
+    d4[idx] = s4[idx];
+}
+
+// ---------------------------------------------------------------------------
+// 62. Looped-Qwen4 Workspace Entry Prep (per-stream RMSNorm + rms_match(ns, anchor))
+//     Grid: (4, max_B, 1), Block: (256, 1, 1) — 1 block = 1 stream h in [0..3], 8 elems/thread
+//     Writes:
+//       cat_out[bi, 0..8192)    = ns (rms_norm_1p(s_prev, norm_s_1p))
+//       cat_out[bi, 8192..16384)= na (rms_norm_1p(anchor, norm_a_1p))
+//       s_hat_out[bi, h, :]     = rms_match(ns[h], anchor[h])
+//       anchor_rms_out[bi, h]   = sqrt(mean(anchor[h]^2) + 1e-6)
+// ---------------------------------------------------------------------------
+extern "C" __global__ void k_loop_entry_prep(
+    float *__restrict__ cat_out,
+    float *__restrict__ s_hat_out,
+    float *__restrict__ anchor_rms_out,
+    const float *__restrict__ anchor,
+    const float *__restrict__ s_prev,
+    const float *__restrict__ norm_a_1p,
+    const float *__restrict__ norm_s_1p,
+    const uint32_t *__restrict__ batch_ptr
+) {
+    uint32_t bi = blockIdx.y;
+    if (bi >= *batch_ptr) return;
+    uint32_t h = blockIdx.x;
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t warp_id = tid >> 5;
+
+    __shared__ float s_red0[8];
+    __shared__ float s_red1[8];
+    __shared__ float s_a_rms;
+    __shared__ float s_inv_s;
+    __shared__ float s_shat_sc;
+
+    uint64_t hc_off = static_cast<uint64_t>(bi) * 8192u + static_cast<uint64_t>(h) * 2048u;
+    uint64_t w_off = static_cast<uint64_t>(h) * 2048u;
+    const float *a_ptr = anchor + hc_off;
+    const float *s_ptr = s_prev + hc_off;
+
+    float a_reg[8];
+    float s_reg[8];
+    float sq_a = 0.0f;
+    float sq_s = 0.0f;
+    #pragma unroll
+    for (uint32_t k = 0u; k < 8u; ++k) {
+        uint32_t d = tid + k * 256u;
+        float av = a_ptr[d];
+        float sv = s_ptr[d];
+        a_reg[k] = av;
+        s_reg[k] = sv;
+        sq_a = fmaf(av, av, sq_a);
+        sq_s = fmaf(sv, sv, sq_s);
+    }
+
+    sq_a = warp_sum(sq_a);
+    sq_s = warp_sum(sq_s);
+    if (lane == 0u) {
+        s_red0[warp_id] = sq_a;
+        s_red1[warp_id] = sq_s;
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        float ta = 0.0f;
+        float ts = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            ta += s_red0[w];
+            ts += s_red1[w];
+        }
+        float a_rms = sqrtf(ta * (1.0f / 2048.0f) + 1e-6f);
+        s_a_rms = a_rms;
+        s_inv_s = rsqrtf(ts * (1.0f / 2048.0f) + 1e-6f);
+        anchor_rms_out[static_cast<uint64_t>(bi) * 4u + h] = a_rms;
+    }
+    __syncthreads();
+
+    float a_rms = s_a_rms;
+    float inv_a = 1.0f / a_rms;
+    float inv_s = s_inv_s;
+    float *cat_ns = cat_out + static_cast<uint64_t>(bi) * 16384u + static_cast<uint64_t>(h) * 2048u;
+    float *cat_na = cat_ns + 8192u;
+    const float *wa = norm_a_1p + w_off;
+    const float *ws = norm_s_1p + w_off;
+
+    float ns_reg[8];
+    float sq_ns = 0.0f;
+    #pragma unroll
+    for (uint32_t k = 0u; k < 8u; ++k) {
+        uint32_t d = tid + k * 256u;
+        float nsv = s_reg[k] * inv_s * ws[d];
+        float nav = a_reg[k] * inv_a * wa[d];
+        ns_reg[k] = nsv;
+        cat_ns[d] = nsv;
+        cat_na[d] = nav;
+        sq_ns = fmaf(nsv, nsv, sq_ns);
+    }
+
+    sq_ns = warp_sum(sq_ns);
+    if (lane == 0u) s_red0[warp_id] = sq_ns;
+    __syncthreads();
+    if (tid == 0u) {
+        float tns = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) tns += s_red0[w];
+        s_shat_sc = a_rms * rsqrtf(tns * (1.0f / 2048.0f) + 1e-6f);
+    }
+    __syncthreads();
+
+    float shat_sc = s_shat_sc;
+    float *sh_out = s_hat_out + hc_off;
+    #pragma unroll
+    for (uint32_t k = 0u; k < 8u; ++k) {
+        uint32_t d = tid + k * 256u;
+        sh_out[d] = ns_reg[k] * shat_sc;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 63. Looped-Qwen4 Workspace Entry Finish (delta rms_match + gated residual blend)
+//     Grid: (4, max_B, 1), Block: (256, 1, 1)
+//     res_hc = anchor + gs_tanh * (s_hat - anchor) + gm_tanh * rms_match(delta, anchor)
+// ---------------------------------------------------------------------------
+extern "C" __global__ void k_loop_entry_finish(
+    float *__restrict__ res_hc,
+    const float *__restrict__ anchor,
+    const float *__restrict__ s_hat,
+    const float *__restrict__ delta,
+    const float *__restrict__ anchor_rms,
+    const float *__restrict__ gs_tanh,
+    const float *__restrict__ gm_tanh,
+    const uint32_t *__restrict__ batch_ptr
+) {
+    uint32_t bi = blockIdx.y;
+    if (bi >= *batch_ptr) return;
+    uint32_t h = blockIdx.x;
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t warp_id = tid >> 5;
+
+    __shared__ float s_red[8];
+    __shared__ float s_dsc;
+
+    uint64_t hc_off = static_cast<uint64_t>(bi) * 8192u + static_cast<uint64_t>(h) * 2048u;
+    uint64_t w_off = static_cast<uint64_t>(h) * 2048u;
+    const float *d_ptr = delta + hc_off;
+
+    float d_reg[8];
+    float sq_d = 0.0f;
+    #pragma unroll
+    for (uint32_t k = 0u; k < 8u; ++k) {
+        uint32_t d = tid + k * 256u;
+        float dv = d_ptr[d];
+        d_reg[k] = dv;
+        sq_d = fmaf(dv, dv, sq_d);
+    }
+
+    sq_d = warp_sum(sq_d);
+    if (lane == 0u) s_red[warp_id] = sq_d;
+    __syncthreads();
+    if (tid == 0u) {
+        float td = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) td += s_red[w];
+        float a_rms = anchor_rms[static_cast<uint64_t>(bi) * 4u + h];
+        s_dsc = a_rms * rsqrtf(td * (1.0f / 2048.0f) + 1e-6f);
+    }
+    __syncthreads();
+
+    float dsc = s_dsc;
+    const float *a_ptr = anchor + hc_off;
+    const float *sh_ptr = s_hat + hc_off;
+    const float *gs_ptr = gs_tanh + w_off;
+    const float *gm_ptr = gm_tanh + w_off;
+    float *out_ptr = res_hc + hc_off;
+
+    #pragma unroll
+    for (uint32_t k = 0u; k < 8u; ++k) {
+        uint32_t d = tid + k * 256u;
+        float a = a_ptr[d];
+        float sh = sh_ptr[d];
+        float v = fmaf(gs_ptr[d], sh - a, a);
+        out_ptr[d] = fmaf(gm_ptr[d], d_reg[k] * dsc, v);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 64. Looped-Qwen4 Cross-Pass Mixer Prep (per-stream RMSNorm of s_prev)
+//     Grid: (4, max_B, 1), Block: (256, 1, 1)
+// ---------------------------------------------------------------------------
+extern "C" __global__ void k_loop_mixer_prep(
+    float *__restrict__ u_out,
+    const float *__restrict__ s_prev,
+    const float *__restrict__ mix_norm_1p,
+    const uint32_t *__restrict__ batch_ptr
+) {
+    uint32_t bi = blockIdx.y;
+    if (bi >= *batch_ptr) return;
+    uint32_t h = blockIdx.x;
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t warp_id = tid >> 5;
+
+    __shared__ float s_red[8];
+    __shared__ float s_inv;
+
+    uint64_t hc_off = static_cast<uint64_t>(bi) * 8192u + static_cast<uint64_t>(h) * 2048u;
+    uint64_t w_off = static_cast<uint64_t>(h) * 2048u;
+    const float *s_ptr = s_prev + hc_off;
+
+    float s_reg[8];
+    float sq = 0.0f;
+    #pragma unroll
+    for (uint32_t k = 0u; k < 8u; ++k) {
+        uint32_t d = tid + k * 256u;
+        float sv = s_ptr[d];
+        s_reg[k] = sv;
+        sq = fmaf(sv, sv, sq);
+    }
+
+    sq = warp_sum(sq);
+    if (lane == 0u) s_red[warp_id] = sq;
+    __syncthreads();
+    if (tid == 0u) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) tot += s_red[w];
+        s_inv = rsqrtf(tot * (1.0f / 2048.0f) + 1e-6f);
+    }
+    __syncthreads();
+
+    float inv = s_inv;
+    const float *w_ptr = mix_norm_1p + w_off;
+    float *out_ptr = u_out + hc_off;
+    #pragma unroll
+    for (uint32_t k = 0u; k < 8u; ++k) {
+        uint32_t d = tid + k * 256u;
+        out_ptr[d] = s_reg[k] * inv * w_ptr[d];
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 65. Looped-Qwen4 Cross-Pass Mixer Finish (delta rms_match to res_hc + gated update)
+//     Grid: (4, max_B, 1), Block: (256, 1, 1)
+//     res_hc = one_plus_dkappa_tanh * res_hc + gamma_tanh * rms_match(delta, res_hc)
+// ---------------------------------------------------------------------------
+extern "C" __global__ void k_loop_mixer_finish(
+    float *__restrict__ res_hc,
+    const float *__restrict__ delta,
+    const float *__restrict__ gamma_tanh,
+    const float *__restrict__ one_plus_dkappa_tanh,
+    const uint32_t *__restrict__ batch_ptr
+) {
+    uint32_t bi = blockIdx.y;
+    if (bi >= *batch_ptr) return;
+    uint32_t h = blockIdx.x;
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t warp_id = tid >> 5;
+
+    __shared__ float s_red0[8];
+    __shared__ float s_red1[8];
+    __shared__ float s_dsc;
+
+    uint64_t hc_off = static_cast<uint64_t>(bi) * 8192u + static_cast<uint64_t>(h) * 2048u;
+    uint64_t w_off = static_cast<uint64_t>(h) * 2048u;
+    float *x_ptr = res_hc + hc_off;
+    const float *d_ptr = delta + hc_off;
+
+    float x_reg[8];
+    float d_reg[8];
+    float sq_x = 0.0f;
+    float sq_d = 0.0f;
+    #pragma unroll
+    for (uint32_t k = 0u; k < 8u; ++k) {
+        uint32_t d = tid + k * 256u;
+        float xv = x_ptr[d];
+        float dv = d_ptr[d];
+        x_reg[k] = xv;
+        d_reg[k] = dv;
+        sq_x = fmaf(xv, xv, sq_x);
+        sq_d = fmaf(dv, dv, sq_d);
+    }
+
+    sq_x = warp_sum(sq_x);
+    sq_d = warp_sum(sq_d);
+    if (lane == 0u) {
+        s_red0[warp_id] = sq_x;
+        s_red1[warp_id] = sq_d;
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        float tx = 0.0f;
+        float td = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            tx += s_red0[w];
+            td += s_red1[w];
+        }
+        s_dsc = sqrtf(tx * (1.0f / 2048.0f) + 1e-6f) * rsqrtf(td * (1.0f / 2048.0f) + 1e-6f);
+    }
+    __syncthreads();
+
+    float dsc = s_dsc;
+    const float *g_ptr = gamma_tanh + w_off;
+    const float *k_ptr = one_plus_dkappa_tanh + w_off;
+    #pragma unroll
+    for (uint32_t k = 0u; k < 8u; ++k) {
+        uint32_t d = tid + k * 256u;
+        x_ptr[d] = fmaf(g_ptr[d], d_reg[k] * dsc, k_ptr[d] * x_reg[k]);
+    }
+}

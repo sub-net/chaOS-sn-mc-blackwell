@@ -519,12 +519,17 @@ fn ipc_poll_loop(
                     } else {
                         qwen4::DEFAULT_MAX_SEQ_LEN
                     };
+                    let loop_depth = if p.len() >= 12 {
+                        u32::from_le_bytes(p[8..12].try_into().unwrap())
+                    } else {
+                        0
+                    };
                     if let (Some(eng), Some((_, bar0, bar1)), Some(bulk)) = (
                         qwen4_engine.as_mut(),
                         active_gsp.as_ref(),
                         shm_bulk_slice(shm, hdr_len),
                     ) {
-                        match eng.init_model(bar0, bar1.as_ref(), bulk, max_seq) {
+                        match eng.init_model(bar0, bar1.as_ref(), bulk, max_seq, loop_depth) {
                             Ok(()) => {
                                 push_reply(shm, Message::new(MsgType::ModelAck, msg.seq, &[]));
                             }
@@ -745,7 +750,7 @@ fn ipc_poll_loop(
                     kprintln!("[ipc]  rx unhandled msg {:?} seq={}", other, msg.seq);
                 }
             }
-        } else if idle_spins < 200_000 {
+        } else if idle_spins < 2_000_000 {
             idle_spins += 1;
             core::hint::spin_loop();
         } else {

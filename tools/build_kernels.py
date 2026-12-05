@@ -82,6 +82,11 @@ KERNEL_NAMES = [
     "k_b_argmax_s2",
     "k_b_moe_group_experts",
     "k_b_moe_reduce_hc",
+    "k_loop_copy_hc",
+    "k_loop_entry_prep",
+    "k_loop_entry_finish",
+    "k_loop_mixer_prep",
+    "k_loop_mixer_finish",
 ]
 
 

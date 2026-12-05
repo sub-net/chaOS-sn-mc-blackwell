@@ -217,8 +217,14 @@ impl ShmClient {
         }
     }
 
-    /// Stream the 21.17 GiB GDDR7 weight backbone into the RTX 5090 and finalize the compute graph.
-    pub fn load_model(&mut self, model: &MappedModel, max_seq_len: u32) -> Result<u32, String> {
+    /// Stream the GDDR7 weight backbone into the RTX 5090 and finalize the compute graph.
+    pub fn load_model(
+        &mut self,
+        model: &MappedModel,
+        max_seq_len: u32,
+        loop_depth: u32,
+        weights_already_loaded: bool,
+    ) -> Result<u32, String> {
         let t0 = Instant::now();
         let bytes = model.as_bytes();
         let hdr = model.header().ok_or("invalid ModelHeader")?;
@@ -226,40 +232,43 @@ impl ShmClient {
 
         // 1. ModelInit
         self.bulk_mut(hdr_len).copy_from_slice(&bytes[0..hdr_len]);
-        let mut init_p = [0u8; 8];
+        let mut init_p = [0u8; 12];
         init_p[0..4].copy_from_slice(&(hdr_len as u32).to_le_bytes());
         init_p[4..8].copy_from_slice(&max_seq_len.to_le_bytes());
+        init_p[8..12].copy_from_slice(&loop_depth.to_le_bytes());
         let _ = self.rpc(MsgType::ModelInit, &init_p, Duration::from_secs(30))?;
 
-        // 2. Stream Region A in 8 MiB chunks via Copy Engine DMA
-        let vram_off_file = hdr.vram_file_off as usize;
-        let total = hdr.vram_total_bytes as usize;
-        let mut off = 0usize;
-        let mut last_log = Instant::now();
-        while off < total {
-            let chunk = (total - off).min(BULK_CHUNK_MAX);
-            self.bulk_mut(chunk)
-                .copy_from_slice(&bytes[vram_off_file + off..vram_off_file + off + chunk]);
-            let mut p = [0u8; 12];
-            p[0..8].copy_from_slice(&(off as u64).to_le_bytes());
-            p[8..12].copy_from_slice(&(chunk as u32).to_le_bytes());
-            let _ = self.rpc(MsgType::ModelChunk, &p, Duration::from_secs(30))?;
-            off += chunk;
-            if last_log.elapsed() >= Duration::from_secs(1) || off == total {
-                let dt = t0.elapsed().as_secs_f64().max(1e-6);
-                let gbps = (off as f64) / (1024.0 * 1024.0 * 1024.0) / dt;
-                eprintln!(
-                    "[load] {:.2}/{:.2} GiB streamed to RTX 5090 GDDR7 ({:.2} GiB/s)",
-                    (off as f64) / (1024.0 * 1024.0 * 1024.0),
-                    (total as f64) / (1024.0 * 1024.0 * 1024.0),
-                    gbps
-                );
-                last_log = Instant::now();
+        // 2. Stream Region A in 8 MiB chunks via Copy Engine DMA (unless reusing VRAM weights)
+        if !weights_already_loaded {
+            let vram_off_file = hdr.vram_file_off as usize;
+            let total = hdr.vram_total_bytes as usize;
+            let mut off = 0usize;
+            let mut last_log = Instant::now();
+            while off < total {
+                let chunk = (total - off).min(BULK_CHUNK_MAX);
+                self.bulk_mut(chunk)
+                    .copy_from_slice(&bytes[vram_off_file + off..vram_off_file + off + chunk]);
+                let mut p = [0u8; 12];
+                p[0..8].copy_from_slice(&(off as u64).to_le_bytes());
+                p[8..12].copy_from_slice(&(chunk as u32).to_le_bytes());
+                let _ = self.rpc(MsgType::ModelChunk, &p, Duration::from_secs(30))?;
+                off += chunk;
+                if last_log.elapsed() >= Duration::from_secs(1) || off == total {
+                    let dt = t0.elapsed().as_secs_f64().max(1e-6);
+                    let gbps = (off as f64) / (1024.0 * 1024.0 * 1024.0) / dt;
+                    eprintln!(
+                        "[load] {:.2}/{:.2} GiB streamed to RTX 5090 GDDR7 ({:.2} GiB/s)",
+                        (off as f64) / (1024.0 * 1024.0 * 1024.0),
+                        (total as f64) / (1024.0 * 1024.0 * 1024.0),
+                        gbps
+                    );
+                    last_log = Instant::now();
+                }
             }
-        }
 
-        // Release Linux page cache for Region A immediately so host RAM stays minimal!
-        model.release_backbone_page_cache();
+            // Release Linux page cache for Region A immediately so host RAM stays minimal!
+            model.release_backbone_page_cache();
+        }
 
         // 3. Finalize pre-recorded 40-layer QMD compute graph
         let fin = self.rpc(MsgType::ModelFinalize, &[], Duration::from_secs(30))?;
@@ -279,11 +288,21 @@ impl ShmClient {
             mp[4..8].copy_from_slice(&STEP_MODE_DF_MASK_INIT.to_le_bytes());
             let _ = self.rpc(MsgType::TokenStep, &mp, Duration::from_secs(10))?;
         }
+        let effective_loop = if hdr.loop_adapter.present != 0 {
+            if loop_depth == 0 {
+                hdr.loop_adapter.num_passes
+            } else {
+                loop_depth.clamp(1, hdr.loop_adapter.num_passes)
+            }
+        } else {
+            1
+        };
         eprintln!(
-            "[load] READY in {:.2}s ({} pre-recorded sm_120a QMDs, dflash2={})",
+            "[load] READY in {:.2}s ({} pre-recorded sm_120a QMDs, dflash2={}, loop_T={})",
             t0.elapsed().as_secs_f64(),
             n_qmds,
             hdr.dflash2.present != 0,
+            effective_loop,
         );
         Ok(n_qmds)
     }

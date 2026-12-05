@@ -177,8 +177,8 @@ fn usage() {
     eprintln!("  host-proxy status   [--shm PATH]");
     eprintln!("  host-proxy ping     [--shm PATH] [--count N] [--timeout-ms MS]");
     eprintln!("  host-proxy shutdown [--shm PATH] [--timeout-ms MS]");
-    eprintln!("  host-proxy serve    --model-bin PATH --tokenizer PATH [--shm PATH] [--listen ADDR] [--model NAME] [--max-seq N] [--skip-load]");
-    eprintln!("  host-proxy generate --model-bin PATH --tokenizer PATH --prompt TEXT [--shm PATH] [--max-tokens N] [--temp F] [--no-think] [--skip-load]");
+    eprintln!("  host-proxy serve    --model-bin PATH --tokenizer PATH [--shm PATH] [--listen ADDR] [--model NAME] [--max-seq N] [--loop-depth 0|1|2|3] [--skip-load] [--regraph]");
+    eprintln!("  host-proxy generate --model-bin PATH --tokenizer PATH --prompt TEXT [--shm PATH] [--max-tokens N] [--temp F] [--no-think] [--loop-depth 0|1|2|3] [--skip-load] [--regraph]");
 }
 
 fn main() -> ExitCode {
@@ -197,7 +197,9 @@ fn main() -> ExitCode {
     let mut listen = DEFAULT_LISTEN.to_string();
     let mut model_name = DEFAULT_MODEL_NAME.to_string();
     let mut max_seq: u32 = 16_384;
+    let mut loop_depth: u32 = 0; // 0 = auto (use adapter num_passes if present, else 1)
     let mut skip_load = false;
+    let mut regraph = false;
     let mut prompt = String::from("What is 2 + 2? Answer with just the number.");
     let mut max_tokens: u32 = 128;
     let mut temp: f32 = 0.0;
@@ -246,8 +248,15 @@ fn main() -> ExitCode {
                 i += 1;
                 max_seq = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(16_384);
             }
+            "--loop-depth" => {
+                i += 1;
+                loop_depth = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(0);
+            }
             "--skip-load" => {
                 skip_load = true;
+            }
+            "--regraph" => {
+                regraph = true;
             }
             "--prompt" => {
                 i += 1;
@@ -427,7 +436,7 @@ fn main() -> ExitCode {
                 }
             };
             if !skip_load {
-                if let Err(e) = client.load_model(&model, max_seq) {
+                if let Err(e) = client.load_model(&model, max_seq, loop_depth, regraph) {
                     eprintln!("model load failed: {e}");
                     return ExitCode::FAILURE;
                 }

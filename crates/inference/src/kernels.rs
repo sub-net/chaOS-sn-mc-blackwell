@@ -5,7 +5,7 @@ use core::mem::size_of;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHQ4KERN";
 pub const KERNEL_VERSION: u32 = 1;
-pub const NUM_KERNELS: usize = 61;
+pub const NUM_KERNELS: usize = 66;
 pub const PREFILL_MAX_BATCH: usize = 16;
 
 /// `MsgType::TokenStep` mode flags (carried in `payload[4..8]`).
@@ -80,6 +80,11 @@ pub enum KernelId {
     BArgmaxS2 = 58,
     BMoeGroupExperts = 59,
     BMoeReduceHc = 60,
+    LoopCopyHc = 61,
+    LoopEntryPrep = 62,
+    LoopEntryFinish = 63,
+    LoopMixerPrep = 64,
+    LoopMixerFinish = 65,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -241,16 +246,25 @@ pub mod scratch {
     pub const B_MOE_X_H16: u64 = 0x0084_3000;     // 64 KiB  [16, 2048] F16 (scaled 0.25x)
     pub const B_MOE_PARTIAL: u64 = 0x0086_0000;   // 1 MiB   [16, 8, 2048] F32
     pub const B_CUR_SC_P16: u64 = 0x0096_0000;    // 8 KiB   [16, 128] F32 (per-16 scales for B_CUR_I8)
+
+    // --- Looped-Qwen4 Workspace & Mixer Scratch (0x0098_0000..0x00CA_0000) ---
+    pub const LOOP_ANCHOR: u64 = 0x0098_0000;     // 512 KiB [16, 8192] F32
+    pub const LOOP_S_PREV: u64 = 0x00A0_0000;     // 512 KiB [16, 8192] F32
+    pub const LOOP_S_HAT: u64 = 0x00A8_0000;      // 512 KiB [16, 8192] F32
+    pub const LOOP_CAT: u64 = 0x00B0_0000;        // 1 MiB   [16, 16384] F32 (reused as mixer u [16, 8192])
+    pub const LOOP_MID: u64 = 0x00C0_0000;        // 64 KiB  [16, 128] F32
+    pub const LOOP_DELTA: u64 = 0x00C1_0000;      // 512 KiB [16, 8192] F32
+    pub const LOOP_A_RMS: u64 = 0x00C9_0000;      // 4 KiB   [16, 4] F32
 }
 
-/// Fixed offsets inside the 40 MiB GDDR7 DFlash2 + Verify workspace arena.
+/// Fixed offsets inside the 56 MiB GDDR7 DFlash2 + Verify workspace arena (supports up to 54 GDN slots).
 pub mod df {
-    pub const ARENA_BYTES: u64 = 40 * 1024 * 1024;
+    pub const ARENA_BYTES: u64 = 56 * 1024 * 1024;
     pub const RING_LAYER_STRIDE: u64 = 2112 * 2 * 128 * 2; // 1,081,344 B per layer per K/V
     pub const GDN_SAVE_LAYER_QKV_BYTES: u64 = 8 * 8192 * 4;
     pub const GDN_SAVE_LAYER_AB_BYTES: u64 = 8 * 64 * 4;
 
-    pub const GDN_PARAM_PTRS: u64 = 0x0000_0000;   // 4 KiB  [30, 2] U64
+    pub const GDN_PARAM_PTRS: u64 = 0x0000_0000;   // 4 KiB  [54, 2] U64
     pub const MASK_BF16: u64 = 0x0000_1000;        // 4 KiB  [2048] BF16
     pub const ANCHOR_BF16: u64 = 0x0000_2000;      // 4 KiB  [2048] BF16
     pub const OUT_ARGMAX: u64 = 0x0000_3000;       // 4 KiB  [8] U32
@@ -288,12 +302,12 @@ pub mod df {
 
     pub const PLE_BACKUP: u64 = 0x0021_0000;       // 288 KiB [9, 8192] F32
     pub const PLE_GVN_SAVE: u64 = 0x0026_0000;     // 256 KiB [8, 8192] F32
-    pub const GDN_SAVE_AB: u64 = 0x002A_0000;      // 64 KiB  [30, 8, 64] F32
-    pub const GDN_SAVE_CONV_IN: u64 = 0x0030_0000; // 7.5 MiB [30, 8, 8192] F32
-    pub const GDN_SAVE_QKV: u64 = 0x00B0_0000;     // 7.5 MiB [30, 8, 8192] F32
-    pub const LOGITS_B8: u64 = 0x0130_0000;        // 7.58 MiB [8, 248320] F32
-    pub const K_RING: u64 = 0x01C0_0000;           // 5.16 MiB [5, 2112, 2, 128] BF16
-    pub const V_RING: u64 = 0x0220_0000;           // 5.16 MiB [5, 2112, 2, 128] BF16
+    pub const GDN_SAVE_AB: u64 = 0x002A_0000;      // 108 KiB [54, 8, 64] F32
+    pub const GDN_SAVE_CONV_IN: u64 = 0x0030_0000; // 13.5 MiB [54, 8, 8192] F32
+    pub const GDN_SAVE_QKV: u64 = 0x0110_0000;     // 13.5 MiB [54, 8, 8192] F32
+    pub const LOGITS_B8: u64 = 0x01F0_0000;        // 7.58 MiB [8, 248320] F32
+    pub const K_RING: u64 = 0x0280_0000;           // 5.16 MiB [5, 2112, 2, 128] BF16
+    pub const V_RING: u64 = 0x02E0_0000;           // 5.16 MiB [5, 2112, 2, 128] BF16
 }
 
 #[inline]
@@ -991,5 +1005,58 @@ pub struct PBArgmaxS2 {
     pub out_argmax: u64,
     pub part_vals: u64,
     pub part_ids: u64,
+    pub batch_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PLoopCopyHc {
+    pub dst: u64,
+    pub src: u64,
+    pub batch_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PLoopEntryPrep {
+    pub cat_out: u64,
+    pub s_hat_out: u64,
+    pub anchor_rms_out: u64,
+    pub anchor: u64,
+    pub s_prev: u64,
+    pub norm_a_1p: u64,
+    pub norm_s_1p: u64,
+    pub batch_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PLoopEntryFinish {
+    pub res_hc: u64,
+    pub anchor: u64,
+    pub s_hat: u64,
+    pub delta: u64,
+    pub anchor_rms: u64,
+    pub gs_tanh: u64,
+    pub gm_tanh: u64,
+    pub batch_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PLoopMixerPrep {
+    pub u_out: u64,
+    pub s_prev: u64,
+    pub mix_norm_1p: u64,
+    pub batch_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PLoopMixerFinish {
+    pub res_hc: u64,
+    pub delta: u64,
+    pub gamma_tanh: u64,
+    pub one_plus_dkappa_tanh: u64,
     pub batch_ptr: u64,
 }
