@@ -89,7 +89,7 @@ pub fn spawn_gpu_scheduler(model: Arc<MappedModel>, mut client: ShmClient) -> mp
     std::thread::spawn(move || {
         let max_slots = client.active_slot_count().clamp(1, MAX_BATCH_SLOTS);
         let slot0_max_seq = client.max_seq_len() as usize;
-        let extra_slot_max_seq = slot0_max_seq.min(32_768);
+        let extra_slot_max_seq = slot0_max_seq.min(client.aux_slot_max_seq());
         let use_dflash2 = model.has_dflash2();
         let adaptive_df2 = model.header().is_some_and(|h| h.num_experts >= 512);
         let mut free_slots = [false; MAX_BATCH_SLOTS];
@@ -260,6 +260,7 @@ pub fn spawn_gpu_scheduler(model: Arc<MappedModel>, mut client: ShmClient) -> mp
                         free_slots[slot_id as usize] = true;
                         continue;
                     }
+                    let committed = job.prompt_tokens[..start_idx].to_vec();
                     active.push(ActiveJob {
                         slot_id,
                         slot_max_seq,
@@ -273,7 +274,7 @@ pub fn spawn_gpu_scheduler(model: Arc<MappedModel>, mut client: ShmClient) -> mp
                         prefill_gpu_ns: 0,
                         df_dirty: false,
                         df_ema_acc: 8.0,
-                        committed_tokens: Vec::new(),
+                        committed_tokens: committed,
                     });
                 }
             }
@@ -430,6 +431,7 @@ pub fn spawn_gpu_scheduler(model: Arc<MappedModel>, mut client: ShmClient) -> mp
                         Ok((sampled, dt_ns, np2, np1)) => {
                             aj.prev2 = np2;
                             aj.prev1 = np1;
+                            aj.committed_tokens.extend_from_slice(&aj.job.prompt_tokens[next_idx..end]);
                             aj.prefill_gpu_ns = aj.prefill_gpu_ns.saturating_add(dt_ns);
                             if is_last {
                                 let ttft_ms = aj.job.created_at.elapsed().as_secs_f64() * 1e3;
@@ -521,16 +523,23 @@ pub fn spawn_gpu_scheduler(model: Arc<MappedModel>, mut client: ShmClient) -> mp
                     Ok((lane_results, dt_ns)) => {
                         let per_lane_ns = dt_ns / (selected.len() as u64).max(1);
                         let mut remove_flags = vec![false; active.len()];
+                        let mut save_flags = vec![false; active.len()];
                         for (bi, &idx) in selected.iter().enumerate() {
                             let aj = &mut active[idx];
                             let (ref toks, np2, np1) = lane_results[bi];
+                            let anchor_tok = df_lanes[bi].3;
                             aj.prev2 = np2;
                             aj.prev1 = np1;
                             let n_toks = toks.len();
+                            aj.committed_tokens.push(anchor_tok);
+                            for &t in &toks[..n_toks.saturating_sub(1)] {
+                                aj.committed_tokens.push(t);
+                            }
                             for (ti, &t) in toks.iter().enumerate() {
                                 if is_stop_tok(t) {
                                     let _ = aj.job.tx.send(JobEvent::Done { finish_reason: "stop" });
                                     remove_flags[idx] = true;
+                                    save_flags[idx] = ti + 1 == n_toks;
                                     break;
                                 }
                                 aj.comp_tokens += 1;
@@ -549,6 +558,7 @@ pub fn spawn_gpu_scheduler(model: Arc<MappedModel>, mut client: ShmClient) -> mp
                                 {
                                     let _ = aj.job.tx.send(JobEvent::Done { finish_reason: "length" });
                                     remove_flags[idx] = true;
+                                    save_flags[idx] = ti + 1 == n_toks;
                                     break;
                                 }
                             }
@@ -556,8 +566,21 @@ pub fn spawn_gpu_scheduler(model: Arc<MappedModel>, mut client: ShmClient) -> mp
                         let mut i = 0usize;
                         active.retain(|aj| {
                             let rm = remove_flags[i];
+                            let sv = save_flags[i];
                             i += 1;
                             if rm {
+                                if sv
+                                    && aj.committed_tokens.len() > aj.job.prompt_tokens.len()
+                                    && aj.committed_tokens.len() >= 64
+                                {
+                                    let _ = client.save_prefix_checkpoint_from_slot(
+                                        aj.slot_id,
+                                        &aj.committed_tokens,
+                                        aj.job.loop_depth,
+                                        aj.prev2,
+                                        aj.prev1,
+                                    );
+                                }
                                 free_slots[aj.slot_id as usize] = true;
                             }
                             !rm

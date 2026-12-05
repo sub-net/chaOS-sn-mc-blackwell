@@ -5,7 +5,7 @@ use core::mem::size_of;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHQ4KERN";
 pub const KERNEL_VERSION: u32 = 1;
-pub const NUM_KERNELS: usize = 97;
+pub const NUM_KERNELS: usize = 102;
 pub const PREFILL_MAX_BATCH: usize = 32;
 pub const MAX_BATCH_SLOTS: usize = 8;
 
@@ -136,6 +136,11 @@ pub enum KernelId {
     QuantI8ToNvfp4 = 94,
     BNvfp4Gemm1W = 95,
     BNvfp4Swiglu1W = 96,
+    DfCheckAccept = 97,
+    MbDfCheckAccept = 98,
+    TcI8GemmMapped = 99,
+    TcNvfp4Gemm = 100,
+    TcNvfp4Swiglu = 101,
 }
 
 impl KernelId {
@@ -172,6 +177,9 @@ impl KernelId {
                 | Self::DfSelectWalk
                 | Self::BNvfp4Gemm1W
                 | Self::BNvfp4Swiglu1W
+                | Self::TcI8GemmMapped
+                | Self::TcNvfp4Gemm
+                | Self::TcNvfp4Swiglu
         )
     }
 }
@@ -1708,4 +1716,22 @@ pub struct PBNvfp4Swiglu1W {
     pub m: u32,
     pub k: u32,
     pub batch_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PDfCheckAccept {
+    pub accept_len_out: u64,
+    pub df_batch_out: u64,
+    pub out_argmax: u64,
+    pub draft_ids: u64,
+    pub batch_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PMbDfCheckAccept {
+    pub desc: u64,
+    pub out_argmax: u64,
+    pub draft_ids: u64,
 }

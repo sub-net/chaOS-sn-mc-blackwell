@@ -751,7 +751,12 @@ fn ipc_poll_loop(
                                 }
                             }
                             inference::kernels::STEP_MODE_CACHE_SAVE => {
-                                match eng.save_prefix_slot(bar0, bar1.as_ref(), arg0) {
+                                let active_slot = if p.len() >= 12 {
+                                    u32::from_le_bytes(p[8..12].try_into().unwrap())
+                                } else {
+                                    0
+                                };
+                                match eng.save_prefix_slot_from_active(bar0, bar1.as_ref(), arg0, active_slot) {
                                     Ok((saved_pos, dma_ns)) => {
                                         let mut out = [0u8; 12];
                                         out[0..4].copy_from_slice(&saved_pos.to_le_bytes());
@@ -759,7 +764,7 @@ fn ipc_poll_loop(
                                         push_reply(shm, Message::new(MsgType::ModelAck, msg.seq, &out));
                                     }
                                     Err(err) => {
-                                        kprintln!("[q4]   CacheSave slot={} failed: {:?}", arg0, err);
+                                        kprintln!("[q4]   CacheSave slot={} active={} failed: {:?}", arg0, active_slot, err);
                                         send_error(shm, msg.seq, 19);
                                     }
                                 }
@@ -801,15 +806,16 @@ fn ipc_poll_loop(
                                 }
                             }
                             inference::kernels::STEP_MODE_CACHE_INFO => {
-                                let (slots, max_seq, kv_tok_bytes, prefix_max_seq, active_slots, pf_cap) =
+                                let (slots, max_seq, kv_tok_bytes, prefix_max_seq, active_slots, pf_cap, aux_max_seq) =
                                     eng.cache_info();
-                                let mut out = [0u8; 24];
+                                let mut out = [0u8; 28];
                                 out[0..4].copy_from_slice(&slots.to_le_bytes());
                                 out[4..8].copy_from_slice(&max_seq.to_le_bytes());
                                 out[8..12].copy_from_slice(&kv_tok_bytes.to_le_bytes());
                                 out[12..16].copy_from_slice(&prefix_max_seq.to_le_bytes());
                                 out[16..20].copy_from_slice(&active_slots.to_le_bytes());
                                 out[20..24].copy_from_slice(&pf_cap.to_le_bytes());
+                                out[24..28].copy_from_slice(&aux_max_seq.to_le_bytes());
                                 push_reply(shm, Message::new(MsgType::ModelAck, msg.seq, &out));
                             }
                             inference::kernels::STEP_MODE_SLOT_RESET => {

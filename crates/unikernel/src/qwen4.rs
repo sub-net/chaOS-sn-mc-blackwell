@@ -19,18 +19,19 @@ use inference::kernels::{
     PBI8Gemm1WMapped, PBInitResHc, PBMoeGroupExperts, PBMoeNvfp4DownHc, PBMoeNvfp4GateUp,
     PBMoeReduceHc, PBMoeRouterTopk8, PBNvfp4Gemm1W, PBNvfp4Swiglu1W, PBPleFused, PBQsaGqaPrefill,
     PBQsaQkRopeCache, PBQsaQkvProj, PBQuantI8, PBSharedGateUpSilu, PBTapCopy, PBf16Matvec,
-    PBf16MatvecHcCombine, PBf16ToF32, PDfConv2PostAdd, PDfConv2PreQuant, PDfInitBlock,
-    PDfPairScores, PDfQkRopeRing, PDfRmsNormQuant, PDfSelectWalk, PDfSwigluQuant,
-    PDfTop16Stage1Mapped, PDfTop16Stage2, PDfWindowGqa, PGdnCommitConvAll, PGdnCommitSAll, PGdnConvSilu, PGdnDeltaRule,
-    PGdnInProj, PHcDownInject, PHcNorm, PHcUpMix, PI8Matvec, PInitResHc, PLoopCopyHc,
-    PLoopEntryFinish, PLoopEntryPrep, PLoopMixerFinish, PLoopMixerPrep, PMbArgmaxS1,
-    PMbDfInitBlock, PMbDfQkRopeRing, PMbDfSelectPath, PMbDfWindowGqa, PMbGdnCommitConvAll,
-    PMbGdnCommitSAll, PMbGdnConvSilu, PMbGdnDeltaRule, PMbPleCommitConv, PMbPleFused,
-    PMbQsaGqaDecode, PMbQsaQkRopeCache, PMoeNvfp4DownHc, PMoeNvfp4GateUp, PMoeRouterTopk8,
-    PPGdnChunk64Out, PPGdnChunk64Prep, PPGdnChunk64Recur, PPHcMixQuant, PPMoeAddHc,
-    PPMoeGroupCsr, PPMoeNvfp4DownAcc, PPMoeNvfp4GateUp, PPQsaGqaPrefill, PPleCommitConv,
-    PPleFused, PQsaGqaDecode, PQsaQkRopeCache, PQsaQkvProj, PQuantI8ToNvfp4, PSampleStage1,
-    PSampleStage2, PSharedGateUpSilu, PTcBf16Gemm, PTcI8Gemm, df, param_bytes, scratch,
+    PBf16MatvecHcCombine, PBf16ToF32, PDfCheckAccept, PDfConv2PostAdd, PDfConv2PreQuant,
+    PDfInitBlock, PDfPairScores, PDfQkRopeRing, PDfRmsNormQuant, PDfSelectWalk, PDfSwigluQuant,
+    PDfTop16Stage1Mapped, PDfTop16Stage2, PDfWindowGqa, PGdnCommitConvAll, PGdnCommitSAll,
+    PGdnConvSilu, PGdnDeltaRule, PGdnInProj, PHcDownInject, PHcNorm, PHcUpMix, PI8Matvec,
+    PInitResHc, PLoopCopyHc, PLoopEntryFinish, PLoopEntryPrep, PLoopMixerFinish, PLoopMixerPrep,
+    PMbArgmaxS1, PMbDfCheckAccept, PMbDfInitBlock, PMbDfQkRopeRing, PMbDfSelectPath,
+    PMbDfWindowGqa, PMbGdnCommitConvAll, PMbGdnCommitSAll, PMbGdnConvSilu, PMbGdnDeltaRule,
+    PMbPleCommitConv, PMbPleFused, PMbQsaGqaDecode, PMbQsaQkRopeCache, PMoeNvfp4DownHc,
+    PMoeNvfp4GateUp, PMoeRouterTopk8, PPGdnChunk64Out, PPGdnChunk64Prep, PPGdnChunk64Recur,
+    PPHcMixQuant, PPMoeAddHc, PPMoeGroupCsr, PPMoeNvfp4DownAcc, PPMoeNvfp4GateUp,
+    PPQsaGqaPrefill, PPleCommitConv, PPleFused, PQsaGqaDecode, PQsaQkRopeCache, PQsaQkvProj,
+    PQuantI8ToNvfp4, PSampleStage1, PSampleStage2, PSharedGateUpSilu, PTcBf16Gemm, PTcI8Gemm, df,
+    param_bytes, scratch,
 };
 
 /// NVFP4 QSA KV cache row stride per `(kv_head, token)` for `head_dim=256`:
@@ -40,8 +41,10 @@ pub const KV_NVFP4_ROW_BYTES: u64 = 160;
 pub const DEFAULT_MAX_SEQ_LEN: u32 = 131_072;
 /// Maximum prefix length stored per GDDR7 prefix-cache checkpoint slot (32K -> 360 MiB KV + 124 MiB GDN/DF2).
 pub const PREFIX_SLOT_MAX_SEQ: u32 = 32_768;
-/// Maximum KV capacity for extra concurrent batch slots `1..MAX_BATCH_SLOTS` (32K NVFP4 = 360 MiB/slot).
+/// Maximum KV capacity for extra concurrent batch slots `1..MAX_BATCH_SLOTS` on 32 GiB GPUs (32K).
 pub const BATCH_SLOT_MAX_SEQ: u32 = 32_768;
+/// Maximum KV capacity for extra concurrent batch slots `1..MAX_BATCH_SLOTS` on >= 48 GiB GPUs (64K).
+pub const BATCH_SLOT_MAX_SEQ_LARGE: u32 = 65_536;
 /// Maximum GDDR7 VRAM prefix-cache checkpoint slots allocated from spare VRAM.
 pub const MAX_PREFIX_SLOTS: usize = 16;
 
@@ -313,6 +316,7 @@ pub struct Qwen4Engine {
 
     active_slots: [ActiveSlot; MAX_BATCH_SLOTS],
     num_active_slots: usize,
+    aux_slot_max_seq: u32,
 
     decode_body: GraphSlice,
     decode_head: GraphSlice,
@@ -428,6 +432,7 @@ impl Qwen4Engine {
             prefix_max_seq: PREFIX_SLOT_MAX_SEQ,
             active_slots: [ActiveSlot::default(); MAX_BATCH_SLOTS],
             num_active_slots: 0,
+            aux_slot_max_seq: BATCH_SLOT_MAX_SEQ,
             decode_body: GraphSlice::default(),
             decode_head: GraphSlice::default(),
             prefill_batch: GraphSlice::default(),
@@ -629,8 +634,16 @@ impl Qwen4Engine {
                 allocated: true,
             };
             let align2m = |x: u64| (x + (2 * 1024 * 1024 - 1)) & !(2 * 1024 * 1024 - 1);
-            // Allocate extra concurrent active batch slots 1..MAX_BATCH_SLOTS (32K NVFP4 KV + DF2 rings each).
-            let batch_max_seq = max_seq.min(BATCH_SLOT_MAX_SEQ);
+            // Allocate extra concurrent active batch slots 1..MAX_BATCH_SLOTS.
+            // On >= 48 GiB GPUs (>= 10 GiB free after primary KV), unlock all 8 slots at 64K NVFP4 KV each;
+            // on 32 GiB GPUs, keep 4 slots at 32K so GDDR7 prefix cache keeps full headroom.
+            let high_vram = self.rt.free_vram_bytes() >= 10 * 1024 * 1024 * 1024;
+            let batch_max_seq = max_seq.min(if high_vram {
+                BATCH_SLOT_MAX_SEQ_LARGE
+            } else {
+                BATCH_SLOT_MAX_SEQ
+            });
+            self.aux_slot_max_seq = batch_max_seq;
             let batch_kv_bytes = n_qsa * kv_heads * (batch_max_seq as u64) * kv_tok_bytes;
             let batch_slot_est = align2m(gdn_s_bytes)
                 + align2m(gdn_conv_bytes)
@@ -638,9 +651,7 @@ impl Qwen4Engine {
                 + align2m(df_ring_bytes) * 2
                 + align2m(batch_kv_bytes) * 2;
             let batch_reserve: u64 = 1024 * 1024 * 1024;
-            // Cap 32 GiB GPUs at 4 active slots so GDDR7 prefix cache keeps full headroom;
-            // unlock all MAX_BATCH_SLOTS (8) on high-VRAM GPUs (>= 10 GiB free after primary KV).
-            let active_slot_cap = if self.rt.free_vram_bytes() >= 10 * 1024 * 1024 * 1024 {
+            let active_slot_cap = if high_vram {
                 MAX_BATCH_SLOTS
             } else {
                 MAX_BATCH_SLOTS.min(4)
@@ -865,7 +876,7 @@ impl Qwen4Engine {
                 self.pdl_next_latch = self.pdl_next_latch.wrapping_add(1).max(1);
                 self.rt.set_pdl_edge(prev, slot, latch_id, true);
             }
-            self.pdl_prev_slot = Some(slot);
+            self.pdl_prev_slot = if wait_after { Some(slot) } else { None };
         }
         Ok(())
     }
@@ -944,6 +955,69 @@ impl Qwen4Engine {
         self.push_k(
             KernelId::BNvfp4Swiglu1W,
             [m.div_ceil(4), 1, 1],
+            [128, 1, 1],
+            &PBNvfp4Swiglu1W {
+                out,
+                w_gate,
+                w_up,
+                x_i8,
+                x_sc,
+                m,
+                k,
+                batch_ptr,
+            },
+            wait_after,
+        )
+    }
+
+    #[inline]
+    fn push_tc_nvfp4_gemm_bp(
+        &mut self,
+        out: u64,
+        w: u64,
+        x_i8: u64,
+        x_sc: u64,
+        m: u32,
+        k: u32,
+        scale: f32,
+        batch_ptr: u64,
+        wait_after: bool,
+    ) -> Result<(), ExecError> {
+        self.push_k(
+            KernelId::TcNvfp4Gemm,
+            [m.div_ceil(64), 1, 1],
+            [128, 1, 1],
+            &PBNvfp4Gemm1W {
+                out,
+                w,
+                x_i8,
+                x_sc,
+                m,
+                k,
+                scale,
+                _pad: 0,
+                batch_ptr,
+            },
+            wait_after,
+        )
+    }
+
+    #[inline]
+    fn push_tc_nvfp4_swiglu_bp(
+        &mut self,
+        out: u64,
+        w_gate: u64,
+        w_up: u64,
+        x_i8: u64,
+        x_sc: u64,
+        m: u32,
+        k: u32,
+        batch_ptr: u64,
+        wait_after: bool,
+    ) -> Result<(), ExecError> {
+        self.push_k(
+            KernelId::TcNvfp4Swiglu,
+            [m.div_ceil(64), 1, 1],
             [128, 1, 1],
             &PBNvfp4Swiglu1W {
                 out,
@@ -1796,7 +1870,7 @@ impl Qwen4Engine {
         let moe_inter = hdr.moe_intermediate_size;
         let shared_inter = hdr.shared_intermediate_size;
 
-        self.push_b_gemm(sb + scratch::B_ROUTER_LOGITS, wb + l.router, sb + scratch::B_CUR, num_experts, h, 1.0, 0, true)?;
+        self.push_b_gemm(sb + scratch::B_ROUTER_LOGITS, wb + l.router, sb + scratch::B_CUR, num_experts, h, 1.0, 0, false)?;
         self.push_k(
             KernelId::BSharedGateUpSilu,
             [shared_inter + 1, 1, 1],
@@ -3524,10 +3598,23 @@ impl Qwen4Engine {
             qmd_count += 4;
             self.verify_head = self.rt.end_chained_graph_slice(vh_start)?;
 
-            // --- Slice 5: `verify_commit` (commit accept_len tokens to GDN conv/S + PLE conv) ---
+            // --- Slice 5: `verify_commit` (on-GPU acceptance check + parallel GDN conv/S + PLE conv commit) ---
             let vc_start = self.rt.begin_chained_graph_slice();
             let acc_p = sb + scratch::SCALAR_ACCEPT_LEN;
             let n_gdn_y = self.n_gdn_active;
+            self.push_k(
+                KernelId::DfCheckAccept,
+                [1, 1, 1],
+                [32, 1, 1],
+                &PDfCheckAccept {
+                    accept_len_out: acc_p,
+                    df_batch_out: sb + scratch::SCALAR_DF_BATCH,
+                    out_argmax: db + df::OUT_ARGMAX,
+                    draft_ids: db + df::DRAFT_IDS,
+                    batch_ptr: bp,
+                },
+                true,
+            )?;
             self.push_k(
                 KernelId::GdnCommitConvAll,
                 [gdn_qkv.div_ceil(256), n_gdn_y, 1],
@@ -3538,7 +3625,7 @@ impl Qwen4Engine {
                     accept_len_ptr: acc_p,
                     gdn_qkv,
                 },
-                true,
+                false,
             )?;
             self.push_k(
                 KernelId::GdnCommitSAll,
@@ -3554,7 +3641,7 @@ impl Qwen4Engine {
                     gdn_k_heads,
                     gdn_v_heads,
                 },
-                true,
+                false,
             )?;
             self.push_k(
                 KernelId::PleCommitConv,
@@ -3570,7 +3657,7 @@ impl Qwen4Engine {
                 },
                 true,
             )?;
-            qmd_count += 3;
+            qmd_count += 4;
             self.verify_commit = self.rt.end_chained_graph_slice(vc_start)?;
 
             // --- Slice 6: `df_commit` (project SCALAR_DF_BATCH tap rows into 5-layer KV rings) ---
@@ -3599,7 +3686,7 @@ impl Qwen4Engine {
                 let dlo = &dfh.layers[dl];
                 let kr = self.df_k_ring_va + (dl as u64) * self.df_ring_layer_stride;
                 let vr = self.df_v_ring_va + (dl as u64) * self.df_ring_layer_stride;
-                self.push_b_i8_gemm_bp(db + df::K_RAW, wb + dlo.k_proj, db + df::CTX_I8, db + df::CTX_SC, df_kv_dim, df_h, 1.0, 0, df_bp, true)?;
+                self.push_b_i8_gemm_bp(db + df::K_RAW, wb + dlo.k_proj, db + df::CTX_I8, db + df::CTX_SC, df_kv_dim, df_h, 1.0, 0, df_bp, false)?;
                 self.push_b_i8_gemm_bp(db + df::V_RAW, wb + dlo.v_proj, db + df::CTX_I8, db + df::CTX_SC, df_kv_dim, df_h, 1.0, 0, df_bp, true)?;
                 self.push_k(
                     KernelId::DfQkRopeRing,
@@ -3684,8 +3771,8 @@ impl Qwen4Engine {
                     },
                     true,
                 )?;
-                self.push_b_nvfp4_gemm_bp(db + df::Q_RAW, wb + dlo.q_proj, db + df::CONV_I8, db + df::CONV_SC, df_q_dim, df_h, 1.0, bp8, true)?;
-                self.push_b_i8_gemm_bp(db + df::K_RAW, wb + dlo.k_proj, db + df::CONV_I8, db + df::CONV_SC, df_kv_dim, df_h, 1.0, 0, bp8, true)?;
+                self.push_b_nvfp4_gemm_bp(db + df::Q_RAW, wb + dlo.q_proj, db + df::CONV_I8, db + df::CONV_SC, df_q_dim, df_h, 1.0, bp8, false)?;
+                self.push_b_i8_gemm_bp(db + df::K_RAW, wb + dlo.k_proj, db + df::CONV_I8, db + df::CONV_SC, df_kv_dim, df_h, 1.0, 0, bp8, false)?;
                 self.push_b_i8_gemm_bp(db + df::V_RAW, wb + dlo.v_proj, db + df::CONV_I8, db + df::CONV_SC, df_kv_dim, df_h, 1.0, 0, bp8, true)?;
                 self.push_k(
                     KernelId::DfQkRopeRing,
@@ -3951,6 +4038,19 @@ impl Qwen4Engine {
                 let acc_p = sb + scratch::SCALAR_ACCEPT_LEN;
                 let n_gdn_t1 = self.n_gdn_t1;
                 self.push_k(
+                    KernelId::DfCheckAccept,
+                    [1, 1, 1],
+                    [32, 1, 1],
+                    &PDfCheckAccept {
+                        accept_len_out: acc_p,
+                        df_batch_out: sb + scratch::SCALAR_DF_BATCH,
+                        out_argmax: db + df::OUT_ARGMAX,
+                        draft_ids: db + df::DRAFT_IDS,
+                        batch_ptr: bp,
+                    },
+                    true,
+                )?;
+                self.push_k(
                     KernelId::GdnCommitConvAll,
                     [gdn_qkv.div_ceil(256), n_gdn_t1, 1],
                     [256, 1, 1],
@@ -3960,7 +4060,7 @@ impl Qwen4Engine {
                         accept_len_ptr: acc_p,
                         gdn_qkv,
                     },
-                    true,
+                    false,
                 )?;
                 self.push_k(
                     KernelId::GdnCommitSAll,
@@ -3976,7 +4076,7 @@ impl Qwen4Engine {
                         gdn_k_heads,
                         gdn_v_heads,
                     },
-                    true,
+                    false,
                 )?;
                 self.push_k(
                     KernelId::PleCommitConv,
@@ -3992,7 +4092,7 @@ impl Qwen4Engine {
                     },
                     true,
                 )?;
-                qmd_count += 3;
+                qmd_count += 4;
                 self.verify_commit_t1 = self.rt.end_chained_graph_slice(vc1_start)?;
             }
             self.has_dual_t1 = true;
@@ -4160,8 +4260,19 @@ impl Qwen4Engine {
                 let df_is_causal = if (dfh.flags & inference::format::DF2_FLAG_NON_CAUSAL) == 0 { 1 } else { 0 };
                 let desc = sb + scratch::MB_DESC;
 
-                // Multi-slot verify commit (GDN conv + GDN S + PLE conv)
+                // Multi-slot verify commit (on-GPU per-lane check_accept + parallel GDN conv/S + PLE conv)
                 let mvc_start = self.rt.begin_chained_graph_slice();
+                self.push_k(
+                    KernelId::MbDfCheckAccept,
+                    [1, 1, 1],
+                    [32, 1, 1],
+                    &PMbDfCheckAccept {
+                        desc,
+                        out_argmax: db + df::OUT_ARGMAX,
+                        draft_ids: db + df::DRAFT_IDS,
+                    },
+                    true,
+                )?;
                 self.push_k(
                     KernelId::MbGdnCommitConvAll,
                     [gdn_qkv.div_ceil(256), self.n_gdn_active, MAX_BATCH_SLOTS as u32],
@@ -4171,7 +4282,7 @@ impl Qwen4Engine {
                         desc,
                         gdn_qkv,
                     },
-                    true,
+                    false,
                 )?;
                 self.push_k(
                     KernelId::MbGdnCommitSAll,
@@ -4186,7 +4297,7 @@ impl Qwen4Engine {
                         gdn_k_heads,
                         gdn_v_heads,
                     },
-                    true,
+                    false,
                 )?;
                 self.push_k(
                     KernelId::MbPleCommitConv,
@@ -4200,11 +4311,22 @@ impl Qwen4Engine {
                     },
                     true,
                 )?;
-                qmd_count += 3;
+                qmd_count += 4;
                 self.mb_verify_commit = self.rt.end_chained_graph_slice(mvc_start)?;
 
                 if dual_t1 {
                     let mvc1_start = self.rt.begin_chained_graph_slice();
+                    self.push_k(
+                        KernelId::MbDfCheckAccept,
+                        [1, 1, 1],
+                        [32, 1, 1],
+                        &PMbDfCheckAccept {
+                            desc,
+                            out_argmax: db + df::OUT_ARGMAX,
+                            draft_ids: db + df::DRAFT_IDS,
+                        },
+                        true,
+                    )?;
                     self.push_k(
                         KernelId::MbGdnCommitConvAll,
                         [gdn_qkv.div_ceil(256), self.n_gdn_t1, MAX_BATCH_SLOTS as u32],
@@ -4214,7 +4336,7 @@ impl Qwen4Engine {
                             desc,
                             gdn_qkv,
                         },
-                        true,
+                        false,
                     )?;
                     self.push_k(
                         KernelId::MbGdnCommitSAll,
@@ -4229,7 +4351,7 @@ impl Qwen4Engine {
                             gdn_k_heads,
                             gdn_v_heads,
                         },
-                        true,
+                        false,
                     )?;
                     self.push_k(
                         KernelId::MbPleCommitConv,
@@ -4243,7 +4365,7 @@ impl Qwen4Engine {
                         },
                         true,
                     )?;
-                    qmd_count += 3;
+                    qmd_count += 4;
                     self.mb_verify_commit_t1 = self.rt.end_chained_graph_slice(mvc1_start)?;
                 }
 
@@ -4272,7 +4394,7 @@ impl Qwen4Engine {
                 for dl in 0..DF2_NUM_LAYERS {
                     let dlo = &dfh.layers[dl];
                     let layer_off = (dl as u64) * self.df_ring_layer_stride;
-                    self.push_b_i8_gemm_bp(db + df::K_RAW, wb + dlo.k_proj, db + df::CTX_I8, db + df::CTX_SC, df_kv_dim, df_h, 1.0, 0, bp, true)?;
+                    self.push_b_i8_gemm_bp(db + df::K_RAW, wb + dlo.k_proj, db + df::CTX_I8, db + df::CTX_SC, df_kv_dim, df_h, 1.0, 0, bp, false)?;
                     self.push_b_i8_gemm_bp(db + df::V_RAW, wb + dlo.v_proj, db + df::CTX_I8, db + df::CTX_SC, df_kv_dim, df_h, 1.0, 0, bp, true)?;
                     self.push_k(
                         KernelId::MbDfQkRopeRing,
@@ -4352,8 +4474,8 @@ impl Qwen4Engine {
                             },
                             true,
                         )?;
-                        self.push_b_nvfp4_gemm_bp(db + df::Q_RAW, wb + dlo.q_proj, db + df::CONV_I8, db + df::CONV_SC, df_q_dim, df_h, 1.0, bp, true)?;
-                        self.push_b_i8_gemm_bp(db + df::K_RAW, wb + dlo.k_proj, db + df::CONV_I8, db + df::CONV_SC, df_kv_dim, df_h, 1.0, 0, bp, true)?;
+                        self.push_tc_nvfp4_gemm_bp(db + df::Q_RAW, wb + dlo.q_proj, db + df::CONV_I8, db + df::CONV_SC, df_q_dim, df_h, 1.0, bp, false)?;
+                        self.push_b_i8_gemm_bp(db + df::K_RAW, wb + dlo.k_proj, db + df::CONV_I8, db + df::CONV_SC, df_kv_dim, df_h, 1.0, 0, bp, false)?;
                         self.push_b_i8_gemm_bp(db + df::V_RAW, wb + dlo.v_proj, db + df::CONV_I8, db + df::CONV_SC, df_kv_dim, df_h, 1.0, 0, bp, true)?;
                         self.push_k(
                             KernelId::MbDfQkRopeRing,
@@ -4392,7 +4514,7 @@ impl Qwen4Engine {
                             true,
                         )?;
                         self.push_b_quant_i8_bp(db + df::CONV_I8, db + df::CONV_SC, db + df::ATTN_OUT, df_q_dim, bp, mb_max, true)?;
-                        self.push_b_nvfp4_gemm_bp(db + df::TMP, wb + dlo.o_proj, db + df::CONV_I8, db + df::CONV_SC, df_h, df_q_dim, 1.0, bp, true)?;
+                        self.push_tc_nvfp4_gemm_bp(db + df::TMP, wb + dlo.o_proj, db + df::CONV_I8, db + df::CONV_SC, df_h, df_q_dim, 1.0, bp, true)?;
                         self.push_k(
                             KernelId::DfConv2PostAdd,
                             [mb_max, 1, 1],
@@ -4441,9 +4563,9 @@ impl Qwen4Engine {
                             },
                             true,
                         )?;
-                        self.push_b_nvfp4_swiglu_bp(db + df::GATE, wb + dlo.gate_proj, wb + dlo.up_proj, db + df::CONV_I8, db + df::CONV_SC, df_inter, df_h, bp, true)?;
+                        self.push_tc_nvfp4_swiglu_bp(db + df::GATE, wb + dlo.gate_proj, wb + dlo.up_proj, db + df::CONV_I8, db + df::CONV_SC, df_inter, df_h, bp, true)?;
                         self.push_b_quant_i8_bp(db + df::H_I8, db + df::H_SC, db + df::GATE, df_inter, bp, mb_max, true)?;
-                        self.push_b_nvfp4_gemm_bp(db + df::TMP, wb + dlo.down_proj, db + df::H_I8, db + df::H_SC, df_h, df_inter, 1.0, bp, true)?;
+                        self.push_tc_nvfp4_gemm_bp(db + df::TMP, wb + dlo.down_proj, db + df::H_I8, db + df::H_SC, df_h, df_inter, 1.0, bp, true)?;
                         self.push_k(
                             KernelId::DfConv2PostAdd,
                             [mb_max, 1, 1],
@@ -4478,8 +4600,8 @@ impl Qwen4Engine {
                         true,
                     )?;
                     self.push_k(
-                        KernelId::BI8Gemm1WMapped,
-                        [(DF2_DRAFT_VOCAB_N as u32).div_ceil(4), 1, 1],
+                        KernelId::TcI8GemmMapped,
+                        [(DF2_DRAFT_VOCAB_N as u32).div_ceil(64), 1, 1],
                         [128, 1, 1],
                         &PBI8Gemm1WMapped {
                             out: db + df::LOGITS_B8,
@@ -4773,8 +4895,8 @@ impl Qwen4Engine {
         Ok(())
     }
 
-    /// Return `(num_prefix_slots, max_seq_len, kv_token_bytes, prefix_max_seq, num_active_slots, pf_cap)`.
-    pub fn cache_info(&self) -> (u32, u32, u32, u32, u32, u32) {
+    /// Return `(num_prefix_slots, max_seq_len, kv_token_bytes, prefix_max_seq, num_active_slots, pf_cap, aux_slot_max_seq)`.
+    pub fn cache_info(&self) -> (u32, u32, u32, u32, u32, u32, u32) {
         (
             self.num_prefix_slots as u32,
             self.max_seq_len,
@@ -4782,6 +4904,7 @@ impl Qwen4Engine {
             self.prefix_max_seq,
             self.num_active_slots as u32,
             self.pf.cap,
+            self.aux_slot_max_seq,
         )
     }
 
@@ -5246,7 +5369,7 @@ impl Qwen4Engine {
             desc.df_v_ring_base[li] = sl.df_v_ring_va;
         }
 
-        // 1. Run target mb_decode (verify_mode=1) + mb_head across all L * k_blk tokens!
+        // Fused single-submit Verify + On-GPU CheckAccept + Commit + DF2 Ring Update!
         self.rt.upload_vram_dma(
             bar0,
             bar1,
@@ -5261,7 +5384,17 @@ impl Qwen4Engine {
         } else {
             self.mb_decode
         };
-        let dt1 = self.rt.submit_slices_and_wait(bar0, bar1, &[body, self.mb_head], 2_000_000_000)?;
+        let vc_s = if use_t1 && self.has_dual_t1 {
+            self.mb_verify_commit_t1
+        } else {
+            self.mb_verify_commit
+        };
+        let dt_total = self.rt.submit_slices_and_wait(
+            bar0,
+            bar1,
+            &[body, self.mb_head, vc_s, self.mb_df_commit],
+            2_000_000_000,
+        )?;
 
         let mut raw = [0u8; PREFILL_MAX_BATCH * 4];
         self.rt.download_vram_dma(bar0, bar1, self.df_va + df::OUT_ARGMAX, &mut raw)?;
@@ -5283,26 +5416,13 @@ impl Qwen4Engine {
                 }
             }
             acc_lens[li] = acc;
-            desc.accept_len[li] = acc;
-        }
-
-        // 2. Commit exact per-lane accept_len[l] to GDN conv/S, PLE conv, and per-lane DFlash2 KV rings!
-        self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::MB_DESC, param_bytes(&desc))?;
-        let vc_s = if use_t1 && self.has_dual_t1 {
-            self.mb_verify_commit_t1
-        } else {
-            self.mb_verify_commit
-        };
-        let dt2 = self.rt.submit_slices_and_wait(bar0, bar1, &[vc_s, self.mb_df_commit], 1_000_000_000)?;
-
-        for li in 0..l_cnt {
             let sid = lane_slots[li] as usize;
-            self.active_slots[sid].pos += acc_lens[li];
+            self.active_slots[sid].pos += acc;
             if sid == 0 {
                 self.pos = self.active_slots[0].pos;
             }
         }
-        Ok((acc_lens, out_toks, dt1.saturating_add(dt2)))
+        Ok((acc_lens, out_toks, dt_total))
     }
 
     fn copy_prefix_state(
@@ -5362,24 +5482,79 @@ impl Qwen4Engine {
         Ok(chaos::time::now_ns().saturating_sub(t0))
     }
 
-    /// Snapshot current active GDN/PLE/DFlash2/QSA-KV state into GDDR7 prefix cache slot `slot_id`.
-    pub fn save_prefix_slot(
+    /// Snapshot active slot `active_slot_id` GDN/PLE/DFlash2/QSA-KV state into GDDR7 prefix cache slot `slot_id`.
+    pub fn save_prefix_slot_from_active(
         &mut self,
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
         slot_id: u32,
+        active_slot_id: u32,
     ) -> Result<(u32, u64), ExecError> {
         let idx = slot_id as usize;
+        let aid = active_slot_id as usize;
         if !self.graph_ready
             || idx >= self.num_prefix_slots
-            || self.pos == 0
-            || self.pos > self.prefix_max_seq
+            || aid >= self.num_active_slots
+            || !self.active_slots[aid].allocated
         {
             return Err(ExecError::MissingStaticInfo);
         }
-        let pos = self.pos;
-        let use_t1 = self.active_use_t1;
-        let dt_ns = self.copy_prefix_state(bar0, bar1, idx, pos, use_t1, true)?;
+        if aid == 0 {
+            if self.pos == 0 || self.pos > self.prefix_max_seq {
+                return Err(ExecError::MissingStaticInfo);
+            }
+            let pos = self.pos;
+            let use_t1 = self.active_use_t1;
+            let dt_ns = self.copy_prefix_state(bar0, bar1, idx, pos, use_t1, true)?;
+            self.prefix_slots[idx].saved_pos = pos;
+            self.prefix_slots[idx].use_t1 = use_t1;
+            self.prefix_slots[idx].valid = true;
+            return Ok((pos, dt_ns));
+        }
+        let aslot = self.active_slots[aid];
+        if aslot.pos == 0 || aslot.pos > self.prefix_max_seq {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let cslot = self.prefix_slots[idx];
+        let pos = aslot.pos;
+        let use_t1 = aslot.use_t1;
+        let n_gdn = if use_t1 { self.n_gdn_t1 } else { self.n_gdn_total } as u64;
+        let n_qsa = if use_t1 { self.n_qsa_t1 } else { self.n_qsa_total } as usize;
+        let gdn_s_len = n_gdn * self.gdn_layer_s_bytes;
+        let gdn_conv_len = n_gdn * self.gdn_layer_conv_bytes;
+        let ple_len = self.ple_conv_bytes;
+
+        let mut ops = [(0u64, 0u64, 0u64); 128];
+        let mut n_ops = 0usize;
+        let mut push_op = |dst: u64, src: u64, len: u64| {
+            if len > 0 && n_ops < ops.len() {
+                ops[n_ops] = (dst, src, len);
+                n_ops += 1;
+            }
+        };
+        push_op(cslot.gdn_s_va, aslot.gdn_s_va, gdn_s_len);
+        push_op(cslot.gdn_conv_va, aslot.gdn_conv_va, gdn_conv_len);
+        push_op(cslot.ple_conv_va, aslot.ple_conv_va, ple_len);
+        if self.df_enabled {
+            let df_ring_len = (DF2_NUM_LAYERS as u64) * self.df_ring_layer_stride;
+            push_op(cslot.df_k_ring_va, aslot.df_k_ring_va, df_ring_len);
+            push_op(cslot.df_v_ring_va, aslot.df_v_ring_va, df_ring_len);
+        }
+        let active_head_stride = (aslot.max_seq as u64) * (self.kv_token_bytes as u64);
+        let cache_head_stride = (self.prefix_max_seq as u64) * (self.kv_token_bytes as u64);
+        let copy_len = (pos as u64) * (self.kv_token_bytes as u64);
+        if copy_len > 0 {
+            let n_heads = n_qsa * 2;
+            for h in 0..n_heads {
+                let a_off = (h as u64) * active_head_stride;
+                let c_off = (h as u64) * cache_head_stride;
+                push_op(cslot.k_cache_va + c_off, aslot.k_cache_va + a_off, copy_len);
+                push_op(cslot.v_cache_va + c_off, aslot.v_cache_va + a_off, copy_len);
+            }
+        }
+        let t0 = chaos::time::now_ns();
+        self.rt.copy_vram_dma_batch(bar0, bar1, &ops[..n_ops])?;
+        let dt_ns = chaos::time::now_ns().saturating_sub(t0);
         self.prefix_slots[idx].saved_pos = pos;
         self.prefix_slots[idx].use_t1 = use_t1;
         self.prefix_slots[idx].valid = true;
@@ -5479,15 +5654,16 @@ impl Qwen4Engine {
             return Err(ExecError::DmaOutOfMemory);
         }
 
-        // 1. Run target verify_batch (output-only for GDN/PLE states) + verify_head (greedy / exact Gumbel-max).
+        // Fused single-submit Verify + On-GPU CheckAccept + Commit + DF2 Ring Update!
         self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::B_PAIRS_BF16, &pairs_bytes[..byte_len])?;
         let pkt = Self::make_scalar_pkt(self.pos, self.inv_temp, self.rng_seed, batch, 1, 0, batch, 0);
         self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
         let prefill_s = self.active_prefill_batch();
-        let dt1 = self.rt.submit_slices_and_wait(
+        let vc_s = self.active_verify_commit();
+        let dt_total = self.rt.submit_slices_and_wait(
             bar0,
             bar1,
-            &[prefill_s, self.verify_head],
+            &[prefill_s, self.verify_head, vc_s, self.df_commit],
             2_000_000_000,
         )?;
 
@@ -5498,8 +5674,6 @@ impl Qwen4Engine {
             target_toks[i] = u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
         }
 
-        // 2. Acceptance: anchor (b=0) always produces target_toks[0]; each matching draft unlocks next!
-        //    For temp > 0, target_toks[b] uses exact Gumbel-max -> P(accept d)=p(d) and exact conditional resample!
         let mut accept_len = 1u32;
         while accept_len < batch {
             let idx = (accept_len - 1) as usize;
@@ -5509,23 +5683,12 @@ impl Qwen4Engine {
                 break;
             }
         }
-
-        // 3. Commit EXACT accept_len tokens to GDN conv/S, PLE conv, and DFlash2 5-layer KV rings!
-        let pkt_c = Self::make_scalar_pkt(self.pos, self.inv_temp, self.rng_seed, batch, 1, accept_len, accept_len, 0);
-        self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt_c)?;
-        let vc_s = self.active_verify_commit();
-        let dt2 = self.rt.submit_slices_and_wait(
-            bar0,
-            bar1,
-            &[vc_s, self.df_commit],
-            500_000_000,
-        )?;
         self.pos += accept_len;
         self.active_slots[0].pos = self.pos;
         for &tok in &target_toks[..(accept_len as usize).min(8)] {
             self.note_df_ctx_token(bar0, bar1, tok)?;
         }
-        Ok((accept_len, target_toks, dt1.saturating_add(dt2)))
+        Ok((accept_len, target_toks, dt_total))
     }
 
     /// Execute one or more tokens from the bulk `(embed_bf16[2*H B], ple_bf16[2*H B])` array.

@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "chaos"
 version = "0.1.0"
-source = "git+https://github.com/sub-net/chaOS#2c1ec8af872a1ed7ec281a0fadb8fed5d5bc43c5"
+source = "git+https://github.com/sub-net/chaOS#bcc3f12b7b425d78e94ef1d891dd065e56b0f40e"
 dependencies = [
  "chaos-crc32",
  "chaos-dma",
@@ -18,17 +18,17 @@ dependencies = [
 [[package]]
 name = "chaos-crc32"
 version = "0.1.0"
-source = "git+https://github.com/sub-net/chaOS#2c1ec8af872a1ed7ec281a0fadb8fed5d5bc43c5"
+source = "git+https://github.com/sub-net/chaOS#bcc3f12b7b425d78e94ef1d891dd065e56b0f40e"
 
 [[package]]
 name = "chaos-dma"
 version = "0.1.0"
-source = "git+https://github.com/sub-net/chaOS#2c1ec8af872a1ed7ec281a0fadb8fed5d5bc43c5"
+source = "git+https://github.com/sub-net/chaOS#bcc3f12b7b425d78e94ef1d891dd065e56b0f40e"
 
 [[package]]
 name = "chaos-drv-gb202"
 version = "0.1.0"
-source = "git+https://github.com/sub-net/chaOS#2c1ec8af872a1ed7ec281a0fadb8fed5d5bc43c5"
+source = "git+https://github.com/sub-net/chaOS#bcc3f12b7b425d78e94ef1d891dd065e56b0f40e"
 dependencies = [
  "chaos-dma",
  "chaos-pci",
@@ -37,16 +37,16 @@ dependencies = [
 [[package]]
 name = "chaos-ipc"
 version = "0.1.0"
-source = "git+https://github.com/sub-net/chaOS#2c1ec8af872a1ed7ec281a0fadb8fed5d5bc43c5"
+source = "git+https://github.com/sub-net/chaOS#bcc3f12b7b425d78e94ef1d891dd065e56b0f40e"
 
 [[package]]
 name = "chaos-pci"
 version = "0.1.0"
-source = "git+https://github.com/sub-net/chaOS#2c1ec8af872a1ed7ec281a0fadb8fed5d5bc43c5"
+source = "git+https://github.com/sub-net/chaOS#bcc3f12b7b425d78e94ef1d891dd065e56b0f40e"
 
 [[package]]
 name = "chaos-sn-mc-blackwell"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "chaos",
  "inference",
@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "host-proxy"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "chaos-drv-gb202",
  "chaos-ipc",
@@ -66,7 +66,7 @@ dependencies = [
 
 [[package]]
 name = "inference"
-version = "0.7.0"
+version = "0.8.0"
 
 [[package]]
 name = "itoa"

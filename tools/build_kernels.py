@@ -118,6 +118,11 @@ KERNEL_NAMES = [
     "k_quant_i8_to_nvfp4",
     "k_b_nvfp4_gemm_1w",
     "k_b_nvfp4_swiglu_1w",
+    "k_df_check_accept",
+    "k_mb_df_check_accept",
+    "k_tc_i8_gemm_mapped",
+    "k_tc_nvfp4_gemm",
+    "k_tc_nvfp4_swiglu",
 ]
 
 

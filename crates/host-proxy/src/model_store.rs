@@ -270,6 +270,7 @@ pub struct ShmClient {
     max_seq_len: u32,
     prefix_max_seq: usize,
     active_slots_cap: usize,
+    aux_slot_max_seq: usize,
     pf_cap: usize,
 }
 
@@ -294,12 +295,17 @@ impl ShmClient {
             max_seq_len: 131_072,
             prefix_max_seq: 32_768,
             active_slots_cap: 1,
+            aux_slot_max_seq: 32_768,
             pf_cap: 0,
         })
     }
 
     pub fn max_seq_len(&self) -> u32 {
         self.max_seq_len
+    }
+
+    pub fn aux_slot_max_seq(&self) -> usize {
+        self.aux_slot_max_seq
     }
 
     pub fn prefix_slot_count(&self) -> usize {
@@ -336,11 +342,17 @@ impl ShmClient {
         } else {
             0
         };
+        let aux_max_seq = if rp.len() >= 28 {
+            u32::from_le_bytes(rp[24..28].try_into().unwrap()) as usize
+        } else {
+            (max_seq as usize).min(32_768)
+        };
         self.prefix_slots = vec![None; slots];
         self.prefix_clock = 0;
         self.max_seq_len = max_seq.max(256);
         self.prefix_max_seq = prefix_max_seq.max(256);
         self.active_slots_cap = active_slots.clamp(1, MAX_BATCH_SLOTS);
+        self.aux_slot_max_seq = aux_max_seq.max(256);
         self.pf_cap = pf_cap;
         Ok((slots, self.max_seq_len, kv_tok_bytes))
     }
@@ -495,9 +507,21 @@ impl ShmClient {
         Ok(())
     }
 
-    /// Save the guest's current active session state into an LRU GDDR7 prefix-cache slot.
+    /// Save the guest's active slot 0 session state into an LRU GDDR7 prefix-cache slot.
     pub fn save_prefix_checkpoint(
         &mut self,
+        tokens: &[u32],
+        loop_depth: u32,
+        prev2: u32,
+        prev1: u32,
+    ) -> Result<u64, String> {
+        self.save_prefix_checkpoint_from_slot(0, tokens, loop_depth, prev2, prev1)
+    }
+
+    /// Save any active slot `active_slot_id` session state into an LRU GDDR7 prefix-cache slot.
+    pub fn save_prefix_checkpoint_from_slot(
+        &mut self,
+        active_slot_id: u32,
         tokens: &[u32],
         loop_depth: u32,
         prev2: u32,
@@ -536,9 +560,10 @@ impl ShmClient {
                 }
             }
         }
-        let mut p = [0u8; 8];
+        let mut p = [0u8; 12];
         p[0..4].copy_from_slice(&(target_idx as u32).to_le_bytes());
         p[4..8].copy_from_slice(&STEP_MODE_CACHE_SAVE.to_le_bytes());
+        p[8..12].copy_from_slice(&active_slot_id.to_le_bytes());
         let resp = self.rpc(MsgType::TokenStep, &p, Duration::from_secs(30))?;
         let rp = resp.payload_slice();
         let saved_pos = if rp.len() >= 4 {
