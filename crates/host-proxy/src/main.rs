@@ -440,13 +440,19 @@ fn main() -> ExitCode {
                     eprintln!("model load failed: {e}");
                     return ExitCode::FAILURE;
                 }
+            } else {
+                let _ = client.query_cache_info();
             }
 
             if cmd == "serve" {
+                let prefix_slots = client.prefix_slot_count();
+                let max_seq_len = client.max_seq_len();
                 let state = Arc::new(ServerState {
                     model_name,
                     default_loop_depth: loop_depth,
                     vram_mib,
+                    prefix_slots,
+                    max_seq_len,
                     model,
                     tokenizer,
                     client: Mutex::new(client),

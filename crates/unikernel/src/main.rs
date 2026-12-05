@@ -698,6 +698,64 @@ fn ipc_poll_loop(
                                     send_error(shm, msg.seq, 18);
                                 }
                             }
+                            inference::kernels::STEP_MODE_CACHE_SAVE => {
+                                match eng.save_prefix_slot(bar0, bar1.as_ref(), arg0) {
+                                    Ok((saved_pos, dma_ns)) => {
+                                        let mut out = [0u8; 12];
+                                        out[0..4].copy_from_slice(&saved_pos.to_le_bytes());
+                                        out[4..12].copy_from_slice(&dma_ns.to_le_bytes());
+                                        push_reply(shm, Message::new(MsgType::ModelAck, msg.seq, &out));
+                                    }
+                                    Err(err) => {
+                                        kprintln!("[q4]   CacheSave slot={} failed: {:?}", arg0, err);
+                                        send_error(shm, msg.seq, 19);
+                                    }
+                                }
+                            }
+                            inference::kernels::STEP_MODE_CACHE_RESTORE => {
+                                let temp = if p.len() >= 12 {
+                                    f32::from_le_bytes(p[8..12].try_into().unwrap())
+                                } else {
+                                    0.0
+                                };
+                                let seed = if p.len() >= 20 {
+                                    u64::from_le_bytes(p[12..20].try_into().unwrap())
+                                } else {
+                                    1
+                                };
+                                let req_loop_depth = if p.len() >= 24 {
+                                    u32::from_le_bytes(p[20..24].try_into().unwrap())
+                                } else {
+                                    0
+                                };
+                                match eng.restore_prefix_slot(
+                                    bar0,
+                                    bar1.as_ref(),
+                                    arg0,
+                                    temp,
+                                    seed,
+                                    req_loop_depth,
+                                ) {
+                                    Ok((restored_pos, dma_ns)) => {
+                                        let mut out = [0u8; 12];
+                                        out[0..4].copy_from_slice(&restored_pos.to_le_bytes());
+                                        out[4..12].copy_from_slice(&dma_ns.to_le_bytes());
+                                        push_reply(shm, Message::new(MsgType::ModelAck, msg.seq, &out));
+                                    }
+                                    Err(err) => {
+                                        kprintln!("[q4]   CacheRestore slot={} failed: {:?}", arg0, err);
+                                        send_error(shm, msg.seq, 20);
+                                    }
+                                }
+                            }
+                            inference::kernels::STEP_MODE_CACHE_INFO => {
+                                let (slots, max_seq, kv_tok_bytes) = eng.cache_info();
+                                let mut out = [0u8; 12];
+                                out[0..4].copy_from_slice(&slots.to_le_bytes());
+                                out[4..8].copy_from_slice(&max_seq.to_le_bytes());
+                                out[8..12].copy_from_slice(&kv_tok_bytes.to_le_bytes());
+                                push_reply(shm, Message::new(MsgType::ModelAck, msg.seq, &out));
+                            }
                             _ => {
                                 let tok_count = arg0;
                                 let want_sample = mode != 0;

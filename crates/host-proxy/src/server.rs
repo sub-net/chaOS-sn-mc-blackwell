@@ -14,12 +14,16 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::model_store::{MappedModel, ShmClient};
-use crate::tokenizer::{Qwen4Tokenizer, StreamDecoder, TOK_ENDOFTEXT, TOK_THINK_END, TOK_THINK_START};
+use crate::tokenizer::{
+    Qwen4Tokenizer, StreamDecoder, TOK_ENDOFTEXT, TOK_IM_START, TOK_THINK_END, TOK_THINK_START,
+};
 
 pub struct ServerState {
     pub model_name: String,
     pub default_loop_depth: u32,
     pub vram_mib: u64,
+    pub prefix_slots: usize,
+    pub max_seq_len: u32,
     pub model: MappedModel,
     pub tokenizer: Qwen4Tokenizer,
     pub client: Mutex<ShmClient>,
@@ -176,6 +180,8 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     "model": state.model_name,
                     "backend": "chaOS-Ring0-GB202",
                     "vram_mib": state.vram_mib,
+                    "prefix_slots": state.prefix_slots,
+                    "max_seq_len": state.max_seq_len,
                 }),
             );
         }
@@ -301,30 +307,52 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
         .map(|h| h.ple_eos_token_id)
         .unwrap_or(TOK_ENDOFTEXT);
 
-    let mut client = state.client.lock().unwrap();
-    let wall_t0 = Instant::now();
-    if let Err(e) = client.reset_session(temperature, seed, req_loop_depth) {
-        write_json_response(
-            stream,
-            "500 Internal Server Error",
-            &json!({"error": {"message": e}}),
-        );
-        return;
+    // Identify exact message boundary before the last user turn so shared system/context prefixes cache cleanly.
+    let mut im_starts: Vec<usize> = prompt_tokens
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &t)| if t == TOK_IM_START { Some(idx) } else { None })
+        .collect();
+    let mut split_points: Vec<usize> = Vec::new();
+    // Last `<|im_start|>` is `assistant`; second-to-last is the latest user message.
+    if im_starts.len() >= 3 {
+        let before_last_user = im_starts[im_starts.len() - 2];
+        if before_last_user >= 64 {
+            split_points.push(before_last_user);
+        }
     }
+    im_starts.clear();
 
-    let (first_tok, prefill_gpu_ns, mut prev2, mut prev1) =
-        match client.prefill(&state.model, &prompt_tokens, eos_id) {
-            Ok(v) => v,
-            Err(e) => {
-                write_json_response(
-                    stream,
-                    "500 Internal Server Error",
-                    &json!({"error": {"message": e}}),
-                );
-                return;
-            }
-        };
+    let mut client = state.client.lock().unwrap();
+    let max_seq_len = client.max_seq_len() as usize;
+    let wall_t0 = Instant::now();
+    let pf = match client.prefill_cached(
+        &state.model,
+        &prompt_tokens,
+        eos_id,
+        temperature,
+        seed,
+        req_loop_depth,
+        &split_points,
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            write_json_response(
+                stream,
+                "500 Internal Server Error",
+                &json!({"error": {"message": e}}),
+            );
+            return;
+        }
+    };
+    let first_tok = pf.first_tok;
+    let prefill_gpu_ns = pf.prefill_gpu_ns;
+    let cached_tokens = pf.cached_tokens;
+    let cache_restore_ms = (pf.restore_ns as f64) * 1e-6;
+    let mut prev2 = pf.prev2;
+    let mut prev1 = pf.prev1;
     let ttft_ms = wall_t0.elapsed().as_secs_f64() * 1e3;
+    let mut committed_tokens: Vec<u32> = prompt_tokens.clone();
 
     if is_stream {
         let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
@@ -357,7 +385,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
             Some(t) => t,
             None => {
                 let rem = (max_tokens - comp_tokens) as usize;
-                if use_dflash2 && rem >= 2 && (prompt_len + (comp_tokens as usize) + 8) < 16_384 {
+                if use_dflash2 && rem >= 2 && (committed_tokens.len() + 8) < max_seq_len {
                     match client.decode_dflash2(&state.model, prev2, prev1, last_tok, eos_id, rem) {
                         Ok((toks, dt_ns, np2, np1)) => {
                             decode_gpu_ns = decode_gpu_ns.saturating_add(dt_ns);
@@ -365,6 +393,11 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
                             prev1 = np1;
                             spec_rounds += 1;
                             spec_accepted += toks.len() as u32;
+                            // Exact tokens committed to GPU state: `[anchor, toks[0..toks.len()-1]]`.
+                            committed_tokens.push(last_tok);
+                            for &t in &toks[..toks.len().saturating_sub(1)] {
+                                committed_tokens.push(t);
+                            }
                             for t in toks {
                                 pending.push_back(t);
                             }
@@ -384,6 +417,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
                             decode_gpu_ns = decode_gpu_ns.saturating_add(dt_ns);
                             prev2 = np2;
                             prev1 = np1;
+                            committed_tokens.push(last_tok);
                             next_tok
                         }
                         Err(e) => {
@@ -479,6 +513,11 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
         }
     }
 
+    // If generation ended cleanly with no post-stop draft tokens committed, snapshot Turn state for Turn N+1!
+    if committed_tokens.len() > prompt_len && pending.is_empty() && committed_tokens.len() >= 64 {
+        let _ = client.save_prefix_checkpoint(&committed_tokens, req_loop_depth, prev2, prev1);
+    }
+
     let tail_t = dec_think.flush();
     let tail_c = dec_content.flush();
     full_think.push_str(&tail_t);
@@ -493,8 +532,10 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
         1.0
     };
     eprintln!(
-        "[req]  prompt={} tok ({:.1}ms TTFT)  gen={} tok ({:.1} tok/s wall, {:.1} tok/s GPU, df2_acc={:.2}/8)  finish={}",
+        "[req]  prompt={} tok (cached={} tok, restore={:.2}ms, {:.1}ms TTFT)  gen={} tok ({:.1} tok/s wall, {:.1} tok/s GPU, df2_acc={:.2}/8)  finish={}",
         prompt_len,
+        cached_tokens,
+        cache_restore_ms,
         ttft_ms,
         comp_tokens,
         decode_tps,
@@ -528,6 +569,9 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
                     "prompt_tokens": prompt_len,
                     "completion_tokens": comp_tokens,
                     "total_tokens": total_tokens,
+                    "prompt_tokens_details": {
+                        "cached_tokens": cached_tokens,
+                    },
                 })
             } else {
                 Value::Null
@@ -567,10 +611,15 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
                 "prompt_tokens": prompt_len,
                 "completion_tokens": comp_tokens,
                 "total_tokens": total_tokens,
+                "prompt_tokens_details": {
+                    "cached_tokens": cached_tokens,
+                },
             },
             "timings": {
                 "ttft_ms": ttft_ms,
                 "prefill_gpu_ms": (prefill_gpu_ns as f64) * 1e-6,
+                "cache_restore_ms": cache_restore_ms,
+                "prefix_hit_tokens": cached_tokens,
                 "decode_gpu_ms": (decode_gpu_ns as f64) * 1e-6,
                 "decode_tok_per_s": decode_tps,
             }

@@ -14,6 +14,9 @@ pub const STEP_MODE_SAMPLE: u32 = 1;
 pub const STEP_MODE_DF_MASK_INIT: u32 = 2;
 pub const STEP_MODE_DF_DRAFT: u32 = 3;
 pub const STEP_MODE_DF_VERIFY: u32 = 4;
+pub const STEP_MODE_CACHE_SAVE: u32 = 5;
+pub const STEP_MODE_CACHE_RESTORE: u32 = 6;
+pub const STEP_MODE_CACHE_INFO: u32 = 7;
 
 /// Canonical kernel indices matching `tools/build_kernels.py` `KERNEL_NAMES`.
 #[repr(usize)]

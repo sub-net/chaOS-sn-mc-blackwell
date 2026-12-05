@@ -10,7 +10,29 @@ use std::time::{Duration, Instant};
 
 use chaos_ipc::{BULK_CHUNK_MAX, BULK_OFFSET, Message, MsgType, ShmLayout};
 use inference::format::{ModelHeader, build_ple_lut, ple_lookup_bf16_bytes};
-use inference::kernels::{STEP_MODE_DF_DRAFT, STEP_MODE_DF_MASK_INIT, STEP_MODE_DF_VERIFY};
+use inference::kernels::{
+    STEP_MODE_CACHE_INFO, STEP_MODE_CACHE_RESTORE, STEP_MODE_CACHE_SAVE, STEP_MODE_DF_DRAFT,
+    STEP_MODE_DF_MASK_INIT, STEP_MODE_DF_VERIFY,
+};
+
+#[derive(Debug, Clone)]
+struct PrefixEntry {
+    tokens: Vec<u32>,
+    loop_depth: u32,
+    prev2: u32,
+    prev1: u32,
+    last_used: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PrefillResult {
+    pub first_tok: u32,
+    pub prefill_gpu_ns: u64,
+    pub restore_ns: u64,
+    pub cached_tokens: usize,
+    pub prev2: u32,
+    pub prev1: u32,
+}
 
 pub struct MappedModel {
     ptr: *const u8,
@@ -169,6 +191,9 @@ pub struct ShmClient {
     base_ptr: *mut u8,
     len: usize,
     seq: AtomicU64,
+    prefix_slots: Vec<Option<PrefixEntry>>,
+    prefix_clock: u64,
+    max_seq_len: u32,
 }
 
 // SAFETY: Synchronized externally behind a `Mutex<ShmClient>` for serialized GPU access.
@@ -187,7 +212,35 @@ impl ShmClient {
             base_ptr,
             len,
             seq: AtomicU64::new(100),
+            prefix_slots: Vec::new(),
+            prefix_clock: 0,
+            max_seq_len: 16_384,
         })
+    }
+
+    pub fn max_seq_len(&self) -> u32 {
+        self.max_seq_len
+    }
+
+    pub fn prefix_slot_count(&self) -> usize {
+        self.prefix_slots.len()
+    }
+
+    pub fn query_cache_info(&mut self) -> Result<(usize, u32, u32), String> {
+        let mut p = [0u8; 8];
+        p[4..8].copy_from_slice(&STEP_MODE_CACHE_INFO.to_le_bytes());
+        let resp = self.rpc(MsgType::TokenStep, &p, Duration::from_secs(10))?;
+        let rp = resp.payload_slice();
+        if rp.len() < 12 {
+            return Err("truncated CacheInfo reply".into());
+        }
+        let slots = u32::from_le_bytes(rp[0..4].try_into().unwrap()) as usize;
+        let max_seq = u32::from_le_bytes(rp[4..8].try_into().unwrap());
+        let kv_tok_bytes = u32::from_le_bytes(rp[8..12].try_into().unwrap());
+        self.prefix_slots = vec![None; slots];
+        self.prefix_clock = 0;
+        self.max_seq_len = max_seq.max(256);
+        Ok((slots, self.max_seq_len, kv_tok_bytes))
     }
 
     #[inline]
@@ -314,12 +367,17 @@ impl ShmClient {
         } else {
             1
         };
+        let (cache_slots, eff_max_seq, kv_tok_bytes) =
+            self.query_cache_info().unwrap_or((0, max_seq_len, 512));
         eprintln!(
-            "[load] READY in {:.2}s ({} pre-recorded sm_120a QMDs, dflash2={}, loop_T={})",
+            "[load] READY in {:.2}s ({} pre-recorded sm_120a QMDs, dflash2={}, loop_T={}, prefix_slots={}, max_seq={}, kv_row={}B)",
             t0.elapsed().as_secs_f64(),
             n_qmds,
             hdr.dflash2.present != 0,
             effective_loop,
+            cache_slots,
+            eff_max_seq,
+            kv_tok_bytes,
         );
         Ok(n_qmds)
     }
@@ -331,6 +389,246 @@ impl ShmClient {
         p[12..16].copy_from_slice(&loop_depth.to_le_bytes());
         let _ = self.rpc(MsgType::SessionReset, &p, Duration::from_secs(10))?;
         Ok(())
+    }
+
+    /// Save the guest's current active session state into an LRU GDDR7 prefix-cache slot.
+    pub fn save_prefix_checkpoint(
+        &mut self,
+        tokens: &[u32],
+        loop_depth: u32,
+        prev2: u32,
+        prev1: u32,
+    ) -> Result<u64, String> {
+        if self.prefix_slots.is_empty() || tokens.len() < 32 {
+            return Ok(0);
+        }
+        // If an identical `(tokens, loop_depth)` is already cached, just refresh LRU.
+        for slot in &mut self.prefix_slots {
+            if let Some(ent) = slot.as_mut() {
+                if ent.loop_depth == loop_depth && ent.tokens.as_slice() == tokens {
+                    self.prefix_clock = self.prefix_clock.wrapping_add(1);
+                    ent.last_used = self.prefix_clock;
+                    return Ok(0);
+                }
+            }
+        }
+        // Pick first empty slot, or evict least-recently-used slot.
+        let mut target_idx = 0usize;
+        let mut best_lru = u64::MAX;
+        for (idx, slot) in self.prefix_slots.iter().enumerate() {
+            match slot {
+                None => {
+                    target_idx = idx;
+                    break;
+                }
+                Some(ent) => {
+                    if ent.last_used < best_lru {
+                        best_lru = ent.last_used;
+                        target_idx = idx;
+                    }
+                }
+            }
+        }
+        let mut p = [0u8; 8];
+        p[0..4].copy_from_slice(&(target_idx as u32).to_le_bytes());
+        p[4..8].copy_from_slice(&STEP_MODE_CACHE_SAVE.to_le_bytes());
+        let resp = self.rpc(MsgType::TokenStep, &p, Duration::from_secs(30))?;
+        let rp = resp.payload_slice();
+        let saved_pos = if rp.len() >= 4 {
+            u32::from_le_bytes(rp[0..4].try_into().unwrap()) as usize
+        } else {
+            0
+        };
+        let dma_ns = if rp.len() >= 12 {
+            u64::from_le_bytes(rp[4..12].try_into().unwrap())
+        } else {
+            0
+        };
+        if saved_pos == tokens.len() {
+            self.prefix_clock = self.prefix_clock.wrapping_add(1);
+            self.prefix_slots[target_idx] = Some(PrefixEntry {
+                tokens: tokens.to_vec(),
+                loop_depth,
+                prev2,
+                prev1,
+                last_used: self.prefix_clock,
+            });
+        }
+        Ok(dma_ns)
+    }
+
+    fn step_prefill_range(
+        &mut self,
+        model: &MappedModel,
+        tokens: &[u32],
+        eos_id: u32,
+        mut prev2: u32,
+        mut prev1: u32,
+        want_sample_last: bool,
+    ) -> Result<(u32, u64, u32, u32), String> {
+        const BATCH_MAX: usize = 512; // 512 * 8 KiB = 4 MiB (< 8 MiB bulk buffer)
+        let mut total_gpu_ns = 0u64;
+        let mut sampled = 0u32;
+        let mut i = 0usize;
+        while i < tokens.len() {
+            let n = (tokens.len() - i).min(BATCH_MAX);
+            let is_last = want_sample_last && (i + n == tokens.len());
+            {
+                let bulk = self.bulk_mut(n * 8192);
+                for k in 0..n {
+                    let cur = tokens[i + k];
+                    model.fill_token_pair(prev2, prev1, cur, &mut bulk[k * 8192..(k + 1) * 8192]);
+                    if cur == eos_id {
+                        prev2 = eos_id;
+                        prev1 = eos_id;
+                    } else {
+                        prev2 = prev1;
+                        prev1 = cur;
+                    }
+                }
+            }
+            let mut p = [0u8; 8];
+            p[0..4].copy_from_slice(&(n as u32).to_le_bytes());
+            p[4..8].copy_from_slice(&(if is_last { 1u32 } else { 0u32 }).to_le_bytes());
+            let resp = self.rpc(MsgType::TokenStep, &p, Duration::from_secs(120))?;
+            let rp = resp.payload_slice();
+            if rp.len() >= 12 {
+                sampled = u32::from_le_bytes(rp[0..4].try_into().unwrap());
+                total_gpu_ns = total_gpu_ns
+                    .saturating_add(u64::from_le_bytes(rp[4..12].try_into().unwrap()));
+            }
+            i += n;
+        }
+        Ok((sampled, total_gpu_ns, prev2, prev1))
+    }
+
+    /// Prefill `tokens` with GDDR7 prefix-cache lookup, restore, and block/boundary checkpointing.
+    pub fn prefill_cached(
+        &mut self,
+        model: &MappedModel,
+        tokens: &[u32],
+        eos_id: u32,
+        temperature: f32,
+        seed: u64,
+        loop_depth: u32,
+        split_points: &[usize],
+    ) -> Result<PrefillResult, String> {
+        if tokens.is_empty() {
+            return Err("empty prompt".into());
+        }
+        let n_tok = tokens.len();
+
+        // 1. Find longest strict prefix match (`cached_len < n_tok`) with matching `loop_depth`.
+        let mut best: Option<(usize, usize, u32, u32)> = None;
+        for (idx, slot) in self.prefix_slots.iter().enumerate() {
+            if let Some(ent) = slot {
+                let clen = ent.tokens.len();
+                if ent.loop_depth == loop_depth
+                    && clen > 0
+                    && clen < n_tok
+                    && tokens.starts_with(&ent.tokens)
+                {
+                    if best.is_none_or(|b| clen > b.1) {
+                        best = Some((idx, clen, ent.prev2, ent.prev1));
+                    }
+                }
+            }
+        }
+
+        let (mut cur_pos, mut prev2, mut prev1, restore_ns, cached_tokens) =
+            if let Some((slot_idx, hit_len, p2, p1)) = best {
+                let mut rp_req = [0u8; 24];
+                rp_req[0..4].copy_from_slice(&(slot_idx as u32).to_le_bytes());
+                rp_req[4..8].copy_from_slice(&STEP_MODE_CACHE_RESTORE.to_le_bytes());
+                rp_req[8..12].copy_from_slice(&temperature.to_le_bytes());
+                rp_req[12..20].copy_from_slice(&seed.to_le_bytes());
+                rp_req[20..24].copy_from_slice(&loop_depth.to_le_bytes());
+                let resp = self.rpc(MsgType::TokenStep, &rp_req, Duration::from_secs(30))?;
+                let rp = resp.payload_slice();
+                let restored_pos = if rp.len() >= 4 {
+                    u32::from_le_bytes(rp[0..4].try_into().unwrap()) as usize
+                } else {
+                    0
+                };
+                let dma_ns = if rp.len() >= 12 {
+                    u64::from_le_bytes(rp[4..12].try_into().unwrap())
+                } else {
+                    0
+                };
+                if restored_pos == hit_len {
+                    self.prefix_clock = self.prefix_clock.wrapping_add(1);
+                    if let Some(ent) = self.prefix_slots[slot_idx].as_mut() {
+                        ent.last_used = self.prefix_clock;
+                    }
+                    (hit_len, p2, p1, dma_ns, hit_len)
+                } else {
+                    self.reset_session(temperature, seed, loop_depth)?;
+                    (0, eos_id, eos_id, 0, 0)
+                }
+            } else {
+                self.reset_session(temperature, seed, loop_depth)?;
+                (0, eos_id, eos_id, 0, 0)
+            };
+
+        // 2. Build sorted checkpoint boundaries strictly inside `(cur_pos .. n_tok)`.
+        let mut cps: Vec<usize> = Vec::new();
+        if !self.prefix_slots.is_empty() && n_tok >= 32 {
+            for &sp in split_points {
+                if sp >= 64 && sp > cur_pos && sp < n_tok {
+                    cps.push(sp);
+                }
+            }
+            let mut blk = ((cur_pos / 2048) + 1) * 2048;
+            while blk < n_tok - 1 {
+                cps.push(blk);
+                blk += 2048;
+            }
+            if n_tok - 1 > cur_pos && n_tok - 1 >= 32 {
+                cps.push(n_tok - 1);
+            }
+            cps.sort_unstable();
+            cps.dedup();
+        }
+
+        // 3. Prefill up to each checkpoint and save snapshot in GDDR7.
+        let mut total_gpu_ns = 0u64;
+        for cp in cps {
+            if cp > cur_pos {
+                let (_, dt, p2, p1) = self.step_prefill_range(
+                    model,
+                    &tokens[cur_pos..cp],
+                    eos_id,
+                    prev2,
+                    prev1,
+                    false,
+                )?;
+                total_gpu_ns = total_gpu_ns.saturating_add(dt);
+                prev2 = p2;
+                prev1 = p1;
+                cur_pos = cp;
+                let _ = self.save_prefix_checkpoint(&tokens[..cp], loop_depth, prev2, prev1);
+            }
+        }
+
+        // 4. Prefill remaining tail (at least the final token) and sample `first_tok`.
+        let (first_tok, dt, p2, p1) = self.step_prefill_range(
+            model,
+            &tokens[cur_pos..n_tok],
+            eos_id,
+            prev2,
+            prev1,
+            true,
+        )?;
+        total_gpu_ns = total_gpu_ns.saturating_add(dt);
+
+        Ok(PrefillResult {
+            first_tok,
+            prefill_gpu_ns: total_gpu_ns,
+            restore_ns,
+            cached_tokens,
+            prev2: p2,
+            prev1: p1,
+        })
     }
 
     /// Prefill a slice of prompt tokens in batched chunks (up to 512 tokens per IPC call)

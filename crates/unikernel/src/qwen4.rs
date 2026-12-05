@@ -30,6 +30,22 @@ use inference::kernels::{
 
 /// Default KV cache capacity in tokens (16,384 tokens -> 320 MiB BF16 across 10 QSA layers).
 pub const DEFAULT_MAX_SEQ_LEN: u32 = 16_384;
+/// Maximum GDDR7 VRAM prefix-cache checkpoint slots allocated from spare VRAM.
+pub const MAX_PREFIX_SLOTS: usize = 16;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct PrefixSlot {
+    gdn_s_va: u64,
+    gdn_conv_va: u64,
+    ple_conv_va: u64,
+    df_k_ring_va: u64,
+    df_v_ring_va: u64,
+    k_cache_va: u64,
+    v_cache_va: u64,
+    saved_pos: u32,
+    use_t1: bool,
+    valid: bool,
+}
 
 /// Static BSS storage for `ModelHeader` (~9.5 KiB) so we never touch the Ring-0 stack.
 #[repr(C, align(8))]
@@ -55,10 +71,18 @@ pub struct Qwen4Engine {
     ple_conv_bytes: u64,
     k_cache_va: u64,
     v_cache_va: u64,
+    n_gdn_total: u32,
+    n_qsa_total: u32,
+    n_gdn_t1: u32,
+    n_qsa_t1: u32,
+    kv_token_bytes: u32,
     df_va: u64,
     df_enabled: bool,
     loop_depth: u32,
     n_gdn_active: u32,
+
+    prefix_slots: [PrefixSlot; MAX_PREFIX_SLOTS],
+    num_prefix_slots: usize,
 
     decode_body: GraphSlice,
     decode_head: GraphSlice,
@@ -129,10 +153,17 @@ impl Qwen4Engine {
             ple_conv_bytes: 0,
             k_cache_va: 0,
             v_cache_va: 0,
+            n_gdn_total: 0,
+            n_qsa_total: 0,
+            n_gdn_t1: 0,
+            n_qsa_t1: 0,
+            kv_token_bytes: 256 * 2,
             df_va: 0,
             df_enabled: false,
             loop_depth: 1,
             n_gdn_active: 30,
+            prefix_slots: [PrefixSlot::default(); MAX_PREFIX_SLOTS],
+            num_prefix_slots: 0,
             decode_body: GraphSlice::default(),
             decode_head: GraphSlice::default(),
             prefill_batch: GraphSlice::default(),
@@ -250,6 +281,8 @@ impl Qwen4Engine {
                     n_gdn += 1;
                 }
             }
+            let n_gdn_t1 = n_gdn as u32;
+            let n_qsa_t1 = n_qsa as u32;
             if max_supported_passes > 1 {
                 let cs = hdr.loop_adapter.core_start as usize;
                 let ce = (hdr.loop_adapter.core_end as usize).min(NUM_LAYERS);
@@ -279,13 +312,57 @@ impl Qwen4Engine {
             let (_, ple_conv_va) =
                 self.rt.alloc_vram_mapped_deferred(bar0, ple_conv_bytes, 0x1000)?;
 
-            let kv_bytes = n_qsa * 2 * (max_seq as u64) * 256 * 2;
+            let kv_tok_bytes = 256u64 * 2;
+            let kv_bytes = n_qsa * 2 * (max_seq as u64) * kv_tok_bytes;
             let (_, k_cache_va) =
                 self.rt.alloc_vram_mapped_deferred(bar0, kv_bytes, 2 * 1024 * 1024)?;
             let (_, v_cache_va) =
                 self.rt.alloc_vram_mapped_deferred(bar0, kv_bytes, 2 * 1024 * 1024)?;
             let (_, df_va) =
                 self.rt.alloc_vram_mapped_deferred(bar0, df::ARENA_BYTES, 2 * 1024 * 1024)?;
+
+            // Allocate GDDR7 prefix-cache checkpoint slots from spare VRAM (leaving >= 1.5 GiB headroom).
+            let df_ring_bytes = (DF2_NUM_LAYERS as u64) * df::RING_LAYER_STRIDE;
+            let align2m = |x: u64| (x + (2 * 1024 * 1024 - 1)) & !(2 * 1024 * 1024 - 1);
+            let slot_est = align2m(gdn_s_bytes)
+                + align2m(gdn_conv_bytes)
+                + align2m(ple_conv_bytes)
+                + align2m(df_ring_bytes) * 2
+                + align2m(kv_bytes) * 2;
+            let reserve_bytes: u64 = 1536 * 1024 * 1024;
+            let mut allocated_slots = 0usize;
+            while allocated_slots < MAX_PREFIX_SLOTS
+                && self.rt.free_vram_bytes() >= slot_est.saturating_add(reserve_bytes)
+            {
+                let (_, s_gdn_s) =
+                    self.rt.alloc_vram_mapped_deferred(bar0, gdn_s_bytes, 2 * 1024 * 1024)?;
+                let (_, s_gdn_conv) =
+                    self.rt.alloc_vram_mapped_deferred(bar0, gdn_conv_bytes, 2 * 1024 * 1024)?;
+                let (_, s_ple_conv) =
+                    self.rt.alloc_vram_mapped_deferred(bar0, ple_conv_bytes, 0x1000)?;
+                let (_, s_df_k) =
+                    self.rt.alloc_vram_mapped_deferred(bar0, df_ring_bytes, 2 * 1024 * 1024)?;
+                let (_, s_df_v) =
+                    self.rt.alloc_vram_mapped_deferred(bar0, df_ring_bytes, 2 * 1024 * 1024)?;
+                let (_, s_k) =
+                    self.rt.alloc_vram_mapped_deferred(bar0, kv_bytes, 2 * 1024 * 1024)?;
+                let (_, s_v) =
+                    self.rt.alloc_vram_mapped_deferred(bar0, kv_bytes, 2 * 1024 * 1024)?;
+                self.prefix_slots[allocated_slots] = PrefixSlot {
+                    gdn_s_va: s_gdn_s,
+                    gdn_conv_va: s_gdn_conv,
+                    ple_conv_va: s_ple_conv,
+                    df_k_ring_va: s_df_k,
+                    df_v_ring_va: s_df_v,
+                    k_cache_va: s_k,
+                    v_cache_va: s_v,
+                    saved_pos: 0,
+                    use_t1: false,
+                    valid: false,
+                };
+                allocated_slots += 1;
+            }
+            self.num_prefix_slots = allocated_slots;
 
             self.rt.flush_mmu(bar0)?;
 
@@ -299,6 +376,11 @@ impl Qwen4Engine {
             self.ple_conv_bytes = ple_conv_bytes;
             self.k_cache_va = k_cache_va;
             self.v_cache_va = v_cache_va;
+            self.n_gdn_total = n_gdn as u32;
+            self.n_qsa_total = n_qsa as u32;
+            self.n_gdn_t1 = n_gdn_t1;
+            self.n_qsa_t1 = n_qsa_t1;
+            self.kv_token_bytes = kv_tok_bytes as u32;
             self.df_va = df_va;
             self.max_seq_len = max_seq;
 
@@ -308,7 +390,7 @@ impl Qwen4Engine {
             self.rt.memset_vram_dma(bar0, bar1, df_va, df::ARENA_BYTES, 0)?;
 
             kprintln!(
-                "[q4]   VRAM mapped: weights={} MiB @ {:#x} | GDN({} slots)={} MiB | KV({} slots, {} tok)={} MiB | DF2={} MiB (df2={} loop_T={}/{})",
+                "[q4]   VRAM mapped: weights={} MiB @ {:#x} | GDN({} slots)={} MiB | KV({} slots, {} tok)={} MiB | DF2={} MiB | PrefixCache={} slots ({} MiB free) (df2={} loop_T={}/{})",
                 w_bytes / (1024 * 1024),
                 weights_va,
                 n_gdn,
@@ -317,6 +399,8 @@ impl Qwen4Engine {
                 max_seq,
                 (kv_bytes * 2) / (1024 * 1024),
                 df::ARENA_BYTES / (1024 * 1024),
+                allocated_slots,
+                self.rt.free_vram_bytes() / (1024 * 1024),
                 hdr.dflash2.present != 0,
                 active_loop_depth,
                 max_supported_passes,
@@ -2402,6 +2486,113 @@ impl Qwen4Engine {
         self.rt.memset_vram_dma(bar0, bar1, self.gdn_conv_va, self.gdn_conv_bytes, 0)?;
         self.rt.memset_vram_dma(bar0, bar1, self.ple_conv_va, self.ple_conv_bytes, 0)?;
         Ok(())
+    }
+
+    /// Return `(num_prefix_slots, max_seq_len, kv_token_bytes)` for host prefix cache discovery.
+    pub fn cache_info(&self) -> (u32, u32, u32) {
+        (self.num_prefix_slots as u32, self.max_seq_len, self.kv_token_bytes)
+    }
+
+    fn copy_prefix_state(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot_idx: usize,
+        pos: u32,
+        use_t1: bool,
+        save: bool,
+    ) -> Result<u64, ExecError> {
+        if slot_idx >= self.num_prefix_slots {
+            return Err(ExecError::DmaOutOfMemory);
+        }
+        let slot = self.prefix_slots[slot_idx];
+        let n_gdn = if use_t1 { self.n_gdn_t1 } else { self.n_gdn_total } as u64;
+        let n_qsa = if use_t1 { self.n_qsa_t1 } else { self.n_qsa_total } as usize;
+        let gdn_s_len = n_gdn * 32 * 128 * 128 * 4;
+        let gdn_conv_len = n_gdn * 8192 * 3 * 4;
+        let ple_len = self.ple_conv_bytes;
+        let df_ring_len = (DF2_NUM_LAYERS as u64) * df::RING_LAYER_STRIDE;
+
+        // 2 (gdn_s, gdn_conv) + 1 (ple) + 2 (df rings) + up to 24*2*2 (QSA K/V heads) <= 104 ops.
+        let mut ops = [(0u64, 0u64, 0u64); 128];
+        let mut n_ops = 0usize;
+        let mut push_op = |a: u64, b: u64, len: u64| {
+            if len > 0 && n_ops < ops.len() {
+                // save: dst=slot (b), src=active (a); restore: dst=active (a), src=slot (b).
+                ops[n_ops] = if save { (b, a, len) } else { (a, b, len) };
+                n_ops += 1;
+            }
+        };
+
+        push_op(self.gdn_s_va, slot.gdn_s_va, gdn_s_len);
+        push_op(self.gdn_conv_va, slot.gdn_conv_va, gdn_conv_len);
+        push_op(self.ple_conv_va, slot.ple_conv_va, ple_len);
+        if self.df_enabled {
+            push_op(self.df_va + df::K_RING, slot.df_k_ring_va, df_ring_len);
+            push_op(self.df_va + df::V_RING, slot.df_v_ring_va, df_ring_len);
+        }
+
+        let head_stride = (self.max_seq_len as u64) * (self.kv_token_bytes as u64);
+        let copy_len = (pos as u64) * (self.kv_token_bytes as u64);
+        if copy_len > 0 {
+            let n_heads = n_qsa * 2;
+            for h in 0..n_heads {
+                let off = (h as u64) * head_stride;
+                push_op(self.k_cache_va + off, slot.k_cache_va + off, copy_len);
+                push_op(self.v_cache_va + off, slot.v_cache_va + off, copy_len);
+            }
+        }
+
+        let t0 = chaos::time::now_ns();
+        self.rt.copy_vram_dma_batch(bar0, bar1, &ops[..n_ops])?;
+        Ok(chaos::time::now_ns().saturating_sub(t0))
+    }
+
+    /// Snapshot current active GDN/PLE/DFlash2/QSA-KV state into GDDR7 prefix cache slot `slot_id`.
+    pub fn save_prefix_slot(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot_id: u32,
+    ) -> Result<(u32, u64), ExecError> {
+        let idx = slot_id as usize;
+        if !self.graph_ready || idx >= self.num_prefix_slots || self.pos == 0 {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let pos = self.pos;
+        let use_t1 = self.active_use_t1;
+        let dt_ns = self.copy_prefix_state(bar0, bar1, idx, pos, use_t1, true)?;
+        self.prefix_slots[idx].saved_pos = pos;
+        self.prefix_slots[idx].use_t1 = use_t1;
+        self.prefix_slots[idx].valid = true;
+        Ok((pos, dt_ns))
+    }
+
+    /// Restore a GDDR7 prefix cache slot into active session state and configure sampling params.
+    pub fn restore_prefix_slot(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot_id: u32,
+        temp: f32,
+        seed: u64,
+        req_loop_depth: u32,
+    ) -> Result<(u32, u64), ExecError> {
+        let idx = slot_id as usize;
+        if !self.graph_ready || idx >= self.num_prefix_slots {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let slot = self.prefix_slots[idx];
+        let want_t1 = self.has_dual_t1 && req_loop_depth == 1;
+        if !slot.valid || slot.use_t1 != want_t1 {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let dt_ns = self.copy_prefix_state(bar0, bar1, idx, slot.saved_pos, want_t1, false)?;
+        self.pos = slot.saved_pos;
+        self.inv_temp = if temp > 1e-5 { 1.0 / temp } else { 0.0 };
+        self.rng_seed = seed.max(1);
+        self.active_use_t1 = want_t1;
+        Ok((slot.saved_pos, dt_ns))
     }
 
     /// Upload the static `<|MASK|>` BF16 embedding row (4096 B) once for DFlash2 drafting.

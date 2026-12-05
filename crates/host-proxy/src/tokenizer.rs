@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 pub const TOK_ENDOFTEXT: u32 = 248_044;
+pub const TOK_IM_START: u32 = 248_045;
 pub const TOK_IM_END: u32 = 248_046;
 pub const TOK_THINK_START: u32 = 248_068;
 pub const TOK_THINK_END: u32 = 248_069;
