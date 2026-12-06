@@ -4,36 +4,39 @@ Bare-metal Ring-0 Rust LLM inference engine for **Qwen4-35B-A3B NVFP4** and **Qw
 
 No Linux guest OS. No NVIDIA kernel module inside the VM. No CUDA runtime. No Python at serving time.
 
-## Measured Blackwell Performance (`v0.8.0`)
+## Measured Blackwell Performance (`v0.9.0`)
 
 ### 1. NVIDIA RTX 5090 (`32 GiB`, `450 W` TGP cap) — `Qwen4-35B-A3B` (`40L / 2048H / 256E / K=8` + `DFlash2 Turbo` + `Looped T=3`)
 
-Single RTX 5090 via PCIe VFIO passthrough (`3.54 s` cold load at `6.02 GiB/s`, SKED hardware-chained `sm_120a` QMDs with hardware QMD v5.0 PDL latches + `CWD_MEMBAR_TASK_CHASING` + `PROGRAM_PREFETCH` + `c[0x0]` `PREFETCH_PRE`, `102` zero-spill kernels, `128K` NVFP4 KV context, `PfCap=2048`, `15` prefix slots, `4` active batch slots, live Ring-0 GSP-RM die temperature `36–51 °C` + Prometheus `/metrics`, `14/14` accuracy and `14/14` replay determinism on both `T=1` and `T=3`):
+Single RTX 5090 via PCIe VFIO passthrough (`3.54 s` cold load at `6.02 GiB/s`, SKED hardware-chained `sm_120a` QMDs with hardware QMD v5.0 PDL latches + `CWD_MEMBAR_TASK_CHASING` + `PROGRAM_PREFETCH` + `c[0x0]` `PREFETCH_PRE`, `102` zero-spill kernels with strict PDL SASS auditing, `128K` NVFP4 KV context, `PfCap=2048`, `15` prefix slots, `4` active batch slots, live Ring-0 GSP-RM die temperature `35–51 °C` + Prometheus `/metrics`, `14/14` accuracy and `14/14` replay determinism on both `T=1` and `T=3`):
 
-| Workload | `v0.7.0` (`T=1` / `T=3`) | **`v0.8.0` (`T=1` / `T=3`)** | Notes |
+| Workload | `v0.8.0` (`T=1` / `T=3`) | **`v0.9.0` (`T=1` / `T=3`)** | Notes |
 | --- | ---: | ---: | --- |
-| `c=1` Peak Structured Wall | `780.7` / `446.2 tok/s` | **`779.8`** / **`443.1 tok/s`** | **`794.4`** / **`450.2 tok/s` GPU** (`4.7` / `8.2 ms` TTFT), `14/14` parity |
-| `c=1` Realistic Rust Code | `364.6` / `215.1 tok/s` | **`397.0`** / **`237.2 tok/s`** | **`+8.9%` `T=1` / `+10.3%` `T=3`** via on-GPU verify→commit fusion + parallel overlap |
-| `c=2` Concurrent Mixed (`2×8` DF2) | `523.2` / `345.8 tok/s` agg | **`543.8`** / **`343.4 tok/s` agg** | `927.9 tok/s` GPU (`+3.9%` `T=1`), zero cross-slot leakage |
-| `c=4` Concurrent Mixed (`4×8` DF2) | `971.5` / `559.1` GPU peak | **`1,036.0`** / **`589.8 tok/s` GPU** | **`+6.6%` to `+19.4%` per-slot GPU** via single-pass TC DFlash2 draft (`k_tc_i8_gemm_mapped` + `k_tc_nvfp4_*`) |
-| TC Prefill `B=2048` Chunk | `9,876 tok/s` (`207.4 ms`) | **`9,902 tok/s` (`206.8 ms`)** | Native `mxf4nvf4` `m16n8k64` TC MoE + GQA FA-2 + Chunk-64 WY GDN |
-| DFlash2 Commit Tail | `240 µs` | **`202 µs` (`-16%`)** | Fused on-GPU `k_df_check_accept` + parallel GDN/PLE/KV-ring commit |
+| `c=1` Prose (`128 tok`, warm) | `124.5 tok/s` (`T=3`) | **`142.5 tok/s` (`+14.5%`)** | Zero-smem PDL weight-preload kernels + Strata C1 host drafter |
+| `c=1` Numeric CSV (`160 tok`, warm) | `274.4 tok/s` (`T=3`) | **`360.1 tok/s` (`+31.2%`)** | Strata C1 suffix/polynomial host drafter bypasses DFlash2 on strong matches |
+| GPU Profile `pf16` / `ver8` (`T=3`) | `26.21` / `14.75 ms` | **`24.92`** / **`14.17 ms`** | **`-4.9%` `pf16` / `-4.0%` `ver8`** (`ver8` `T=1`: `8.22 → 7.87 ms`, `-4.3%`) |
+| TC Prefill `B=2048` Chunk | `9,902 tok/s` (`206.8 ms`) | **`9,925 tok/s` (`206.3 ms`)** | Native `mxf4nvf4` `m16n8k64` TC MoE + GQA FA-2 + Chunk-64 WY GDN |
+| DFlash2 Commit Tail / Draft | `202` / `938 µs` | **`197`** / **`920 µs`** | Fused on-GPU `k_df_check_accept` + parallel commit + `BI8Gemm1W` PDL |
 
-### 2. NVIDIA RTX PRO 6000 (`96 GiB`, `450 W` TGP cap) — `Qwen3.8-Flash-Next` (`48L / 2560H / 512E / K=10` + `DFlash2 Turbo`, Live `v0.8.0` Production)
+### 2. NVIDIA RTX PRO 6000 (`96 GiB`, `450 W` TGP cap) — `Qwen3.8-Flash-Next` (`48L / 2560H / 512E / K=10` + `DFlash2 Turbo`, Live `v0.9.0` Production)
 
-Single RTX PRO 6000 via PCIe VFIO passthrough running side-by-side with the RTX 5090 in a dual-GPU pure Ring-0 host (`9 s` GSP-RM boot with `450 W` PMGR power limit + live die temperature `43–52 °C` read directly from GSP-RM in Ring-0, `~27 s` cold load for `68.07 GiB` Region A, `102` zero-spill `sm_120a` kernels, `512K` primary NVFP4 KV context + **`7 × 64K` aux batch slots** = **`8` concurrent slots**, `PfCap=4096` at `5,490 tok/s`, `16` prefix slots with multi-slot checkpoint saving, `11.0 GiB` free VRAM, `93 GiB` host RAM reclaimed vs Python/SGLang):
+Single RTX PRO 6000 via PCIe VFIO passthrough running side-by-side with the RTX 5090 in a dual-GPU pure Ring-0 host (`9 s` GSP-RM boot with `450 W` PMGR power limit + live die temperature `40–52 °C` read directly from GSP-RM in Ring-0, `~27 s` cold load for `68.07 GiB` Region A, `102` zero-spill `sm_120a` kernels, `512K` primary NVFP4 KV context + **`7 × 64K` aux batch slots** = **`8` concurrent slots**, `PfCap=4096` at `5,494 tok/s`, `16` prefix slots with multi-slot checkpoint saving, `11.0 GiB` free VRAM, `93 GiB` host RAM reclaimed vs Python/SGLang):
 
-| Workload | `chaOS` Ring-0 (`v0.8.0` Live) | Throughput / Details |
+| Workload | `chaOS` Ring-0 (`v0.9.0` Live) | Throughput / Details |
 | --- | ---: | --- |
 | Cold Start (`68.07 GiB` → READY) | **`~27 s`** | `512K` primary + **`7 × 64K` aux slots**, `16` prefix slots, `PfCap=4096`, `11.0 GiB` free VRAM |
-| TC Prefill `B=4096` Chunk | **`5,490 tok/s`** (`746 ms`) | Native `mxf4nvf4` `m16n8k64` TC MoE + GQA FA-2 + Chunk-64 WY GDN |
-| `c=1` Peak Structured / Rust Code | **`458.1`** / **`276.8 tok/s`** | `464.1` / `290.7 tok/s` GPU (`8.0 ms` TTFT), fused single-submit verify→commit (`212 µs` commit) |
-| `c=4` Concurrent Mixed (`4×8` DF2) | **`579.3 tok/s` GPU peak** | `1.82 s` wall (`269.6` agg), multi-slot prefix checkpoints saved automatically |
-| **`c=8` Concurrent Burst (`8×4` DF2)** | **`560.8 tok/s` GPU peak** | `8` simultaneous 80B/512E streams (`64K` aux ctx), live `1.18 ms` multi-slot prefix hit |
+| TC Prefill `B=4096` Chunk | **`5,494 tok/s`** (`745 ms`) | Native `mxf4nvf4` `m16n8k64` TC MoE + GQA FA-2 + Chunk-64 WY GDN |
+| GPU Profile `pf16` / `ver8` (`T=1`) | **`22.46`** / **`13.06 ms`** | **`-5.8%` `pf16`** (`23.83 ms`), **`-5.0%` `ver8`** (`13.75 ms`), `df2_draft` `1.24 ms`, commit `210 µs` |
+| `c=1` Prose / Numeric CSV (warm) | **`171.5`** / **`354.8 tok/s`** | **`+24.3%`** prose (`138.0 tok/s`) / **`+45.6%`** numeric CSV (`243.7 tok/s`) via PDL preload + C1 host drafter |
+| `c=4` / `c=8` Concurrent Burst | **`579.3`** / **`560.8 tok/s` GPU** | Up to `8` simultaneous 80B/512E streams (`64K` aux ctx), live `1.18 ms` multi-slot prefix hit |
 | Prefix `6K` / `12K` Repeat TTFT | **`16.9 ms`** / **`24.2 ms`** | `7.6×` / `5.4×` faster than SGLang (`1.54` / `1.84 ms` CE DMA restore) |
-| Ring-0 Telemetry & Observability | **Live `/health` + `/metrics`** | Zero-lock `ShmHeader` GSP-RM die temp (`43–52 °C`), VRAM, P-state, tok/s, DF2 accept, prefix hits |
+| Ring-0 Telemetry & Observability | **Live `/health` + `/metrics`** | Tear-free `ShmHeader` GSP-RM die temp (`40–52 °C`), VRAM, P-state, tok/s, DF2 + host-draft accept, prefix hits |
 
 ### Native `sm_120a` Blackwell Optimizations (`102` Zero-Spill Kernels)
+
+- **Zero-SMEM PDL Weight Preload + Strict SASS Auditor (`v0.9.0`):** `k_b_hc_up_mix`, `k_b_gdn_in_proj`, `k_b_qsa_qkv_proj`, and `k_b_i8_gemm_1w` preload static INT8/BF16 weight rows and scales into registers before `pdl_wait()` while keeping `0 B` static smem on the INT8 projections (avoiding the 32 KiB QMD smem occupancy cliff and preserving 1-warp launch occupancy). `tools/check_pdl_order.py` + `tools/pdl_order.allow` audit every `LDG*.CONSTANT` before `ACQBULK` on every CUDA 13.5 cubin build (`--strict-pdl` by default).
+- **Strata C1 Host Suffix & Polynomial Numeric Drafter (`v0.9.0`):** `crates/host-proxy/src/suffix_drafter.rs` predicts exact token continuations via trigram consensus and degree `0..3` integer sequences, uploading 28-byte draft blocks straight into `df::DRAFT_IDS` to bypass `STEP_MODE_DF_DRAFT` on strong matches (`CHAOS_HOST_DRAFT=0` disables; exposed via `chaos_blackwell_host_draft_{rounds,accepted}_total`).
+- **`chaOS` GB202 Driver Hardening (`v0.9.0`):** ports `nvdriver` R580/R620 `GspSystemInfo` passthrough/host-bridge fields, BAR0 `0xFFFF_FFFF` bus-loss detection, stale telemetry invalidation (`pstate=u32::MAX`), UC MMIO BAR1 doorbell mapping, and GB202 FSP ucode v4.76 `mctp_ver=0` COT response validation.
 
 - **On-GPU Verify→Commit Fusion + Parallel QMD Overlap (`v0.8.0`):** `k_df_check_accept` and `k_mb_df_check_accept` evaluate speculative acceptance directly in VRAM so `body → head → check_accept → verify_commit → df_commit` runs in **one single hardware SKED submission** (eliminating mid-round CPU sync + DMA round-trips, `+8.9–10.3%` on real Rust code). Independent projections (`router` + `SharedGateUpSilu`, DFlash2 `Q/K/V`, `df_commit` `K/V`, and `GdnCommitConvAll`/`GdnCommitSAll`/`PleCommitConv`) execute concurrently without intermediate drain barriers (`-16%` commit latency).
 - **Single-Pass Tensor Core DFlash2 Draft (`v0.8.0`):** `k_tc_i8_gemm_mapped` (`IMMA.16832`, 42,048-row mapped `lm_head`, `40` regs, `0` spills) and `k_tc_nvfp4_{gemm,swiglu}` (`HMMA.16816`, `56`/`80` regs, `0` spills) read each draft weight matrix **once** across all `B <= 32` tokens (`4×` less VRAM traffic at `c=4..8`, lifting `c=4` GPU slot throughput `+6.6%` to `+19.4%`).
@@ -93,7 +96,7 @@ RUSTFLAGS="-C link-arg=-T/path/to/chaOS/crates/chaos/pvh.ld -C relocation-model=
     --target x86_64-unknown-none --no-default-features --features pvh
 ```
 
-### 2. Compile the 97 `sm_120a` Kernels
+### 2. Compile the 102 `sm_120a` Kernels
 
 On a host with CUDA 13.5+ (`nvcc` + `cuobjdump`):
 
