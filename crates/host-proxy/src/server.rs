@@ -1471,12 +1471,20 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
         }
         ("GET", "/v1/models") => {
             let now = unix_ts();
-            let mut models = vec![json!({
-                "id": state.model_name,
-                "object": "model",
-                "created": now,
-                "owned_by": "chaOS",
-            })];
+            let mut models = vec![
+                json!({
+                    "id": state.model_name,
+                    "object": "model",
+                    "created": now,
+                    "owned_by": "chaOS",
+                }),
+                json!({
+                    "id": format!("{}-nothink", state.model_name),
+                    "object": "model",
+                    "created": now,
+                    "owned_by": "chaOS",
+                }),
+            ];
             if state.model.has_loop_adapter() && state.default_loop_depth != 1 {
                 models.push(json!({
                     "id": format!("{}-fast", state.model_name),
@@ -1535,7 +1543,8 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
         return;
     }
 
-    let mut enable_thinking = true;
+    let model_id = req.model.unwrap_or_else(|| state.model_name.clone());
+    let mut enable_thinking = !model_id.ends_with("-nothink");
     if let Some(ref eff) = req.reasoning_effort
         && (eff.eq_ignore_ascii_case("off") || eff.eq_ignore_ascii_case("none"))
     {
@@ -1657,11 +1666,11 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
         .stream_options
         .as_ref()
         .is_some_and(|o| o.include_usage);
-    let model_id = req.model.unwrap_or_else(|| state.model_name.clone());
     // Normalize loop_depth to the effective execution mode so prefix cache keys never miss on 0 vs 1/3.
-    let raw_loop_depth = if model_id.ends_with("-fast") || model_id.ends_with("-t1") {
+    let loop_tag = model_id.strip_suffix("-nothink").unwrap_or(&model_id);
+    let raw_loop_depth = if loop_tag.ends_with("-fast") || loop_tag.ends_with("-t1") {
         1u32
-    } else if model_id.ends_with("-loop") || model_id.ends_with("-t3") {
+    } else if loop_tag.ends_with("-loop") || loop_tag.ends_with("-t3") {
         3u32
     } else {
         state.default_loop_depth
