@@ -159,7 +159,21 @@ pub fn spawn_gpu_scheduler(
                     break;
                 };
                 let is_vision = job.vision.is_some();
-                if is_vision && (!active.is_empty() || !free_slots[0]) {
+                // Auxiliary slots use slow B=16 non-TC prefill (~400 tok/s) and stall active
+                // decodes. Hold prompts with >512 uncached tokens (and all vision jobs) for
+                // slot 0's Tensor Core B=4096 prefill (~3,500-5,500 tok/s) + prefix caching.
+                const TC_PREFILL_THRESHOLD: usize = 512;
+                let cached_hit = if is_vision {
+                    0
+                } else {
+                    client
+                        .find_prefix_match(&job.prompt_tokens, job.loop_depth, slot0_max_seq)
+                        .map(|(_, hlen, _, _)| hlen)
+                        .unwrap_or(0)
+                };
+                let uncached_tokens = job.prompt_tokens.len().saturating_sub(cached_hit);
+                let want_tc_solo = is_vision || uncached_tokens > TC_PREFILL_THRESHOLD;
+                if want_tc_solo && (!active.is_empty() || !free_slots[0]) {
                     waiting.push_back(job);
                     continue;
                 }
@@ -190,8 +204,8 @@ pub fn spawn_gpu_scheduler(
                 }
                 free_slots[slot_id as usize] = false;
 
-                // Solo `c=1` fast path (and all multimodal jobs): run directly on slot 0!
-                if active.is_empty() && slot_id == 0 && (waiting.is_empty() || is_vision) {
+                // Solo `c=1` fast path (and all multimodal / large-uncached TC prefill jobs): run directly on slot 0!
+                if active.is_empty() && slot_id == 0 && (waiting.is_empty() || want_tc_solo) {
                     let pf_res = if let Some(ref pend) = job.vision {
                         let mut spans = Vec::with_capacity(pend.images.len());
                         let mut vis_err: Option<String> = None;
@@ -390,8 +404,9 @@ pub fn spawn_gpu_scheduler(
             }
 
             // Case A: Solo `c=1` in slot 0 with clean DFlash2 ring -> run full-speed DFlash2 speculative round!
+            // Any job still in `waiting` after the admission loop above is waiting for slot 0 to drain,
+            // so keeping full DFlash2 speed here clears slot 0 as fast as possible.
             if active.len() == 1
-                && waiting.is_empty()
                 && active[0].slot_id == 0
                 && !active[0].df_dirty
                 && matches!(active[0].phase, SlotPhase::Decode { .. })
