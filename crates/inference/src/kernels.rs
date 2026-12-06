@@ -1767,7 +1767,7 @@ pub mod vis {
     pub const POS_SIDE: usize = 48;
     pub const POS_COUNT: usize = POS_SIDE * POS_SIDE; // 2304
     pub const MERGER_DIM: usize = HIDDEN * 4; // 4608
-    pub const OUT_HIDDEN: usize = 2048;
+    pub const MAX_OUT_HIDDEN: usize = 4096; // supports 2048 (Qwen4-35B) and 2560 (Qwen3.8-Flash-Next)
     pub const MAX_PATCHES: u32 = 4096; // up to 1024x1024 -> 1024 merged vision tokens
     pub const MAX_MERGED: u32 = MAX_PATCHES / 4; // 1024
 
@@ -1801,10 +1801,16 @@ pub mod vis {
     pub const W_MERGER_FC1_W: u64 = a256(W_MERGER_NORM_B + (HIDDEN * 2) as u64);
     pub const W_MERGER_FC1_B: u64 = a256(W_MERGER_FC1_W + (MERGER_DIM * MERGER_DIM * 2) as u64);
     pub const W_MERGER_FC2_W: u64 = a256(W_MERGER_FC1_B + (MERGER_DIM * 2) as u64);
-    pub const W_MERGER_FC2_B: u64 = a256(W_MERGER_FC2_W + (OUT_HIDDEN * MERGER_DIM * 2) as u64);
-    pub const WEIGHTS_TOTAL_BYTES: u64 = a256(W_MERGER_FC2_B + (OUT_HIDDEN * 2) as u64);
 
-    // Dedicated 140 MiB ViT activation scratch arena in GDDR7 VRAM (for N <= 4096 patches).
+    pub const fn w_merger_fc2_b(out_hidden: usize) -> u64 {
+        a256(W_MERGER_FC2_W + (out_hidden * MERGER_DIM * 2) as u64)
+    }
+
+    pub const fn weights_total_bytes(out_hidden: usize) -> u64 {
+        a256(w_merger_fc2_b(out_hidden) + (out_hidden * 2) as u64)
+    }
+
+    // Dedicated 144 MiB ViT activation scratch arena in GDDR7 VRAM (for N <= 4096 patches, out_hidden <= 4096).
     pub const SCALARS: u64 = 0x0000_0000;       // [n_patches, n_merged, grid_h, grid_w] u32
     pub const SCALAR_N_PATCHES: u64 = SCALARS;
     pub const SCALAR_N_MERGED: u64 = SCALARS + 4;
@@ -1813,10 +1819,10 @@ pub mod vis {
     pub const PATCHES_BF16: u64 = 0x0020_1000;  // 12 MiB [4096, 1536] BF16
     pub const X: u64 = 0x00E0_1000;             // 18 MiB [4096, 1152] F32
     pub const NORM: u64 = 0x0200_1000;          // 18 MiB [4096, 1152] F32
-    pub const ATTN_OUT: u64 = 0x0320_1000;      // 18 MiB [4096, 1152] F32 (also final [1024, 2048] F32)
+    pub const ATTN_OUT: u64 = 0x0320_1000;      // 18 MiB [4096, 1152] F32 (also final [1024, out_hidden] F32)
     pub const BIG: u64 = 0x0440_1000;           // 68 MiB [4096, 4304] F32 (patches_f32 / qkv / mlp / merger_mid)
-    pub const OUT_BF16: u64 = 0x0880_1000;      // 4 MiB  [1024, 2048] BF16
-    pub const SCRATCH_TOTAL_BYTES: u64 = 0x08C0_0000; // 140 MiB
+    pub const OUT_BF16: u64 = 0x0880_1000;      // ~8 MiB [1024, out_hidden <= 4096] BF16
+    pub const SCRATCH_TOTAL_BYTES: u64 = 0x0900_0000; // 144 MiB
 }
 
 #[repr(C)]

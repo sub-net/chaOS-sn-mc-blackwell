@@ -340,6 +340,7 @@ pub struct Qwen4Engine {
     pf_large_body: GraphSlice,
     pf_large_df_commit: GraphSlice,
     vis_enabled: bool,
+    vis_out_hidden: usize,
     vis_weights_va: u64,
     vis_scratch_va: u64,
     vit_body: GraphSlice,
@@ -461,6 +462,7 @@ impl Qwen4Engine {
             pf_large_body: GraphSlice::default(),
             pf_large_df_commit: GraphSlice::default(),
             vis_enabled: false,
+            vis_out_hidden: 0,
             vis_weights_va: 0,
             vis_scratch_va: 0,
             vit_body: GraphSlice::default(),
@@ -710,16 +712,18 @@ impl Qwen4Engine {
             }
             self.num_active_slots = n_active;
 
-            // Optional Ring-0 Qwen4-VL Vision Encoder (`Qwen3VLVisionModel`, ~852 MiB BF16 weights + 140 MiB scratch).
+            // Optional Ring-0 Qwen4-VL Vision Encoder (`Qwen3VLVisionModel`, ~852-857 MiB BF16 weights + 144 MiB scratch).
             // Allocated before prefix cache slots so spare VRAM automatically sizes prefix slots around ViT.
-            if want_vision {
-                let vw_bytes = align2m(vis::WEIGHTS_TOTAL_BYTES);
+            if want_vision && (hdr.hidden_size as usize) <= vis::MAX_OUT_HIDDEN {
+                let vis_out = hdr.hidden_size as usize;
+                let vw_bytes = align2m(vis::weights_total_bytes(vis_out));
                 let vs_bytes = align2m(vis::SCRATCH_TOTAL_BYTES);
                 if self.rt.free_vram_bytes() >= vw_bytes.saturating_add(vs_bytes).saturating_add(1024 * 1024 * 1024) {
                     let (_, vw_va) =
                         self.rt.alloc_vram_mapped_deferred(bar0, vw_bytes, 2 * 1024 * 1024)?;
                     let (_, vs_va) =
                         self.rt.alloc_vram_mapped_deferred(bar0, vs_bytes, 2 * 1024 * 1024)?;
+                    self.vis_out_hidden = vis_out;
                     self.vis_weights_va = vw_va;
                     self.vis_scratch_va = vs_va;
                     self.vis_enabled = true;
@@ -5042,17 +5046,18 @@ impl Qwen4Engine {
                 },
                 true,
             )?;
+            let vis_out = self.vis_out_hidden;
             self.push_k(
                 KernelId::VitTcGemm,
-                [(vis::OUT_HIDDEN as u32).div_ceil(64), m_tiles, 1],
+                [(vis_out as u32).div_ceil(64), m_tiles, 1],
                 [256, 1, 1],
                 &PVitTcGemm {
                     out: vs + vis::ATTN_OUT,
                     w: vw + vis::W_MERGER_FC2_W,
-                    bias: vw + vis::W_MERGER_FC2_B,
+                    bias: vw + vis::w_merger_fc2_b(vis_out),
                     x: vs + vis::BIG,
                     batch_ptr: nm_ptr,
-                    m: vis::OUT_HIDDEN as u32,
+                    m: vis_out as u32,
                     k: vis::MERGER_DIM as u32,
                     act_mode: 0,
                     add_res: 0,
@@ -5067,7 +5072,7 @@ impl Qwen4Engine {
                     out_bf16: vs + vis::OUT_BF16,
                     in_f32: vs + vis::ATTN_OUT,
                     n_rows_ptr: nm_ptr,
-                    dim: vis::OUT_HIDDEN as u32,
+                    dim: vis_out as u32,
                 },
                 true,
             )?;
@@ -5263,6 +5268,10 @@ impl Qwen4Engine {
         self.rt.upload_vram_dma(bar0, bar1, dst, &pairs_bytes[..byte_len])
     }
 
+    pub fn vis_out_hidden(&self) -> usize {
+        self.vis_out_hidden
+    }
+
     /// Stream one chunk of BF16 vision weights into GDDR7 VRAM (`vis_weights_va + vram_off`).
     pub fn upload_vis_weight_chunk(
         &mut self,
@@ -5271,8 +5280,8 @@ impl Qwen4Engine {
         vram_off: u64,
         data: &[u8],
     ) -> Result<(), ExecError> {
-        if !self.vis_enabled || vram_off.saturating_add(data.len() as u64) > vis::WEIGHTS_TOTAL_BYTES
-        {
+        let total = vis::weights_total_bytes(self.vis_out_hidden);
+        if !self.vis_enabled || vram_off.saturating_add(data.len() as u64) > total {
             return Err(ExecError::DmaOutOfMemory);
         }
         self.rt
@@ -5326,7 +5335,7 @@ impl Qwen4Engine {
             return Err(ExecError::DmaOutOfMemory);
         }
         let n_merged = n_patches / 4;
-        let out_bytes = (n_merged as usize) * vis::OUT_HIDDEN * 2;
+        let out_bytes = (n_merged as usize) * self.vis_out_hidden * 2;
         if out_buf.len() < out_bytes {
             return Err(ExecError::DmaOutOfMemory);
         }

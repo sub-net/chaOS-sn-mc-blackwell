@@ -16,7 +16,7 @@ use inference::kernels::{
     STEP_MODE_CACHE_SAVE, STEP_MODE_DF_DRAFT, STEP_MODE_DF_MASK_INIT, STEP_MODE_DF_VERIFY,
     STEP_MODE_MB_DF_DRAFT, STEP_MODE_MB_DF_VERIFY, STEP_MODE_MB_STEP, STEP_MODE_PF_EXEC,
     STEP_MODE_PF_STAGE, STEP_MODE_SET_MROPE, STEP_MODE_SLOT_CACHE_RESTORE, STEP_MODE_SLOT_PREFILL,
-    STEP_MODE_SLOT_RESET, STEP_MODE_VIS_EXEC, STEP_MODE_VIS_STAGE, STEP_MODE_VIS_UPLOAD, vis,
+    STEP_MODE_SLOT_RESET, STEP_MODE_VIS_EXEC, STEP_MODE_VIS_STAGE, STEP_MODE_VIS_UPLOAD,
 };
 use crate::vision::{PreprocessedImage, pack_vision_weights_bf16};
 
@@ -504,9 +504,9 @@ impl ShmClient {
             // Release Linux page cache for Region A immediately so host RAM stays minimal!
             model.release_backbone_page_cache();
 
-            // 2b. Optional Ring-0 Qwen4-VL ViT BF16 weights (`~852 MiB`), streamed and freed immediately.
+            // 2b. Optional Ring-0 Qwen4-VL ViT BF16 weights (`~852-857 MiB`), streamed and freed immediately.
             if let Some(vpath) = vision_safetensors {
-                let vblob = pack_vision_weights_bf16(vpath)?;
+                let vblob = pack_vision_weights_bf16(vpath, hdr.hidden_size as usize)?;
                 let tv = Instant::now();
                 let vtotal = vblob.len();
                 let mut voff = 0usize;
@@ -587,6 +587,7 @@ impl ShmClient {
     pub fn encode_vision_gpu(
         &mut self,
         img: &PreprocessedImage,
+        out_hidden: usize,
     ) -> Result<(Vec<u8>, u64), String> {
         let total = img.patches_bf16.len();
         let mut off = 0usize;
@@ -612,7 +613,7 @@ impl ShmClient {
         }
         let n_merged = u32::from_le_bytes(rp[0..4].try_into().unwrap()) as usize;
         let gpu_ns = u64::from_le_bytes(rp[4..12].try_into().unwrap());
-        let out_bytes = n_merged * vis::OUT_HIDDEN * 2;
+        let out_bytes = n_merged * out_hidden * 2;
         let embeds_bf16 = self.bulk_slice(out_bytes).to_vec();
         Ok((embeds_bf16, gpu_ns))
     }

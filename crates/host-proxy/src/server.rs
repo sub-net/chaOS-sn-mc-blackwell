@@ -195,8 +195,9 @@ pub fn spawn_gpu_scheduler(
                     let pf_res = if let Some(ref pend) = job.vision {
                         let mut spans = Vec::with_capacity(pend.images.len());
                         let mut vis_err: Option<String> = None;
+                        let vis_out_hidden = model.header().map(|h| h.hidden_size as usize).unwrap_or(2048);
                         for (start_idx, prep) in &pend.images {
-                            match client.encode_vision_gpu(prep) {
+                            match client.encode_vision_gpu(prep, vis_out_hidden) {
                                 Ok((embeds_bf16, v_ns)) => {
                                     eprintln!(
                                         "[vis]  Ring-0 GPU ViT {}x{} ({} tok) in {:.2}ms",

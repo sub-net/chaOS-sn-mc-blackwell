@@ -123,13 +123,13 @@ impl SafetensorsFile {
     }
 }
 
-/// Pack all 333 BF16 vision tensors from `model-00006-of-00011.safetensors` into the
+/// Pack all 333 BF16 vision tensors from the model's visual safetensors shard into the
 /// exact 256-byte-aligned GDDR7 layout defined by `inference::kernels::vis`.
-pub fn pack_vision_weights_bf16(path: &Path) -> Result<Vec<u8>, String> {
+pub fn pack_vision_weights_bf16(path: &Path, out_hidden: usize) -> Result<Vec<u8>, String> {
     let t0 = Instant::now();
     let shard_path = resolve_vision_safetensors_path(path)?;
     let mut st = SafetensorsFile::open(&shard_path)?;
-    let mut buf = vec![0u8; vis::WEIGHTS_TOTAL_BYTES as usize];
+    let mut buf = vec![0u8; vis::weights_total_bytes(out_hidden) as usize];
 
     let mut put = |name: &str, off: u64, elems: usize| -> Result<(), String> {
         let o = off as usize;
@@ -224,12 +224,12 @@ pub fn pack_vision_weights_bf16(path: &Path) -> Result<Vec<u8>, String> {
     put(
         "model.visual.merger.linear_fc2.weight",
         vis::W_MERGER_FC2_W,
-        vis::OUT_HIDDEN * vis::MERGER_DIM,
+        out_hidden * vis::MERGER_DIM,
     )?;
     put(
         "model.visual.merger.linear_fc2.bias",
-        vis::W_MERGER_FC2_B,
-        vis::OUT_HIDDEN,
+        vis::w_merger_fc2_b(out_hidden),
+        out_hidden,
     )?;
 
     eprintln!(

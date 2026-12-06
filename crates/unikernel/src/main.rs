@@ -1287,7 +1287,7 @@ fn ipc_poll_loop(
                                 };
                                 let n_merged = (grid_h.saturating_mul(grid_w)) / 4;
                                 let out_bytes =
-                                    (n_merged as usize).saturating_mul(inference::kernels::vis::OUT_HIDDEN * 2);
+                                    (n_merged as usize).saturating_mul(eng.vis_out_hidden() * 2);
                                 if let Some(obulk) = shm_bulk_slice_mut(shm, out_bytes) {
                                     match eng.exec_vis_encode(
                                         bar0,
