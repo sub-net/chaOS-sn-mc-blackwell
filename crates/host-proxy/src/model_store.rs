@@ -10,15 +10,132 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use chaos_ipc::{BULK_CHUNK_MAX, BULK_OFFSET, Message, MsgType, ShmLayout};
-use inference::format::{ModelHeader, build_ple_lut, ple_lookup_bf16_bytes};
+use inference::format::{DF2_WINDOW, ModelHeader, build_ple_lut, ple_lookup_bf16_bytes};
 use inference::kernels::{
     MAX_BATCH_SLOTS, PREFILL_MAX_BATCH, STEP_MODE_CACHE_INFO, STEP_MODE_CACHE_RESTORE,
     STEP_MODE_CACHE_SAVE, STEP_MODE_DF_DRAFT, STEP_MODE_DF_MASK_INIT, STEP_MODE_DF_VERIFY,
     STEP_MODE_MB_DF_DRAFT, STEP_MODE_MB_DF_VERIFY, STEP_MODE_MB_STEP, STEP_MODE_PF_EXEC,
-    STEP_MODE_PF_STAGE, STEP_MODE_SET_MROPE, STEP_MODE_SLOT_CACHE_RESTORE, STEP_MODE_SLOT_PREFILL,
-    STEP_MODE_SLOT_RESET, STEP_MODE_VIS_EXEC, STEP_MODE_VIS_STAGE, STEP_MODE_VIS_UPLOAD,
+    STEP_MODE_PF_STAGE, STEP_MODE_PREFILL, STEP_MODE_SAMPLE, STEP_MODE_SET_MROPE,
+    STEP_MODE_SLOT_CACHE_RESTORE, STEP_MODE_SLOT_PREFILL, STEP_MODE_SLOT_RESET,
+    STEP_MODE_VIS_EXEC, STEP_MODE_VIS_STAGE, STEP_MODE_VIS_UPLOAD,
 };
 use crate::vision::{PreprocessedImage, pack_vision_weights_bf16};
+
+/// Advance rolling 2-token PLE n-gram context `(prev2, prev1)` across one token.
+#[inline]
+pub fn advance_ple(prev1: u32, cur: u32, eos_id: u32) -> (u32, u32) {
+    if cur == eos_id {
+        (eos_id, eos_id)
+    } else {
+        (prev1, cur)
+    }
+}
+
+/// Build `(prev2, prev1, cur)` PLE triples for a slice of tokens, advancing `(prev2, prev1)`.
+fn collect_ple_triples(
+    tokens: &[u32],
+    eos_id: u32,
+    prev2: &mut u32,
+    prev1: &mut u32,
+) -> Vec<(u32, u32, u32)> {
+    let mut triples = Vec::with_capacity(tokens.len());
+    for &cur in tokens {
+        triples.push((*prev2, *prev1, cur));
+        (*prev2, *prev1) = advance_ple(*prev1, cur, eos_id);
+    }
+    triples
+}
+
+/// Fixed-capacity stack encoder for little-endian Ring-0 IPC command payloads (`<= 64 B`).
+struct PayloadWriter {
+    buf: [u8; 64],
+    len: usize,
+}
+
+impl PayloadWriter {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            buf: [0u8; 64],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push_bytes(&mut self, src: &[u8]) {
+        let end = self.len + src.len();
+        self.buf[self.len..end].copy_from_slice(src);
+        self.len = end;
+    }
+
+    #[inline]
+    fn u32(&mut self, v: u32) -> &mut Self {
+        self.push_bytes(&v.to_le_bytes());
+        self
+    }
+
+    #[inline]
+    fn i32(&mut self, v: i32) -> &mut Self {
+        self.push_bytes(&v.to_le_bytes());
+        self
+    }
+
+    #[inline]
+    fn u64(&mut self, v: u64) -> &mut Self {
+        self.push_bytes(&v.to_le_bytes());
+        self
+    }
+
+    #[inline]
+    fn f32(&mut self, v: f32) -> &mut Self {
+        self.push_bytes(&v.to_le_bytes());
+        self
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+/// Little-endian reader over Ring-0 IPC reply payloads and output bulk slices.
+#[derive(Clone, Copy)]
+struct ReplySlice<'a>(&'a [u8]);
+
+impl<'a> ReplySlice<'a> {
+    #[inline]
+    fn len(self) -> usize {
+        self.0.len()
+    }
+
+    #[inline]
+    fn u32_at(self, off: usize) -> u32 {
+        u32::from_le_bytes(self.0[off..off + 4].try_into().unwrap())
+    }
+
+    #[inline]
+    fn u64_at(self, off: usize) -> u64 {
+        u64::from_le_bytes(self.0[off..off + 8].try_into().unwrap())
+    }
+
+    #[inline]
+    fn u32_or(self, off: usize, default: u32) -> u32 {
+        if self.0.len() >= off + 4 {
+            self.u32_at(off)
+        } else {
+            default
+        }
+    }
+
+    #[inline]
+    fn u64_or(self, off: usize, default: u64) -> u64 {
+        if self.0.len() >= off + 8 {
+            self.u64_at(off)
+        } else {
+            default
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct VisionSpan {
@@ -404,36 +521,20 @@ impl ShmClient {
     }
 
     pub fn query_cache_info(&mut self) -> Result<(usize, u32, u32), String> {
-        let mut p = [0u8; 8];
-        p[4..8].copy_from_slice(&STEP_MODE_CACHE_INFO.to_le_bytes());
-        let resp = self.rpc(MsgType::TokenStep, &p, Duration::from_secs(10))?;
-        let rp = resp.payload_slice();
+        let mut w = PayloadWriter::new();
+        w.u32(0).u32(STEP_MODE_CACHE_INFO);
+        let resp = self.rpc(MsgType::TokenStep, w.as_slice(), Duration::from_secs(10))?;
+        let rp = ReplySlice(resp.payload_slice());
         if rp.len() < 12 {
             return Err("truncated CacheInfo reply".into());
         }
-        let slots = u32::from_le_bytes(rp[0..4].try_into().unwrap()) as usize;
-        let max_seq = u32::from_le_bytes(rp[4..8].try_into().unwrap());
-        let kv_tok_bytes = u32::from_le_bytes(rp[8..12].try_into().unwrap());
-        let prefix_max_seq = if rp.len() >= 16 {
-            u32::from_le_bytes(rp[12..16].try_into().unwrap()) as usize
-        } else {
-            max_seq as usize
-        };
-        let active_slots = if rp.len() >= 20 {
-            u32::from_le_bytes(rp[16..20].try_into().unwrap()) as usize
-        } else {
-            1
-        };
-        let pf_cap = if rp.len() >= 24 {
-            u32::from_le_bytes(rp[20..24].try_into().unwrap()) as usize
-        } else {
-            0
-        };
-        let aux_max_seq = if rp.len() >= 28 {
-            u32::from_le_bytes(rp[24..28].try_into().unwrap()) as usize
-        } else {
-            (max_seq as usize).min(32_768)
-        };
+        let slots = rp.u32_at(0) as usize;
+        let max_seq = rp.u32_at(4);
+        let kv_tok_bytes = rp.u32_at(8);
+        let prefix_max_seq = rp.u32_or(12, max_seq) as usize;
+        let active_slots = rp.u32_or(16, 1) as usize;
+        let pf_cap = rp.u32_or(20, 0) as usize;
+        let aux_max_seq = rp.u32_or(24, max_seq.min(32_768)) as usize;
         self.prefix_slots = vec![None; slots];
         self.prefix_clock = 0;
         self.max_seq_len = max_seq.max(256);
@@ -473,11 +574,7 @@ impl ShmClient {
                     continue;
                 }
                 if reply.kind() == MsgType::ErrorResponse {
-                    let code = if reply.payload_slice().len() >= 4 {
-                        u32::from_le_bytes(reply.payload_slice()[0..4].try_into().unwrap())
-                    } else {
-                        0
-                    };
+                    let code = ReplySlice(reply.payload_slice()).u32_or(0, 0);
                     return Err(format!("guest returned ErrorResponse(code={code}) for {:?} seq={seq}", kind));
                 }
                 return Ok(reply);
@@ -514,12 +611,13 @@ impl ShmClient {
 
         // 1. ModelInit
         self.bulk_mut(hdr_len).copy_from_slice(&bytes[0..hdr_len]);
-        let mut init_p = [0u8; 16];
-        init_p[0..4].copy_from_slice(&(hdr_len as u32).to_le_bytes());
-        init_p[4..8].copy_from_slice(&max_seq_len.to_le_bytes());
-        init_p[8..12].copy_from_slice(&loop_depth.to_le_bytes());
-        init_p[12..16].copy_from_slice(&want_vision.to_le_bytes());
-        let _ = self.rpc(MsgType::ModelInit, &init_p, Duration::from_secs(30))?;
+        let mut init_p = PayloadWriter::new();
+        init_p
+            .u32(hdr_len as u32)
+            .u32(max_seq_len)
+            .u32(loop_depth)
+            .u32(want_vision);
+        let _ = self.rpc(MsgType::ModelInit, init_p.as_slice(), Duration::from_secs(30))?;
 
         // 2. Stream Region A in 8 MiB chunks via Copy Engine DMA (unless reusing VRAM weights)
         if !weights_already_loaded {
@@ -531,10 +629,9 @@ impl ShmClient {
             while off < total {
                 let chunk = (total - off).min(BULK_CHUNK_MAX);
                 model.read_region_a_chunk(vram_off_file + (off as u64), self.bulk_mut(chunk))?;
-                let mut p = [0u8; 12];
-                p[0..8].copy_from_slice(&(off as u64).to_le_bytes());
-                p[8..12].copy_from_slice(&(chunk as u32).to_le_bytes());
-                let _ = self.rpc(MsgType::ModelChunk, &p, Duration::from_secs(30))?;
+                let mut p = PayloadWriter::new();
+                p.u64(off as u64).u32(chunk as u32);
+                let _ = self.rpc(MsgType::ModelChunk, p.as_slice(), Duration::from_secs(30))?;
                 off += chunk;
                 if last_log.elapsed() >= Duration::from_secs(1) || off == total {
                     let dt = t0.elapsed().as_secs_f64().max(1e-6);
@@ -561,11 +658,11 @@ impl ShmClient {
                 while voff < vtotal {
                     let chunk = (vtotal - voff).min(BULK_CHUNK_MAX);
                     self.bulk_mut(chunk).copy_from_slice(&vblob[voff..voff + chunk]);
-                    let mut vp = [0u8; 16];
-                    vp[0..4].copy_from_slice(&(chunk as u32).to_le_bytes());
-                    vp[4..8].copy_from_slice(&STEP_MODE_VIS_UPLOAD.to_le_bytes());
-                    vp[8..16].copy_from_slice(&(voff as u64).to_le_bytes());
-                    let _ = self.rpc(MsgType::TokenStep, &vp, Duration::from_secs(30))?;
+                    let mut vp = PayloadWriter::new();
+                    vp.u32(chunk as u32)
+                        .u32(STEP_MODE_VIS_UPLOAD)
+                        .u64(voff as u64);
+                    let _ = self.rpc(MsgType::TokenStep, vp.as_slice(), Duration::from_secs(30))?;
                     voff += chunk;
                 }
                 let vdt = tv.elapsed().as_secs_f64().max(1e-6);
@@ -579,11 +676,7 @@ impl ShmClient {
 
         // 3. Finalize pre-recorded 40-layer QMD compute graph
         let fin = self.rpc(MsgType::ModelFinalize, &[], Duration::from_secs(30))?;
-        let n_qmds = if fin.payload_slice().len() >= 4 {
-            u32::from_le_bytes(fin.payload_slice()[0..4].try_into().unwrap())
-        } else {
-            0
-        };
+        let n_qmds = ReplySlice(fin.payload_slice()).u32_or(0, 0);
         if hdr.dflash2.present != 0 {
             let mask_id = hdr.dflash2.mask_token_id;
             let eb = hdr.embed_bytes();
@@ -591,10 +684,9 @@ impl ShmClient {
                 let bulk = self.bulk_mut(eb);
                 model.fill_embed_only(mask_id, bulk);
             }
-            let mut mp = [0u8; 8];
-            mp[0..4].copy_from_slice(&mask_id.to_le_bytes());
-            mp[4..8].copy_from_slice(&STEP_MODE_DF_MASK_INIT.to_le_bytes());
-            let _ = self.rpc(MsgType::TokenStep, &mp, Duration::from_secs(10))?;
+            let mut mp = PayloadWriter::new();
+            mp.u32(mask_id).u32(STEP_MODE_DF_MASK_INIT);
+            let _ = self.rpc(MsgType::TokenStep, mp.as_slice(), Duration::from_secs(10))?;
         }
         let effective_loop = if hdr.loop_adapter.present != 0 {
             if loop_depth == 0 {
@@ -622,12 +714,50 @@ impl ShmClient {
     }
 
     pub fn reset_session(&self, temperature: f32, seed: u64, loop_depth: u32) -> Result<(), String> {
-        let mut p = [0u8; 16];
-        p[0..4].copy_from_slice(&temperature.to_le_bytes());
-        p[4..12].copy_from_slice(&seed.to_le_bytes());
-        p[12..16].copy_from_slice(&loop_depth.to_le_bytes());
-        let _ = self.rpc(MsgType::SessionReset, &p, Duration::from_secs(10))?;
+        let mut p = PayloadWriter::new();
+        p.f32(temperature).u64(seed).u32(loop_depth);
+        let _ = self.rpc(MsgType::SessionReset, p.as_slice(), Duration::from_secs(10))?;
         Ok(())
+    }
+
+    fn touch_prefix_slot(&mut self, slot_idx: usize, count_hit: bool) {
+        self.prefix_clock = self.prefix_clock.wrapping_add(1);
+        if let Some(Some(ent)) = self.prefix_slots.get_mut(slot_idx) {
+            ent.last_used = self.prefix_clock;
+            if count_hit {
+                ent.hits = ent.hits.saturating_add(1);
+            }
+            ent.last_touch = Instant::now();
+        }
+    }
+
+    fn restore_or_reset_slot0(
+        &mut self,
+        candidate: Option<(u32, usize, u32, u32)>,
+        eos_id: u32,
+        temperature: f32,
+        seed: u64,
+        loop_depth: u32,
+    ) -> Result<(usize, u32, u32, u64, usize), String> {
+        if let Some((slot_idx, hit_len, p2, p1)) = candidate {
+            let mut rp_req = PayloadWriter::new();
+            rp_req
+                .u32(slot_idx)
+                .u32(STEP_MODE_CACHE_RESTORE)
+                .f32(temperature)
+                .u64(seed)
+                .u32(loop_depth);
+            let resp = self.rpc(MsgType::TokenStep, rp_req.as_slice(), Duration::from_secs(30))?;
+            let rp = ReplySlice(resp.payload_slice());
+            let restored_pos = rp.u32_or(0, 0) as usize;
+            let dma_ns = rp.u64_or(4, 0);
+            if restored_pos == hit_len {
+                self.touch_prefix_slot(slot_idx as usize, true);
+                return Ok((hit_len, p2, p1, dma_ns, hit_len));
+            }
+        }
+        self.reset_session(temperature, seed, loop_depth)?;
+        Ok((0, eos_id, eos_id, 0, 0))
     }
 
     /// Encode one preprocessed image (`patches_bf16`, `grid_h`, `grid_w`) on the Ring-0
@@ -643,24 +773,22 @@ impl ShmClient {
             let chunk = (total - off).min(BULK_CHUNK_MAX);
             self.bulk_mut(chunk)
                 .copy_from_slice(&img.patches_bf16[off..off + chunk]);
-            let mut sp = [0u8; 12];
-            sp[0..4].copy_from_slice(&(chunk as u32).to_le_bytes());
-            sp[4..8].copy_from_slice(&STEP_MODE_VIS_STAGE.to_le_bytes());
-            sp[8..12].copy_from_slice(&(off as u32).to_le_bytes());
-            let _ = self.rpc(MsgType::TokenStep, &sp, Duration::from_secs(30))?;
+            let mut sp = PayloadWriter::new();
+            sp.u32(chunk as u32)
+                .u32(STEP_MODE_VIS_STAGE)
+                .u32(off as u32);
+            let _ = self.rpc(MsgType::TokenStep, sp.as_slice(), Duration::from_secs(30))?;
             off += chunk;
         }
-        let mut ep = [0u8; 12];
-        ep[0..4].copy_from_slice(&img.grid_h.to_le_bytes());
-        ep[4..8].copy_from_slice(&STEP_MODE_VIS_EXEC.to_le_bytes());
-        ep[8..12].copy_from_slice(&img.grid_w.to_le_bytes());
-        let resp = self.rpc(MsgType::TokenStep, &ep, Duration::from_secs(30))?;
-        let rp = resp.payload_slice();
+        let mut ep = PayloadWriter::new();
+        ep.u32(img.grid_h).u32(STEP_MODE_VIS_EXEC).u32(img.grid_w);
+        let resp = self.rpc(MsgType::TokenStep, ep.as_slice(), Duration::from_secs(30))?;
+        let rp = ReplySlice(resp.payload_slice());
         if rp.len() < 12 {
             return Err("truncated VisExec reply".into());
         }
-        let n_merged = u32::from_le_bytes(rp[0..4].try_into().unwrap()) as usize;
-        let gpu_ns = u64::from_le_bytes(rp[4..12].try_into().unwrap());
+        let n_merged = rp.u32_at(0) as usize;
+        let gpu_ns = rp.u64_at(4);
         let out_bytes = n_merged
             .checked_mul(out_hidden)
             .and_then(|v| v.checked_mul(2))
@@ -696,17 +824,16 @@ impl ShmClient {
                 bulk[o + 8..o + 12].copy_from_slice(&w.to_le_bytes());
             }
         }
-        let mut p = [0u8; 16];
-        p[0..4].copy_from_slice(&(count as u32).to_le_bytes());
-        p[4..8].copy_from_slice(&STEP_MODE_SET_MROPE.to_le_bytes());
-        p[8..12].copy_from_slice(&rope_delta.to_le_bytes());
-        p[12..16].copy_from_slice(&slot_id.to_le_bytes());
-        let _ = self.rpc(MsgType::TokenStep, &p, Duration::from_secs(10))?;
+        let mut p = PayloadWriter::new();
+        p.u32(count as u32)
+            .u32(STEP_MODE_SET_MROPE)
+            .i32(rope_delta)
+            .u32(slot_id);
+        let _ = self.rpc(MsgType::TokenStep, p.as_slice(), Duration::from_secs(10))?;
         Ok(())
     }
 
     /// Prefill a multimodal prompt on slot 0 with vision embedding injection and exact 3D mRoPE.
-    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     pub fn prefill_multimodal(
         &mut self,
@@ -737,44 +864,11 @@ impl ShmClient {
             .map(|s| s.start_idx)
             .min()
             .unwrap_or(tokens.len());
-        let (mut i, mut prev2, mut prev1, restore_ns, cached_tokens) = if first_img_start >= 64
-            && let Some((slot_idx, hit_len, p2, p1)) =
-                self.find_prefix_match(&tokens[..first_img_start], loop_depth, first_img_start)
-        {
-            let mut rp_req = [0u8; 24];
-            rp_req[0..4].copy_from_slice(&(slot_idx as u32).to_le_bytes());
-            rp_req[4..8].copy_from_slice(&STEP_MODE_CACHE_RESTORE.to_le_bytes());
-            rp_req[8..12].copy_from_slice(&temperature.to_le_bytes());
-            rp_req[12..20].copy_from_slice(&seed.to_le_bytes());
-            rp_req[20..24].copy_from_slice(&loop_depth.to_le_bytes());
-            let resp = self.rpc(MsgType::TokenStep, &rp_req, Duration::from_secs(30))?;
-            let rp = resp.payload_slice();
-            let restored_pos = if rp.len() >= 4 {
-                u32::from_le_bytes(rp[0..4].try_into().unwrap()) as usize
-            } else {
-                0
-            };
-            let dma_ns = if rp.len() >= 12 {
-                u64::from_le_bytes(rp[4..12].try_into().unwrap())
-            } else {
-                0
-            };
-            if restored_pos == hit_len {
-                self.prefix_clock = self.prefix_clock.wrapping_add(1);
-                if let Some(ent) = self.prefix_slots[slot_idx as usize].as_mut() {
-                    ent.last_used = self.prefix_clock;
-                    ent.hits = ent.hits.saturating_add(1);
-                    ent.last_touch = Instant::now();
-                }
-                (hit_len, p2, p1, dma_ns, hit_len)
-            } else {
-                self.reset_session(temperature, seed, loop_depth)?;
-                (0, eos_id, eos_id, 0, 0)
-            }
-        } else {
-            self.reset_session(temperature, seed, loop_depth)?;
-            (0, eos_id, eos_id, 0, 0)
-        };
+        let candidate = (first_img_start >= 64)
+            .then(|| self.find_prefix_match(&tokens[..first_img_start], loop_depth, first_img_start))
+            .flatten();
+        let (mut i, mut prev2, mut prev1, restore_ns, cached_tokens) =
+            self.restore_or_reset_slot0(candidate, eos_id, temperature, seed, loop_depth)?;
 
         let pair_bytes = model.header().expect("validated header").pair_bytes();
         let batch_max = BULK_CHUNK_MAX / pair_bytes;
@@ -792,18 +886,12 @@ impl ShmClient {
             let mut staged = 0usize;
             while staged < chunk {
                 let sub = (chunk - staged).min(batch_max);
-                let mut triples = Vec::with_capacity(sub);
-                for k in 0..sub {
-                    let cur = tokens[i + staged + k];
-                    triples.push((prev2, prev1, cur));
-                    if cur == eos_id {
-                        prev2 = eos_id;
-                        prev1 = eos_id;
-                    } else {
-                        prev2 = prev1;
-                        prev1 = cur;
-                    }
-                }
+                let triples = collect_ple_triples(
+                    &tokens[i + staged..i + staged + sub],
+                    eos_id,
+                    &mut prev2,
+                    &mut prev1,
+                );
                 {
                     let bulk = self.bulk_mut(sub * pair_bytes);
                     model.fill_token_pairs_par_with_vision(
@@ -813,25 +901,20 @@ impl ShmClient {
                         bulk,
                     );
                 }
-                let mut sp = [0u8; 12];
-                sp[0..4].copy_from_slice(&(sub as u32).to_le_bytes());
-                sp[4..8].copy_from_slice(&STEP_MODE_PF_STAGE.to_le_bytes());
-                sp[8..12].copy_from_slice(&(staged as u32).to_le_bytes());
-                let _ = self.rpc(MsgType::TokenStep, &sp, Duration::from_secs(30))?;
+                let mut sp = PayloadWriter::new();
+                sp.u32(sub as u32)
+                    .u32(STEP_MODE_PF_STAGE)
+                    .u32(staged as u32);
+                let _ = self.rpc(MsgType::TokenStep, sp.as_slice(), Duration::from_secs(30))?;
                 staged += sub;
             }
             self.set_mrope(0, vision.rope_delta, &vision.pos_thw[i..i + chunk])?;
-            let skip_df = if (tokens.len() - (i + chunk)) > 2048 { 1u32 } else { 0u32 };
-            let mut ep = [0u8; 12];
-            ep[0..4].copy_from_slice(&(chunk as u32).to_le_bytes());
-            ep[4..8].copy_from_slice(&STEP_MODE_PF_EXEC.to_le_bytes());
-            ep[8..12].copy_from_slice(&skip_df.to_le_bytes());
-            let resp = self.rpc(MsgType::TokenStep, &ep, Duration::from_secs(120))?;
-            let rp = resp.payload_slice();
-            if rp.len() >= 8 {
-                total_gpu_ns = total_gpu_ns
-                    .saturating_add(u64::from_le_bytes(rp[0..8].try_into().unwrap()));
-            }
+            let skip_df = u32::from((tokens.len() - (i + chunk)) > DF2_WINDOW as usize);
+            let mut ep = PayloadWriter::new();
+            ep.u32(chunk as u32).u32(STEP_MODE_PF_EXEC).u32(skip_df);
+            let resp = self.rpc(MsgType::TokenStep, ep.as_slice(), Duration::from_secs(120))?;
+            total_gpu_ns =
+                total_gpu_ns.saturating_add(ReplySlice(resp.payload_slice()).u64_or(0, 0));
             i += chunk;
         }
 
@@ -841,31 +924,18 @@ impl ShmClient {
                 return Err("client disconnected".into());
             }
             let n = (prefill_end - i).min(PREFILL_MAX_BATCH);
-            let mut triples = Vec::with_capacity(n);
-            for k in 0..n {
-                let cur = tokens[i + k];
-                triples.push((prev2, prev1, cur));
-                if cur == eos_id {
-                    prev2 = eos_id;
-                    prev1 = eos_id;
-                } else {
-                    prev2 = prev1;
-                    prev1 = cur;
-                }
-            }
+            let triples = collect_ple_triples(&tokens[i..i + n], eos_id, &mut prev2, &mut prev1);
             self.set_mrope(0, vision.rope_delta, &vision.pos_thw[i..i + n])?;
             {
                 let bulk = self.bulk_mut(n * pair_bytes);
                 model.fill_token_pairs_par_with_vision(&triples, i, &vision.spans, bulk);
             }
-            let mut p = [0u8; 8];
-            p[0..4].copy_from_slice(&(n as u32).to_le_bytes());
-            p[4..8].copy_from_slice(&0u32.to_le_bytes());
-            let resp = self.rpc(MsgType::TokenStep, &p, Duration::from_secs(120))?;
-            let rp = resp.payload_slice();
+            let mut p = PayloadWriter::new();
+            p.u32(n as u32).u32(STEP_MODE_PREFILL);
+            let resp = self.rpc(MsgType::TokenStep, p.as_slice(), Duration::from_secs(120))?;
+            let rp = ReplySlice(resp.payload_slice());
             if rp.len() >= 12 {
-                total_gpu_ns = total_gpu_ns
-                    .saturating_add(u64::from_le_bytes(rp[4..12].try_into().unwrap()));
+                total_gpu_ns = total_gpu_ns.saturating_add(rp.u64_at(4));
             }
             i += n;
         }
@@ -877,28 +947,20 @@ impl ShmClient {
         let last_idx = tokens.len() - 1;
         let last_tok = tokens[last_idx];
         let last_triple = [(prev2, prev1, last_tok)];
-        if last_tok == eos_id {
-            prev2 = eos_id;
-            prev1 = eos_id;
-        } else {
-            prev2 = prev1;
-            prev1 = last_tok;
-        }
+        (prev2, prev1) = advance_ple(prev1, last_tok, eos_id);
         self.set_mrope(0, vision.rope_delta, &[])?;
         {
             let bulk = self.bulk_mut(pair_bytes);
             model.fill_token_pairs_par_with_vision(&last_triple, last_idx, &vision.spans, bulk);
         }
-        let mut p = [0u8; 8];
-        p[0..4].copy_from_slice(&1u32.to_le_bytes());
-        p[4..8].copy_from_slice(&1u32.to_le_bytes());
-        let resp = self.rpc(MsgType::TokenStep, &p, Duration::from_secs(120))?;
-        let rp = resp.payload_slice();
+        let mut p = PayloadWriter::new();
+        p.u32(1).u32(STEP_MODE_SAMPLE);
+        let resp = self.rpc(MsgType::TokenStep, p.as_slice(), Duration::from_secs(120))?;
+        let rp = ReplySlice(resp.payload_slice());
         let mut first_tok = 0u32;
         if rp.len() >= 12 {
-            first_tok = u32::from_le_bytes(rp[0..4].try_into().unwrap());
-            total_gpu_ns = total_gpu_ns
-                .saturating_add(u64::from_le_bytes(rp[4..12].try_into().unwrap()));
+            first_tok = rp.u32_at(0);
+            total_gpu_ns = total_gpu_ns.saturating_add(rp.u64_at(4));
         }
 
         Ok(PrefillResult {
@@ -938,16 +1000,12 @@ impl ShmClient {
             return Ok(0);
         }
         // If an identical `(tokens, loop_depth)` is already cached, just refresh recency.
-        for slot in &mut self.prefix_slots {
-            if let Some(ent) = slot.as_mut()
-                && ent.loop_depth == loop_depth
-                && ent.tokens.as_slice() == tokens
-            {
-                self.prefix_clock = self.prefix_clock.wrapping_add(1);
-                ent.last_used = self.prefix_clock;
-                ent.last_touch = Instant::now();
-                return Ok(0);
-            }
+        if let Some(idx) = self.prefix_slots.iter().position(|slot| {
+            slot.as_ref()
+                .is_some_and(|ent| ent.loop_depth == loop_depth && ent.tokens.as_slice() == tokens)
+        }) {
+            self.touch_prefix_slot(idx, false);
+            return Ok(0);
         }
         // Pick first empty slot, or evict by lowest reuse value (Basalt b2cc878d):
         // score = (1 + hits) * tokens_saved / idle_secs, protecting long & hot agent prefixes.
@@ -975,22 +1033,14 @@ impl ShmClient {
         // Invalidate host metadata BEFORE overwriting VRAM slot `target_idx` so a length
         // mismatch or RPC error can never leave stale metadata pointing at overwritten KV.
         self.prefix_slots[target_idx] = None;
-        let mut p = [0u8; 12];
-        p[0..4].copy_from_slice(&(target_idx as u32).to_le_bytes());
-        p[4..8].copy_from_slice(&STEP_MODE_CACHE_SAVE.to_le_bytes());
-        p[8..12].copy_from_slice(&active_slot_id.to_le_bytes());
-        let resp = self.rpc(MsgType::TokenStep, &p, Duration::from_secs(30))?;
-        let rp = resp.payload_slice();
-        let saved_pos = if rp.len() >= 4 {
-            u32::from_le_bytes(rp[0..4].try_into().unwrap()) as usize
-        } else {
-            0
-        };
-        let dma_ns = if rp.len() >= 12 {
-            u64::from_le_bytes(rp[4..12].try_into().unwrap())
-        } else {
-            0
-        };
+        let mut p = PayloadWriter::new();
+        p.u32(target_idx as u32)
+            .u32(STEP_MODE_CACHE_SAVE)
+            .u32(active_slot_id);
+        let resp = self.rpc(MsgType::TokenStep, p.as_slice(), Duration::from_secs(30))?;
+        let rp = ReplySlice(resp.payload_slice());
+        let saved_pos = rp.u32_or(0, 0) as usize;
+        let dma_ns = rp.u64_or(4, 0);
         if saved_pos == tokens.len() {
             self.prefix_clock = self.prefix_clock.wrapping_add(1);
             self.prefix_slots[target_idx] = Some(PrefixEntry {
@@ -1016,7 +1066,6 @@ impl ShmClient {
         mut prev1: u32,
         want_sample_last: bool,
         use_t1: bool,
-        tail_after_range: usize,
         cancel: &AtomicBool,
     ) -> Result<(u32, u64, u32, u32), String> {
         let pair_bytes = model.header().expect("validated header").pair_bytes();
@@ -1040,52 +1089,33 @@ impl ShmClient {
             let mut staged = 0usize;
             while staged < chunk {
                 let sub = (chunk - staged).min(batch_max);
-                let mut triples = Vec::with_capacity(sub);
-                for k in 0..sub {
-                    let cur = tokens[i + staged + k];
-                    triples.push((prev2, prev1, cur));
-                    if cur == eos_id {
-                        prev2 = eos_id;
-                        prev1 = eos_id;
-                    } else {
-                        prev2 = prev1;
-                        prev1 = cur;
-                    }
-                }
+                let triples = collect_ple_triples(
+                    &tokens[i + staged..i + staged + sub],
+                    eos_id,
+                    &mut prev2,
+                    &mut prev1,
+                );
                 {
                     let bulk = self.bulk_mut(sub * pair_bytes);
                     model.fill_token_pairs_par(&triples, bulk);
                 }
-                let mut sp = [0u8; 12];
-                sp[0..4].copy_from_slice(&(sub as u32).to_le_bytes());
-                sp[4..8].copy_from_slice(&STEP_MODE_PF_STAGE.to_le_bytes());
-                sp[8..12].copy_from_slice(&(staged as u32).to_le_bytes());
-                let _ = self.rpc(MsgType::TokenStep, &sp, Duration::from_secs(30))?;
+                let mut sp = PayloadWriter::new();
+                sp.u32(sub as u32)
+                    .u32(STEP_MODE_PF_STAGE)
+                    .u32(staged as u32);
+                let _ = self.rpc(MsgType::TokenStep, sp.as_slice(), Duration::from_secs(30))?;
                 staged += sub;
             }
             let stage_ms = t_st.elapsed().as_secs_f64() * 1000.0;
             let t_ex = Instant::now();
-            // Skip DFlash2 ring commit on intermediate chunks > 2048 tokens before prompt end (only needed
+            // Skip DFlash2 ring commit on intermediate chunks > DF2_WINDOW tokens before prompt end (only needed
             // within DF2_WINDOW of a saved checkpoint or generation start).
             let rem_in_range = tokens.len() - (i + chunk);
-            let skip_df = if tail_after_range == 0 && rem_in_range > 2048 {
-                1u32
-            } else if tail_after_range > 0 && rem_in_range > 2048 {
-                1u32
-            } else {
-                0u32
-            };
-            let mut ep = [0u8; 12];
-            ep[0..4].copy_from_slice(&(chunk as u32).to_le_bytes());
-            ep[4..8].copy_from_slice(&STEP_MODE_PF_EXEC.to_le_bytes());
-            ep[8..12].copy_from_slice(&skip_df.to_le_bytes());
-            let resp = self.rpc(MsgType::TokenStep, &ep, Duration::from_secs(120))?;
-            let rp = resp.payload_slice();
-            let gpu_ns = if rp.len() >= 8 {
-                u64::from_le_bytes(rp[0..8].try_into().unwrap())
-            } else {
-                0
-            };
+            let skip_df = u32::from(rem_in_range > DF2_WINDOW as usize);
+            let mut ep = PayloadWriter::new();
+            ep.u32(chunk as u32).u32(STEP_MODE_PF_EXEC).u32(skip_df);
+            let resp = self.rpc(MsgType::TokenStep, ep.as_slice(), Duration::from_secs(120))?;
+            let gpu_ns = ReplySlice(resp.payload_slice()).u64_or(0, 0);
             total_gpu_ns = total_gpu_ns.saturating_add(gpu_ns);
             eprintln!(
                 "[pf]   B={} stage={:.1}ms gpu={:.1}ms wall_exec={:.1}ms ({:.0} tok/s)",
@@ -1104,31 +1134,19 @@ impl ShmClient {
             }
             let n = (tokens.len() - i).min(batch_max);
             let is_last = want_sample_last && (i + n == tokens.len());
-            let mut triples = Vec::with_capacity(n);
-            for k in 0..n {
-                let cur = tokens[i + k];
-                triples.push((prev2, prev1, cur));
-                if cur == eos_id {
-                    prev2 = eos_id;
-                    prev1 = eos_id;
-                } else {
-                    prev2 = prev1;
-                    prev1 = cur;
-                }
-            }
+            let triples = collect_ple_triples(&tokens[i..i + n], eos_id, &mut prev2, &mut prev1);
             {
                 let bulk = self.bulk_mut(n * pair_bytes);
                 model.fill_token_pairs_par(&triples, bulk);
             }
-            let mut p = [0u8; 8];
-            p[0..4].copy_from_slice(&(n as u32).to_le_bytes());
-            p[4..8].copy_from_slice(&(if is_last { 1u32 } else { 0u32 }).to_le_bytes());
-            let resp = self.rpc(MsgType::TokenStep, &p, Duration::from_secs(120))?;
-            let rp = resp.payload_slice();
+            let mut p = PayloadWriter::new();
+            p.u32(n as u32)
+                .u32(if is_last { STEP_MODE_SAMPLE } else { STEP_MODE_PREFILL });
+            let resp = self.rpc(MsgType::TokenStep, p.as_slice(), Duration::from_secs(120))?;
+            let rp = ReplySlice(resp.payload_slice());
             if rp.len() >= 12 {
-                sampled = u32::from_le_bytes(rp[0..4].try_into().unwrap());
-                total_gpu_ns = total_gpu_ns
-                    .saturating_add(u64::from_le_bytes(rp[4..12].try_into().unwrap()));
+                sampled = rp.u32_at(0);
+                total_gpu_ns = total_gpu_ns.saturating_add(rp.u64_at(4));
             }
             i += n;
         }
@@ -1155,43 +1173,8 @@ impl ShmClient {
 
         // 1. Find longest strict prefix match (`cached_len < n_tok`) with matching `loop_depth`.
         let best = self.find_prefix_match(tokens, loop_depth, n_tok);
-
         let (mut cur_pos, mut prev2, mut prev1, restore_ns, cached_tokens) =
-            if let Some((slot_idx, hit_len, p2, p1)) = best {
-                let mut rp_req = [0u8; 24];
-                rp_req[0..4].copy_from_slice(&(slot_idx as u32).to_le_bytes());
-                rp_req[4..8].copy_from_slice(&STEP_MODE_CACHE_RESTORE.to_le_bytes());
-                rp_req[8..12].copy_from_slice(&temperature.to_le_bytes());
-                rp_req[12..20].copy_from_slice(&seed.to_le_bytes());
-                rp_req[20..24].copy_from_slice(&loop_depth.to_le_bytes());
-                let resp = self.rpc(MsgType::TokenStep, &rp_req, Duration::from_secs(30))?;
-                let rp = resp.payload_slice();
-                let restored_pos = if rp.len() >= 4 {
-                    u32::from_le_bytes(rp[0..4].try_into().unwrap()) as usize
-                } else {
-                    0
-                };
-                let dma_ns = if rp.len() >= 12 {
-                    u64::from_le_bytes(rp[4..12].try_into().unwrap())
-                } else {
-                    0
-                };
-                if restored_pos == hit_len {
-                    self.prefix_clock = self.prefix_clock.wrapping_add(1);
-                    if let Some(ent) = self.prefix_slots[slot_idx as usize].as_mut() {
-                        ent.last_used = self.prefix_clock;
-                        ent.hits = ent.hits.saturating_add(1);
-                        ent.last_touch = Instant::now();
-                    }
-                    (hit_len, p2, p1, dma_ns, hit_len)
-                } else {
-                    self.reset_session(temperature, seed, loop_depth)?;
-                    (0, eos_id, eos_id, 0, 0)
-                }
-            } else {
-                self.reset_session(temperature, seed, loop_depth)?;
-                (0, eos_id, eos_id, 0, 0)
-            };
+            self.restore_or_reset_slot0(best, eos_id, temperature, seed, loop_depth)?;
 
         // 2. Build sorted semantic checkpoint boundaries strictly inside `(cur_pos .. n_tok)` within `prefix_max_seq`.
         // Avoid fixed 2K/4K stride checkpoints so one long prompt doesn't thrash all LRU prefix slots.
@@ -1229,7 +1212,6 @@ impl ShmClient {
                     prev1,
                     false,
                     use_t1,
-                    n_tok - cp,
                     cancel,
                 )?;
                 total_gpu_ns = total_gpu_ns.saturating_add(dt);
@@ -1249,7 +1231,6 @@ impl ShmClient {
             prev1,
             true,
             use_t1,
-            0,
             cancel,
         )?;
         total_gpu_ns = total_gpu_ns.saturating_add(dt);
@@ -1296,24 +1277,17 @@ impl ShmClient {
                         cur,
                         &mut bulk[k * pair_bytes..(k + 1) * pair_bytes],
                     );
-                    if cur == eos_id {
-                        prev2 = eos_id;
-                        prev1 = eos_id;
-                    } else {
-                        prev2 = prev1;
-                        prev1 = cur;
-                    }
+                    (prev2, prev1) = advance_ple(prev1, cur, eos_id);
                 }
             }
-            let mut p = [0u8; 8];
-            p[0..4].copy_from_slice(&(n as u32).to_le_bytes());
-            p[4..8].copy_from_slice(&(if is_last { 1u32 } else { 0u32 }).to_le_bytes());
-            let resp = self.rpc(MsgType::TokenStep, &p, Duration::from_secs(120))?;
-            let rp = resp.payload_slice();
+            let mut p = PayloadWriter::new();
+            p.u32(n as u32)
+                .u32(if is_last { STEP_MODE_SAMPLE } else { STEP_MODE_PREFILL });
+            let resp = self.rpc(MsgType::TokenStep, p.as_slice(), Duration::from_secs(120))?;
+            let rp = ReplySlice(resp.payload_slice());
             if rp.len() >= 12 {
-                sampled = u32::from_le_bytes(rp[0..4].try_into().unwrap());
-                total_gpu_ns = total_gpu_ns
-                    .saturating_add(u64::from_le_bytes(rp[4..12].try_into().unwrap()));
+                sampled = rp.u32_at(0);
+                total_gpu_ns = total_gpu_ns.saturating_add(rp.u64_at(4));
             }
             i += n;
         }
@@ -1334,21 +1308,16 @@ impl ShmClient {
             let bulk = self.bulk_mut(pair_bytes);
             model.fill_token_pair(prev2, prev1, cur_tok, bulk);
         }
-        let mut p = [0u8; 8];
-        p[0..4].copy_from_slice(&1u32.to_le_bytes());
-        p[4..8].copy_from_slice(&1u32.to_le_bytes());
-        let resp = self.rpc(MsgType::TokenStep, &p, Duration::from_secs(30))?;
-        let rp = resp.payload_slice();
+        let mut p = PayloadWriter::new();
+        p.u32(1).u32(STEP_MODE_SAMPLE);
+        let resp = self.rpc(MsgType::TokenStep, p.as_slice(), Duration::from_secs(30))?;
+        let rp = ReplySlice(resp.payload_slice());
         if rp.len() < 12 {
             return Err("truncated TokenStep reply".into());
         }
-        let next_tok = u32::from_le_bytes(rp[0..4].try_into().unwrap());
-        let gpu_ns = u64::from_le_bytes(rp[4..12].try_into().unwrap());
-        let (np2, np1) = if cur_tok == eos_id {
-            (eos_id, eos_id)
-        } else {
-            (prev1, cur_tok)
-        };
+        let next_tok = rp.u32_at(0);
+        let gpu_ns = rp.u64_at(4);
+        let (np2, np1) = advance_ple(prev1, cur_tok, eos_id);
         Ok((next_tok, gpu_ns, np2, np1))
     }
 
@@ -1378,13 +1347,7 @@ impl ShmClient {
             for k in 0..batch {
                 let tok = if k == 0 { anchor } else { draft_ids[k - 1] };
                 triples[k] = (p2, p1, tok);
-                if tok == eos_id {
-                    p2 = eos_id;
-                    p1 = eos_id;
-                } else {
-                    p2 = p1;
-                    p1 = tok;
-                }
+                (p2, p1) = advance_ple(p1, tok, eos_id);
                 hist_after[k] = (p2, p1);
             }
             let bulk = self.bulk_mut(batch * pair_bytes);
@@ -1392,23 +1355,22 @@ impl ShmClient {
         }
 
         // Target verify + commit
-        let mut vp = [0u8; 36];
-        vp[0..4].copy_from_slice(&(batch as u32).to_le_bytes());
-        vp[4..8].copy_from_slice(&STEP_MODE_DF_VERIFY.to_le_bytes());
-        for (i, &did) in draft_ids.iter().enumerate() {
-            vp[8 + i * 4..12 + i * 4].copy_from_slice(&did.to_le_bytes());
+        let mut vp = PayloadWriter::new();
+        vp.u32(batch as u32).u32(STEP_MODE_DF_VERIFY);
+        for &did in draft_ids {
+            vp.u32(did);
         }
-        let vresp = self.rpc(MsgType::TokenStep, &vp, Duration::from_secs(30))?;
-        let vrp = vresp.payload_slice();
+        let vresp = self.rpc(MsgType::TokenStep, vp.as_slice(), Duration::from_secs(30))?;
+        let vrp = ReplySlice(vresp.payload_slice());
         if vrp.len() < 44 {
             return Err("truncated DfVerify reply".into());
         }
-        let accept_len = (u32::from_le_bytes(vrp[0..4].try_into().unwrap()) as usize).clamp(1, batch);
+        let accept_len = (vrp.u32_at(0) as usize).clamp(1, batch);
         let mut out_toks = Vec::with_capacity(accept_len);
         for i in 0..accept_len {
-            out_toks.push(u32::from_le_bytes(vrp[4 + i * 4..8 + i * 4].try_into().unwrap()));
+            out_toks.push(vrp.u32_at(4 + i * 4));
         }
-        let dt_verify = u64::from_le_bytes(vrp[36..44].try_into().unwrap());
+        let dt_verify = vrp.u64_at(36);
         let (np2, np1) = hist_after[accept_len - 1];
         Ok((out_toks, dt_verify, np2, np1))
     }
@@ -1434,19 +1396,18 @@ impl ShmClient {
             let bulk = self.bulk_mut(embed_bytes);
             model.fill_embed_only(anchor, bulk);
         }
-        let mut dp = [0u8; 8];
-        dp[0..4].copy_from_slice(&anchor.to_le_bytes());
-        dp[4..8].copy_from_slice(&STEP_MODE_DF_DRAFT.to_le_bytes());
-        let dresp = self.rpc(MsgType::TokenStep, &dp, Duration::from_secs(30))?;
-        let drp = dresp.payload_slice();
+        let mut dp = PayloadWriter::new();
+        dp.u32(anchor).u32(STEP_MODE_DF_DRAFT);
+        let dresp = self.rpc(MsgType::TokenStep, dp.as_slice(), Duration::from_secs(30))?;
+        let drp = ReplySlice(dresp.payload_slice());
         if drp.len() < 36 {
             return Err("truncated DfDraft reply".into());
         }
         let mut draft_ids = [0u32; 7];
         for (i, slot) in draft_ids.iter_mut().enumerate() {
-            *slot = u32::from_le_bytes(drp[i * 4..i * 4 + 4].try_into().unwrap());
+            *slot = drp.u32_at(i * 4);
         }
-        let dt_draft = u64::from_le_bytes(drp[28..36].try_into().unwrap());
+        let dt_draft = drp.u64_at(28);
 
         // 2 & 3. Build token pairs + target verify + commit
         let (out_toks, dt_verify, np2, np1) =
@@ -1487,13 +1448,13 @@ impl ShmClient {
         seed: u64,
         loop_depth: u32,
     ) -> Result<(), String> {
-        let mut p = [0u8; 24];
-        p[0..4].copy_from_slice(&slot_id.to_le_bytes());
-        p[4..8].copy_from_slice(&STEP_MODE_SLOT_RESET.to_le_bytes());
-        p[8..12].copy_from_slice(&temperature.to_le_bytes());
-        p[12..20].copy_from_slice(&seed.to_le_bytes());
-        p[20..24].copy_from_slice(&loop_depth.to_le_bytes());
-        let _ = self.rpc(MsgType::TokenStep, &p, Duration::from_secs(10))?;
+        let mut p = PayloadWriter::new();
+        p.u32(slot_id)
+            .u32(STEP_MODE_SLOT_RESET)
+            .f32(temperature)
+            .u64(seed)
+            .u32(loop_depth);
+        let _ = self.rpc(MsgType::TokenStep, p.as_slice(), Duration::from_secs(10))?;
         Ok(())
     }
 
@@ -1505,26 +1466,21 @@ impl ShmClient {
         seed: u64,
         loop_depth: u32,
     ) -> Result<(usize, u64), String> {
-        let mut p = [0u8; 28];
-        p[0..4].copy_from_slice(&active_slot_id.to_le_bytes());
-        p[4..8].copy_from_slice(&STEP_MODE_SLOT_CACHE_RESTORE.to_le_bytes());
-        p[8..12].copy_from_slice(&cache_slot_id.to_le_bytes());
-        p[12..16].copy_from_slice(&temperature.to_le_bytes());
-        p[16..24].copy_from_slice(&seed.to_le_bytes());
-        p[24..28].copy_from_slice(&loop_depth.to_le_bytes());
-        let resp = self.rpc(MsgType::TokenStep, &p, Duration::from_secs(30))?;
-        let rp = resp.payload_slice();
+        let mut p = PayloadWriter::new();
+        p.u32(active_slot_id)
+            .u32(STEP_MODE_SLOT_CACHE_RESTORE)
+            .u32(cache_slot_id)
+            .f32(temperature)
+            .u64(seed)
+            .u32(loop_depth);
+        let resp = self.rpc(MsgType::TokenStep, p.as_slice(), Duration::from_secs(30))?;
+        let rp = ReplySlice(resp.payload_slice());
         if rp.len() < 12 {
             return Err("truncated SlotCacheRestore reply".into());
         }
-        let restored_pos = u32::from_le_bytes(rp[0..4].try_into().unwrap()) as usize;
-        let dma_ns = u64::from_le_bytes(rp[4..12].try_into().unwrap());
-        self.prefix_clock = self.prefix_clock.wrapping_add(1);
-        if let Some(Some(ent)) = self.prefix_slots.get_mut(cache_slot_id as usize) {
-            ent.last_used = self.prefix_clock;
-            ent.hits = ent.hits.saturating_add(1);
-            ent.last_touch = Instant::now();
-        }
+        let restored_pos = rp.u32_at(0) as usize;
+        let dma_ns = rp.u64_at(4);
+        self.touch_prefix_slot(cache_slot_id as usize, true);
         Ok((restored_pos, dma_ns))
     }
 
@@ -1552,24 +1508,24 @@ impl ShmClient {
                 );
             }
         }
-        let mut p = [0u8; 12 + MAX_BATCH_SLOTS * 4];
-        p[0..4].copy_from_slice(&(b as u32).to_le_bytes());
-        p[4..8].copy_from_slice(&STEP_MODE_MB_STEP.to_le_bytes());
-        p[8..12].copy_from_slice(&(if use_t1 { 1u32 } else { 0u32 }).to_le_bytes());
-        for (bi, &(sid, _, _, _)) in lanes.iter().enumerate() {
-            p[12 + bi * 4..16 + bi * 4].copy_from_slice(&sid.to_le_bytes());
+        let mut p = PayloadWriter::new();
+        p.u32(b as u32)
+            .u32(STEP_MODE_MB_STEP)
+            .u32(u32::from(use_t1));
+        for &(sid, _, _, _) in lanes {
+            p.u32(sid);
         }
-        let resp = self.rpc(MsgType::TokenStep, &p[..12 + b * 4], Duration::from_secs(60))?;
-        let rp = resp.payload_slice();
+        let resp = self.rpc(MsgType::TokenStep, p.as_slice(), Duration::from_secs(60))?;
+        let rp = ReplySlice(resp.payload_slice());
         let g_off = MAX_BATCH_SLOTS * 4;
         if rp.len() < g_off + 8 {
             return Err("truncated MbStep reply".into());
         }
         let mut out = [0u32; MAX_BATCH_SLOTS];
-        for bi in 0..MAX_BATCH_SLOTS {
-            out[bi] = u32::from_le_bytes(rp[bi * 4..bi * 4 + 4].try_into().unwrap());
+        for (bi, slot) in out.iter_mut().enumerate() {
+            *slot = rp.u32_at(bi * 4);
         }
-        let gpu_ns = u64::from_le_bytes(rp[g_off..g_off + 8].try_into().unwrap());
+        let gpu_ns = rp.u64_at(g_off);
         Ok((out, gpu_ns))
     }
 
@@ -1599,33 +1555,21 @@ impl ShmClient {
         while i < tokens.len() {
             let n = (tokens.len() - i).min(batch_max);
             let is_last = want_sample_last && (i + n == tokens.len());
-            let mut triples = Vec::with_capacity(n);
-            for k in 0..n {
-                let cur = tokens[i + k];
-                triples.push((prev2, prev1, cur));
-                if cur == eos_id {
-                    prev2 = eos_id;
-                    prev1 = eos_id;
-                } else {
-                    prev2 = prev1;
-                    prev1 = cur;
-                }
-            }
+            let triples = collect_ple_triples(&tokens[i..i + n], eos_id, &mut prev2, &mut prev1);
             {
                 let bulk = self.bulk_mut(n * pair_bytes);
                 model.fill_token_pairs_par(&triples, bulk);
             }
-            let mut p = [0u8; 16];
-            p[0..4].copy_from_slice(&(n as u32).to_le_bytes());
-            p[4..8].copy_from_slice(&STEP_MODE_SLOT_PREFILL.to_le_bytes());
-            p[8..12].copy_from_slice(&slot_id.to_le_bytes());
-            p[12..16].copy_from_slice(&(if is_last { 1u32 } else { 0u32 }).to_le_bytes());
-            let resp = self.rpc(MsgType::TokenStep, &p, Duration::from_secs(120))?;
-            let rp = resp.payload_slice();
+            let mut p = PayloadWriter::new();
+            p.u32(n as u32)
+                .u32(STEP_MODE_SLOT_PREFILL)
+                .u32(slot_id)
+                .u32(u32::from(is_last));
+            let resp = self.rpc(MsgType::TokenStep, p.as_slice(), Duration::from_secs(120))?;
+            let rp = ReplySlice(resp.payload_slice());
             if rp.len() >= 12 {
-                sampled = u32::from_le_bytes(rp[0..4].try_into().unwrap());
-                total_gpu_ns = total_gpu_ns
-                    .saturating_add(u64::from_le_bytes(rp[4..12].try_into().unwrap()));
+                sampled = rp.u32_at(0);
+                total_gpu_ns = total_gpu_ns.saturating_add(rp.u64_at(4));
             }
             i += n;
         }
@@ -1669,25 +1613,24 @@ impl ShmClient {
         for (li, &(sid, _, _, _, _)) in lanes.iter().enumerate() {
             packed_slots |= ((sid & 0xFF) as u64) << (li * 8);
         }
-        let mut dp = [0u8; 20];
-        dp[0..4].copy_from_slice(&(l_cnt as u32).to_le_bytes());
-        dp[4..8].copy_from_slice(&STEP_MODE_MB_DF_DRAFT.to_le_bytes());
-        dp[8..12].copy_from_slice(&(k_blk as u32).to_le_bytes());
-        dp[12..20].copy_from_slice(&packed_slots.to_le_bytes());
-        let dresp = self.rpc(MsgType::TokenStep, &dp, Duration::from_secs(30))?;
-        let drp = dresp.payload_slice();
+        let mut dp = PayloadWriter::new();
+        dp.u32(l_cnt as u32)
+            .u32(STEP_MODE_MB_DF_DRAFT)
+            .u32(k_blk as u32)
+            .u64(packed_slots);
+        let dresp = self.rpc(MsgType::TokenStep, dp.as_slice(), Duration::from_secs(30))?;
+        let drp = ReplySlice(dresp.payload_slice());
         if drp.len() < 8 {
             return Err("truncated MbDfDraft reply".into());
         }
-        let dt_draft = u64::from_le_bytes(drp[0..8].try_into().unwrap());
+        let dt_draft = drp.u64_at(0);
         let mut draft_ids = [[0u32; 7]; MAX_BATCH_SLOTS];
         let dids_len = MAX_BATCH_SLOTS * 7 * 4;
         {
-            let obulk = self.bulk_slice(dids_len);
+            let obulk = ReplySlice(self.bulk_slice(dids_len));
             for (li, lane_dids) in draft_ids.iter_mut().enumerate().take(l_cnt) {
                 for (d, slot) in lane_dids.iter_mut().enumerate().take(k_blk - 1) {
-                    let o = (li * 7 + d) * 4;
-                    *slot = u32::from_le_bytes(obulk[o..o + 4].try_into().unwrap());
+                    *slot = obulk.u32_at((li * 7 + d) * 4);
                 }
             }
         }
@@ -1700,13 +1643,7 @@ impl ShmClient {
             for t in 0..k_blk {
                 let tok = if t == 0 { anchor_tok } else { draft_ids[li][t - 1] };
                 triples.push((p2, p1, tok));
-                if tok == eos_id {
-                    p2 = eos_id;
-                    p1 = eos_id;
-                } else {
-                    p2 = p1;
-                    p1 = tok;
-                }
+                (p2, p1) = advance_ple(p1, tok, eos_id);
                 hist_after[li][t] = (p2, p1);
             }
         }
@@ -1722,28 +1659,26 @@ impl ShmClient {
         }
 
         // 3. Target batched verify + per-lane exact commit
-        let mut vp = [0u8; 24];
-        vp[0..4].copy_from_slice(&(l_cnt as u32).to_le_bytes());
-        vp[4..8].copy_from_slice(&STEP_MODE_MB_DF_VERIFY.to_le_bytes());
-        vp[8..12].copy_from_slice(&(k_blk as u32).to_le_bytes());
-        vp[12..20].copy_from_slice(&packed_slots.to_le_bytes());
-        vp[20..24].copy_from_slice(&(if use_t1 { 1u32 } else { 0u32 }).to_le_bytes());
-        let vresp = self.rpc(MsgType::TokenStep, &vp, Duration::from_secs(30))?;
-        let vrp = vresp.payload_slice();
+        let mut vp = PayloadWriter::new();
+        vp.u32(l_cnt as u32)
+            .u32(STEP_MODE_MB_DF_VERIFY)
+            .u32(k_blk as u32)
+            .u64(packed_slots)
+            .u32(u32::from(use_t1));
+        let vresp = self.rpc(MsgType::TokenStep, vp.as_slice(), Duration::from_secs(30))?;
+        let vrp = ReplySlice(vresp.payload_slice());
         let g_off = MAX_BATCH_SLOTS * 4;
         if vrp.len() < g_off + 8 {
             return Err("truncated MbDfVerify reply".into());
         }
-        let dt_verify = u64::from_le_bytes(vrp[g_off..g_off + 8].try_into().unwrap());
-        let obulk = self.bulk_slice(MAX_BATCH_SLOTS * 8 * 4);
+        let dt_verify = vrp.u64_at(g_off);
+        let obulk = ReplySlice(self.bulk_slice(MAX_BATCH_SLOTS * 8 * 4));
         let mut results = Vec::with_capacity(l_cnt);
         for li in 0..l_cnt {
-            let acc = (u32::from_le_bytes(vrp[li * 4..li * 4 + 4].try_into().unwrap()) as usize)
-                .clamp(1, k_blk);
+            let acc = (vrp.u32_at(li * 4) as usize).clamp(1, k_blk);
             let mut toks = Vec::with_capacity(acc);
             for t in 0..acc {
-                let o = (li * 8 + t) * 4;
-                toks.push(u32::from_le_bytes(obulk[o..o + 4].try_into().unwrap()));
+                toks.push(obulk.u32_at((li * 8 + t) * 4));
             }
             let (np2, np1) = hist_after[li][acc - 1];
             results.push((toks, np2, np1));

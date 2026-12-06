@@ -16,13 +16,14 @@ use std::time::Instant;
 use image::imageops::FilterType;
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageReader, RgbImage};
+use inference::format::f32_to_bf16;
 use inference::kernels::vis;
 use serde_json::Value;
 
+use crate::tokenizer::base64_decode;
+
 pub const VIT_PATCH: usize = 16;
-pub const VIT_TEMPORAL: usize = 2;
 pub const VIT_MERGE: usize = 2;
-pub const VIT_PATCH_DIM: usize = 3 * VIT_TEMPORAL * VIT_PATCH * VIT_PATCH; // 1536
 pub const DEFAULT_VISION_MIN_PIXELS: usize = 65_536; // 256 * 256 -> 64 vision tokens
 pub const DEFAULT_VISION_MAX_PIXELS: usize = 1_048_576; // 1024 * 1024 -> 1024 vision tokens (4096 patches)
 
@@ -32,17 +33,6 @@ pub struct PreprocessedImage {
     pub grid_w: u32,
     pub num_tokens: usize,
     pub patches_bf16: Vec<u8>,
-}
-
-#[inline]
-fn f32_to_bf16(x: f32) -> u16 {
-    let bits = x.to_bits();
-    if (bits & 0x7FFF_FFFF) > 0x7F80_0000 {
-        return ((bits >> 16) | 0x0040) as u16;
-    }
-    let lsb = (bits >> 16) & 1;
-    let rounded = bits.wrapping_add(0x7FFF + lsb);
-    (rounded >> 16) as u16
 }
 
 struct SafetensorsFile {
@@ -308,7 +298,7 @@ pub fn preprocess_image_bytes(bytes: &[u8], max_pixels: usize) -> Result<Preproc
     let blocks_h = grid_h / VIT_MERGE;
     let blocks_w = grid_w / VIT_MERGE;
 
-    let mut patches_bf16 = vec![0u8; n_patches * VIT_PATCH_DIM * 2];
+    let mut patches_bf16 = vec![0u8; n_patches * vis::PATCH_DIM * 2];
     let mut p_idx = 0usize;
     for bh in 0..blocks_h {
         for bw in 0..blocks_w {
@@ -317,7 +307,7 @@ pub fn preprocess_image_bytes(bytes: &[u8], max_pixels: usize) -> Result<Preproc
                     let row = bh * VIT_MERGE + mh;
                     let col = bw * VIT_MERGE + mw;
                     let dst = &mut patches_bf16
-                        [p_idx * VIT_PATCH_DIM * 2..(p_idx + 1) * VIT_PATCH_DIM * 2];
+                        [p_idx * vis::PATCH_DIM * 2..(p_idx + 1) * vis::PATCH_DIM * 2];
                     let y0 = row * VIT_PATCH;
                     let x0 = col * VIT_PATCH;
                     for py in 0..VIT_PATCH {
@@ -427,48 +417,6 @@ pub fn smart_resize(
     Ok((h_bar, w_bar))
 }
 
-fn decode_b64_bytes(input: &str) -> Result<Vec<u8>, String> {
-    let mut clean = Vec::with_capacity(input.len());
-    for b in input.bytes() {
-        if !b.is_ascii_whitespace() {
-            clean.push(b);
-        }
-    }
-    let mut out = Vec::with_capacity((clean.len() * 3) / 4);
-    let val = |c: u8| -> Result<u32, String> {
-        match c {
-            b'A'..=b'Z' => Ok((c - b'A') as u32),
-            b'a'..=b'z' => Ok((c - b'a' + 26) as u32),
-            b'0'..=b'9' => Ok((c - b'0' + 52) as u32),
-            b'+' | b'-' => Ok(62),
-            b'/' | b'_' => Ok(63),
-            _ => Err(format!("invalid base64 byte {c}")),
-        }
-    };
-    let mut i = 0usize;
-    while i < clean.len() {
-        if clean[i] == b'=' {
-            break;
-        }
-        let v0 = val(clean[i])?;
-        if i + 1 >= clean.len() || clean[i + 1] == b'=' {
-            return Err("truncated base64 image payload".into());
-        }
-        let v1 = val(clean[i + 1])?;
-        out.push(((v0 << 2) | (v1 >> 4)) as u8);
-        if i + 2 < clean.len() && clean[i + 2] != b'=' {
-            let v2 = val(clean[i + 2])?;
-            out.push((((v1 & 0xF) << 4) | (v2 >> 2)) as u8);
-            if i + 3 < clean.len() && clean[i + 3] != b'=' {
-                let v3 = val(clean[i + 3])?;
-                out.push((((v2 & 0x3) << 6) | v3) as u8);
-            }
-        }
-        i += 4;
-    }
-    Ok(out)
-}
-
 /// Decode an OpenAI `image_url` string (`data:image/...;base64,...` or raw base64) into image bytes.
 pub fn decode_image_url_bytes(url: &str) -> Result<Vec<u8>, String> {
     let trimmed = url.trim();
@@ -480,7 +428,7 @@ pub fn decode_image_url_bytes(url: &str) -> Result<Vec<u8>, String> {
         if !meta.to_ascii_lowercase().contains(";base64") {
             return Err("only base64 data: image URIs are supported".into());
         }
-        return decode_b64_bytes(data);
+        return base64_decode(data);
     }
     if trimmed.len() >= 7
         && (trimmed[..7].eq_ignore_ascii_case("http://")
@@ -491,5 +439,5 @@ pub fn decode_image_url_bytes(url: &str) -> Result<Vec<u8>, String> {
                 .into(),
         );
     }
-    decode_b64_bytes(trimmed)
+    base64_decode(trimmed)
 }

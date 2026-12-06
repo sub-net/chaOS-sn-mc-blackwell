@@ -13,11 +13,9 @@ pub const LOOP_EXTRA_PASSES: usize = LOOP_MAX_PASSES - 1;
 pub const LOOP_NUM_MIXERS: usize = 4;
 
 pub const DF2_NUM_LAYERS: usize = 5;
-pub const DF2_BLOCK_SIZE: usize = 8;
 pub const DF2_NUM_TAPS: usize = 5;
 pub const DF2_WINDOW: u32 = 2048;
 pub const DF2_RING_CAP: u32 = 2112;
-pub const DF2_MASK_TOKEN_ID: u32 = 248_077;
 /// `DFlash2Offsets.flags` bit 0: draft block attention is bidirectional (`is_causal: false`).
 pub const DF2_FLAG_NON_CAUSAL: u32 = 1 << 0;
 /// `DFlash2Offsets.flags` bit 1: tap 4-stream HC mean at end of completed layer `li == tl`

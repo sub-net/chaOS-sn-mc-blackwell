@@ -2,6 +2,8 @@
 //! and OpenAI-compatible HTTP/SSE server for `chaOS-sn-mc-blackwell`.
 
 mod model_store;
+mod openai;
+mod scheduler;
 mod server;
 mod suffix_drafter;
 mod tokenizer;
@@ -12,8 +14,8 @@ use std::fs::OpenOptions;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -187,7 +189,11 @@ fn print_status(shm: &ShmLayout) {
     }
 }
 
-fn round_trip(shm: &ShmLayout, req: Message, timeout: Duration) -> Result<(Message, Duration), String> {
+fn round_trip(
+    shm: &ShmLayout,
+    req: Message,
+    timeout: Duration,
+) -> Result<(Message, Duration), String> {
     let start = Instant::now();
     while shm.h2g.try_push(req).is_err() {
         if start.elapsed() > timeout {
@@ -212,127 +218,329 @@ fn usage() {
     eprintln!("  host-proxy status   [--shm PATH]");
     eprintln!("  host-proxy ping     [--shm PATH] [--count N] [--timeout-ms MS]");
     eprintln!("  host-proxy shutdown [--shm PATH] [--timeout-ms MS]");
-    eprintln!("  host-proxy serve    --model-bin PATH --tokenizer PATH [--shm PATH] [--listen ADDR] [--model NAME] [--max-seq N] [--loop-depth 0|1|2|3] [--vision-safetensors PATH] [--vision-max-pixels N] [--skip-load] [--regraph]");
-    eprintln!("  host-proxy generate --model-bin PATH --tokenizer PATH --prompt TEXT [--shm PATH] [--max-tokens N] [--temp F] [--no-think] [--loop-depth 0|1|2|3] [--skip-load] [--regraph]");
+    eprintln!(
+        "  host-proxy serve    --model-bin PATH --tokenizer PATH [--shm PATH] [--listen ADDR] [--model NAME] [--max-seq N] [--loop-depth 0|1|2|3] [--vision-safetensors PATH] [--vision-max-pixels N] [--skip-load] [--regraph]"
+    );
+    eprintln!(
+        "  host-proxy generate --model-bin PATH --tokenizer PATH --prompt TEXT [--shm PATH] [--max-tokens N] [--temp F] [--no-think] [--loop-depth 0|1|2|3] [--skip-load] [--regraph]"
+    );
+}
+
+struct CliArgs {
+    cmd: String,
+    shm_path: PathBuf,
+    count: u64,
+    timeout_ms: u64,
+    model_bin: Option<PathBuf>,
+    tokenizer_path: Option<PathBuf>,
+    listen: String,
+    model_name: String,
+    max_seq: u32,
+    loop_depth: u32,
+    skip_load: bool,
+    regraph: bool,
+    prompt: String,
+    max_tokens: u32,
+    temp: f32,
+    enable_thinking: bool,
+    vision_safetensors: Option<PathBuf>,
+    vision_max_pixels: usize,
+}
+
+impl CliArgs {
+    fn parse() -> Result<Self, ExitCode> {
+        let args: Vec<String> = env::args().skip(1).collect();
+        if args.is_empty() {
+            usage();
+            return Err(ExitCode::from(2));
+        }
+
+        let mut cfg = Self {
+            cmd: args[0].clone(),
+            shm_path: PathBuf::from(DEFAULT_SHM_PATH),
+            count: 5,
+            timeout_ms: 15_000,
+            model_bin: None,
+            tokenizer_path: None,
+            listen: DEFAULT_LISTEN.to_string(),
+            model_name: DEFAULT_MODEL_NAME.to_string(),
+            max_seq: 131_072,
+            loop_depth: 0, // 0 = auto (use adapter num_passes if present, else 1)
+            skip_load: false,
+            regraph: false,
+            prompt: String::from("What is 2 + 2? Answer with just the number."),
+            max_tokens: 128,
+            temp: 0.0,
+            enable_thinking: true,
+            vision_safetensors: None,
+            vision_max_pixels: DEFAULT_VISION_MAX_PIXELS,
+        };
+
+        let mut i = 1;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--shm" => {
+                    i += 1;
+                    if i >= args.len() {
+                        eprintln!("--shm requires a path");
+                        return Err(ExitCode::from(2));
+                    }
+                    cfg.shm_path = PathBuf::from(&args[i]);
+                }
+                "--count" => {
+                    i += 1;
+                    cfg.count = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(5);
+                }
+                "--timeout-ms" => {
+                    i += 1;
+                    cfg.timeout_ms = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(15_000);
+                }
+                "--model-bin" => {
+                    i += 1;
+                    cfg.model_bin = args.get(i).map(PathBuf::from);
+                }
+                "--tokenizer" => {
+                    i += 1;
+                    cfg.tokenizer_path = args.get(i).map(PathBuf::from);
+                }
+                "--listen" => {
+                    i += 1;
+                    if let Some(v) = args.get(i) {
+                        cfg.listen = v.clone();
+                    }
+                }
+                "--model" => {
+                    i += 1;
+                    if let Some(v) = args.get(i) {
+                        cfg.model_name = v.clone();
+                    }
+                }
+                "--max-seq" => {
+                    i += 1;
+                    cfg.max_seq = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(131_072);
+                }
+                "--loop-depth" => {
+                    i += 1;
+                    cfg.loop_depth = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(0);
+                }
+                "--skip-load" => cfg.skip_load = true,
+                "--regraph" => cfg.regraph = true,
+                "--prompt" => {
+                    i += 1;
+                    if let Some(v) = args.get(i) {
+                        cfg.prompt = v.clone();
+                    }
+                }
+                "--max-tokens" => {
+                    i += 1;
+                    cfg.max_tokens = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(128);
+                }
+                "--temp" => {
+                    i += 1;
+                    cfg.temp = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                }
+                "--no-think" => cfg.enable_thinking = false,
+                "--vision-safetensors" => {
+                    i += 1;
+                    cfg.vision_safetensors = args.get(i).map(PathBuf::from);
+                }
+                "--vision-max-pixels" => {
+                    i += 1;
+                    cfg.vision_max_pixels = args
+                        .get(i)
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(DEFAULT_VISION_MAX_PIXELS);
+                }
+                other => {
+                    eprintln!("unknown argument: {other}");
+                    usage();
+                    return Err(ExitCode::from(2));
+                }
+            }
+            i += 1;
+        }
+
+        Ok(cfg)
+    }
+}
+
+fn cmd_ping(shm: &ShmLayout, count: u64, timeout: Duration) -> ExitCode {
+    if let Err(e) = wait_guest_ready(shm, timeout) {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
+    shm.header
+        .host_state
+        .store(HostState::Ready as u32, Ordering::Release);
+    print_status(shm);
+
+    let info_req = Message::new(MsgType::InfoRequest, 0, b"");
+    match round_trip(shm, info_req, timeout) {
+        Ok((resp, rtt)) => {
+            let tag = String::from_utf8_lossy(resp.payload_slice());
+            println!(
+                "info            : {:?} payload=\"{}\" rtt={:.2} us",
+                resp.kind(),
+                tag,
+                rtt.as_secs_f64() * 1e6
+            );
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    let mut min_us = f64::INFINITY;
+    let mut max_us = 0.0f64;
+    let mut sum_us = 0.0f64;
+    for seq in 1..=count {
+        let payload = format!("ping-{seq}");
+        let req = Message::new(MsgType::Ping, seq, payload.as_bytes());
+        match round_trip(shm, req, timeout) {
+            Ok((resp, rtt)) => {
+                if resp.kind() != MsgType::Pong
+                    || resp.seq != seq
+                    || resp.payload_slice() != payload.as_bytes()
+                {
+                    eprintln!(
+                        "error: mismatched pong for seq={seq}: got kind={:?} seq={}",
+                        resp.kind(),
+                        resp.seq
+                    );
+                    return ExitCode::FAILURE;
+                }
+                let us = rtt.as_secs_f64() * 1e6;
+                min_us = min_us.min(us);
+                max_us = max_us.max(us);
+                sum_us += us;
+                println!("pong seq={seq} payload=\"{payload}\" rtt={us:.2} us");
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if count > 0 {
+        println!(
+            "summary         : {count}/{count} OK  min={min_us:.2} us  avg={:.2} us  max={max_us:.2} us",
+            sum_us / (count as f64)
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_shutdown(shm: &ShmLayout, timeout: Duration) -> ExitCode {
+    if let Err(e) = wait_guest_ready(shm, timeout) {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
+    let req = Message::new(MsgType::Shutdown, 0, b"shutdown");
+    match round_trip(shm, req, timeout) {
+        Ok((resp, rtt)) => {
+            println!(
+                "shutdown ack    : {:?} payload=\"{}\" rtt={:.2} us",
+                resp.kind(),
+                String::from_utf8_lossy(resp.payload_slice()),
+                rtt.as_secs_f64() * 1e6
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_generate(
+    cfg: &CliArgs,
+    tokenizer: &Qwen4Tokenizer,
+    model: &MappedModel,
+    client: &mut ShmClient,
+) -> ExitCode {
+    let (toks, _) = tokenizer.encode_chat(
+        &[(
+            "user".to_string(),
+            vec![tokenizer::ChatPart::Text(cfg.prompt.clone())],
+        )],
+        cfg.enable_thinking,
+        &[],
+    );
+    eprintln!("[gen]  prompt tokens ({}): {:?}", toks.len(), toks);
+    let eos_id = model
+        .header()
+        .map(|h| h.ple_eos_token_id)
+        .unwrap_or(TOK_ENDOFTEXT);
+    if let Err(e) = client.reset_session(cfg.temp, 42, cfg.loop_depth) {
+        eprintln!("reset failed: {e}");
+        return ExitCode::FAILURE;
+    }
+    let t0 = Instant::now();
+    let (mut cur, prefill_ns, mut p2, mut p1) = match client.prefill(model, &toks, eos_id) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("prefill failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let ttft_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let mut dec = StreamDecoder::new();
+    let mut gen_cnt = 0u32;
+    let mut dec_ns = 0u64;
+    let dec_t0 = Instant::now();
+    let mut gen_ids = Vec::new();
+    for step in 0..cfg.max_tokens {
+        if tokenizer.is_stop_token(cur) {
+            break;
+        }
+        gen_cnt += 1;
+        gen_ids.push(cur);
+        print!("{}", dec.push(tokenizer.token_bytes(cur)));
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        if step + 1 >= cfg.max_tokens {
+            break;
+        }
+        match client.decode_one(model, p2, p1, cur, eos_id) {
+            Ok((nx, ns, np2, np1)) => {
+                cur = nx;
+                dec_ns += ns;
+                p2 = np2;
+                p1 = np1;
+            }
+            Err(e) => {
+                eprintln!("\ndecode error: {e}");
+                break;
+            }
+        }
+    }
+    println!("{}", dec.flush());
+    let dec_s = dec_t0.elapsed().as_secs_f64().max(1e-6);
+    eprintln!(
+        "[gen]  prompt={} tok (TTFT {:.1} ms, GPU {:.1} ms) | gen={} tok ({:.1} tok/s wall, {:.1} tok/s GPU) | ids={:?}",
+        toks.len(),
+        ttft_ms,
+        (prefill_ns as f64) * 1e-6,
+        gen_cnt,
+        (gen_cnt as f64) / dec_s,
+        if dec_ns > 0 {
+            (gen_cnt.saturating_sub(1) as f64) / ((dec_ns as f64) * 1e-9)
+        } else {
+            0.0
+        },
+        &gen_ids[..gen_ids.len().min(16)]
+    );
+    ExitCode::SUCCESS
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() {
-        usage();
-        return ExitCode::from(2);
-    }
+    let cfg = match CliArgs::parse() {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
 
-    let cmd = args[0].as_str();
-    let mut shm_path = PathBuf::from(DEFAULT_SHM_PATH);
-    let mut count: u64 = 5;
-    let mut timeout_ms: u64 = 15_000;
-    let mut model_bin: Option<PathBuf> = None;
-    let mut tokenizer_path: Option<PathBuf> = None;
-    let mut listen = DEFAULT_LISTEN.to_string();
-    let mut model_name = DEFAULT_MODEL_NAME.to_string();
-    let mut max_seq: u32 = 131_072;
-    let mut loop_depth: u32 = 0; // 0 = auto (use adapter num_passes if present, else 1)
-    let mut skip_load = false;
-    let mut regraph = false;
-    let mut prompt = String::from("What is 2 + 2? Answer with just the number.");
-    let mut max_tokens: u32 = 128;
-    let mut temp: f32 = 0.0;
-    let mut enable_thinking = true;
-    let mut vision_safetensors: Option<PathBuf> = None;
-    let mut vision_max_pixels: usize = DEFAULT_VISION_MAX_PIXELS;
-
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--shm" => {
-                i += 1;
-                if i >= args.len() {
-                    eprintln!("--shm requires a path");
-                    return ExitCode::from(2);
-                }
-                shm_path = PathBuf::from(&args[i]);
-            }
-            "--count" => {
-                i += 1;
-                count = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(5);
-            }
-            "--timeout-ms" => {
-                i += 1;
-                timeout_ms = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(15_000);
-            }
-            "--model-bin" => {
-                i += 1;
-                model_bin = args.get(i).map(PathBuf::from);
-            }
-            "--tokenizer" => {
-                i += 1;
-                tokenizer_path = args.get(i).map(PathBuf::from);
-            }
-            "--listen" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    listen = v.clone();
-                }
-            }
-            "--model" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    model_name = v.clone();
-                }
-            }
-            "--max-seq" => {
-                i += 1;
-                max_seq = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(131_072);
-            }
-            "--loop-depth" => {
-                i += 1;
-                loop_depth = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(0);
-            }
-            "--skip-load" => {
-                skip_load = true;
-            }
-            "--regraph" => {
-                regraph = true;
-            }
-            "--prompt" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    prompt = v.clone();
-                }
-            }
-            "--max-tokens" => {
-                i += 1;
-                max_tokens = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(128);
-            }
-            "--temp" => {
-                i += 1;
-                temp = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(0.0);
-            }
-            "--no-think" => {
-                enable_thinking = false;
-            }
-            "--vision-safetensors" => {
-                i += 1;
-                vision_safetensors = args.get(i).map(PathBuf::from);
-            }
-            "--vision-max-pixels" => {
-                i += 1;
-                vision_max_pixels = args
-                    .get(i)
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(DEFAULT_VISION_MAX_PIXELS);
-            }
-            other => {
-                eprintln!("unknown argument: {other}");
-                usage();
-                return ExitCode::from(2);
-            }
-        }
-        i += 1;
-    }
-
-    let mapped = match MappedShm::open(&shm_path) {
+    let mapped = match MappedShm::open(&cfg.shm_path) {
         Ok(m) => Arc::new(m),
         Err(e) => {
             eprintln!("error: {e}");
@@ -346,108 +554,22 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let timeout = Duration::from_millis(timeout_ms);
+    let timeout = Duration::from_millis(cfg.timeout_ms);
 
-    match cmd {
+    match cfg.cmd.as_str() {
         "status" => {
             print_status(shm);
             ExitCode::SUCCESS
         }
-        "ping" => {
-            if let Err(e) = wait_guest_ready(shm, timeout) {
-                eprintln!("error: {e}");
-                return ExitCode::FAILURE;
-            }
-            shm.header
-                .host_state
-                .store(HostState::Ready as u32, Ordering::Release);
-            print_status(shm);
-
-            let info_req = Message::new(MsgType::InfoRequest, 0, b"");
-            match round_trip(shm, info_req, timeout) {
-                Ok((resp, rtt)) => {
-                    let tag = String::from_utf8_lossy(resp.payload_slice());
-                    println!(
-                        "info            : {:?} payload=\"{}\" rtt={:.2} us",
-                        resp.kind(),
-                        tag,
-                        rtt.as_secs_f64() * 1e6
-                    );
-                }
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return ExitCode::FAILURE;
-                }
-            }
-
-            let mut min_us = f64::INFINITY;
-            let mut max_us = 0.0f64;
-            let mut sum_us = 0.0f64;
-            for seq in 1..=count {
-                let payload = format!("ping-{seq}");
-                let req = Message::new(MsgType::Ping, seq, payload.as_bytes());
-                match round_trip(shm, req, timeout) {
-                    Ok((resp, rtt)) => {
-                        if resp.kind() != MsgType::Pong
-                            || resp.seq != seq
-                            || resp.payload_slice() != payload.as_bytes()
-                        {
-                            eprintln!(
-                                "error: mismatched pong for seq={seq}: got kind={:?} seq={}",
-                                resp.kind(),
-                                resp.seq
-                            );
-                            return ExitCode::FAILURE;
-                        }
-                        let us = rtt.as_secs_f64() * 1e6;
-                        min_us = min_us.min(us);
-                        max_us = max_us.max(us);
-                        sum_us += us;
-                        println!("pong seq={seq} payload=\"{payload}\" rtt={us:.2} us");
-                    }
-                    Err(e) => {
-                        eprintln!("error: {e}");
-                        return ExitCode::FAILURE;
-                    }
-                }
-            }
-            if count > 0 {
-                println!(
-                    "summary         : {count}/{count} OK  min={min_us:.2} us  avg={:.2} us  max={max_us:.2} us",
-                    sum_us / (count as f64)
-                );
-            }
-            ExitCode::SUCCESS
-        }
-        "shutdown" => {
-            if let Err(e) = wait_guest_ready(shm, timeout) {
-                eprintln!("error: {e}");
-                return ExitCode::FAILURE;
-            }
-            let req = Message::new(MsgType::Shutdown, 0, b"shutdown");
-            match round_trip(shm, req, timeout) {
-                Ok((resp, rtt)) => {
-                    println!(
-                        "shutdown ack    : {:?} payload=\"{}\" rtt={:.2} us",
-                        resp.kind(),
-                        String::from_utf8_lossy(resp.payload_slice()),
-                        rtt.as_secs_f64() * 1e6
-                    );
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
+        "ping" => cmd_ping(shm, cfg.count, timeout),
+        "shutdown" => cmd_shutdown(shm, timeout),
         "serve" | "generate" => {
-            let Some(mpath) = model_bin else {
-                eprintln!("--model-bin PATH is required for {cmd}");
+            let Some(ref mpath) = cfg.model_bin else {
+                eprintln!("--model-bin PATH is required for {}", cfg.cmd);
                 return ExitCode::from(2);
             };
-            let Some(tpath) = tokenizer_path else {
-                eprintln!("--tokenizer PATH is required for {cmd}");
+            let Some(ref tpath) = cfg.tokenizer_path else {
+                eprintln!("--tokenizer PATH is required for {}", cfg.cmd);
                 return ExitCode::from(2);
             };
             if let Err(e) = wait_guest_ready(shm, timeout) {
@@ -460,16 +582,20 @@ fn main() -> ExitCode {
             let vram_mib = shm.header.gpu_vram_bytes.load(Ordering::Acquire) / (1024 * 1024);
 
             let t_tok = Instant::now();
-            let tokenizer = match Qwen4Tokenizer::from_tiktoken_file(&tpath) {
+            let tokenizer = match Qwen4Tokenizer::from_tiktoken_file(tpath) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("tokenizer load failed: {e}");
                     return ExitCode::FAILURE;
                 }
             };
-            eprintln!("[tok]  loaded {} in {:.2}s", tpath.display(), t_tok.elapsed().as_secs_f64());
+            eprintln!(
+                "[tok]  loaded {} in {:.2}s",
+                tpath.display(),
+                t_tok.elapsed().as_secs_f64()
+            );
 
-            let model = match MappedModel::open(&mpath) {
+            let model = match MappedModel::open(mpath) {
                 Ok(m) => m,
                 Err(e) => {
                     eprintln!("model open failed: {e}");
@@ -483,13 +609,13 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            if !skip_load {
+            if !cfg.skip_load {
                 if let Err(e) = client.load_model(
                     &model,
-                    max_seq,
-                    loop_depth,
-                    regraph,
-                    vision_safetensors.as_deref(),
+                    cfg.max_seq,
+                    cfg.loop_depth,
+                    cfg.regraph,
+                    cfg.vision_safetensors.as_deref(),
                 ) {
                     eprintln!("model load failed: {e}");
                     return ExitCode::FAILURE;
@@ -498,8 +624,8 @@ fn main() -> ExitCode {
                 let _ = client.query_cache_info();
             }
 
-            if cmd == "serve" {
-                let vision_enabled = vision_safetensors.is_some();
+            if cfg.cmd == "serve" {
+                let vision_enabled = cfg.vision_safetensors.is_some();
                 let prefix_slots = client.prefix_slot_count();
                 let max_seq_len = client.max_seq_len();
                 let batch_slots = client.active_slot_count();
@@ -513,96 +639,27 @@ fn main() -> ExitCode {
                     Arc::clone(&metrics),
                 );
                 let state = Arc::new(ServerState {
-                    model_name,
-                    default_loop_depth: loop_depth,
+                    model_name: cfg.model_name,
+                    default_loop_depth: cfg.loop_depth,
                     vram_mib,
                     prefix_slots,
                     max_seq_len,
                     batch_slots,
                     model,
                     vision_enabled,
-                    vision_max_pixels,
+                    vision_max_pixels: cfg.vision_max_pixels,
                     tokenizer,
                     job_tx,
                     shm: Arc::clone(&mapped),
                     metrics,
                 });
-                if let Err(e) = run_http_server(&listen, state) {
+                if let Err(e) = run_http_server(&cfg.listen, state) {
                     eprintln!("http server error: {e}");
                     return ExitCode::FAILURE;
                 }
                 ExitCode::SUCCESS
             } else {
-                let (toks, _) = tokenizer.encode_chat(
-                    &[("user".to_string(), vec![tokenizer::ChatPart::Text(prompt.clone())])],
-                    enable_thinking,
-                    &[],
-                );
-                eprintln!("[gen]  prompt tokens ({}): {:?}", toks.len(), toks);
-                let eos_id = model
-                    .header()
-                    .map(|h| h.ple_eos_token_id)
-                    .unwrap_or(TOK_ENDOFTEXT);
-                if let Err(e) = client.reset_session(temp, 42, loop_depth) {
-                    eprintln!("reset failed: {e}");
-                    return ExitCode::FAILURE;
-                }
-                let t0 = Instant::now();
-                let (mut cur, prefill_ns, mut p2, mut p1) =
-                    match client.prefill(&model, &toks, eos_id) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            eprintln!("prefill failed: {e}");
-                            return ExitCode::FAILURE;
-                        }
-                    };
-                let ttft_ms = t0.elapsed().as_secs_f64() * 1e3;
-                let mut dec = StreamDecoder::new();
-                let mut gen_cnt = 0u32;
-                let mut dec_ns = 0u64;
-                let dec_t0 = Instant::now();
-                let mut gen_ids = Vec::new();
-                for step in 0..max_tokens {
-                    if tokenizer.is_stop_token(cur) {
-                        break;
-                    }
-                    gen_cnt += 1;
-                    gen_ids.push(cur);
-                    print!("{}", dec.push(tokenizer.token_bytes(cur)));
-                    let _ = std::io::Write::flush(&mut std::io::stdout());
-                    if step + 1 >= max_tokens {
-                        break;
-                    }
-                    match client.decode_one(&model, p2, p1, cur, eos_id) {
-                        Ok((nx, ns, np2, np1)) => {
-                            cur = nx;
-                            dec_ns += ns;
-                            p2 = np2;
-                            p1 = np1;
-                        }
-                        Err(e) => {
-                            eprintln!("\ndecode error: {e}");
-                            break;
-                        }
-                    }
-                }
-                println!("{}", dec.flush());
-                let dec_s = dec_t0.elapsed().as_secs_f64().max(1e-6);
-                eprintln!(
-                    "[gen]  prompt={} tok (TTFT {:.1} ms, GPU {:.1} ms) | gen={} tok ({:.1} tok/s wall, {:.1} tok/s GPU) | ids={:?}",
-                    toks.len(),
-                    ttft_ms,
-                    (prefill_ns as f64) * 1e-6,
-                    gen_cnt,
-                    (gen_cnt as f64) / dec_s,
-                    if dec_ns > 0 {
-                        (gen_cnt.saturating_sub(1) as f64) / ((dec_ns as f64) * 1e-9)
-                    } else {
-                        0.0
-                    },
-                    &gen_ids[..gen_ids.len().min(16)]
-                );
-                ExitCode::SUCCESS
+                cmd_generate(&cfg, &tokenizer, &model, &mut client)
             }
         }
         _ => {

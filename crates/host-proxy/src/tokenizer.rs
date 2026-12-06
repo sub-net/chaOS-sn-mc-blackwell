@@ -55,37 +55,49 @@ pub struct Qwen4Tokenizer {
     special_dec: HashMap<u32, String>,
 }
 
-fn b64_val(c: u8) -> Option<u8> {
-    match c {
-        b'A'..=b'Z' => Some(c - b'A'),
-        b'a'..=b'z' => Some(c - b'a' + 26),
-        b'0'..=b'9' => Some(c - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
-}
-
-fn decode_base64(s: &str) -> Result<Vec<u8>, String> {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity((b.len() * 3) / 4);
-    let mut i = 0;
-    while i < b.len() {
-        let v0 = b64_val(b[i]).ok_or_else(|| format!("bad b64 byte {}", b[i]))? as u32;
-        let v1 = b64_val(*b.get(i + 1).ok_or("truncated b64")?)
-            .ok_or("bad b64")? as u32;
-        let c2 = *b.get(i + 2).unwrap_or(&b'=');
-        let c3 = *b.get(i + 3).unwrap_or(&b'=');
-        out.push(((v0 << 2) | (v1 >> 4)) as u8);
-        if c2 != b'=' {
-            let v2 = b64_val(c2).ok_or("bad b64")? as u32;
-            out.push((((v1 & 0xF) << 4) | (v2 >> 2)) as u8);
-            if c3 != b'=' {
-                let v3 = b64_val(c3).ok_or("bad b64")? as u32;
-                out.push((((v2 & 0x3) << 6) | v3) as u8);
-            }
+/// Decode standard or URL-safe base64, ignoring ASCII whitespace and stopping at padding.
+pub(crate) fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    let val = |c: u8| -> Result<u32, String> {
+        match c {
+            b'A'..=b'Z' => Ok((c - b'A') as u32),
+            b'a'..=b'z' => Ok((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Ok((c - b'0' + 52) as u32),
+            b'+' | b'-' => Ok(62),
+            b'/' | b'_' => Ok(63),
+            _ => Err(format!("invalid base64 byte {c}")),
         }
-        i += 4;
+    };
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut it = input.bytes().filter(|b| !b.is_ascii_whitespace());
+    while let Some(c0) = it.next() {
+        if c0 == b'=' {
+            break;
+        }
+        let v0 = val(c0)?;
+        let Some(c1) = it.next() else {
+            return Err("truncated base64 payload".into());
+        };
+        if c1 == b'=' {
+            return Err("truncated base64 payload".into());
+        }
+        let v1 = val(c1)?;
+        out.push(((v0 << 2) | (v1 >> 4)) as u8);
+        let Some(c2) = it.next() else {
+            break;
+        };
+        if c2 == b'=' {
+            let _ = it.next();
+            continue;
+        }
+        let v2 = val(c2)?;
+        out.push((((v1 & 0xF) << 4) | (v2 >> 2)) as u8);
+        let Some(c3) = it.next() else {
+            break;
+        };
+        if c3 != b'=' {
+            let v3 = val(c3)?;
+            out.push((((v2 & 0x3) << 6) | v3) as u8);
+        }
     }
     Ok(out)
 }
@@ -113,7 +125,7 @@ impl Qwen4Tokenizer {
             let rank: u32 = rank_str
                 .parse()
                 .map_err(|e| format!("line {}: bad rank: {e}", lineno + 1))?;
-            let bytes = decode_base64(b64)?;
+            let bytes = base64_decode(b64)?;
             let idx = rank as usize;
             if idx >= decoder.len() {
                 decoder.resize(idx + 1, Vec::new());

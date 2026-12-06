@@ -212,7 +212,7 @@ impl SuffixDrafter {
         self.cons_single = single_min;
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn reset(&mut self) {
         self.tokens.clear();
         self.occupied = 0;

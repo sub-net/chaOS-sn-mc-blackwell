@@ -1,0 +1,801 @@
+//! Single-threaded GPU scheduler owning `ShmClient`.
+//!
+//! Dispatches:
+//! - `c = 1` solo fast path: TC prefill + GDDR7 prefix cache + DFlash2 / host suffix speculative decode
+//! - `c = 2..MAX_BATCH_SLOTS` continuous batching: multi-slot `STEP_MODE_MB_*` sharing weight reads
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::Instant;
+
+use inference::kernels::MAX_BATCH_SLOTS;
+
+use crate::model_store::{MappedModel, ShmClient, VisionPayload, VisionSpan, advance_ple};
+use crate::server::ProxyMetrics;
+use crate::suffix_drafter::{DraftSource, SuffixDrafter};
+use crate::tokenizer::{TOK_ENDOFTEXT, TOK_IM_END};
+use crate::vision::PreprocessedImage;
+
+pub struct PendingVision {
+    pub images: Vec<(usize, PreprocessedImage)>,
+    pub pos_thw: Vec<[u32; 3]>,
+    pub rope_delta: i32,
+}
+
+#[inline]
+fn is_stop_tok(tok: u32) -> bool {
+    tok == TOK_ENDOFTEXT || tok == TOK_IM_END
+}
+
+pub enum JobEvent {
+    PrefillDone {
+        ttft_ms: f64,
+        prefill_gpu_ns: u64,
+        cached_tokens: usize,
+        cache_restore_ms: f64,
+    },
+    Token {
+        tok: u32,
+        gpu_ns: u64,
+        spec_round_inc: u32,
+        spec_acc_inc: u32,
+    },
+    Done {
+        finish_reason: &'static str,
+    },
+    Error(String),
+}
+
+pub struct ChatJob {
+    pub prompt_tokens: Vec<u32>,
+    pub vision: Option<PendingVision>,
+    pub split_points: Vec<usize>,
+    pub max_tokens: u32,
+    pub temperature: f32,
+    pub seed: u64,
+    pub loop_depth: u32,
+    pub eos_id: u32,
+    pub created_at: Instant,
+    pub cancelled: Arc<AtomicBool>,
+    pub tx: mpsc::Sender<JobEvent>,
+}
+
+enum SlotPhase {
+    Prefill {
+        next_idx: usize,
+        cached_tokens: usize,
+        restore_ns: u64,
+        prefill_gpu_ns: u64,
+    },
+    Decode {
+        last_tok: u32,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct FinishOutcome {
+    reason: &'static str,
+    clean_save: bool,
+}
+
+impl FinishOutcome {
+    const fn new(reason: &'static str, clean_save: bool) -> Self {
+        Self { reason, clean_save }
+    }
+}
+
+struct ActiveJob {
+    slot_id: u32,
+    slot_max_seq: usize,
+    job: ChatJob,
+    phase: SlotPhase,
+    prev2: u32,
+    prev1: u32,
+    comp_tokens: u32,
+    df_ema_acc: f32,
+    committed_tokens: Vec<u32>,
+    drafter: SuffixDrafter,
+}
+
+impl ActiveJob {
+    /// Commit a speculative round's accepted tokens, emit `JobEvent::Token`s, and return a
+    /// finish outcome if the job stopped, hit `max_tokens`/`slot_max_seq`, or aborted.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_spec_tokens(
+        &mut self,
+        anchor_tok: u32,
+        toks: &[u32],
+        np2: u32,
+        np1: u32,
+        first_gpu_ns: u64,
+        host_draft_enabled: bool,
+    ) -> Option<FinishOutcome> {
+        self.prev2 = np2;
+        self.prev1 = np1;
+        let n_toks = toks.len();
+        self.committed_tokens.push(anchor_tok);
+        self.committed_tokens.extend_from_slice(&toks[..n_toks.saturating_sub(1)]);
+        if host_draft_enabled {
+            self.drafter.append(&[anchor_tok]);
+            if n_toks > 1 {
+                self.drafter.append(&toks[..n_toks - 1]);
+            }
+        }
+        for (ti, &t) in toks.iter().enumerate() {
+            if is_stop_tok(t) {
+                return Some(FinishOutcome::new("stop", ti + 1 == n_toks));
+            }
+            self.comp_tokens += 1;
+            let send_res = self.job.tx.send(JobEvent::Token {
+                tok: t,
+                gpu_ns: if ti == 0 { first_gpu_ns } else { 0 },
+                spec_round_inc: if ti == 0 { 1 } else { 0 },
+                spec_acc_inc: if ti == 0 { n_toks as u32 } else { 0 },
+            });
+            if send_res.is_err() {
+                return Some(FinishOutcome::new("abort", false));
+            }
+            self.phase = SlotPhase::Decode { last_tok: t };
+            if self.comp_tokens >= self.job.max_tokens
+                || (self.job.prompt_tokens.len() + self.comp_tokens as usize) >= self.slot_max_seq
+            {
+                return Some(FinishOutcome::new("length", ti + 1 == n_toks));
+            }
+        }
+        None
+    }
+
+    /// Commit one single-token decode step, emit `JobEvent::Token`, and return a finish outcome
+    /// if the job stopped, hit `max_tokens`/`slot_max_seq`, or aborted.
+    fn apply_single_token(
+        &mut self,
+        cur_tok: u32,
+        next_tok: u32,
+        np2: u32,
+        np1: u32,
+        gpu_ns: u64,
+        host_draft_enabled: bool,
+    ) -> Option<FinishOutcome> {
+        self.prev2 = np2;
+        self.prev1 = np1;
+        self.committed_tokens.push(cur_tok);
+        if host_draft_enabled {
+            self.drafter.append(&[cur_tok]);
+        }
+        if is_stop_tok(next_tok) {
+            return Some(FinishOutcome::new("stop", true));
+        }
+        self.comp_tokens += 1;
+        let send_res = self.job.tx.send(JobEvent::Token {
+            tok: next_tok,
+            gpu_ns,
+            spec_round_inc: 0,
+            spec_acc_inc: 0,
+        });
+        if send_res.is_err() {
+            return Some(FinishOutcome::new("abort", false));
+        }
+        self.phase = SlotPhase::Decode { last_tok: next_tok };
+        if self.comp_tokens >= self.job.max_tokens
+            || self.committed_tokens.len() + 1 >= self.slot_max_seq
+        {
+            return Some(FinishOutcome::new("length", true));
+        }
+        None
+    }
+}
+
+fn make_job_drafter(
+    prompt_tokens: &[u32],
+    max_tokens: u32,
+    digit0: Option<u32>,
+    enabled: bool,
+) -> SuffixDrafter {
+    let cap = if enabled {
+        prompt_tokens.len().saturating_add(max_tokens as usize).clamp(2048, 32_768)
+    } else {
+        64
+    };
+    let mut drafter = SuffixDrafter::new(3, 64, cap, digit0);
+    drafter.set_consensus(8);
+    if enabled {
+        drafter.append(prompt_tokens);
+    }
+    drafter
+}
+
+/// Emit `PrefillDone` + the first sampled token and report whether the job should enter
+/// `Decode` (`true`) or has already finished/aborted (`false`).
+fn emit_prefill_first_token(
+    job: &ChatJob,
+    slot_max_seq: usize,
+    first_tok: u32,
+    prefill_gpu_ns: u64,
+    cached_tokens: usize,
+    restore_ns: u64,
+) -> bool {
+    let ttft_ms = job.created_at.elapsed().as_secs_f64() * 1e3;
+    let _ = job.tx.send(JobEvent::PrefillDone {
+        ttft_ms,
+        prefill_gpu_ns,
+        cached_tokens,
+        cache_restore_ms: (restore_ns as f64) * 1e-6,
+    });
+    if is_stop_tok(first_tok) {
+        let _ = job.tx.send(JobEvent::Done { finish_reason: "stop" });
+        return false;
+    }
+    let send_res = job.tx.send(JobEvent::Token {
+        tok: first_tok,
+        gpu_ns: 0,
+        spec_round_inc: 0,
+        spec_acc_inc: 0,
+    });
+    if send_res.is_err() {
+        return false;
+    }
+    if job.max_tokens <= 1 || job.prompt_tokens.len() + 1 >= slot_max_seq {
+        let _ = job.tx.send(JobEvent::Done { finish_reason: "length" });
+        return false;
+    }
+    true
+}
+
+struct Scheduler {
+    model: Arc<MappedModel>,
+    client: ShmClient,
+    digit0: Option<u32>,
+    metrics: Arc<ProxyMetrics>,
+    max_slots: usize,
+    slot0_max_seq: usize,
+    extra_slot_max_seq: usize,
+    use_dflash2: bool,
+    adaptive_df2: bool,
+    host_draft_enabled: bool,
+    free_slots: [bool; MAX_BATCH_SLOTS],
+    waiting: VecDeque<ChatJob>,
+    active: Vec<ActiveJob>,
+    rr_prefer_t1: bool,
+    last_was_b0_prefill: bool,
+}
+
+impl Scheduler {
+    fn new(
+        model: Arc<MappedModel>,
+        client: ShmClient,
+        digit0: Option<u32>,
+        metrics: Arc<ProxyMetrics>,
+    ) -> Self {
+        let max_slots = client.active_slot_count().clamp(1, MAX_BATCH_SLOTS);
+        let slot0_max_seq = client.max_seq_len() as usize;
+        let extra_slot_max_seq = slot0_max_seq.min(client.aux_slot_max_seq());
+        let use_dflash2 = model.has_dflash2();
+        let adaptive_df2 = model.header().is_some_and(|h| h.num_experts >= 512);
+        let host_draft_enabled = std::env::var("CHAOS_HOST_DRAFT")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+        let mut free_slots = [false; MAX_BATCH_SLOTS];
+        for s in free_slots.iter_mut().take(max_slots) {
+            *s = true;
+        }
+        Self {
+            model,
+            client,
+            digit0,
+            metrics,
+            max_slots,
+            slot0_max_seq,
+            extra_slot_max_seq,
+            use_dflash2,
+            adaptive_df2,
+            host_draft_enabled,
+            free_slots,
+            waiting: VecDeque::new(),
+            active: Vec::with_capacity(max_slots),
+            rr_prefer_t1: false,
+            last_was_b0_prefill: false,
+        }
+    }
+
+    fn run(mut self, job_rx: mpsc::Receiver<ChatJob>) {
+        loop {
+            // Drop any cancelled active jobs before scheduling the next GPU step.
+            self.active.retain(|aj| {
+                if aj.job.cancelled.load(Ordering::Relaxed) {
+                    self.free_slots[aj.slot_id as usize] = true;
+                    false
+                } else {
+                    true
+                }
+            });
+            self.waiting.retain(|j| !j.cancelled.load(Ordering::Relaxed));
+
+            if self.active.is_empty() && self.waiting.is_empty() {
+                match job_rx.recv() {
+                    Ok(j) => self.waiting.push_back(j),
+                    Err(_) => break,
+                }
+            }
+            while let Ok(j) = job_rx.try_recv() {
+                if !j.cancelled.load(Ordering::Relaxed) {
+                    self.waiting.push_back(j);
+                }
+            }
+
+            self.admit_waiting();
+            if self.active.is_empty() {
+                continue;
+            }
+
+            // Case A: Solo `c=1` in slot 0 -> run full-speed DFlash2 (text) or `decode_one`.
+            // Any job still in `waiting` after admission is waiting for slot 0 to drain,
+            // so keeping full speed here clears slot 0 as fast as possible.
+            if self.active.len() == 1
+                && self.active[0].slot_id == 0
+                && matches!(self.active[0].phase, SlotPhase::Decode { .. })
+            {
+                self.step_solo_decode();
+                continue;
+            }
+
+            // Case B0: Fast batched slot prefill for any concurrently admitted job still in Prefill.
+            // Alternate 1 prefill chunk (64 tok) with 1 decode step when decoders are active so
+            // concurrent decoders never stall during auxiliary prefill.
+            let has_active_decoders = self.active.iter().any(|a| matches!(a.phase, SlotPhase::Decode { .. }));
+            if (!self.last_was_b0_prefill || !has_active_decoders)
+                && let Some(pidx) = self.active.iter().position(|a| matches!(a.phase, SlotPhase::Prefill { .. }))
+            {
+                self.step_b0_prefill(pidx);
+                self.last_was_b0_prefill = true;
+                continue;
+            }
+            self.last_was_b0_prefill = false;
+
+            // Case B: Multi-slot continuous batching (`bs = 1..MAX_BATCH_SLOTS` sharing weights in one GPU launch!)
+            self.step_multi_batch();
+        }
+    }
+
+    /// Admit waiting jobs into free GPU active slots (prefer slot 0 for 128K + DFlash2).
+    /// Preserves FIFO order when the head job requires slot 0.
+    fn admit_waiting(&mut self) {
+        const TC_PREFILL_THRESHOLD: usize = 256;
+        while let Some(job) = self.waiting.pop_front() {
+            if job.cancelled.load(Ordering::Relaxed) {
+                continue;
+            }
+            let is_vision = job.vision.is_some();
+            // Auxiliary slots use slow B=16 non-TC prefill (~400 tok/s) and stall active
+            // decodes. Hold prompts with >256 uncached tokens (and all vision jobs) for
+            // slot 0's Tensor Core B=4096 prefill (~4,500-6,500 tok/s) + prefix caching.
+            let cached_hit = if is_vision {
+                0
+            } else {
+                self.client
+                    .find_prefix_match(&job.prompt_tokens, job.loop_depth, self.slot0_max_seq)
+                    .map(|(_, hlen, _, _)| hlen)
+                    .unwrap_or(0)
+            };
+            let uncached_tokens = job.prompt_tokens.len().saturating_sub(cached_hit);
+            let want_tc_solo = is_vision || uncached_tokens > TC_PREFILL_THRESHOLD;
+            if want_tc_solo && (!self.active.is_empty() || !self.free_slots[0]) {
+                self.waiting.push_front(job);
+                break;
+            }
+            let need_long = job.prompt_tokens.len() + (job.max_tokens as usize) > self.extra_slot_max_seq;
+            let chosen_slot = if self.free_slots[0] {
+                Some(0u32)
+            } else if !need_long {
+                (1..self.max_slots).find(|&s| self.free_slots[s]).map(|s| s as u32)
+            } else {
+                None
+            };
+            let Some(slot_id) = chosen_slot else {
+                self.waiting.push_front(job);
+                break;
+            };
+            let slot_max_seq = if slot_id == 0 { self.slot0_max_seq } else { self.extra_slot_max_seq };
+            if job.prompt_tokens.len() >= slot_max_seq {
+                let _ = job.tx.send(JobEvent::Error(format!(
+                    "400:prompt length {} exceeds slot capacity {}",
+                    job.prompt_tokens.len(),
+                    slot_max_seq
+                )));
+                continue;
+            }
+            self.free_slots[slot_id as usize] = false;
+
+            let next_blocks_concurrent = self.waiting.front().is_some_and(|nj| {
+                nj.vision.is_some()
+                    || nj.prompt_tokens.len() + (nj.max_tokens as usize) > self.extra_slot_max_seq
+                    || nj.prompt_tokens.len() > TC_PREFILL_THRESHOLD
+            });
+            if self.active.is_empty()
+                && slot_id == 0
+                && (self.waiting.is_empty() || want_tc_solo || next_blocks_concurrent)
+            {
+                self.admit_solo(job, slot_max_seq);
+            } else {
+                self.admit_concurrent(job, slot_id, slot_max_seq);
+            }
+        }
+    }
+
+    fn admit_solo(&mut self, job: ChatJob, slot_max_seq: usize) {
+        let pf_res = if let Some(ref pend) = job.vision {
+            let mut spans = Vec::with_capacity(pend.images.len());
+            let mut vis_err: Option<String> = None;
+            let vis_out_hidden = self.model.header().map(|h| h.hidden_size as usize).unwrap_or(2048);
+            for (start_idx, prep) in &pend.images {
+                match self.client.encode_vision_gpu(prep, vis_out_hidden) {
+                    Ok((embeds_bf16, v_ns)) => {
+                        eprintln!(
+                            "[vis]  Ring-0 GPU ViT {}x{} ({} tok) in {:.2}ms",
+                            prep.grid_w * 16,
+                            prep.grid_h * 16,
+                            prep.num_tokens,
+                            (v_ns as f64) * 1e-6,
+                        );
+                        spans.push(VisionSpan {
+                            start_idx: *start_idx,
+                            num_tokens: prep.num_tokens,
+                            embeds_bf16,
+                        });
+                    }
+                    Err(e) => {
+                        vis_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            if let Some(e) = vis_err {
+                Err(format!("Ring-0 GPU ViT failed: {e}"))
+            } else {
+                let vis_payload = VisionPayload {
+                    spans,
+                    pos_thw: pend.pos_thw.clone(),
+                    rope_delta: pend.rope_delta,
+                };
+                self.client.prefill_multimodal(
+                    &self.model, &job.prompt_tokens, &vis_payload, job.eos_id,
+                    job.temperature, job.seed, job.loop_depth, &job.cancelled,
+                )
+            }
+        } else {
+            self.client.prefill_cached(
+                &self.model, &job.prompt_tokens, job.eos_id, job.temperature,
+                job.seed, job.loop_depth, &job.split_points, &job.cancelled,
+            )
+        };
+        match pf_res {
+            Ok(pf) => {
+                if !emit_prefill_first_token(
+                    &job, slot_max_seq, pf.first_tok, pf.prefill_gpu_ns,
+                    pf.cached_tokens, pf.restore_ns,
+                ) {
+                    self.free_slots[0] = true;
+                    return;
+                }
+                let committed = job.prompt_tokens.clone();
+                let drafter = make_job_drafter(
+                    &job.prompt_tokens, job.max_tokens, self.digit0, self.host_draft_enabled,
+                );
+                self.active.push(ActiveJob {
+                    slot_id: 0,
+                    slot_max_seq,
+                    job,
+                    phase: SlotPhase::Decode { last_tok: pf.first_tok },
+                    prev2: pf.prev2,
+                    prev1: pf.prev1,
+                    comp_tokens: 1,
+                    df_ema_acc: 8.0,
+                    committed_tokens: committed,
+                    drafter,
+                });
+            }
+            Err(e) => {
+                let _ = job.tx.send(JobEvent::Error(e));
+                self.free_slots[0] = true;
+            }
+        }
+    }
+
+    fn admit_concurrent(&mut self, job: ChatJob, slot_id: u32, slot_max_seq: usize) {
+        let mut restored = None;
+        if let Some((cid, hlen, hp2, hp1)) =
+            self.client.find_prefix_match(&job.prompt_tokens, job.loop_depth, slot_max_seq)
+            && let Ok((rpos, dma_ns)) = self.client.restore_prefix_to_slot(
+                slot_id, cid, job.temperature, job.seed, job.loop_depth,
+            )
+            && rpos == hlen
+        {
+            restored = Some((hlen, hp2, hp1, dma_ns));
+        }
+        let (start_idx, p2, p1, cached, r_ns) = match restored {
+            Some((hlen, hp2, hp1, dma_ns)) => (hlen, hp2, hp1, hlen, dma_ns),
+            None => {
+                if let Err(e) = self.client.reset_active_slot(
+                    slot_id, job.temperature, job.seed, job.loop_depth,
+                ) {
+                    let _ = job.tx.send(JobEvent::Error(e));
+                    self.free_slots[slot_id as usize] = true;
+                    return;
+                }
+                (0, job.eos_id, job.eos_id, 0, 0)
+            }
+        };
+        let committed = job.prompt_tokens[..start_idx].to_vec();
+        let drafter = make_job_drafter(
+            &job.prompt_tokens, job.max_tokens, self.digit0, self.host_draft_enabled,
+        );
+        self.active.push(ActiveJob {
+            slot_id,
+            slot_max_seq,
+            job,
+            phase: SlotPhase::Prefill {
+                next_idx: start_idx,
+                cached_tokens: cached,
+                restore_ns: r_ns,
+                prefill_gpu_ns: 0,
+            },
+            prev2: p2,
+            prev1: p1,
+            comp_tokens: 0,
+            df_ema_acc: 8.0,
+            committed_tokens: committed,
+            drafter,
+        });
+    }
+
+    fn step_solo_decode(&mut self) {
+        let outcome = {
+            let aj = &mut self.active[0];
+            let SlotPhase::Decode { last_tok } = aj.phase else { unreachable!() };
+            let rem = (aj.job.max_tokens.saturating_sub(aj.comp_tokens)) as usize;
+            let eos_id = aj.job.eos_id;
+
+            if self.use_dflash2 && rem >= 2 && (aj.committed_tokens.len() + 8) < aj.slot_max_seq {
+                let max_emit = if self.adaptive_df2 {
+                    let cap = if aj.df_ema_acc < 3.6 { 5 } else if aj.df_ema_acc < 5.2 { 6 } else { 8 };
+                    rem.min(cap)
+                } else {
+                    rem
+                };
+                let mut host_buf = [0u32; 7];
+                let max_host_k = (max_emit - 1).min(7);
+                let (host_k, host_src) = if self.host_draft_enabled && max_host_k >= 2 {
+                    aj.drafter.propose_after(&[last_tok], max_host_k, &mut host_buf)
+                } else {
+                    (0, DraftSource::None)
+                };
+                let use_host = host_k >= 4
+                    || (host_src == DraftSource::Numeric && host_k >= 2)
+                    || (host_k == max_emit - 1 && host_k >= 2);
+                let step_res = if use_host {
+                    self.client.verify_draft_tokens(
+                        &self.model, aj.prev2, aj.prev1, last_tok, &host_buf, host_k + 1, eos_id,
+                    )
+                } else {
+                    self.client.decode_dflash2(
+                        &self.model, aj.prev2, aj.prev1, last_tok, eos_id, max_emit,
+                    )
+                };
+                match step_res {
+                    Ok((toks, dt_ns, np2, np1)) => {
+                        let n_toks = toks.len();
+                        if use_host {
+                            self.metrics.host_draft_rounds_total.fetch_add(1, Ordering::Relaxed);
+                            self.metrics.host_draft_accepted_total.fetch_add(n_toks as u64, Ordering::Relaxed);
+                        } else {
+                            aj.df_ema_acc = 0.6 * aj.df_ema_acc + 0.4 * (n_toks as f32);
+                        }
+                        aj.apply_spec_tokens(last_tok, &toks, np2, np1, dt_ns, self.host_draft_enabled)
+                    }
+                    Err(e) => {
+                        let _ = aj.job.tx.send(JobEvent::Error(e));
+                        Some(FinishOutcome::new("error", false))
+                    }
+                }
+            } else {
+                match self.client.decode_one(&self.model, aj.prev2, aj.prev1, last_tok, eos_id) {
+                    Ok((next_tok, dt_ns, np2, np1)) => {
+                        aj.apply_single_token(last_tok, next_tok, np2, np1, dt_ns, self.host_draft_enabled)
+                    }
+                    Err(e) => {
+                        let _ = aj.job.tx.send(JobEvent::Error(e));
+                        Some(FinishOutcome::new("error", false))
+                    }
+                }
+            }
+        };
+
+        if outcome.is_some() {
+            self.finish_and_retain(&[outcome]);
+        }
+    }
+
+    fn step_b0_prefill(&mut self, pidx: usize) {
+        let mut remove_it = false;
+        {
+            let aj = &mut self.active[pidx];
+            let SlotPhase::Prefill { next_idx, cached_tokens, restore_ns, mut prefill_gpu_ns } = aj.phase else {
+                unreachable!()
+            };
+            let plen = aj.job.prompt_tokens.len();
+            let end = (next_idx + 64).min(plen);
+            let is_last = end == plen;
+            match self.client.step_slot_prefill(
+                &self.model, aj.slot_id, &aj.job.prompt_tokens[next_idx..end],
+                aj.job.eos_id, aj.prev2, aj.prev1, is_last,
+            ) {
+                Ok((sampled, dt_ns, np2, np1)) => {
+                    aj.prev2 = np2;
+                    aj.prev1 = np1;
+                    aj.committed_tokens.extend_from_slice(&aj.job.prompt_tokens[next_idx..end]);
+                    prefill_gpu_ns = prefill_gpu_ns.saturating_add(dt_ns);
+                    if is_last {
+                        if emit_prefill_first_token(
+                            &aj.job, aj.slot_max_seq, sampled, prefill_gpu_ns, cached_tokens, restore_ns,
+                        ) {
+                            aj.comp_tokens = 1;
+                            aj.phase = SlotPhase::Decode { last_tok: sampled };
+                        } else {
+                            remove_it = true;
+                        }
+                    } else {
+                        aj.phase = SlotPhase::Prefill {
+                            next_idx: end,
+                            cached_tokens,
+                            restore_ns,
+                            prefill_gpu_ns,
+                        };
+                    }
+                }
+                Err(e) => {
+                    let _ = aj.job.tx.send(JobEvent::Error(e));
+                    remove_it = true;
+                }
+            }
+        }
+        if remove_it {
+            let slot = self.active.remove(pidx).slot_id as usize;
+            self.free_slots[slot] = true;
+        }
+    }
+
+    fn step_multi_batch(&mut self) {
+        let has_t1 = self.active.iter().any(|a| matches!(a.phase, SlotPhase::Decode { .. }) && a.job.loop_depth == 1);
+        let has_t3 = self.active.iter().any(|a| matches!(a.phase, SlotPhase::Decode { .. }) && a.job.loop_depth != 1);
+        let step_use_t1 = if has_t1 && has_t3 {
+            self.rr_prefer_t1 = !self.rr_prefer_t1;
+            self.rr_prefer_t1
+        } else {
+            has_t1
+        };
+
+        let mut selected: Vec<usize> = Vec::with_capacity(MAX_BATCH_SLOTS);
+        for (idx, aj) in self.active.iter().enumerate() {
+            if !matches!(aj.phase, SlotPhase::Decode { .. }) || (aj.job.loop_depth == 1) != step_use_t1 {
+                continue;
+            }
+            if selected.len() >= MAX_BATCH_SLOTS {
+                break;
+            }
+            selected.push(idx);
+        }
+        if selected.is_empty() {
+            return;
+        }
+
+        let k_blk_try: usize = if selected.len() <= 4 { 8 } else { 4 };
+        let can_mb_df2 = self.use_dflash2
+            && selected.iter().all(|&idx| {
+                let aj = &self.active[idx];
+                let rem = aj.job.max_tokens.saturating_sub(aj.comp_tokens) as usize;
+                let cur_len = aj.job.prompt_tokens.len() + (aj.comp_tokens as usize);
+                aj.job.vision.is_none() && rem >= 2 && (cur_len + k_blk_try) < aj.slot_max_seq
+            });
+
+        if can_mb_df2 {
+            let mut df_lanes: Vec<(u32, u32, u32, u32, u32)> = Vec::with_capacity(selected.len());
+            for &idx in &selected {
+                let aj = &self.active[idx];
+                let SlotPhase::Decode { last_tok } = aj.phase else { unreachable!() };
+                df_lanes.push((aj.slot_id, aj.prev2, aj.prev1, last_tok, aj.job.eos_id));
+            }
+            match self.client.decode_mb_dflash2(&self.model, &df_lanes, step_use_t1) {
+                Ok((lane_results, dt_ns)) => {
+                    let per_lane_ns = dt_ns / (selected.len() as u64).max(1);
+                    let mut outcomes = vec![None; self.active.len()];
+                    for (bi, &idx) in selected.iter().enumerate() {
+                        let (ref toks, np2, np1) = lane_results[bi];
+                        let anchor_tok = df_lanes[bi].3;
+                        outcomes[idx] = self.active[idx].apply_spec_tokens(
+                            anchor_tok, toks, np2, np1, per_lane_ns, self.host_draft_enabled,
+                        );
+                    }
+                    self.finish_and_retain(&outcomes);
+                }
+                Err(e) => self.fail_lanes(&selected, e),
+            }
+            return;
+        }
+
+        let mut lanes: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(selected.len());
+        for &idx in &selected {
+            let aj = &self.active[idx];
+            let SlotPhase::Decode { last_tok } = aj.phase else { unreachable!() };
+            lanes.push((aj.slot_id, aj.prev2, aj.prev1, last_tok));
+        }
+
+        match self.client.step_multi_batch(&self.model, &lanes, step_use_t1) {
+            Ok((out_toks, dt_ns)) => {
+                let per_lane_ns = dt_ns / (lanes.len() as u64).max(1);
+                let mut outcomes = vec![None; self.active.len()];
+                for (bi, &idx) in selected.iter().enumerate() {
+                    let cur_tok = lanes[bi].3;
+                    let aj = &mut self.active[idx];
+                    let (np2, np1) = advance_ple(aj.prev1, cur_tok, aj.job.eos_id);
+                    outcomes[idx] = aj.apply_single_token(
+                        cur_tok, out_toks[bi], np2, np1, per_lane_ns, self.host_draft_enabled,
+                    );
+                }
+                self.finish_and_retain(&outcomes);
+            }
+            Err(e) => self.fail_lanes(&selected, e),
+        }
+    }
+
+    fn finish_and_retain(&mut self, outcomes: &[Option<FinishOutcome>]) {
+        let mut i = 0usize;
+        self.active.retain(|aj| {
+            let outcome = outcomes[i];
+            i += 1;
+            if let Some(fin) = outcome {
+                if fin.clean_save
+                    && aj.job.vision.is_none()
+                    && aj.committed_tokens.len() > aj.job.prompt_tokens.len()
+                    && aj.committed_tokens.len() >= 64
+                {
+                    let _ = self.client.save_prefix_checkpoint_from_slot(
+                        aj.slot_id, &aj.committed_tokens, aj.job.loop_depth, aj.prev2, aj.prev1,
+                    );
+                }
+                if fin.reason != "error" && fin.reason != "abort" {
+                    let _ = aj.job.tx.send(JobEvent::Done { finish_reason: fin.reason });
+                }
+                self.free_slots[aj.slot_id as usize] = true;
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn fail_lanes(&mut self, selected: &[usize], err: String) {
+        for &idx in selected {
+            let _ = self.active[idx].job.tx.send(JobEvent::Error(err.clone()));
+            self.free_slots[self.active[idx].slot_id as usize] = true;
+        }
+        let mut i = 0usize;
+        self.active.retain(|_| {
+            let rm = selected.contains(&i);
+            i += 1;
+            !rm
+        });
+    }
+}
+
+/// Spawn the single GPU scheduler thread that owns `ShmClient`.
+pub fn spawn_gpu_scheduler(
+    model: Arc<MappedModel>,
+    client: ShmClient,
+    digit0: Option<u32>,
+    metrics: Arc<ProxyMetrics>,
+) -> mpsc::Sender<ChatJob> {
+    let (job_tx, job_rx) = mpsc::channel::<ChatJob>();
+    let scheduler = Scheduler::new(model, client, digit0, metrics);
+    std::thread::spawn(move || scheduler.run(job_rx));
+    job_tx
+}
