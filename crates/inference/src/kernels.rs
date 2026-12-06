@@ -191,6 +191,11 @@ impl KernelId {
                 | Self::TcI8GemmMapped
                 | Self::TcNvfp4Gemm
                 | Self::TcNvfp4Swiglu
+                | Self::VitPosAdd
+                | Self::VitLayerNorm
+                | Self::VitTcGemm
+                | Self::VitFlashAttn
+                | Self::VitF32ToBf16
         )
     }
 }

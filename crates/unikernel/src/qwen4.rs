@@ -3072,7 +3072,7 @@ impl Qwen4Engine {
                 },
                 true,
             )?;
-            let q_toks_per_blk = (16u32 / hdr.qsa_q_per_kv()).max(1);
+            let q_toks_per_blk = (64u32 / hdr.qsa_q_per_kv()).max(1);
             self.push_k(
                 KernelId::PQsaGqaPrefill,
                 [hdr.num_kv_heads, cap.div_ceil(q_toks_per_blk), 1],
@@ -4868,7 +4868,7 @@ impl Qwen4Engine {
             let p_tiles = vis::MAX_PATCHES.div_ceil(64);
             let m_tiles = vis::MAX_MERGED.div_ceil(64);
 
-            let v_start = self.rt.begin_chained_graph_slice();
+            let v_start = self.begin_pdl_slice();
             // 1. Unpack BF16 image patches [N, 1536] -> F32 in BIG
             self.push_k(
                 KernelId::VitBf16ToF32,
@@ -5094,7 +5094,7 @@ impl Qwen4Engine {
                 true,
             )?;
             qmd_count += 4;
-            self.vit_body = self.rt.end_chained_graph_slice(v_start)?;
+            self.vit_body = self.end_pdl_slice(v_start)?;
         }
 
         // Sync all QMD + CB0 descriptors ONCE into GDDR7 VRAM!
