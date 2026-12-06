@@ -287,11 +287,6 @@ impl ModelHeader {
     }
 
     #[inline]
-    pub const fn gdn_v_per_k(&self) -> u32 {
-        self.linear_num_v_heads / self.linear_num_k_heads
-    }
-
-    #[inline]
     pub const fn qsa_q_dim(&self) -> u32 {
         self.num_attn_heads * self.head_dim
     }
@@ -417,30 +412,6 @@ pub fn ple_lookup_bf16_bytes(
             let v = lut[src[i] as usize].to_le_bytes();
             dst[i * 2] = v[0];
             dst[i * 2 + 1] = v[1];
-        }
-    }
-}
-
-/// Lookup one token's `[hidden_size]` BF16 PLE embedding directly from the host-RAM `virtio-pmem` F8_E4M3 table.
-pub fn ple_lookup_bf16(
-    hdr: &ModelHeader,
-    pmem: &[u8],
-    prev2: u32,
-    prev1: u32,
-    cur_tok: u32,
-    out_bf16: &mut [u16],
-) {
-    let mut rows = [0u64; 16];
-    ple_ngram_rows(hdr, prev2, prev1, cur_tok, &mut rows);
-    let table_base = hdr.ple_table_file_off as usize;
-    let scale = hdr.ple_weight_scale;
-    let hdim = hdr.ple_head_dim();
-    for (h, &row) in rows.iter().enumerate() {
-        let src_off = table_base + (row as usize) * hdim;
-        let src = &pmem[src_off..src_off + hdim];
-        let dst = &mut out_bf16[h * hdim..(h + 1) * hdim];
-        for i in 0..hdim {
-            dst[i] = f32_to_bf16(fp8_e4m3_to_f32(src[i]) * scale);
         }
     }
 }

@@ -11,6 +11,8 @@ pub const TOK_IM_END: u32 = 248_046;
 pub const TOK_VISION_START: u32 = 248_053;
 pub const TOK_VISION_END: u32 = 248_054;
 pub const TOK_IMAGE_PAD: u32 = 248_056;
+pub const TOK_TOOL_CALL_START: u32 = 248_058;
+pub const TOK_TOOL_CALL_END: u32 = 248_059;
 pub const TOK_THINK_START: u32 = 248_068;
 pub const TOK_THINK_END: u32 = 248_069;
 
@@ -132,34 +134,6 @@ impl Qwen4Tokenizer {
         })
     }
 
-    /// Encode text with special token recognition + Qwen4 GPT-4-style pre-tokenization + BPE.
-    pub fn encode(&self, text: &str) -> Vec<u32> {
-        let mut out = Vec::new();
-        let mut rest = text;
-        while !rest.is_empty() {
-            // Find earliest matching special token.
-            let mut earliest: Option<(usize, &str, u32)> = None;
-            for &(tok, id) in SPECIAL_TOKENS {
-                if let Some(pos) = rest.find(tok)
-                    && earliest.is_none_or(|(bp, _, _)| pos < bp)
-                {
-                    earliest = Some((pos, tok, id));
-                }
-            }
-            if let Some((pos, tok, id)) = earliest {
-                if pos > 0 {
-                    self.encode_ordinary(&rest[..pos], &mut out);
-                }
-                out.push(id);
-                rest = &rest[pos + tok.len()..];
-            } else {
-                self.encode_ordinary(rest, &mut out);
-                break;
-            }
-        }
-        out
-    }
-
     fn encode_ordinary(&self, text: &str, out: &mut Vec<u32>) {
         for chunk in pretokenize_chunks(text) {
             if let Some(&id) = self.encoder.get(chunk.as_bytes()) {
@@ -250,62 +224,19 @@ impl Qwen4Tokenizer {
         Some(d0)
     }
 
-    /// Format OpenAI chat messages using Qwen4's exact `<|im_start|>` template
-    /// (including `Reasoning effort is set to ...` system preamble and optional `# Tools` XML).
-    pub fn format_chat_prompt(
-        &self,
-        messages: &[(String, String)],
-        enable_thinking: bool,
-        tools_json: &[String],
-    ) -> String {
-        let effort = if enable_thinking { "high" } else { "off" };
-        let mut s = String::new();
-        s.push_str("<|im_start|>system\nReasoning effort is set to ");
-        s.push_str(effort);
-        s.push('.');
-        if !tools_json.is_empty() {
-            s.push_str("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
-            for tj in tools_json {
-                s.push_str(tj);
-                s.push('\n');
-            }
-            s.push_str("</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>");
-        }
-        s.push_str("<|im_end|>\n");
-
-        for (role, content) in messages {
-            if role == "system" || role == "developer" {
-                s.push_str("<|im_start|>developer\n");
-                s.push_str(content);
-                s.push_str("<|im_end|>\n");
-            } else {
-                s.push_str("<|im_start|>");
-                s.push_str(role);
-                s.push('\n');
-                s.push_str(content);
-                s.push_str("<|im_end|>\n");
-            }
-        }
-        s.push_str("<|im_start|>assistant\n<think>");
-        if !enable_thinking {
-            s.push_str("</think>");
-        }
-        s
-    }
-
-    /// Encode a multimodal OpenAI conversation where each message holds a sequence of
-    /// text segments and pre-encoded image token counts (`Some(n_img_tokens)`), emitting
-    /// exact `<|vision_start|><|image_pad|>×N<|vision_end|>` token spans and returning
-    /// `(prompt_tokens, image_start_indices)`.
-    pub fn encode_multimodal_chat(
+    /// Unified chat encoder for both text-only and multimodal OpenAI conversations.
+    /// Emits exact `<|im_start|>`/`<|im_end|>` control tokens while encoding untrusted message
+    /// bodies via `encode_ordinary` (blocking special-token/role injection and keeping text and
+    /// multimodal prefixes byte-identical for GDDR7 prefix caching).
+    pub fn encode_chat(
         &self,
         messages: &[(String, Vec<ChatPart>)],
         enable_thinking: bool,
         tools_json: &[String],
     ) -> (Vec<u32>, Vec<usize>) {
         let effort = if enable_thinking { "high" } else { "off" };
-        let mut sys = String::new();
-        sys.push_str("<|im_start|>system\nReasoning effort is set to ");
+        let mut sys = String::with_capacity(256);
+        sys.push_str("system\nReasoning effort is set to ");
         sys.push_str(effort);
         sys.push('.');
         if !tools_json.is_empty() {
@@ -314,20 +245,35 @@ impl Qwen4Tokenizer {
                 sys.push_str(tj);
                 sys.push('\n');
             }
-            sys.push_str("</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>");
+            sys.push_str("</tools>\n\nIf you choose to call a function, use exactly this format:\n");
         }
-        sys.push_str("<|im_end|>\n");
 
-        let mut tokens = self.encode(&sys);
+        let mut tokens = Vec::with_capacity(256);
+        tokens.push(TOK_IM_START);
+        self.encode_ordinary(&sys, &mut tokens);
+        if !tools_json.is_empty() {
+            tokens.push(TOK_TOOL_CALL_START);
+            self.encode_ordinary(
+                "\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n",
+                &mut tokens,
+            );
+            tokens.push(TOK_TOOL_CALL_END);
+        }
+        tokens.push(TOK_IM_END);
+        self.encode_ordinary("\n", &mut tokens);
+
         let mut image_starts = Vec::new();
-
         for (role, parts) in messages {
             let eff_role = if role == "system" || role == "developer" {
                 "developer"
             } else {
                 role.as_str()
             };
-            tokens.extend(self.encode(&format!("<|im_start|>{eff_role}\n")));
+            tokens.push(TOK_IM_START);
+            let mut role_hdr = String::with_capacity(eff_role.len() + 1);
+            role_hdr.push_str(eff_role);
+            role_hdr.push('\n');
+            self.encode_ordinary(&role_hdr, &mut tokens);
             for part in parts {
                 match part {
                     ChatPart::Text(t) => {
@@ -335,6 +281,7 @@ impl Qwen4Tokenizer {
                             self.encode_ordinary(t, &mut tokens);
                         }
                     }
+                    ChatPart::Special(id) => tokens.push(*id),
                     ChatPart::ImageTokens(n_tok) => {
                         tokens.push(TOK_VISION_START);
                         image_starts.push(tokens.len());
@@ -343,21 +290,23 @@ impl Qwen4Tokenizer {
                     }
                 }
             }
-            tokens.extend(self.encode("<|im_end|>\n"));
+            tokens.push(TOK_IM_END);
+            self.encode_ordinary("\n", &mut tokens);
         }
 
-        let tail = if enable_thinking {
-            "<|im_start|>assistant\n<think>"
-        } else {
-            "<|im_start|>assistant\n<think></think>"
-        };
-        tokens.extend(self.encode(tail));
+        tokens.push(TOK_IM_START);
+        self.encode_ordinary("assistant\n", &mut tokens);
+        tokens.push(TOK_THINK_START);
+        if !enable_thinking {
+            tokens.push(TOK_THINK_END);
+        }
         (tokens, image_starts)
     }
 }
 
 pub enum ChatPart {
     Text(String),
+    Special(u32),
     ImageTokens(usize),
 }
 

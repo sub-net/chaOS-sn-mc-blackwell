@@ -58,6 +58,10 @@ pub struct MappedModel {
     ptr: *const u8,
     len: usize,
     ple_lut: [u16; 256],
+    embed_bytes: usize,
+    pair_bytes: usize,
+    vocab_size: usize,
+    embed_off: usize,
 }
 
 // SAFETY: `MappedModel` is an immutable read-only `MAP_SHARED` file mapping.
@@ -93,14 +97,21 @@ impl MappedModel {
             ptr: ptr as *const u8,
             len,
             ple_lut: [0u16; 256],
+            embed_bytes: 0,
+            pair_bytes: 0,
+            vocab_size: 0,
+            embed_off: 0,
         };
-        let (ple_scale, emb_off, emb_len, ple_off, ple_len) = match m.header() {
+        let (ple_scale, emb_off, emb_len, ple_off, ple_len, eb, pb, vs) = match m.header() {
             Some(h) => (
                 h.ple_weight_scale,
                 h.embed_tokens_file_off as usize,
                 (h.vocab_size as usize).saturating_mul(h.embed_bytes()),
                 h.ple_table_file_off as usize,
                 (h.ple_table_rows as usize).saturating_mul(h.ple_head_dim()),
+                h.embed_bytes(),
+                h.pair_bytes(),
+                h.vocab_size as usize,
             ),
             None => {
                 return Err(format!(
@@ -117,6 +128,10 @@ impl MappedModel {
             ));
         }
         m.ple_lut = build_ple_lut(ple_scale);
+        m.embed_bytes = eb;
+        m.pair_bytes = pb;
+        m.vocab_size = vs;
+        m.embed_off = emb_off;
         // Pre-warm embed_tokens asynchronously; PLE readahead runs after Region A page cache is dropped.
         if emb_len > 0 {
             unsafe {
@@ -231,23 +246,23 @@ impl MappedModel {
     }
 
     /// Copy one raw BF16 embedding row (`hidden_size * 2` bytes) for `tok_id`.
+    #[inline]
     pub fn fill_embed_only(&self, tok_id: u32, out_embed: &mut [u8]) {
         let bytes = self.as_bytes();
-        let hdr = self.header().expect("validated header");
-        let eb = hdr.embed_bytes();
-        let tok = (tok_id as usize).min((hdr.vocab_size as usize) - 1);
-        let emb_off = (hdr.embed_tokens_file_off as usize) + tok * eb;
-        out_embed[0..eb].copy_from_slice(&bytes[emb_off..emb_off + eb]);
+        let tok = (tok_id as usize).min(self.vocab_size - 1);
+        let emb_off = self.embed_off + tok * self.embed_bytes;
+        out_embed[0..self.embed_bytes].copy_from_slice(&bytes[emb_off..emb_off + self.embed_bytes]);
     }
 
     /// Build the `(embed_bf16[H*2 B], ple_bf16[H*2 B])` pair for one token.
+    #[inline]
     pub fn fill_token_pair(&self, prev2: u32, prev1: u32, cur_tok: u32, out_pair: &mut [u8]) {
         let bytes = self.as_bytes();
         let hdr = self.header().expect("validated header");
-        let eb = hdr.embed_bytes();
-        let pb = hdr.pair_bytes();
-        let tok = (cur_tok as usize).min((hdr.vocab_size as usize) - 1);
-        let emb_off = (hdr.embed_tokens_file_off as usize) + tok * eb;
+        let eb = self.embed_bytes;
+        let pb = self.pair_bytes;
+        let tok = (cur_tok as usize).min(self.vocab_size - 1);
+        let emb_off = self.embed_off + tok * eb;
         out_pair[0..eb].copy_from_slice(&bytes[emb_off..emb_off + eb]);
 
         ple_lookup_bf16_bytes(
@@ -265,7 +280,7 @@ impl MappedModel {
     /// every speculative decode/verify round) to avoid OS thread-spawn overhead, and fans out
     /// across up to 8 scoped workers for large prefill chunks.
     pub fn fill_token_pairs_par(&self, triples: &[(u32, u32, u32)], out_bulk: &mut [u8]) {
-        let pb = self.header().expect("validated header").pair_bytes();
+        let pb = self.pair_bytes;
         let n = triples.len();
         if n <= 16 {
             for (k, &(p2, p1, cur)) in triples.iter().enumerate() {

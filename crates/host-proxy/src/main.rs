@@ -533,12 +533,11 @@ fn main() -> ExitCode {
                 }
                 ExitCode::SUCCESS
             } else {
-                let formatted = tokenizer.format_chat_prompt(
-                    &[("user".to_string(), prompt.clone())],
+                let (toks, _) = tokenizer.encode_chat(
+                    &[("user".to_string(), vec![tokenizer::ChatPart::Text(prompt.clone())])],
                     enable_thinking,
                     &[],
                 );
-                let toks = tokenizer.encode(&formatted);
                 eprintln!("[gen]  prompt tokens ({}): {:?}", toks.len(), toks);
                 let eos_id = model
                     .header()

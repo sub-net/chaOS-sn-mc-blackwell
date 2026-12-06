@@ -1026,59 +1026,98 @@ struct ChatMessage {
     role: String,
     #[serde(default)]
     content: Value,
+    #[serde(default)]
+    tool_calls: Option<Vec<Value>>,
 }
 
 enum RawPart {
     Text(String),
-    ImageUrl(String),
+    Special(u32),
+    ImageUrl { url: String, low_detail: bool },
 }
 
-fn extract_content_parts(v: &Value) -> Vec<RawPart> {
-    match v {
+fn append_assistant_tool_calls(tool_calls: &[Value], out: &mut Vec<RawPart>) {
+    for tc in tool_calls {
+        let Some(func) = tc.get("function") else {
+            continue;
+        };
+        let Some(name) = func.get("name").and_then(|s| s.as_str()) else {
+            continue;
+        };
+        let args_val: Value = match func.get("arguments") {
+            Some(Value::String(s)) => {
+                serde_json::from_str(s).unwrap_or_else(|_| Value::String(s.clone()))
+            }
+            Some(v) => v.clone(),
+            None => Value::Object(serde_json::Map::new()),
+        };
+        let mut body = String::new();
+        body.push_str("\n<function=");
+        body.push_str(name);
+        body.push_str(">\n");
+        if let Value::Object(map) = args_val {
+            for (k, v) in map {
+                body.push_str("<parameter=");
+                body.push_str(&k);
+                body.push_str(">\n");
+                match v {
+                    Value::String(s) => body.push_str(&s),
+                    other => body.push_str(&other.to_string()),
+                }
+                body.push_str("\n</parameter>\n");
+            }
+        }
+        body.push_str("</function>\n");
+        out.push(RawPart::Special(crate::tokenizer::TOK_TOOL_CALL_START));
+        out.push(RawPart::Text(body));
+        out.push(RawPart::Special(crate::tokenizer::TOK_TOOL_CALL_END));
+        out.push(RawPart::Text("\n".to_string()));
+    }
+}
+
+fn extract_content_parts(m: &ChatMessage) -> Result<Vec<RawPart>, String> {
+    let mut parts = match &m.content {
         Value::String(s) => vec![RawPart::Text(s.clone())],
         Value::Array(arr) => {
-            let mut parts = Vec::with_capacity(arr.len());
+            let mut ps = Vec::with_capacity(arr.len());
             for item in arr {
                 let kind = item.get("type").and_then(|x| x.as_str()).unwrap_or("");
                 if kind == "image_url" || kind == "input_image" || kind == "image" {
-                    let url_opt = item
-                        .get("image_url")
+                    let img_obj = item.get("image_url");
+                    let url_opt = img_obj
                         .and_then(|u| {
                             u.as_str()
                                 .or_else(|| u.get("url").and_then(|s| s.as_str()))
                         })
                         .or_else(|| item.get("url").and_then(|s| s.as_str()))
                         .or_else(|| item.get("image").and_then(|s| s.as_str()));
+                    let low_detail = img_obj
+                        .and_then(|u| u.get("detail"))
+                        .or_else(|| item.get("detail"))
+                        .and_then(|d| d.as_str())
+                        .is_some_and(|d| d.eq_ignore_ascii_case("low"));
                     if let Some(u) = url_opt {
-                        parts.push(RawPart::ImageUrl(u.to_string()));
+                        ps.push(RawPart::ImageUrl {
+                            url: u.to_string(),
+                            low_detail,
+                        });
+                    } else {
+                        return Err(format!("image content part (type={kind}) missing url"));
                     }
                 } else if let Some(t) = item.get("text").and_then(|x| x.as_str()) {
-                    parts.push(RawPart::Text(t.to_string()));
+                    ps.push(RawPart::Text(t.to_string()));
                 }
             }
-            parts
+            ps
         }
         _ => Vec::new(),
+    };
+    if let Some(ref tcs) = m.tool_calls
+        && !tcs.is_empty()
+    {
+        append_assistant_tool_calls(tcs, &mut parts);
     }
-}
-
-fn extract_content_text(v: &Value) -> String {
-    match v {
-        Value::String(s) => s.clone(),
-        Value::Array(arr) => {
-            let mut out = String::new();
-            for item in arr {
-                if let Some(t) = item.get("text").and_then(|x| x.as_str()) {
-                    if !out.is_empty() {
-                        out.push('\n');
-                    }
-                    out.push_str(t);
-                }
-            }
-            out
-        }
-        _ => String::new(),
-    }
+    Ok(parts)
 }
 
 /// Build Qwen3-VL/Qwen4 exact 3D mRoPE positions `[pos_t, pos_h, pos_w]` and `rope_delta`.
@@ -1513,32 +1552,48 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
         .map(|ts| ts.iter().map(|t| t.to_string()).collect())
         .unwrap_or_default();
 
-    let raw_msgs: Vec<(String, Vec<RawPart>)> = req
-        .messages
-        .iter()
-        .map(|m| (m.role.clone(), extract_content_parts(&m.content)))
-        .collect();
+    let mut raw_msgs: Vec<(String, Vec<RawPart>)> = Vec::with_capacity(req.messages.len());
+    for m in &req.messages {
+        match extract_content_parts(m) {
+            Ok(parts) => raw_msgs.push((m.role.clone(), parts)),
+            Err(e) => {
+                write_json_response(
+                    stream,
+                    "400 Bad Request",
+                    &json!({"error": {"message": e}}),
+                );
+                return;
+            }
+        }
+    }
     let has_images = raw_msgs
         .iter()
-        .any(|(_, parts)| parts.iter().any(|p| matches!(p, RawPart::ImageUrl(_))));
+        .any(|(_, parts)| parts.iter().any(|p| matches!(p, RawPart::ImageUrl { .. })));
 
-    let (prompt_tokens, vision_payload) = if has_images {
-        if !state.vision_enabled {
-            write_json_response(
-                stream,
-                "400 Bad Request",
-                &json!({"error": {"message": "vision encoder is not enabled on this endpoint"}}),
-            );
-            return;
-        }
-        let mut prep_imgs = Vec::new();
-        let mut chat_msgs: Vec<(String, Vec<ChatPart>)> = Vec::with_capacity(raw_msgs.len());
-        for (role, parts) in raw_msgs {
-            let mut out_parts = Vec::with_capacity(parts.len());
-            for part in parts {
-                match part {
-                    RawPart::Text(t) => out_parts.push(ChatPart::Text(t)),
-                    RawPart::ImageUrl(url) => match preprocess_image_url(&url, state.vision_max_pixels) {
+    if has_images && !state.vision_enabled {
+        write_json_response(
+            stream,
+            "400 Bad Request",
+            &json!({"error": {"message": "vision encoder is not enabled on this endpoint"}}),
+        );
+        return;
+    }
+
+    let mut prep_imgs = Vec::new();
+    let mut chat_msgs: Vec<(String, Vec<ChatPart>)> = Vec::with_capacity(raw_msgs.len());
+    for (role, parts) in raw_msgs {
+        let mut out_parts = Vec::with_capacity(parts.len());
+        for part in parts {
+            match part {
+                RawPart::Text(t) => out_parts.push(ChatPart::Text(t)),
+                RawPart::Special(id) => out_parts.push(ChatPart::Special(id)),
+                RawPart::ImageUrl { url, low_detail } => {
+                    let cap = if low_detail {
+                        state.vision_max_pixels.min(262_144)
+                    } else {
+                        state.vision_max_pixels
+                    };
+                    match preprocess_image_url(&url, cap) {
                         Ok(prep) => {
                             let n_tok = prep.num_tokens;
                             prep_imgs.push(prep);
@@ -1552,15 +1607,19 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
                             );
                             return;
                         }
-                    },
+                    }
                 }
             }
-            chat_msgs.push((role, out_parts));
         }
-        let (toks, starts) =
-            state
-                .tokenizer
-                .encode_multimodal_chat(&chat_msgs, enable_thinking, &tools_json);
+        chat_msgs.push((role, out_parts));
+    }
+    let (prompt_tokens, starts) =
+        state
+            .tokenizer
+            .encode_chat(&chat_msgs, enable_thinking, &tools_json);
+    let vision_payload = if prep_imgs.is_empty() {
+        None
+    } else {
         let mut images = Vec::with_capacity(prep_imgs.len());
         let mut grids = Vec::with_capacity(prep_imgs.len());
         for (prep, start_idx) in prep_imgs.into_iter().zip(starts.into_iter()) {
@@ -1569,25 +1628,12 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
             grids.push((start_idx, llm_h, llm_w));
             images.push((start_idx, prep));
         }
-        let (pos_thw, rope_delta) = build_mrope_positions(toks.len(), &grids);
-        (
-            toks,
-            Some(PendingVision {
-                images,
-                pos_thw,
-                rope_delta,
-            }),
-        )
-    } else {
-        let msgs: Vec<(String, String)> = req
-            .messages
-            .iter()
-            .map(|m| (m.role.clone(), extract_content_text(&m.content)))
-            .collect();
-        let prompt = state
-            .tokenizer
-            .format_chat_prompt(&msgs, enable_thinking, &tools_json);
-        (state.tokenizer.encode(&prompt), None)
+        let (pos_thw, rope_delta) = build_mrope_positions(prompt_tokens.len(), &grids);
+        Some(PendingVision {
+            images,
+            pos_thw,
+            rope_delta,
+        })
     };
     let prompt_len = prompt_tokens.len();
     let max_tokens = req

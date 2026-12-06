@@ -254,14 +254,13 @@ impl<'a> KernelBundle<'a> {
     }
 }
 
-/// Fixed offsets inside the single 24 MiB GDDR7 activation scratch arena.
+/// Fixed offsets inside the single 40 MiB GDDR7 activation scratch arena.
 /// Sized for up to `hidden_size=2560`, `hc_dim=10240`, `qsa_q_gate=12288`, `num_experts=512`, `top_k=10`.
 pub mod scratch {
     pub const ARENA_BYTES: u64 = 40 * 1024 * 1024;
 
     // --- Scalars & Single-Token Decode Arena (0x0000_0000..0x003F_FFFF) ---
     pub const EMBED_BF16: u64 = 0x0000_0000;      // 8 KiB  [<=2560] BF16
-    pub const PLE_BF16: u64 = 0x0000_2000;        // 8 KiB  [<=2560] BF16
     pub const SCALARS: u64 = 0x0000_4000;         // 256 B scalar control block
     pub const SCALAR_POS: u64 = SCALARS;          // u32
     pub const SCALAR_INV_TEMP: u64 = SCALARS + 4; // f32
@@ -294,7 +293,6 @@ pub mod scratch {
     pub const Z_BUF: u64 = 0x0007_0000;           // 32 KiB [<=6144] F32
     pub const A_BUF: u64 = 0x0007_8000;           // 4 KiB  [<=48] F32
     pub const B_BUF: u64 = 0x0007_9000;           // 4 KiB  [<=48] F32
-    pub const ATTN_MID: u64 = 0x0008_0000;        // 32 KiB [<=6144] F32
     pub const QSA_GATE: u64 = 0x0008_8000;        // 32 KiB [<=6144] F32
     pub const QSA_K_RAW: u64 = 0x0009_0000;       // 4 KiB  [512] F32
     pub const QSA_V_RAW: u64 = 0x0009_1000;       // 4 KiB  [512] F32
@@ -303,7 +301,6 @@ pub mod scratch {
     pub const TOP_IDS: u64 = 0x0009_3000;         // 4 KiB  [<=16] U32
     pub const TOP_WEIGHTS: u64 = 0x0009_4000;     // 4 KiB  [<=16] F32
     pub const MOE_ACT: u64 = 0x0009_8000;         // 64 KiB [<=16, <=640] F32
-    pub const SH_MID: u64 = 0x000A_8000;          // 4 KiB  [<=640] F32
     pub const SH_SCALAR: u64 = 0x000A_9000;       // 4 KiB  [1] F32
     pub const SH_OUT: u64 = 0x000A_A000;          // 16 KiB [<=2560] F32
 
@@ -335,7 +332,6 @@ pub mod scratch {
     pub const B_Z_BUF: u64 = 0x00CA_0000;         // 1 MiB   [32, <=6144] F32
     pub const B_A_BUF: u64 = 0x00DA_0000;         // 8 KiB   [32, <=48] F32
     pub const B_B_BUF: u64 = 0x00DA_2000;         // 8 KiB   [32, <=48] F32
-    pub const B_ATTN_MID: u64 = 0x00DB_0000;      // 1 MiB   [32, <=6144] F32
     pub const B_QSA_GATE: u64 = 0x00EB_0000;      // 1 MiB   [32, <=6144] F32
     pub const B_QSA_K_RAW: u64 = 0x00FB_0000;     // 64 KiB  [32, 512] F32
     pub const B_QSA_V_RAW: u64 = 0x00FC_0000;     // 64 KiB  [32, 512] F32
@@ -412,7 +408,6 @@ pub mod df {
     pub const ATTN_OUT: u64 = 0x0062_0000;         // 512 KiB  [32, <=4096] F32
     pub const TMP: u64 = 0x006A_0000;              // 512 KiB  [32, <=2560] F32
     pub const GATE: u64 = 0x0072_0000;             // 1 MiB    [32, <=7680] F32
-    pub const UP: u64 = 0x0082_0000;               // 1 MiB    [32, <=7680] F32
     pub const H_I8: u64 = 0x0092_0000;             // 256 KiB  [32, <=7680] S8
     pub const H_SC: u64 = 0x0096_0000;             // 4 KiB    [32] F32
 
@@ -1767,7 +1762,6 @@ pub mod vis {
     pub const HIDDEN: usize = 1152;
     pub const INTER: usize = 4304;
     pub const HEADS: usize = 16;
-    pub const HEAD_DIM: usize = 72;
     pub const PATCH_DIM: usize = 1536; // 3 * 2 * 16 * 16
     pub const POS_SIDE: usize = 48;
     pub const POS_COUNT: usize = POS_SIDE * POS_SIDE; // 2304

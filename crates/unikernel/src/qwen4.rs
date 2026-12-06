@@ -67,6 +67,26 @@ struct ActiveSlot {
     allocated: bool,
 }
 
+impl ActiveSlot {
+    /// Populate one lane of `MbBatchDesc` from this active slot's VRAM addresses and scalar state.
+    #[inline]
+    fn fill_mb_lane(&self, desc: &mut MbBatchDesc, lane: usize, accept_len: u32) {
+        desc.pos[lane] = self.pos;
+        desc.kv_max_seq[lane] = self.max_seq;
+        desc.accept_len[lane] = accept_len;
+        desc.inv_temp[lane] = self.inv_temp;
+        desc.seed[lane] = self.rng_seed;
+        desc.gdn_s_base[lane] = self.gdn_s_va;
+        desc.gdn_conv_base[lane] = self.gdn_conv_va;
+        desc.ple_conv_base[lane] = self.ple_conv_va;
+        desc.k_cache_base[lane] = self.k_cache_va;
+        desc.v_cache_base[lane] = self.v_cache_va;
+        desc.df_k_ring_base[lane] = self.df_k_ring_va;
+        desc.df_v_ring_base[lane] = self.df_v_ring_va;
+        desc.rope_delta[lane] = self.rope_delta;
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct PrefixSlot {
     gdn_s_va: u64,
@@ -86,8 +106,6 @@ struct PrefixSlot {
 struct PfArena {
     cap: u32,
     total_bytes: u64,
-    #[allow(dead_code)]
-    base_va: u64,
     pairs_bf16: u64,
     res_hc: u64,
     x_norm: u64,
@@ -190,7 +208,6 @@ impl PfArena {
         Self {
             cap,
             total_bytes: cur_off,
-            base_va,
             pairs_bf16,
             res_hc,
             x_norm,
@@ -5544,46 +5561,7 @@ impl Qwen4Engine {
         if !cslot.valid || cslot.use_t1 != want_t1 || cslot.saved_pos > aslot.max_seq {
             return Err(ExecError::MissingStaticInfo);
         }
-
-        let n_gdn = if want_t1 { self.n_gdn_t1 } else { self.n_gdn_total } as u64;
-        let n_qsa = if want_t1 { self.n_qsa_t1 } else { self.n_qsa_total } as usize;
-        let gdn_s_len = n_gdn * self.gdn_layer_s_bytes;
-        let gdn_conv_len = n_gdn * self.gdn_layer_conv_bytes;
-        let ple_len = self.ple_conv_bytes;
-
-        let mut ops = [(0u64, 0u64, 0u64); 128];
-        let mut n_ops = 0usize;
-        let mut push_op = |dst: u64, src: u64, len: u64| {
-            if len > 0 && n_ops < ops.len() {
-                ops[n_ops] = (dst, src, len);
-                n_ops += 1;
-            }
-        };
-        push_op(aslot.gdn_s_va, cslot.gdn_s_va, gdn_s_len);
-        push_op(aslot.gdn_conv_va, cslot.gdn_conv_va, gdn_conv_len);
-        push_op(aslot.ple_conv_va, cslot.ple_conv_va, ple_len);
-        if self.df_enabled {
-            let df_ring_len = (DF2_NUM_LAYERS as u64) * self.df_ring_layer_stride;
-            push_op(aslot.df_k_ring_va, cslot.df_k_ring_va, df_ring_len);
-            push_op(aslot.df_v_ring_va, cslot.df_v_ring_va, df_ring_len);
-        }
-
-        let active_head_stride = (aslot.max_seq as u64) * (self.kv_token_bytes as u64);
-        let cache_head_stride = (self.prefix_max_seq as u64) * (self.kv_token_bytes as u64);
-        let copy_len = (cslot.saved_pos as u64) * (self.kv_token_bytes as u64);
-        if copy_len > 0 {
-            let n_heads = n_qsa * 2;
-            for h in 0..n_heads {
-                let a_off = (h as u64) * active_head_stride;
-                let c_off = (h as u64) * cache_head_stride;
-                push_op(aslot.k_cache_va + a_off, cslot.k_cache_va + c_off, copy_len);
-                push_op(aslot.v_cache_va + a_off, cslot.v_cache_va + c_off, copy_len);
-            }
-        }
-        let t0 = chaos::time::now_ns();
-        self.rt.copy_vram_dma_batch(bar0, bar1, &ops[..n_ops])?;
-        let dt_ns = chaos::time::now_ns().saturating_sub(t0);
-
+        let dt_ns = self.copy_slot_vram_state(bar0, bar1, aslot, cslot, cslot.saved_pos, want_t1, false)?;
         let sl = &mut self.active_slots[aid];
         sl.pos = cslot.saved_pos;
         sl.rope_delta = 0;
@@ -5593,7 +5571,7 @@ impl Qwen4Engine {
         Ok((cslot.saved_pos, dt_ns))
     }
 
-    /// Execute one batched forward + sample step across `1..=4` independent active slots simultaneously.
+    /// Execute one batched forward + sample step across `1..=8` independent active slots simultaneously.
     pub fn step_multi_batch(
         &mut self,
         bar0: &MmioRegion,
@@ -5632,19 +5610,7 @@ impl Qwen4Engine {
             if sl.pos >= sl.max_seq {
                 return Err(ExecError::DmaOutOfMemory);
             }
-            desc.pos[bi] = sl.pos;
-            desc.kv_max_seq[bi] = sl.max_seq;
-            desc.accept_len[bi] = 1;
-            desc.inv_temp[bi] = sl.inv_temp;
-            desc.seed[bi] = sl.rng_seed;
-            desc.gdn_s_base[bi] = sl.gdn_s_va;
-            desc.gdn_conv_base[bi] = sl.gdn_conv_va;
-            desc.ple_conv_base[bi] = sl.ple_conv_va;
-            desc.k_cache_base[bi] = sl.k_cache_va;
-            desc.v_cache_base[bi] = sl.v_cache_va;
-            desc.df_k_ring_base[bi] = sl.df_k_ring_va;
-            desc.df_v_ring_base[bi] = sl.df_v_ring_va;
-            desc.rope_delta[bi] = sl.rope_delta;
+            sl.fill_mb_lane(&mut desc, bi, 1);
         }
 
         self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::B_PAIRS_BF16, &pairs_bytes[..b * pair_sz])?;
@@ -5677,7 +5643,7 @@ impl Qwen4Engine {
         Ok((out_toks, dt_ns))
     }
 
-    /// Batched prefill directly on any active slot `slot_id` (`<= 16` tokens/chunk, updates DF2 rings too).
+    /// Batched prefill directly on any active slot `slot_id` (`<= 32` tokens/chunk, updates DF2 rings too).
     pub fn step_slot_prefill(
         &mut self,
         bar0: &MmioRegion,
@@ -5724,19 +5690,7 @@ impl Qwen4Engine {
                 verify_mode: 0,
                 ..Default::default()
             };
-            desc.pos[0] = sl.pos;
-            desc.kv_max_seq[0] = sl.max_seq;
-            desc.accept_len[0] = batch as u32;
-            desc.inv_temp[0] = sl.inv_temp;
-            desc.seed[0] = sl.rng_seed;
-            desc.gdn_s_base[0] = sl.gdn_s_va;
-            desc.gdn_conv_base[0] = sl.gdn_conv_va;
-            desc.ple_conv_base[0] = sl.ple_conv_va;
-            desc.k_cache_base[0] = sl.k_cache_va;
-            desc.v_cache_base[0] = sl.v_cache_va;
-            desc.df_k_ring_base[0] = sl.df_k_ring_va;
-            desc.df_v_ring_base[0] = sl.df_v_ring_va;
-            desc.rope_delta[0] = sl.rope_delta;
+            sl.fill_mb_lane(&mut desc, 0, batch as u32);
 
             let chunk = &pairs_bytes[idx * pair_sz..(idx + batch) * pair_sz];
             self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::B_PAIRS_BF16, chunk)?;
@@ -5885,18 +5839,7 @@ impl Qwen4Engine {
             if sl.pos.saturating_add(k_blk) > sl.max_seq {
                 return Err(ExecError::DmaOutOfMemory);
             }
-            desc.pos[li] = sl.pos;
-            desc.kv_max_seq[li] = sl.max_seq;
-            desc.inv_temp[li] = sl.inv_temp;
-            desc.seed[li] = sl.rng_seed;
-            desc.gdn_s_base[li] = sl.gdn_s_va;
-            desc.gdn_conv_base[li] = sl.gdn_conv_va;
-            desc.ple_conv_base[li] = sl.ple_conv_va;
-            desc.k_cache_base[li] = sl.k_cache_va;
-            desc.v_cache_base[li] = sl.v_cache_va;
-            desc.df_k_ring_base[li] = sl.df_k_ring_va;
-            desc.df_v_ring_base[li] = sl.df_v_ring_va;
-            desc.rope_delta[li] = sl.rope_delta;
+            sl.fill_mb_lane(&mut desc, li, 0);
         }
 
         // Pack IPC-supplied draft_ids into stride-8 per lane for k_mb_df_check_accept!
@@ -5969,6 +5912,69 @@ impl Qwen4Engine {
         Ok((acc_lens, out_toks, dt_total))
     }
 
+    /// Unified CE DMA transfer between any `ActiveSlot` and a GDDR7 `PrefixSlot` (`save=true`:
+    /// active -> prefix; `save=false`: prefix -> active). Uses `hdr.num_kv_heads` and flushes in
+    /// 128-op chunks so large head counts never drop DMA copies.
+    fn copy_slot_vram_state(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        aslot: ActiveSlot,
+        cslot: PrefixSlot,
+        pos: u32,
+        use_t1: bool,
+        save: bool,
+    ) -> Result<u64, ExecError> {
+        let kv_heads = self.header.map(|h| h.num_kv_heads as usize).unwrap_or(2);
+        let n_gdn = if use_t1 { self.n_gdn_t1 } else { self.n_gdn_total } as u64;
+        let n_qsa = if use_t1 { self.n_qsa_t1 } else { self.n_qsa_total } as usize;
+        let gdn_s_len = n_gdn * self.gdn_layer_s_bytes;
+        let gdn_conv_len = n_gdn * self.gdn_layer_conv_bytes;
+        let ple_len = self.ple_conv_bytes;
+        let df_ring_len = (DF2_NUM_LAYERS as u64) * self.df_ring_layer_stride;
+
+        let t0 = chaos::time::now_ns();
+        let mut ops = [(0u64, 0u64, 0u64); 128];
+        let mut n_ops = 0usize;
+        let mut enqueue = |rt: &mut BlackwellRuntime, a: u64, c: u64, len: u64| -> Result<(), ExecError> {
+            if len == 0 {
+                return Ok(());
+            }
+            if n_ops == ops.len() {
+                rt.copy_vram_dma_batch(bar0, bar1, &ops[..n_ops])?;
+                n_ops = 0;
+            }
+            ops[n_ops] = if save { (c, a, len) } else { (a, c, len) };
+            n_ops += 1;
+            Ok(())
+        };
+
+        enqueue(&mut self.rt, aslot.gdn_s_va, cslot.gdn_s_va, gdn_s_len)?;
+        enqueue(&mut self.rt, aslot.gdn_conv_va, cslot.gdn_conv_va, gdn_conv_len)?;
+        enqueue(&mut self.rt, aslot.ple_conv_va, cslot.ple_conv_va, ple_len)?;
+        if self.df_enabled {
+            enqueue(&mut self.rt, aslot.df_k_ring_va, cslot.df_k_ring_va, df_ring_len)?;
+            enqueue(&mut self.rt, aslot.df_v_ring_va, cslot.df_v_ring_va, df_ring_len)?;
+        }
+
+        let active_head_stride = (aslot.max_seq as u64) * (self.kv_token_bytes as u64);
+        let cache_head_stride = (self.prefix_max_seq as u64) * (self.kv_token_bytes as u64);
+        let copy_len = (pos as u64) * (self.kv_token_bytes as u64);
+        if copy_len > 0 {
+            let n_heads = n_qsa * kv_heads;
+            for h in 0..n_heads {
+                let a_off = (h as u64) * active_head_stride;
+                let c_off = (h as u64) * cache_head_stride;
+                enqueue(&mut self.rt, aslot.k_cache_va + a_off, cslot.k_cache_va + c_off, copy_len)?;
+                enqueue(&mut self.rt, aslot.v_cache_va + a_off, cslot.v_cache_va + c_off, copy_len)?;
+            }
+        }
+        if n_ops > 0 {
+            self.rt.copy_vram_dma_batch(bar0, bar1, &ops[..n_ops])?;
+        }
+        Ok(chaos::time::now_ns().saturating_sub(t0))
+    }
+
     fn copy_prefix_state(
         &mut self,
         bar0: &MmioRegion,
@@ -5981,49 +5987,9 @@ impl Qwen4Engine {
         if slot_idx >= self.num_prefix_slots {
             return Err(ExecError::DmaOutOfMemory);
         }
-        let slot = self.prefix_slots[slot_idx];
-        let n_gdn = if use_t1 { self.n_gdn_t1 } else { self.n_gdn_total } as u64;
-        let n_qsa = if use_t1 { self.n_qsa_t1 } else { self.n_qsa_total } as usize;
-        let gdn_s_len = n_gdn * self.gdn_layer_s_bytes;
-        let gdn_conv_len = n_gdn * self.gdn_layer_conv_bytes;
-        let ple_len = self.ple_conv_bytes;
-        let df_ring_len = (DF2_NUM_LAYERS as u64) * self.df_ring_layer_stride;
-
-        // 2 (gdn_s, gdn_conv) + 1 (ple) + 2 (df rings) + up to 24*2*2 (QSA K/V heads) <= 104 ops.
-        let mut ops = [(0u64, 0u64, 0u64); 128];
-        let mut n_ops = 0usize;
-        let mut push_op = |a: u64, b: u64, len: u64| {
-            if len > 0 && n_ops < ops.len() {
-                // save: dst=slot (b), src=active (a); restore: dst=active (a), src=slot (b).
-                ops[n_ops] = if save { (b, a, len) } else { (a, b, len) };
-                n_ops += 1;
-            }
-        };
-
-        push_op(self.gdn_s_va, slot.gdn_s_va, gdn_s_len);
-        push_op(self.gdn_conv_va, slot.gdn_conv_va, gdn_conv_len);
-        push_op(self.ple_conv_va, slot.ple_conv_va, ple_len);
-        if self.df_enabled {
-            push_op(self.df_k_ring_va, slot.df_k_ring_va, df_ring_len);
-            push_op(self.df_v_ring_va, slot.df_v_ring_va, df_ring_len);
-        }
-
-        let active_head_stride = (self.max_seq_len as u64) * (self.kv_token_bytes as u64);
-        let slot_head_stride = (self.prefix_max_seq as u64) * (self.kv_token_bytes as u64);
-        let copy_len = (pos as u64) * (self.kv_token_bytes as u64);
-        if copy_len > 0 {
-            let n_heads = n_qsa * 2;
-            for h in 0..n_heads {
-                let a_off = (h as u64) * active_head_stride;
-                let s_off = (h as u64) * slot_head_stride;
-                push_op(self.k_cache_va + a_off, slot.k_cache_va + s_off, copy_len);
-                push_op(self.v_cache_va + a_off, slot.v_cache_va + s_off, copy_len);
-            }
-        }
-
-        let t0 = chaos::time::now_ns();
-        self.rt.copy_vram_dma_batch(bar0, bar1, &ops[..n_ops])?;
-        Ok(chaos::time::now_ns().saturating_sub(t0))
+        let aslot = self.active_slots[0];
+        let cslot = self.prefix_slots[slot_idx];
+        self.copy_slot_vram_state(bar0, bar1, aslot, cslot, pos, use_t1, save)
     }
 
     /// Snapshot active slot `active_slot_id` GDN/PLE/DFlash2/QSA-KV state into GDDR7 prefix cache slot `slot_id`.
@@ -6043,62 +6009,15 @@ impl Qwen4Engine {
         {
             return Err(ExecError::MissingStaticInfo);
         }
-        if aid == 0 {
-            if self.pos == 0 || self.pos > self.prefix_max_seq || self.rope_delta != 0 {
-                return Err(ExecError::MissingStaticInfo);
-            }
-            let pos = self.pos;
-            let use_t1 = self.active_use_t1;
-            let dt_ns = self.copy_prefix_state(bar0, bar1, idx, pos, use_t1, true)?;
-            self.prefix_slots[idx].saved_pos = pos;
-            self.prefix_slots[idx].use_t1 = use_t1;
-            self.prefix_slots[idx].valid = true;
-            return Ok((pos, dt_ns));
-        }
         let aslot = self.active_slots[aid];
-        if aslot.pos == 0 || aslot.pos > self.prefix_max_seq || aslot.rope_delta != 0 {
+        let pos = if aid == 0 { self.pos } else { aslot.pos };
+        let use_t1 = if aid == 0 { self.active_use_t1 } else { aslot.use_t1 };
+        let rope_delta = if aid == 0 { self.rope_delta } else { aslot.rope_delta };
+        if pos == 0 || pos > self.prefix_max_seq || rope_delta != 0 {
             return Err(ExecError::MissingStaticInfo);
         }
         let cslot = self.prefix_slots[idx];
-        let pos = aslot.pos;
-        let use_t1 = aslot.use_t1;
-        let n_gdn = if use_t1 { self.n_gdn_t1 } else { self.n_gdn_total } as u64;
-        let n_qsa = if use_t1 { self.n_qsa_t1 } else { self.n_qsa_total } as usize;
-        let gdn_s_len = n_gdn * self.gdn_layer_s_bytes;
-        let gdn_conv_len = n_gdn * self.gdn_layer_conv_bytes;
-        let ple_len = self.ple_conv_bytes;
-
-        let mut ops = [(0u64, 0u64, 0u64); 128];
-        let mut n_ops = 0usize;
-        let mut push_op = |dst: u64, src: u64, len: u64| {
-            if len > 0 && n_ops < ops.len() {
-                ops[n_ops] = (dst, src, len);
-                n_ops += 1;
-            }
-        };
-        push_op(cslot.gdn_s_va, aslot.gdn_s_va, gdn_s_len);
-        push_op(cslot.gdn_conv_va, aslot.gdn_conv_va, gdn_conv_len);
-        push_op(cslot.ple_conv_va, aslot.ple_conv_va, ple_len);
-        if self.df_enabled {
-            let df_ring_len = (DF2_NUM_LAYERS as u64) * self.df_ring_layer_stride;
-            push_op(cslot.df_k_ring_va, aslot.df_k_ring_va, df_ring_len);
-            push_op(cslot.df_v_ring_va, aslot.df_v_ring_va, df_ring_len);
-        }
-        let active_head_stride = (aslot.max_seq as u64) * (self.kv_token_bytes as u64);
-        let cache_head_stride = (self.prefix_max_seq as u64) * (self.kv_token_bytes as u64);
-        let copy_len = (pos as u64) * (self.kv_token_bytes as u64);
-        if copy_len > 0 {
-            let n_heads = n_qsa * 2;
-            for h in 0..n_heads {
-                let a_off = (h as u64) * active_head_stride;
-                let c_off = (h as u64) * cache_head_stride;
-                push_op(cslot.k_cache_va + c_off, aslot.k_cache_va + a_off, copy_len);
-                push_op(cslot.v_cache_va + c_off, aslot.v_cache_va + a_off, copy_len);
-            }
-        }
-        let t0 = chaos::time::now_ns();
-        self.rt.copy_vram_dma_batch(bar0, bar1, &ops[..n_ops])?;
-        let dt_ns = chaos::time::now_ns().saturating_sub(t0);
+        let dt_ns = self.copy_slot_vram_state(bar0, bar1, aslot, cslot, pos, use_t1, true)?;
         self.prefix_slots[idx].saved_pos = pos;
         self.prefix_slots[idx].use_t1 = use_t1;
         self.prefix_slots[idx].valid = true;
