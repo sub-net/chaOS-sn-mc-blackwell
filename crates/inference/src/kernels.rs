@@ -164,6 +164,7 @@ impl KernelId {
             Self::BHcNorm
                 | Self::BHcDownInject
                 | Self::BHcUpMix
+                | Self::BBf16Gemm
                 | Self::BBf16GemmHcCombine
                 | Self::BGdnInProj
                 | Self::BGdnConvSilu
@@ -184,9 +185,23 @@ impl KernelId {
                 | Self::MbQsaGqaDecode
                 | Self::BI8Gemm1W
                 | Self::BI8Gemm1WMapped
+                | Self::BArgmaxS1
+                | Self::BArgmaxS2
+                | Self::MbArgmaxS1
+                | Self::DfInitBlock
+                | Self::DfRmsNormQuant
+                | Self::DfConv2PreQuant
+                | Self::DfConv2PostAdd
+                | Self::DfQkRopeRing
+                | Self::DfWindowGqa
                 | Self::DfTop16Stage1Mapped
+                | Self::DfTop16Stage2
                 | Self::DfPairScores
                 | Self::DfSelectWalk
+                | Self::MbDfInitBlock
+                | Self::MbDfQkRopeRing
+                | Self::MbDfWindowGqa
+                | Self::MbDfSelectPath
                 | Self::BNvfp4Gemm1W
                 | Self::BNvfp4Swiglu1W
                 | Self::TcI8GemmMapped
@@ -1170,7 +1185,9 @@ pub struct PDfQkRopeRing {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct PDfWindowGqa {
-    pub attn_out: u64,
+    pub attn_out_i8: u64,
+    pub attn_out_sc: u64,
+    pub partial_buf: u64,
     pub q: u64,
     pub k_ring: u64,
     pub v_ring: u64,
@@ -1479,7 +1496,9 @@ pub struct PMbDfQkRopeRing {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct PMbDfWindowGqa {
-    pub attn_out: u64,
+    pub attn_out_i8: u64,
+    pub attn_out_sc: u64,
+    pub partial_buf: u64,
     pub q: u64,
     pub desc: u64,
     pub ring_layer_off: u64,

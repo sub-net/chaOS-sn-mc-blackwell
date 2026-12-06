@@ -41,6 +41,8 @@ struct PrefixEntry {
     prev2: u32,
     prev1: u32,
     last_used: u64,
+    hits: u64,
+    last_touch: Instant,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -761,6 +763,8 @@ impl ShmClient {
                 self.prefix_clock = self.prefix_clock.wrapping_add(1);
                 if let Some(ent) = self.prefix_slots[slot_idx as usize].as_mut() {
                     ent.last_used = self.prefix_clock;
+                    ent.hits = ent.hits.saturating_add(1);
+                    ent.last_touch = Instant::now();
                 }
                 (hit_len, p2, p1, dma_ns, hit_len)
             } else {
@@ -933,7 +937,7 @@ impl ShmClient {
         {
             return Ok(0);
         }
-        // If an identical `(tokens, loop_depth)` is already cached, just refresh LRU.
+        // If an identical `(tokens, loop_depth)` is already cached, just refresh recency.
         for slot in &mut self.prefix_slots {
             if let Some(ent) = slot.as_mut()
                 && ent.loop_depth == loop_depth
@@ -941,11 +945,15 @@ impl ShmClient {
             {
                 self.prefix_clock = self.prefix_clock.wrapping_add(1);
                 ent.last_used = self.prefix_clock;
+                ent.last_touch = Instant::now();
                 return Ok(0);
             }
         }
-        // Pick first empty slot, or evict least-recently-used slot.
+        // Pick first empty slot, or evict by lowest reuse value (Basalt b2cc878d):
+        // score = (1 + hits) * tokens_saved / idle_secs, protecting long & hot agent prefixes.
+        let now = Instant::now();
         let mut target_idx = 0usize;
+        let mut best_score = f64::INFINITY;
         let mut best_lru = u64::MAX;
         for (idx, slot) in self.prefix_slots.iter().enumerate() {
             match slot {
@@ -954,7 +962,10 @@ impl ShmClient {
                     break;
                 }
                 Some(ent) => {
-                    if ent.last_used < best_lru {
+                    let idle_secs = now.saturating_duration_since(ent.last_touch).as_secs_f64().max(1.0);
+                    let score = ((1u64.saturating_add(ent.hits)) as f64) * (ent.tokens.len() as f64) / idle_secs;
+                    if score < best_score || (score == best_score && ent.last_used < best_lru) {
+                        best_score = score;
                         best_lru = ent.last_used;
                         target_idx = idx;
                     }
@@ -988,6 +999,8 @@ impl ShmClient {
                 prev2,
                 prev1,
                 last_used: self.prefix_clock,
+                hits: 0,
+                last_touch: Instant::now(),
             });
         }
         Ok(dma_ns)
@@ -1167,6 +1180,8 @@ impl ShmClient {
                     self.prefix_clock = self.prefix_clock.wrapping_add(1);
                     if let Some(ent) = self.prefix_slots[slot_idx as usize].as_mut() {
                         ent.last_used = self.prefix_clock;
+                        ent.hits = ent.hits.saturating_add(1);
+                        ent.last_touch = Instant::now();
                     }
                     (hit_len, p2, p1, dma_ns, hit_len)
                 } else {
@@ -1507,6 +1522,8 @@ impl ShmClient {
         self.prefix_clock = self.prefix_clock.wrapping_add(1);
         if let Some(Some(ent)) = self.prefix_slots.get_mut(cache_slot_id as usize) {
             ent.last_used = self.prefix_clock;
+            ent.hits = ent.hits.saturating_add(1);
+            ent.last_touch = Instant::now();
         }
         Ok((restored_pos, dma_ns))
     }
