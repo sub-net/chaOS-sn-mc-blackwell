@@ -1401,6 +1401,7 @@ pub struct PMbQsaQkRopeCache {
 pub struct PMbQsaGqaDecode {
     pub attn_out_i8: u64,
     pub attn_out_sc: u64,
+    pub partial_buf: u64,
     pub q: u64,
     pub gate: u64,
     pub desc: u64,

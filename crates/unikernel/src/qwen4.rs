@@ -2639,20 +2639,34 @@ impl Qwen4Engine {
             },
             true,
         )?;
+        let q_per_kv = hdr.qsa_q_per_kv();
+        let mb_q_tiles_cap =
+            ((PREFILL_MAX_BATCH as u32) * q_per_kv).div_ceil(64) + (MAX_BATCH_SLOTS as u32);
+        let mb_gqa_params = PMbQsaGqaDecode {
+            attn_out_i8: sb + scratch::B_ATTN_MID_I8,
+            attn_out_sc: sb + scratch::B_ATTN_MID_SC,
+            partial_buf: sb + scratch::QSA_SPLIT_PARTIAL,
+            q: sb + scratch::B_Z_BUF,
+            gate: sb + scratch::B_QSA_GATE,
+            desc,
+            qsa_idx,
+            q_heads,
+            q_per_kv,
+        };
+        // Stage 1: Split-K GQA HMMA.16816 Tensor Core FlashDecoding (grid.z = 64 > 1)
+        self.push_k(
+            KernelId::MbQsaGqaDecode,
+            [kv_heads, mb_q_tiles_cap, 64],
+            [128, 1, 1],
+            &mb_gqa_params,
+            true,
+        )?;
+        // Stage 2: Split-K reduction + sigmoid gate + per-head int8 quant (grid.z = 1)
         self.push_k(
             KernelId::MbQsaGqaDecode,
             [q_heads, PREFILL_MAX_BATCH as u32, 1],
-            [256, 1, 1],
-            &PMbQsaGqaDecode {
-                attn_out_i8: sb + scratch::B_ATTN_MID_I8,
-                attn_out_sc: sb + scratch::B_ATTN_MID_SC,
-                q: sb + scratch::B_Z_BUF,
-                gate: sb + scratch::B_QSA_GATE,
-                desc,
-                qsa_idx,
-                q_heads,
-                q_per_kv: hdr.qsa_q_per_kv(),
-            },
+            [128, 1, 1],
+            &mb_gqa_params,
             true,
         )?;
         self.push_k(
@@ -2672,7 +2686,7 @@ impl Qwen4Engine {
             },
             true,
         )?;
-        Ok(4)
+        Ok(5)
     }
 
     fn record_mb_layer(

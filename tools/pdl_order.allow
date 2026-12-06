@@ -53,8 +53,8 @@ k_mb_gdn_conv_silu p+8,p+16
 # k_mb_gdn_delta_rule: p+64 = norm_w (weights), p+72 = desc (MbBatchDesc)
 k_mb_gdn_delta_rule p+64,p+72
 
+# k_mb_ple_fused: p+56 = desc (MbBatchDesc)
+k_mb_ple_fused p+56
+
 # k_mb_qsa_qk_rope_cache: p+56 = desc (MbBatchDesc)
 k_mb_qsa_qk_rope_cache p+56
-
-# k_mb_qsa_gqa_decode: p+32 = desc (MbBatchDesc)
-k_mb_qsa_gqa_decode p+32
