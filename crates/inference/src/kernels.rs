@@ -171,6 +171,7 @@ impl KernelId {
                 | Self::MbGdnDeltaRule
                 | Self::MbQsaQkRopeCache
                 | Self::MbQsaGqaDecode
+                | Self::BI8Gemm1W
                 | Self::BI8Gemm1WMapped
                 | Self::DfTop16Stage1Mapped
                 | Self::DfPairScores

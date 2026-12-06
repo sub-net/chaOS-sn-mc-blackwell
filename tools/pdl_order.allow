@@ -1,0 +1,60 @@
+# Audited pre-ACQBULK (`griddepcontrol.wait`) `LDG*.CONSTANT` parameter roots
+# for `kernels/qwen4_sm120a.cu` (compiled with CUDA 13.5 `-arch=sm_120a`).
+#
+# Every listed `p+N` offset is a read-only weight tensor, static lookup table,
+# host-uploaded scalar packet (`batch_ptr`, `pos_ptr`, `verify_mode_ptr`), or
+# host-uploaded batch descriptor (`MbBatchDesc *desc`) that no in-flight
+# producer kernel writes.
+#
+# Format: <kernel_name_regex> <comma-separated p+N roots>
+
+# k_b_hc_norm: p+40 = batch_ptr (SCALARS)
+k_b_hc_norm p+40
+
+# k_b_hc_up_mix: p+24 = W_up (weights), p+48 = batch_ptr (SCALARS), p+56 = H, p+60 = hc_lo
+k_b_hc_up_mix p+24,p+48,p+56,p+60
+
+# k_b_gdn_in_proj: p+32 = W_qkv, p+40 = W_z (weights), p+88 = batch_ptr, p+96 = H, p+100 = gdn_qkv, p+104 = gdn_v_dim
+k_b_gdn_in_proj p+32,p+40,p+88,p+96,p+100,p+104
+
+# k_b_gdn_conv_silu: p+8 = conv_w (weights), p+24 = batch_ptr, p+32 = verify_mode_ptr
+k_b_gdn_conv_silu p+8,p+24,p+32
+
+# k_b_gdn_delta_rule: p+48 = a_log, p+64 = norm_w (weights), p+80 = batch_ptr, p+88 = verify_mode_ptr
+k_b_gdn_delta_rule p+48,p+64,p+80,p+88
+
+# k_b_qsa_qkv_proj: p+24 = W_q, p+32 = W_k, p+40 = W_v (weights), p+64 = batch_ptr, p+72 = H, p+76 = q_rows, p+80 = kv_rows
+k_b_qsa_qkv_proj p+24,p+32,p+40,p+64,p+72,p+76,p+80
+
+# k_b_qsa_qk_rope_cache: p+88 = batch_ptr
+k_b_qsa_qk_rope_cache p+88
+
+# k_b_qsa_gqa_prefill: p+48 = pos_ptr, p+64 = batch_ptr
+k_b_qsa_gqa_prefill p+48,p+64
+
+# k_b_moe_router_topk8: p+24 = batch_ptr
+k_b_moe_router_topk8 p+24
+
+# k_b_moe_reduce_hc: p+48 = batch_ptr
+k_b_moe_reduce_hc p+48
+
+# k_b_i8_gemm_1w: p+8 = W (weights), p+32 = M, p+36 = K, p+48 = batch_ptr
+k_b_i8_gemm_1w p+8,p+32,p+36,p+48
+
+# k_b_i8_gemm_1w_mapped: p+16 = row_ids (static vocab map), p+56 = batch_ptr
+k_b_i8_gemm_1w_mapped p+16,p+56
+
+# k_df_top16_stage1_mapped: p+32 = batch_ptr
+k_df_top16_stage1_mapped p+32
+
+# k_mb_gdn_conv_silu: p+8 = conv_w (weights), p+16 = desc (MbBatchDesc)
+k_mb_gdn_conv_silu p+8,p+16
+
+# k_mb_gdn_delta_rule: p+64 = norm_w (weights), p+72 = desc (MbBatchDesc)
+k_mb_gdn_delta_rule p+64,p+72
+
+# k_mb_qsa_qk_rope_cache: p+56 = desc (MbBatchDesc)
+k_mb_qsa_qk_rope_cache p+56
+
+# k_mb_qsa_gqa_decode: p+32 = desc (MbBatchDesc)
+k_mb_qsa_gqa_decode p+32

@@ -215,10 +215,19 @@ def main() -> None:
     )
     ap.add_argument(
         "--strict-pdl",
+        dest="strict_pdl",
         action="store_true",
-        help="Fail build if any unallowed pre-wait LDG*.CONSTANT load precedes ACQBULK",
+        default=None,
+        help="Fail build if any unallowed pre-wait LDG*.CONSTANT load precedes ACQBULK (default: enabled when --pdl-allow is set)",
+    )
+    ap.add_argument(
+        "--no-strict-pdl",
+        dest="strict_pdl",
+        action="store_false",
+        help="Downgrade unallowed pre-wait LDG*.CONSTANT loads to warnings instead of failing the build",
     )
     args = ap.parse_args()
+    strict_pdl = (args.pdl_allow is not None) if args.strict_pdl is None else args.strict_pdl
 
     with tempfile.TemporaryDirectory() as td:
         cubin = os.path.join(td, "qwen4.cubin")
@@ -263,7 +272,7 @@ def main() -> None:
                 )
                 for vline in pdl_violations:
                     print(f"[pdl-audit]   {vline}")
-                if args.strict_pdl:
+                if strict_pdl:
                     raise RuntimeError(
                         f"PDL SASS audit failed: {len(pdl_violations)} unallowed pre-wait "
                         "LDG*.CONSTANT load(s) before ACQBULK"

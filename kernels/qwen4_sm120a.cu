@@ -2057,6 +2057,29 @@ extern "C" __global__ void k_b_hc_up_mix(
     uint32_t B = *batch_ptr;
     uint32_t warp_id = threadIdx.x >> 5;
     uint32_t lane = threadIdx.x & 31u;
+
+    uint32_t hc_dim = H * 4u;
+    uint32_t base_n = blockIdx.x * 16u;
+    uint32_t n = base_n + warp_id;
+    uint32_t n_vec8 = hc_lo >> 3;
+    uint32_t p16_stride = H >> 4;
+    const float *scales = i8_scales(W_up, static_cast<uint64_t>(hc_dim), static_cast<uint64_t>(hc_lo));
+
+    // Basalt PDL weight-preload overlap (`56316a12`): stage all 4 streams' W_up rows
+    // into registers before `pdl_wait()` while the predecessor HC-down kernel finishes.
+    uint2 w_pre[4][2];
+    float wsc_pre[4];
+    bool preloaded = (n_vec8 <= 64u);
+    if (preloaded) {
+        #pragma unroll
+        for (uint32_t c = 0u; c < 4u; ++c) {
+            uint32_t row = c * H + n;
+            const uint2 *w_vec = reinterpret_cast<const uint2 *>(W_up + static_cast<uint64_t>(row) * hc_lo);
+            wsc_pre[c] = __ldg(scales + row);
+            w_pre[c][0] = (lane < n_vec8) ? __ldg(w_vec + lane) : make_uint2(0u, 0u);
+            w_pre[c][1] = (lane + 32u < n_vec8) ? __ldg(w_vec + lane + 32u) : make_uint2(0u, 0u);
+        }
+    }
     pdl_wait();
 
     for (uint32_t bi = warp_id; bi < B; bi += 16u) {
@@ -2076,29 +2099,46 @@ extern "C" __global__ void k_b_hc_up_mix(
     }
     __syncthreads();
 
-    uint32_t hc_dim = H * 4u;
-    uint32_t base_n = blockIdx.x * 16u;
-    uint32_t n = base_n + warp_id;
-    uint32_t n_vec8 = hc_lo >> 3;
-    uint32_t p16_stride = H >> 4;
     const uint2 *s_lo2 = reinterpret_cast<const uint2 *>(s_lo_i8);
-    const float *scales = i8_scales(W_up, static_cast<uint64_t>(hc_dim), static_cast<uint64_t>(hc_lo));
 
     for (uint32_t b0 = 0u; b0 < B; b0 += 8u) {
         float mix[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        #pragma unroll 1
+        #pragma unroll
         for (uint32_t c = 0u; c < 4u; ++c) {
             uint32_t row = c * H + n;
-            const uint2 *w_vec = reinterpret_cast<const uint2 *>(W_up + static_cast<uint64_t>(row) * hc_lo);
-            float wsc = scales[row];
+            float wsc = preloaded ? wsc_pre[c] : scales[row];
             int acc_i[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-            for (uint32_t j = lane; j < n_vec8; j += 32u) {
-                uint2 w8 = __ldg(w_vec + j);
-                #pragma unroll
-                for (uint32_t b = 0u; b < 8u; ++b) {
-                    uint32_t bi = b0 + b;
-                    if (bi < B) {
-                        acc_i[b] = dot8_i8_dp4a(w8, s_lo2[bi * 64u + j], acc_i[b]);
+            if (preloaded) {
+                if (lane < n_vec8) {
+                    uint2 w8 = w_pre[c][0];
+                    #pragma unroll
+                    for (uint32_t b = 0u; b < 8u; ++b) {
+                        uint32_t bi = b0 + b;
+                        if (bi < B) {
+                            acc_i[b] = dot8_i8_dp4a(w8, s_lo2[bi * 64u + lane], acc_i[b]);
+                        }
+                    }
+                }
+                if (lane + 32u < n_vec8) {
+                    uint2 w8 = w_pre[c][1];
+                    #pragma unroll
+                    for (uint32_t b = 0u; b < 8u; ++b) {
+                        uint32_t bi = b0 + b;
+                        if (bi < B) {
+                            acc_i[b] = dot8_i8_dp4a(w8, s_lo2[bi * 64u + lane + 32u], acc_i[b]);
+                        }
+                    }
+                }
+            } else {
+                const uint2 *w_vec = reinterpret_cast<const uint2 *>(W_up + static_cast<uint64_t>(row) * hc_lo);
+                for (uint32_t j = lane; j < n_vec8; j += 32u) {
+                    uint2 w8 = __ldg(w_vec + j);
+                    #pragma unroll
+                    for (uint32_t b = 0u; b < 8u; ++b) {
+                        uint32_t bi = b0 + b;
+                        if (bi < B) {
+                            acc_i[b] = dot8_i8_dp4a(w8, s_lo2[bi * 64u + j], acc_i[b]);
+                        }
                     }
                 }
             }
@@ -2371,28 +2411,88 @@ extern "C" __global__ void k_b_gdn_in_proj(
     uint32_t ab_rows = gdn_v_heads * 2u;
     uint32_t total_rows = ab_rows + gdn_qkv + gdn_v_dim;
     if (g_row >= total_rows) return;
-    uint32_t B = *batch_ptr;
-    pdl_wait();
 
-    if (g_row < ab_rows) {
-        bool is_a = (g_row < gdn_v_heads);
-        uint32_t loc_row = is_a ? g_row : (g_row - gdn_v_heads);
-        const uint16_t *w_mat = is_a ? W_a : W_b;
-        float *dst_base = is_a ? out_a : out_b;
+    uint32_t B = *batch_ptr;
+    uint32_t n_vec16 = H >> 4;
+
+    // Basalt `d602c213` PDL weight-preload (0 B smem / 0 barriers so the full 128 KiB L1
+    // stays available for the B-token activation window and QMD stays off the 32 KiB smem cliff):
+    // INT8 QKV/Z warps preload their entire weight row + scale into registers BEFORE `pdl_wait()`.
+    if (g_row >= ab_rows) {
+        uint32_t i_row = g_row - ab_rows;
+        const int8_t *w_mat;
+        const float *scales;
+        float *dst_base;
+        uint32_t dst_stride;
+        uint32_t loc_row;
+        if (i_row < gdn_qkv) {
+            loc_row = i_row;
+            w_mat = W_qkv;
+            scales = i8_scales(W_qkv, static_cast<uint64_t>(gdn_qkv), static_cast<uint64_t>(H));
+            dst_base = out_qkv;
+            dst_stride = gdn_qkv;
+        } else {
+            loc_row = i_row - gdn_qkv;
+            w_mat = W_z;
+            scales = i8_scales(W_z, static_cast<uint64_t>(gdn_v_dim), static_cast<uint64_t>(H));
+            dst_base = out_z;
+            dst_stride = gdn_v_dim;
+        }
         const uint4 *w_vec = reinterpret_cast<const uint4 *>(w_mat + static_cast<uint64_t>(loc_row) * H);
-        const float4 *x_f4 = reinterpret_cast<const float4 *>(x);
-        uint32_t n_vec8 = H >> 3;
-        uint32_t x_f4_stride = H >> 2;
-        for (uint32_t b0 = 0u; b0 < B; b0 += 8u) {
-            float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-            for (uint32_t i = lane; i < n_vec8; i += 32u) {
-                uint4 w8 = __ldg(w_vec + i);
+        float wsc = __ldg(scales + loc_row);
+        bool preload = (n_vec16 <= 160u);
+        uint4 w_reg[5];
+        if (preload) {
+            #pragma unroll
+            for (uint32_t k = 0u; k < 5u; ++k) {
+                uint32_t i = lane + k * 32u;
+                w_reg[k] = (i < n_vec16) ? __ldg(w_vec + i) : make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        pdl_wait();
+
+        const uint4 *x_vec = reinterpret_cast<const uint4 *>(x_i8);
+        if (preload) {
+            for (uint32_t b0 = 0u; b0 < B; b0 += 8u) {
+                float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+                #pragma unroll
+                for (uint32_t k = 0u; k < 5u; ++k) {
+                    uint32_t i = lane + k * 32u;
+                    if (i < n_vec16) {
+                        uint4 w = w_reg[k];
+                        #pragma unroll
+                        for (uint32_t b = 0u; b < 8u; ++b) {
+                            uint32_t bi = b0 + b;
+                            if (bi < B) {
+                                uint64_t xoff = static_cast<uint64_t>(bi) * n_vec16 + i;
+                                int d = dot16_i8_dp4a(w, __ldg(x_vec + xoff), 0);
+                                acc[b] = fmaf(static_cast<float>(d), __ldg(x_sc_p16 + xoff), acc[b]);
+                            }
+                        }
+                    }
+                }
                 #pragma unroll
                 for (uint32_t b = 0u; b < 8u; ++b) {
                     uint32_t bi = b0 + b;
                     if (bi < B) {
-                        const float4 *xb = x_f4 + static_cast<uint64_t>(bi) * x_f4_stride;
-                        acc[b] = dot8_bf16(w8, __ldg(xb + i * 2u), __ldg(xb + i * 2u + 1u), acc[b]);
+                        float s = warp_sum(acc[b]);
+                        if (lane == 0u) dst_base[static_cast<uint64_t>(bi) * dst_stride + loc_row] = s * wsc;
+                    }
+                }
+            }
+            return;
+        }
+        for (uint32_t b0 = 0u; b0 < B; b0 += 8u) {
+            float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            for (uint32_t i = lane; i < n_vec16; i += 32u) {
+                uint4 w = __ldg(w_vec + i);
+                #pragma unroll
+                for (uint32_t b = 0u; b < 8u; ++b) {
+                    uint32_t bi = b0 + b;
+                    if (bi < B) {
+                        uint64_t xoff = static_cast<uint64_t>(bi) * n_vec16 + i;
+                        int d = dot16_i8_dp4a(w, __ldg(x_vec + xoff), 0);
+                        acc[b] = fmaf(static_cast<float>(d), __ldg(x_sc_p16 + xoff), acc[b]);
                     }
                 }
             }
@@ -2401,47 +2501,34 @@ extern "C" __global__ void k_b_gdn_in_proj(
                 uint32_t bi = b0 + b;
                 if (bi < B) {
                     float s = warp_sum(acc[b]);
-                    if (lane == 0u) dst_base[static_cast<uint64_t>(bi) * gdn_v_heads + loc_row] = s;
+                    if (lane == 0u) dst_base[static_cast<uint64_t>(bi) * dst_stride + loc_row] = s * wsc;
                 }
             }
         }
         return;
     }
 
-    uint32_t i_row = g_row - ab_rows;
-    const int8_t *w_mat;
-    const float *scales;
-    float *dst_base;
-    uint32_t dst_stride;
-    uint32_t loc_row;
-    if (i_row < gdn_qkv) {
-        loc_row = i_row;
-        w_mat = W_qkv;
-        scales = i8_scales(W_qkv, static_cast<uint64_t>(gdn_qkv), static_cast<uint64_t>(H));
-        dst_base = out_qkv;
-        dst_stride = gdn_qkv;
-    } else {
-        loc_row = i_row - gdn_qkv;
-        w_mat = W_z;
-        scales = i8_scales(W_z, static_cast<uint64_t>(gdn_v_dim), static_cast<uint64_t>(H));
-        dst_base = out_z;
-        dst_stride = gdn_v_dim;
-    }
-    const uint4 *w_vec = reinterpret_cast<const uint4 *>(w_mat + static_cast<uint64_t>(loc_row) * H);
-    const uint4 *x_vec = reinterpret_cast<const uint4 *>(x_i8);
-    uint32_t n_vec16 = H >> 4;
-    float wsc = scales[loc_row];
+    pdl_wait();
 
+    // BF16 a/b projection warps (`g_row < ab_rows`).
+    bool is_a = (g_row < gdn_v_heads);
+    uint32_t loc_row = is_a ? g_row : (g_row - gdn_v_heads);
+    const uint16_t *w_mat = is_a ? W_a : W_b;
+    float *dst_base = is_a ? out_a : out_b;
+    const uint4 *w_vec = reinterpret_cast<const uint4 *>(w_mat + static_cast<uint64_t>(loc_row) * H);
+    const float4 *x_f4 = reinterpret_cast<const float4 *>(x);
+    uint32_t n_vec8 = H >> 3;
+    uint32_t x_f4_stride = H >> 2;
     for (uint32_t b0 = 0u; b0 < B; b0 += 8u) {
         float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        for (uint32_t i = lane; i < n_vec16; i += 32u) {
-            uint4 w = __ldg(w_vec + i);
+        for (uint32_t i = lane; i < n_vec8; i += 32u) {
+            uint4 w8 = __ldg(w_vec + i);
             #pragma unroll
             for (uint32_t b = 0u; b < 8u; ++b) {
                 uint32_t bi = b0 + b;
                 if (bi < B) {
-                    int d = dot16_i8_dp4a(w, __ldg(x_vec + static_cast<uint64_t>(bi) * n_vec16 + i), 0);
-                    acc[b] = fmaf(static_cast<float>(d), __ldg(x_sc_p16 + static_cast<uint64_t>(bi) * n_vec16 + i), acc[b]);
+                    const float4 *xb = x_f4 + static_cast<uint64_t>(bi) * x_f4_stride;
+                    acc[b] = dot8_bf16(w8, __ldg(xb + i * 2u), __ldg(xb + i * 2u + 1u), acc[b]);
                 }
             }
         }
@@ -2450,7 +2537,7 @@ extern "C" __global__ void k_b_gdn_in_proj(
             uint32_t bi = b0 + b;
             if (bi < B) {
                 float s = warp_sum(acc[b]);
-                if (lane == 0u) dst_base[static_cast<uint64_t>(bi) * dst_stride + loc_row] = s * wsc;
+                if (lane == 0u) dst_base[static_cast<uint64_t>(bi) * gdn_v_heads + loc_row] = s;
             }
         }
     }
@@ -2671,8 +2758,9 @@ extern "C" __global__ void k_b_qsa_qkv_proj(
     uint32_t k_end = q_rows + kv_rows;
     uint32_t total_rows = k_end + kv_rows;
     if (g_row >= total_rows) return;
+
     uint32_t B = *batch_ptr;
-    pdl_wait();
+    uint32_t n_vec16 = H >> 4;
 
     const int8_t *w_mat;
     const float *scales;
@@ -2698,11 +2786,50 @@ extern "C" __global__ void k_b_qsa_qkv_proj(
         dst_base = out_v;
         dst_stride = kv_rows;
     }
-
     const uint4 *w_vec = reinterpret_cast<const uint4 *>(w_mat + static_cast<uint64_t>(loc_row) * H);
+    float wsc = __ldg(scales + loc_row);
+    bool preload = (n_vec16 <= 160u);
+    uint4 w_reg[5];
+    if (preload) {
+        #pragma unroll
+        for (uint32_t k = 0u; k < 5u; ++k) {
+            uint32_t i = lane + k * 32u;
+            w_reg[k] = (i < n_vec16) ? __ldg(w_vec + i) : make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+    pdl_wait();
+
     const uint4 *x_vec = reinterpret_cast<const uint4 *>(x_i8);
-    uint32_t n_vec16 = H >> 4;
-    float wsc = scales[loc_row];
+    if (preload) {
+        for (uint32_t b0 = 0u; b0 < B; b0 += 8u) {
+            float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (uint32_t k = 0u; k < 5u; ++k) {
+                uint32_t i = lane + k * 32u;
+                if (i < n_vec16) {
+                    uint4 w = w_reg[k];
+                    #pragma unroll
+                    for (uint32_t b = 0u; b < 8u; ++b) {
+                        uint32_t bi = b0 + b;
+                        if (bi < B) {
+                            uint64_t xoff = static_cast<uint64_t>(bi) * n_vec16 + i;
+                            int d = dot16_i8_dp4a(w, __ldg(x_vec + xoff), 0);
+                            acc[b] = fmaf(static_cast<float>(d), __ldg(x_sc + xoff), acc[b]);
+                        }
+                    }
+                }
+            }
+            #pragma unroll
+            for (uint32_t b = 0u; b < 8u; ++b) {
+                uint32_t bi = b0 + b;
+                if (bi < B) {
+                    float s = warp_sum(acc[b]);
+                    if (lane == 0u) dst_base[static_cast<uint64_t>(bi) * dst_stride + loc_row] = s * wsc;
+                }
+            }
+        }
+        return;
+    }
 
     for (uint32_t b0 = 0u; b0 < B; b0 += 8u) {
         float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -4439,7 +4566,20 @@ extern "C" __global__ void k_b_i8_gemm_1w(
     uint32_t n_vec = K >> 4;
     const uint4 *w_vec = reinterpret_cast<const uint4 *>(W + static_cast<uint64_t>(row) * K);
     const uint4 *x_vec = reinterpret_cast<const uint4 *>(x_i8);
-    float wsc = i8_scales(W, static_cast<uint64_t>(M), static_cast<uint64_t>(K))[row] * scale;
+
+    // Basalt `d602c213` PDL weight-preload (0 B smem / 0 barriers so both 1-warp and 4-warp
+    // launches preserve full occupancy and L1 cache): load W row + scale before `pdl_wait()`.
+    float wsc = __ldg(i8_scales(W, static_cast<uint64_t>(M), static_cast<uint64_t>(K)) + row) * scale;
+    bool preload = (n_vec <= 160u);
+    uint4 w_reg[5];
+    if (preload) {
+        #pragma unroll
+        for (uint32_t k = 0u; k < 5u; ++k) {
+            uint32_t i = lane + k * 32u;
+            w_reg[k] = (i < n_vec) ? __ldg(w_vec + i) : make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+    pdl_wait();
 
     auto apply_act = [act_mode](float v) -> float {
         if (act_mode != 0u) {
@@ -4448,6 +4588,38 @@ extern "C" __global__ void k_b_i8_gemm_1w(
         }
         return v;
     };
+
+    if (preload) {
+        for (uint32_t b0 = 0u; b0 < B; b0 += 8u) {
+            int acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            #pragma unroll
+            for (uint32_t k = 0u; k < 5u; ++k) {
+                uint32_t i = lane + k * 32u;
+                if (i < n_vec) {
+                    uint4 w = w_reg[k];
+                    #pragma unroll
+                    for (uint32_t b = 0u; b < 8u; ++b) {
+                        uint32_t bi = b0 + b;
+                        if (bi < B) {
+                            uint4 xv = __ldg(x_vec + static_cast<uint64_t>(bi) * n_vec + i);
+                            acc[b] = dot16_i8_dp4a(w, xv, acc[b]);
+                        }
+                    }
+                }
+            }
+            #pragma unroll
+            for (uint32_t b = 0u; b < 8u; ++b) {
+                uint32_t bi = b0 + b;
+                if (bi < B) {
+                    int s = warp_sum_i32(acc[b]);
+                    if (lane == 0u) {
+                        out[static_cast<uint64_t>(bi) * M + row] = apply_act(static_cast<float>(s) * x_sc[bi] * wsc);
+                    }
+                }
+            }
+        }
+        return;
+    }
 
     for (uint32_t b0 = 0u; b0 < B; b0 += 8u) {
         int acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
