@@ -5,7 +5,7 @@ use core::mem::size_of;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHQ4KERN";
 pub const KERNEL_VERSION: u32 = 1;
-pub const NUM_KERNELS: usize = 108;
+pub const NUM_KERNELS: usize = 104;
 pub const PREFILL_MAX_BATCH: usize = 32;
 pub const MAX_BATCH_SLOTS: usize = 8;
 
@@ -81,76 +81,72 @@ pub enum KernelId {
     BMoeNvfp4DownHc = 35,
     BSharedGateUpSilu = 36,
     I8Matvec = 37,
-    BI8Gemm = 38,
-    QuantI8 = 39,
-    BQuantI8 = 40,
-    BTapCopy = 41,
-    GdnCommitConvAll = 42,
-    GdnCommitSAll = 43,
-    PleCommitConv = 44,
-    DfInitBlock = 45,
-    DfRmsNormQuant = 46,
-    DfConv2PreQuant = 47,
-    DfConv2PostAdd = 48,
-    DfQkRopeRing = 49,
-    DfWindowGqa = 50,
-    DfSwigluQuant = 51,
-    DfTop16Stage1 = 52,
-    DfTop16Stage2 = 53,
-    DfSelectPath = 54,
-    BI8Gemm1W = 55,
-    B8I8GemmHead = 56,
-    BArgmaxS1 = 57,
-    BArgmaxS2 = 58,
-    BMoeGroupExperts = 59,
-    BMoeReduceHc = 60,
-    LoopCopyHc = 61,
-    LoopEntryPrep = 62,
-    LoopEntryFinish = 63,
-    LoopMixerPrep = 64,
-    LoopMixerFinish = 65,
-    MbPleFused = 66,
-    MbGdnConvSilu = 67,
-    MbGdnDeltaRule = 68,
-    MbQsaQkRopeCache = 69,
-    MbQsaGqaDecode = 70,
-    MbArgmaxS1 = 71,
-    MbGdnCommitConvAll = 72,
-    MbGdnCommitSAll = 73,
-    MbPleCommitConv = 74,
-    MbDfInitBlock = 75,
-    MbDfQkRopeRing = 76,
-    MbDfWindowGqa = 77,
-    MbDfSelectPath = 78,
-    TcI8Gemm = 79,
-    TcBf16Gemm = 80,
-    PHcMixQuant = 81,
-    PMoeGroupCsr = 82,
-    PMoeNvfp4GateUp = 83,
-    PMoeNvfp4DownAcc = 84,
-    PMoeAddHc = 85,
-    PQsaGqaPrefill = 86,
-    PGdnChunk64Prep = 87,
-    PGdnChunk64Recur = 88,
-    PGdnChunk64Out = 89,
-    BI8Gemm1WMapped = 90,
-    DfTop16Stage1Mapped = 91,
-    DfPairScores = 92,
-    DfSelectWalk = 93,
-    QuantI8ToNvfp4 = 94,
-    BNvfp4Gemm1W = 95,
-    BNvfp4Swiglu1W = 96,
-    DfCheckAccept = 97,
-    MbDfCheckAccept = 98,
-    TcI8GemmMapped = 99,
-    TcNvfp4Gemm = 100,
-    TcNvfp4Swiglu = 101,
-    VitBf16ToF32 = 102,
-    VitPosAdd = 103,
-    VitLayerNorm = 104,
-    VitTcGemm = 105,
-    VitFlashAttn = 106,
-    VitF32ToBf16 = 107,
+    BQuantI8 = 38,
+    BTapCopy = 39,
+    GdnCommitConvAll = 40,
+    GdnCommitSAll = 41,
+    PleCommitConv = 42,
+    DfInitBlock = 43,
+    DfRmsNormQuant = 44,
+    DfConv2PreQuant = 45,
+    DfConv2PostAdd = 46,
+    DfQkRopeRing = 47,
+    DfWindowGqa = 48,
+    DfSwigluQuant = 49,
+    DfTop16Stage2 = 50,
+    BI8Gemm1W = 51,
+    B8I8GemmHead = 52,
+    BArgmaxS1 = 53,
+    BArgmaxS2 = 54,
+    BMoeGroupExperts = 55,
+    BMoeReduceHc = 56,
+    LoopCopyHc = 57,
+    LoopEntryPrep = 58,
+    LoopEntryFinish = 59,
+    LoopMixerPrep = 60,
+    LoopMixerFinish = 61,
+    MbPleFused = 62,
+    MbGdnConvSilu = 63,
+    MbGdnDeltaRule = 64,
+    MbQsaQkRopeCache = 65,
+    MbQsaGqaDecode = 66,
+    MbArgmaxS1 = 67,
+    MbGdnCommitConvAll = 68,
+    MbGdnCommitSAll = 69,
+    MbPleCommitConv = 70,
+    MbDfInitBlock = 71,
+    MbDfQkRopeRing = 72,
+    MbDfWindowGqa = 73,
+    MbDfSelectPath = 74,
+    TcI8Gemm = 75,
+    TcBf16Gemm = 76,
+    PHcMixQuant = 77,
+    PMoeGroupCsr = 78,
+    PMoeNvfp4GateUp = 79,
+    PMoeNvfp4DownAcc = 80,
+    PMoeAddHc = 81,
+    PQsaGqaPrefill = 82,
+    PGdnChunk64Prep = 83,
+    PGdnChunk64Recur = 84,
+    PGdnChunk64Out = 85,
+    BI8Gemm1WMapped = 86,
+    DfTop16Stage1Mapped = 87,
+    DfPairScores = 88,
+    DfSelectWalk = 89,
+    QuantI8ToNvfp4 = 90,
+    BNvfp4Gemm1W = 91,
+    BNvfp4Swiglu1W = 92,
+    DfCheckAccept = 93,
+    MbDfCheckAccept = 94,
+    TcI8GemmMapped = 95,
+    TcNvfp4Gemm = 96,
+    TcNvfp4Swiglu = 97,
+    VitBf16ToF32 = 98,
+    VitPosAdd = 99,
+    VitLayerNorm = 100,
+    VitTcGemm = 101,
+    VitFlashAttn = 102,
+    VitF32ToBf16 = 103,
 }
 
 impl KernelId {
@@ -179,6 +175,7 @@ impl KernelId {
                 | Self::BSharedGateUpSilu
                 | Self::BMoeGroupExperts
                 | Self::BMoeReduceHc
+                | Self::MbPleFused
                 | Self::MbGdnConvSilu
                 | Self::MbGdnDeltaRule
                 | Self::MbQsaQkRopeCache
@@ -215,6 +212,7 @@ impl KernelId {
                 | Self::BInitResHc
                 | Self::BQuantI8
                 | Self::BTapCopy
+                | Self::PleFused
                 | Self::BPleFused
                 | Self::DfSwigluQuant
                 | Self::TcI8Gemm
@@ -1052,15 +1050,6 @@ pub struct PBI8Gemm {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct PQuantI8 {
-    pub dst_i8: u64,
-    pub dst_sc: u64,
-    pub src: u64,
-    pub n: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
 pub struct PBQuantI8 {
     pub dst_i8: u64,
     pub dst_sc: u64,
@@ -1211,15 +1200,6 @@ pub struct PDfSwigluQuant {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct PDfTop16Stage1 {
-    pub part_vals: u64,
-    pub part_ids: u64,
-    pub logits: u64,
-    pub batch_ptr: u64,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
 pub struct PDfTop16Stage2 {
     pub cand_vals: u64,
     pub cand_ids: u64,
@@ -1227,18 +1207,6 @@ pub struct PDfTop16Stage2 {
     pub part_vals: u64,
     pub part_ids: u64,
     pub batch_ptr: u64,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct PDfSelectPath {
-    pub draft_ids: u64,
-    pub anchor_id_ptr: u64,
-    pub cand_vals: u64,
-    pub cand_ids: u64,
-    pub sel_g: u64,
-    pub pred_cb: u64,
-    pub succ_cb: u64,
 }
 
 #[repr(C)]
