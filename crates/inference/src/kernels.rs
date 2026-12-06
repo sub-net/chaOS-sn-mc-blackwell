@@ -171,6 +171,7 @@ impl KernelId {
                 | Self::BQsaQkvProj
                 | Self::BQsaQkRopeCache
                 | Self::BQsaGqaPrefill
+                | Self::QsaGqaDecode
                 | Self::BMoeRouterTopk8
                 | Self::BMoeNvfp4GateUp
                 | Self::BMoeNvfp4DownHc
@@ -196,6 +197,22 @@ impl KernelId {
                 | Self::VitTcGemm
                 | Self::VitFlashAttn
                 | Self::VitF32ToBf16
+                | Self::BInitResHc
+                | Self::BQuantI8
+                | Self::BTapCopy
+                | Self::BPleFused
+                | Self::DfSwigluQuant
+                | Self::TcI8Gemm
+                | Self::TcBf16Gemm
+                | Self::PHcMixQuant
+                | Self::PMoeGroupCsr
+                | Self::PMoeNvfp4GateUp
+                | Self::PMoeNvfp4DownAcc
+                | Self::PMoeAddHc
+                | Self::PQsaGqaPrefill
+                | Self::PGdnChunk64Prep
+                | Self::PGdnChunk64Recur
+                | Self::PGdnChunk64Out
         )
     }
 }
@@ -254,10 +271,10 @@ impl<'a> KernelBundle<'a> {
     }
 }
 
-/// Fixed offsets inside the single 40 MiB GDDR7 activation scratch arena.
+/// Fixed offsets inside the single 48 MiB GDDR7 activation scratch arena.
 /// Sized for up to `hidden_size=2560`, `hc_dim=10240`, `qsa_q_gate=12288`, `num_experts=512`, `top_k=10`.
 pub mod scratch {
-    pub const ARENA_BYTES: u64 = 40 * 1024 * 1024;
+    pub const ARENA_BYTES: u64 = 48 * 1024 * 1024;
 
     // --- Scalars & Single-Token Decode Arena (0x0000_0000..0x003F_FFFF) ---
     pub const EMBED_BF16: u64 = 0x0000_0000;      // 8 KiB  [<=2560] BF16
@@ -368,6 +385,8 @@ pub mod scratch {
     pub const LOOP_DELTA: u64 = 0x01FA_0000;      // 1.5 MiB [32, <=10240] F32
     pub const LOOP_A_RMS: u64 = 0x0212_0000;      // 4 KiB   [32, 4] F32
     pub const MROPE_POS: u64 = 0x0213_0000;       // 48 KiB  [4096, 3] U32 (pos_t, pos_h, pos_w)
+    // 14 MiB Split-K GQA FlashDecoding partials: [0..12 MiB] O[slot][256] F32, [12 MiB..] (m, l)[slot] F32
+    pub const QSA_SPLIT_PARTIAL: u64 = 0x0220_0000;
 }
 
 /// Fixed offsets inside the GDDR7 DFlash2 + Verify workspace arena (B <= 32, MAX_BATCH_SLOTS = 8).
@@ -609,13 +628,11 @@ pub struct PQsaQkRopeCache {
 pub struct PQsaGqaDecode {
     pub attn_out_i8: u64,
     pub attn_out_sc: u64,
-    pub q: u64,
+    pub partial_buf: u64,
     pub gate: u64,
-    pub k_cache: u64,
-    pub v_cache: u64,
     pub pos_ptr: u64,
-    pub max_seq_len: u32,
-    pub q_per_kv: u32,
+    pub batch_ptr: u64,
+    pub q_heads: u32,
 }
 
 #[repr(C)]
@@ -890,16 +907,14 @@ pub struct PBQsaQkRopeCache {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct PBQsaGqaPrefill {
-    pub attn_out_i8: u64,
-    pub attn_out_sc: u64,
+    pub partial_buf: u64,
     pub q: u64,
-    pub gate: u64,
     pub k_cache: u64,
     pub v_cache: u64,
     pub pos_ptr: u64,
+    pub batch_ptr: u64,
     pub max_seq_len: u32,
     pub q_heads: u32,
-    pub batch_ptr: u64,
     pub q_per_kv: u32,
 }
 

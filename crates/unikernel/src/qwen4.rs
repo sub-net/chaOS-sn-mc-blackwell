@@ -1533,19 +1533,34 @@ impl Qwen4Engine {
             true,
         )?;
         self.push_k(
+            KernelId::BQsaGqaPrefill,
+            [kv_heads, 1, 64],
+            [128, 1, 1],
+            &PBQsaGqaPrefill {
+                partial_buf: sb + scratch::QSA_SPLIT_PARTIAL,
+                q: sb + scratch::Z_BUF,
+                k_cache: layer_k_va,
+                v_cache: layer_v_va,
+                pos_ptr: sb + scratch::SCALAR_POS,
+                batch_ptr: sb + scratch::SCALAR_ONE,
+                max_seq_len: max_seq,
+                q_heads,
+                q_per_kv: hdr.qsa_q_per_kv(),
+            },
+            true,
+        )?;
+        self.push_k(
             KernelId::QsaGqaDecode,
             [q_heads, 1, 1],
             [256, 1, 1],
             &PQsaGqaDecode {
                 attn_out_i8: sb + scratch::ATTN_MID_I8,
                 attn_out_sc: sb + scratch::ATTN_MID_SC,
-                q: sb + scratch::Z_BUF,
+                partial_buf: sb + scratch::QSA_SPLIT_PARTIAL,
                 gate: sb + scratch::QSA_GATE,
-                k_cache: layer_k_va,
-                v_cache: layer_v_va,
                 pos_ptr: sb + scratch::SCALAR_POS,
-                max_seq_len: max_seq,
-                q_per_kv: hdr.qsa_q_per_kv(),
+                batch_ptr: sb + scratch::SCALAR_ONE,
+                q_heads,
             },
             true,
         )?;
@@ -1565,7 +1580,7 @@ impl Qwen4Engine {
             },
             true,
         )?;
-        Ok(4)
+        Ok(5)
     }
 
     fn record_moe_block(&mut self, hdr: &ModelHeader, l: &LayerOffsets) -> Result<usize, ExecError> {
@@ -1898,22 +1913,37 @@ impl Qwen4Engine {
             },
             true,
         )?;
+        let q_per_kv = hdr.qsa_q_per_kv();
+        let q_tiles = ((PREFILL_MAX_BATCH as u32) * q_per_kv).div_ceil(64);
         self.push_k(
             KernelId::BQsaGqaPrefill,
-            [q_heads, PREFILL_MAX_BATCH as u32, 1],
-            [256, 1, 1],
+            [kv_heads, q_tiles, 64],
+            [128, 1, 1],
             &PBQsaGqaPrefill {
-                attn_out_i8: sb + scratch::B_ATTN_MID_I8,
-                attn_out_sc: sb + scratch::B_ATTN_MID_SC,
+                partial_buf: sb + scratch::QSA_SPLIT_PARTIAL,
                 q: sb + scratch::B_Z_BUF,
-                gate: sb + scratch::B_QSA_GATE,
                 k_cache: layer_k_va,
                 v_cache: layer_v_va,
                 pos_ptr: sb + scratch::SCALAR_POS,
+                batch_ptr: bp,
                 max_seq_len: max_seq,
                 q_heads,
+                q_per_kv,
+            },
+            true,
+        )?;
+        self.push_k(
+            KernelId::QsaGqaDecode,
+            [q_heads, PREFILL_MAX_BATCH as u32, 1],
+            [256, 1, 1],
+            &PQsaGqaDecode {
+                attn_out_i8: sb + scratch::B_ATTN_MID_I8,
+                attn_out_sc: sb + scratch::B_ATTN_MID_SC,
+                partial_buf: sb + scratch::QSA_SPLIT_PARTIAL,
+                gate: sb + scratch::B_QSA_GATE,
+                pos_ptr: sb + scratch::SCALAR_POS,
                 batch_ptr: bp,
-                q_per_kv: hdr.qsa_q_per_kv(),
+                q_heads,
             },
             true,
         )?;
@@ -1934,7 +1964,7 @@ impl Qwen4Engine {
             },
             true,
         )?;
-        Ok(4)
+        Ok(5)
     }
 
     fn record_b_moe_block(&mut self, hdr: &ModelHeader, l: &LayerOffsets) -> Result<usize, ExecError> {
@@ -4825,7 +4855,7 @@ impl Qwen4Engine {
         if self.pf.cap > 0 {
             let pf = self.pf;
             let cap = pf.cap;
-            let pf_start = self.rt.begin_chained_graph_slice();
+            let pf_start = self.begin_pdl_slice();
             self.push_k(
                 KernelId::BInitResHc,
                 [h.div_ceil(256), cap, 1],
@@ -4845,7 +4875,7 @@ impl Qwen4Engine {
             for li in 0..num_layers {
                 qmd_count += self.record_pf_large_layer(hdr, li, &mut pg, &mut pq)?;
             }
-            self.pf_large_body = self.rt.end_chained_graph_slice(pf_start)?;
+            self.pf_large_body = self.end_pdl_slice(pf_start)?;
 
             if self.df_enabled {
                 let dfh = &hdr.dflash2;
