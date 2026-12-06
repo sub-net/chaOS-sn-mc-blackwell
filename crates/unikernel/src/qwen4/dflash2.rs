@@ -1,0 +1,1043 @@
+//! DFlash2 speculative drafting, verification, KV-ring commit, and runtime steps for [`Qwen4Engine`].
+
+use chaos::gb202::exec::ExecError;
+use chaos::gb202::runtime::GraphSlice;
+use chaos::kprintln;
+use chaos::pci::MmioRegion;
+use inference::format::{DF2_NUM_LAYERS, ModelHeader};
+use inference::kernels::{
+    DF2_BASE_VOCAB_N, DF2_CTX_RING_N, DF2_CTX_RING_OFFSET, DF2_DRAFT_VOCAB_N, DF2_SPEC_VOCAB_N,
+    DF2_SPEC_VOCAB_START, KernelId, MAX_BATCH_SLOTS, PREFILL_MAX_BATCH, PBArgmaxS1, PBArgmaxS2,
+    PBI8Gemm1WMapped, PDfCheckAccept, PDfConv2PostAdd, PDfConv2PreQuant, PDfInitBlock,
+    PDfPairScores, PDfQkRopeRing, PDfRmsNormQuant, PDfSelectWalk, PDfTop16Stage1Mapped,
+    PDfTop16Stage2, PDfWindowGqa, PGdnCommitConvAll, PGdnCommitSAll, PMbDfCheckAccept,
+    PMbDfInitBlock, PMbDfQkRopeRing, PMbDfSelectPath, PMbDfWindowGqa, PMbGdnCommitConvAll,
+    PMbGdnCommitSAll, PMbPleCommitConv, PPleCommitConv, PQuantI8ToNvfp4, df, scratch,
+};
+
+use super::{DF_ROW_IDS_BUF, Qwen4Engine, ln_f32};
+
+/// Precomputed DFlash2 draft-head dimensions derived once from [`ModelHeader`].
+#[derive(Clone, Copy)]
+pub(super) struct DfConfig {
+    pub(super) h: u32,
+    pub(super) inter: u32,
+    pub(super) q_heads: u32,
+    pub(super) kv_heads: u32,
+    pub(super) q_dim: u32,
+    pub(super) kv_dim: u32,
+    pub(super) dyn_dim: u32,
+    pub(super) taps_dim: u32,
+    pub(super) rope_inv_step: f32,
+    pub(super) is_causal: u32,
+    pub(super) kv_buf_stride: u64,
+}
+
+impl DfConfig {
+    pub(super) fn from_header(hdr: &ModelHeader) -> Self {
+        let dfh = &hdr.dflash2;
+        let h = if dfh.hidden_size != 0 { dfh.hidden_size } else { hdr.hidden_size };
+        let inter = if dfh.intermediate_size != 0 { dfh.intermediate_size } else { 6144 };
+        let q_heads = if dfh.num_q_heads != 0 { dfh.num_q_heads } else { 16 };
+        let kv_heads = if dfh.num_kv_heads != 0 { dfh.num_kv_heads } else { 2 };
+        let hd = if dfh.head_dim != 0 { dfh.head_dim } else { 128 };
+        let q_dim = q_heads * hd;
+        let kv_dim = kv_heads * hd;
+        let dyn_dim = (h / 16) * 4;
+        let taps_dim = h * 5;
+        let rope_theta = if dfh.rope_theta > 1.0 { dfh.rope_theta } else { 10_000_000.0 };
+        let rope_inv_step = ln_f32(rope_theta) / (hd as f32);
+        let is_causal = if (dfh.flags & inference::format::DF2_FLAG_NON_CAUSAL) == 0 { 1 } else { 0 };
+        let kv_buf_stride = (PREFILL_MAX_BATCH as u64) * (kv_dim as u64) * 4;
+        Self {
+            h,
+            inter,
+            q_heads,
+            kv_heads,
+            q_dim,
+            kv_dim,
+            dyn_dim,
+            taps_dim,
+            rope_inv_step,
+            is_causal,
+            kv_buf_stride,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum DfDraftMode {
+    Single,
+    MultiBatch { k_blk: u32 },
+}
+
+impl Qwen4Engine {
+    /// Initialize DFlash2 draft-vocab row-ID map (40,960 base BPE + 64 special + 1,024 dynamic ctx ring)
+    /// and round DFlash2's 5 big projections (q/o/gate/up/down) from INT8 -> NVFP4 in-place on GPU.
+    pub(super) fn init_df2_vocab_and_nvfp4(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        hdr: &ModelHeader,
+        df: DfConfig,
+    ) -> Result<(), ExecError> {
+        let wb = self.weights_va;
+        let db = self.df_va;
+        let row_ids_bytes: &[u8] = unsafe {
+            let ptr = (&raw mut DF_ROW_IDS_BUF).cast::<u32>();
+            let buf = core::slice::from_raw_parts_mut(ptr, DF2_DRAFT_VOCAB_N);
+            for i in 0..DF2_BASE_VOCAB_N {
+                buf[i] = if (i as u32) < hdr.vocab_size { i as u32 } else { 0xFFFF_FFFF };
+            }
+            for i in 0..DF2_SPEC_VOCAB_N {
+                let tid = DF2_SPEC_VOCAB_START + (i as u32);
+                buf[DF2_BASE_VOCAB_N + i] = if tid < hdr.vocab_size { tid } else { 0xFFFF_FFFF };
+            }
+            for i in DF2_CTX_RING_OFFSET..DF2_DRAFT_VOCAB_N {
+                buf[i] = 0xFFFF_FFFF;
+            }
+            core::slice::from_raw_parts(ptr as *const u8, DF2_DRAFT_VOCAB_N * 4)
+        };
+        self.df_ctx_ring_head = 0;
+        self.rt.upload_vram_dma(bar0, bar1, db + df::DRAFT_ROW_IDS, row_ids_bytes)?;
+
+        if !self.df_nvfp4_converted {
+            let dfh = &hdr.dflash2;
+            let tmp_va = db + df::GDN_SAVE_CONV_IN; // 56 MiB contiguous free scratch during finalize
+            let t0_q = chaos::time::now_ns();
+            for dl in 0..DF2_NUM_LAYERS {
+                let dlo = &dfh.layers[dl];
+                let mats: [(u64, u32, u32); 5] = [
+                    (wb + dlo.q_proj, df.q_dim, df.h),
+                    (wb + dlo.o_proj, df.h, df.q_dim),
+                    (wb + dlo.gate_proj, df.inter, df.h),
+                    (wb + dlo.up_proj, df.inter, df.h),
+                    (wb + dlo.down_proj, df.h, df.inter),
+                ];
+                for (w_va, m, k) in mats {
+                    let i8_body = (((m as u64) * (k as u64)) + 63) & !63;
+                    let i8_len = i8_body + (m as u64) * 4;
+                    self.rt.copy_vram_dma_batch(bar0, bar1, &[(tmp_va, w_va, i8_len)])?;
+                    self.rt.begin_compute_batch();
+                    let qs = self.rt.begin_graph_slice();
+                    self.push_k(
+                        KernelId::QuantI8ToNvfp4,
+                        [m, 1, 1],
+                        [256, 1, 1],
+                        &PQuantI8ToNvfp4 {
+                            dst: w_va,
+                            src: tmp_va,
+                            m,
+                            k,
+                        },
+                        true,
+                    )?;
+                    let qs_slice = self.rt.end_graph_slice(qs);
+                    self.rt.sync_graphs_to_vram(bar0, bar1)?;
+                    let _ = self.rt.submit_slices_and_wait(bar0, bar1, &[qs_slice], 500_000_000)?;
+                }
+            }
+            self.df_nvfp4_converted = true;
+            let dt_q_us = chaos::time::now_ns().saturating_sub(t0_q) / 1_000;
+            kprintln!(
+                "[q4]   DFlash2 Turbo: 25 projections rounded INT8->NVFP4 in {}us | draft_vocab={}",
+                dt_q_us,
+                DF2_DRAFT_VOCAB_N
+            );
+        }
+        Ok(())
+    }
+
+    /// Add any high-ID token (`>= 40,960` and outside the 64 reserved special tokens) into the
+    /// 1,024-entry dynamic DFlash2 draft context ring in VRAM so rare/domain tokens can be drafted.
+    pub(super) fn note_df_ctx_token(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        tok: u32,
+    ) -> Result<(), ExecError> {
+        let Some(hdr) = self.header else {
+            return Ok(());
+        };
+        if !self.df_enabled || tok < (DF2_BASE_VOCAB_N as u32) || tok >= hdr.vocab_size {
+            return Ok(());
+        }
+        if tok >= DF2_SPEC_VOCAB_START && tok < DF2_SPEC_VOCAB_START + (DF2_SPEC_VOCAB_N as u32) {
+            return Ok(());
+        }
+        let slot = unsafe {
+            let ptr = (&raw mut DF_ROW_IDS_BUF).cast::<u32>();
+            let ring = core::slice::from_raw_parts_mut(ptr.add(DF2_CTX_RING_OFFSET), DF2_CTX_RING_N);
+            if ring.contains(&tok) {
+                return Ok(());
+            }
+            let s = self.df_ctx_ring_head;
+            ring[s] = tok;
+            self.df_ctx_ring_head = (s + 1) & (DF2_CTX_RING_N - 1);
+            s
+        };
+        let va = self.df_va + df::DRAFT_ROW_IDS + ((DF2_CTX_RING_OFFSET + slot) * 4) as u64;
+        self.rt.upload_vram_dma(bar0, bar1, va, &tok.to_le_bytes())
+    }
+
+    /// Record `verify_head` (batched final HC + `lm_head || fc` + `BArgmaxS1 || DfRmsNormQuant` + `BArgmaxS2`, PDL ON).
+    pub(super) fn record_verify_head(&mut self, hdr: &ModelHeader, df: DfConfig) -> Result<GraphSlice, ExecError> {
+        let wb = self.weights_va;
+        let sb = self.scratch_va;
+        let db = self.df_va;
+        let bp = sb + scratch::SCALAR_BATCH;
+        let h = hdr.hidden_size;
+        let dfh = &hdr.dflash2;
+
+        // Zero added critical-path stages: `fc` runs in `lm_head`'s ~400us shadow, `DfRmsNormQuant` runs in
+        // `BArgmaxS1`'s shadow, and the 10 k/v GEMMs run inside `GdnCommitSAll`'s ~125us shadow in `verify_commit`.
+        let vh_start = self.begin_pdl_slice();
+        self.record_b_hc_block(
+            hdr,
+            wb + hdr.final_hc_norm,
+            wb + hdr.final_hc_down,
+            wb + hdr.final_hc_up,
+            None,
+        )?;
+        self.push_b_quant_i8_bp(sb + scratch::B_CUR_I8, sb + scratch::B_CUR_SC, sb + scratch::B_CUR, h, bp, 8, false)?;
+        self.push_b_quant_i8_bp(db + df::TAPS_I8, db + df::TAPS_SC, db + df::TAPS, df.taps_dim, bp, 8, true)?;
+        // Launch lm_head alongside DFlash2 `fc` (hides ~60us `fc` completely inside `lm_head`!).
+        self.push_tc_i8(
+            db + df::LOGITS_B8,
+            0,
+            0,
+            wb + hdr.lm_head,
+            sb + scratch::B_CUR_I8,
+            sb + scratch::B_CUR_SC,
+            hdr.vocab_size,
+            h,
+            h,
+            0,
+            0,
+            1.0,
+            PREFILL_MAX_BATCH as u32,
+            false,
+        )?;
+        self.push_b_i8_gemm_bp(db + df::CTX_F32, wb + dfh.fc, db + df::TAPS_I8, db + df::TAPS_SC, df.h, df.taps_dim, 1.0, 0, bp, true)?;
+        // Launch BArgmaxS1 alongside DFlash2 `DfRmsNormQuant`.
+        self.push_k(
+            KernelId::BArgmaxS1,
+            [64, 8, 1],
+            [256, 1, 1],
+            &PBArgmaxS1 {
+                part_vals: db + df::PART_VALS,
+                part_ids: db + df::PART_IDS,
+                logits: db + df::LOGITS_B8,
+                batch_ptr: bp,
+                inv_temp_ptr: sb + scratch::SCALAR_INV_TEMP,
+                seed_ptr: sb + scratch::SCALAR_SEED,
+                pos_ptr: sb + scratch::SCALAR_POS,
+            },
+            false,
+        )?;
+        self.push_k(
+            KernelId::DfRmsNormQuant,
+            [8, 1, 1],
+            [256, 1, 1],
+            &PDfRmsNormQuant {
+                y_f32: 0,
+                y_i8: db + df::CTX_I8,
+                y_sc: db + df::CTX_SC,
+                src: db + df::CTX_F32,
+                w_bf16: wb + dfh.hidden_norm,
+                row_offset: 0,
+                hidden_size: df.h,
+                batch_ptr: bp,
+            },
+            true,
+        )?;
+        self.push_k(
+            KernelId::BArgmaxS2,
+            [8, 1, 1],
+            [64, 1, 1],
+            &PBArgmaxS2 {
+                out_argmax: db + df::OUT_ARGMAX,
+                part_vals: db + df::PART_VALS,
+                part_ids: db + df::PART_IDS,
+                batch_ptr: bp,
+            },
+            true,
+        )?;
+        self.end_pdl_slice(vh_start)
+    }
+
+    fn record_df_taps_to_ctx(
+        &mut self,
+        hdr: &ModelHeader,
+        df: DfConfig,
+        batch_ptr: u64,
+        max_b: u32,
+    ) -> Result<(), ExecError> {
+        let wb = self.weights_va;
+        let db = self.df_va;
+        let dfh = &hdr.dflash2;
+        self.push_b_quant_i8_bp(db + df::TAPS_I8, db + df::TAPS_SC, db + df::TAPS, df.taps_dim, batch_ptr, max_b, true)?;
+        self.push_b_i8_gemm_bp(db + df::CTX_F32, wb + dfh.fc, db + df::TAPS_I8, db + df::TAPS_SC, df.h, df.taps_dim, 1.0, 0, batch_ptr, true)?;
+        self.push_k(
+            KernelId::DfRmsNormQuant,
+            [max_b, 1, 1],
+            [256, 1, 1],
+            &PDfRmsNormQuant {
+                y_f32: 0,
+                y_i8: db + df::CTX_I8,
+                y_sc: db + df::CTX_SC,
+                src: db + df::CTX_F32,
+                w_bf16: wb + dfh.hidden_norm,
+                row_offset: 0,
+                hidden_size: df.h,
+                batch_ptr,
+            },
+            true,
+        )
+    }
+
+    fn record_df_kv_commit_parallel(
+        &mut self,
+        hdr: &ModelHeader,
+        df: DfConfig,
+        batch_ptr: u64,
+        max_b: u32,
+        mb_desc: Option<u64>,
+    ) -> Result<(), ExecError> {
+        let wb = self.weights_va;
+        let sb = self.scratch_va;
+        let db = self.df_va;
+        let dfh = &hdr.dflash2;
+        let kv_scratch = sb + scratch::QSA_SPLIT_PARTIAL;
+
+        for dl in 0..DF2_NUM_LAYERS {
+            let dlo = &dfh.layers[dl];
+            let k_buf = kv_scratch + (dl as u64 * 2) * df.kv_buf_stride;
+            let v_buf = kv_scratch + (dl as u64 * 2 + 1) * df.kv_buf_stride;
+            self.push_b_i8_gemm_bp(k_buf, wb + dlo.k_proj, db + df::CTX_I8, db + df::CTX_SC, df.kv_dim, df.h, 1.0, 0, batch_ptr, false)?;
+            self.push_b_i8_gemm_bp(v_buf, wb + dlo.v_proj, db + df::CTX_I8, db + df::CTX_SC, df.kv_dim, df.h, 1.0, 0, batch_ptr, dl + 1 == DF2_NUM_LAYERS)?;
+        }
+        for dl in 0..DF2_NUM_LAYERS {
+            let dlo = &dfh.layers[dl];
+            let k_buf = kv_scratch + (dl as u64 * 2) * df.kv_buf_stride;
+            let v_buf = kv_scratch + (dl as u64 * 2 + 1) * df.kv_buf_stride;
+            let wait = dl + 1 == DF2_NUM_LAYERS;
+            if let Some(desc) = mb_desc {
+                let layer_off = (dl as u64) * self.df_ring_layer_stride;
+                self.push_k(
+                    KernelId::MbDfQkRopeRing,
+                    [df.kv_heads, max_b, 1],
+                    [128, 1, 1],
+                    &PMbDfQkRopeRing {
+                        q_out: 0,
+                        q_in: 0,
+                        k_in: k_buf,
+                        v_in: v_buf,
+                        q_norm_w: wb + dlo.q_norm,
+                        k_norm_w: wb + dlo.k_norm,
+                        desc,
+                        ring_layer_off: layer_off,
+                        has_q: 0,
+                        commit_only: 1,
+                        df_q_heads: df.q_heads,
+                        df_kv_heads: df.kv_heads,
+                        rope_inv_step: df.rope_inv_step,
+                    },
+                    wait,
+                )?;
+            } else {
+                let kr = self.df_k_ring_va + (dl as u64) * self.df_ring_layer_stride;
+                let vr = self.df_v_ring_va + (dl as u64) * self.df_ring_layer_stride;
+                self.push_k(
+                    KernelId::DfQkRopeRing,
+                    [df.kv_heads, max_b, 1],
+                    [128, 1, 1],
+                    &PDfQkRopeRing {
+                        q_out: 0,
+                        k_ring: kr,
+                        v_ring: vr,
+                        q_in: 0,
+                        k_in: k_buf,
+                        v_in: v_buf,
+                        q_norm_w: wb + dlo.q_norm,
+                        k_norm_w: wb + dlo.k_norm,
+                        pos_ptr: sb + scratch::SCALAR_POS,
+                        batch_ptr,
+                        has_q: 0,
+                        df_q_heads: df.q_heads,
+                        df_kv_heads: df.kv_heads,
+                        rope_inv_step: df.rope_inv_step,
+                    },
+                    wait,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Record `verify_commit` / `verify_commit_t1` (on-GPU acceptance check + parallel GDN/PLE + 10 DF2 k/v + 5 DfQkRopeRing, PDL OFF).
+    pub(super) fn record_verify_commit(
+        &mut self,
+        hdr: &ModelHeader,
+        df: DfConfig,
+        is_t1: bool,
+    ) -> Result<GraphSlice, ExecError> {
+        let sb = self.scratch_va;
+        let db = self.df_va;
+        let bp = sb + scratch::SCALAR_BATCH;
+        let acc_p = sb + scratch::SCALAR_ACCEPT_LEN;
+        let df_bp = sb + scratch::SCALAR_DF_BATCH;
+        let h = hdr.hidden_size;
+        let gdn_qkv = hdr.gdn_qkv_dim();
+        let gdn_k_heads = hdr.linear_num_k_heads;
+        let gdn_v_heads = hdr.linear_num_v_heads;
+        let n_gdn_y = if is_t1 { self.n_gdn_t1 } else { self.n_gdn_active };
+        let gdn_param_ptrs = db + if is_t1 { df::GDN_PARAM_PTRS_T1 } else { df::GDN_PARAM_PTRS };
+
+        let vc_start = self.rt.begin_chained_graph_slice();
+        self.push_k(
+            KernelId::DfCheckAccept,
+            [1, 1, 1],
+            [32, 1, 1],
+            &PDfCheckAccept {
+                accept_len_out: acc_p,
+                df_batch_out: df_bp,
+                out_argmax: db + df::OUT_ARGMAX,
+                draft_ids: db + df::DRAFT_IDS,
+                batch_ptr: bp,
+            },
+            true,
+        )?;
+        self.push_k(
+            KernelId::GdnCommitConvAll,
+            [gdn_qkv.div_ceil(256), n_gdn_y, 1],
+            [256, 1, 1],
+            &PGdnCommitConvAll {
+                gdn_conv_base: self.gdn_conv_va,
+                save_conv_in_base: db + df::GDN_SAVE_CONV_IN,
+                accept_len_ptr: acc_p,
+                gdn_qkv,
+            },
+            false,
+        )?;
+        self.push_k(
+            KernelId::GdnCommitSAll,
+            [gdn_v_heads, n_gdn_y, 1],
+            [512, 1, 1],
+            &PGdnCommitSAll {
+                gdn_s_base: self.gdn_s_va,
+                save_qkv_base: db + df::GDN_SAVE_QKV,
+                save_ab_base: db + df::GDN_SAVE_AB,
+                gdn_param_ptrs,
+                accept_len_ptr: acc_p,
+                gdn_qkv,
+                gdn_k_heads,
+                gdn_v_heads,
+            },
+            false,
+        )?;
+        self.push_k(
+            KernelId::PleCommitConv,
+            [4, 1, 1],
+            [256, 1, 1],
+            &PPleCommitConv {
+                conv_state: self.ple_conv_va,
+                conv_backup: db + df::PLE_BACKUP,
+                ple_gvn_save: db + df::PLE_GVN_SAVE,
+                pos_ptr: sb + scratch::SCALAR_POS,
+                accept_len_ptr: acc_p,
+                hidden_size: h,
+            },
+            false,
+        )?;
+        self.record_df_kv_commit_parallel(hdr, df, df_bp, 8, None)?;
+        self.rt.end_chained_graph_slice(vc_start)
+    }
+
+    /// Record `mb_verify_commit` / `mb_verify_commit_t1` (on-GPU per-lane check_accept + parallel GDN/PLE, PDL OFF).
+    pub(super) fn record_mb_verify_commit(
+        &mut self,
+        hdr: &ModelHeader,
+        is_t1: bool,
+    ) -> Result<GraphSlice, ExecError> {
+        let sb = self.scratch_va;
+        let db = self.df_va;
+        let desc = sb + scratch::MB_DESC;
+        let h = hdr.hidden_size;
+        let gdn_qkv = hdr.gdn_qkv_dim();
+        let gdn_k_heads = hdr.linear_num_k_heads;
+        let gdn_v_heads = hdr.linear_num_v_heads;
+        let n_gdn_y = if is_t1 { self.n_gdn_t1 } else { self.n_gdn_active };
+        let gdn_param_ptrs = db + if is_t1 { df::GDN_PARAM_PTRS_T1 } else { df::GDN_PARAM_PTRS };
+
+        let mvc_start = self.rt.begin_chained_graph_slice();
+        self.push_k(
+            KernelId::MbDfCheckAccept,
+            [1, 1, 1],
+            [32, 1, 1],
+            &PMbDfCheckAccept {
+                desc,
+                out_argmax: db + df::OUT_ARGMAX,
+                draft_ids: db + df::DRAFT_IDS,
+            },
+            true,
+        )?;
+        self.push_k(
+            KernelId::MbGdnCommitConvAll,
+            [gdn_qkv.div_ceil(256), n_gdn_y, MAX_BATCH_SLOTS as u32],
+            [256, 1, 1],
+            &PMbGdnCommitConvAll {
+                save_conv_in_base: db + df::GDN_SAVE_CONV_IN,
+                desc,
+                gdn_qkv,
+            },
+            false,
+        )?;
+        self.push_k(
+            KernelId::MbGdnCommitSAll,
+            [gdn_v_heads, n_gdn_y, MAX_BATCH_SLOTS as u32],
+            [512, 1, 1],
+            &PMbGdnCommitSAll {
+                save_qkv_base: db + df::GDN_SAVE_QKV,
+                save_ab_base: db + df::GDN_SAVE_AB,
+                gdn_param_ptrs,
+                desc,
+                gdn_qkv,
+                gdn_k_heads,
+                gdn_v_heads,
+            },
+            false,
+        )?;
+        self.push_k(
+            KernelId::MbPleCommitConv,
+            [4, MAX_BATCH_SLOTS as u32, 1],
+            [256, 1, 1],
+            &PMbPleCommitConv {
+                conv_backup: db + df::PLE_BACKUP,
+                ple_gvn_save: db + df::PLE_GVN_SAVE,
+                desc,
+                hidden_size: h,
+            },
+            true,
+        )?;
+        self.rt.end_chained_graph_slice(mvc_start)
+    }
+
+    /// Record `df_commit` (`mb_desc = None`) or `mb_df_commit` (`mb_desc = Some(desc)`), PDL ON.
+    pub(super) fn record_df_commit(
+        &mut self,
+        hdr: &ModelHeader,
+        df: DfConfig,
+        mb_desc: Option<u64>,
+    ) -> Result<GraphSlice, ExecError> {
+        let sb = self.scratch_va;
+        let batch_ptr = if mb_desc.is_some() {
+            sb + scratch::SCALAR_BATCH
+        } else {
+            sb + scratch::SCALAR_DF_BATCH
+        };
+        let max_b = PREFILL_MAX_BATCH as u32;
+        let start = self.begin_pdl_slice();
+        self.record_df_taps_to_ctx(hdr, df, batch_ptr, max_b)?;
+        self.record_df_kv_commit_parallel(hdr, df, batch_ptr, max_b, mb_desc)?;
+        self.end_pdl_slice(start)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_df_conv2_pre(
+        &mut self,
+        df: DfConfig,
+        norm_w: u64,
+        conv_proj_w: u64,
+        conv_base_w: u64,
+        batch_ptr: u64,
+        max_b: u32,
+        block_size: u32,
+    ) -> Result<(), ExecError> {
+        let db = self.df_va;
+        self.push_k(
+            KernelId::DfRmsNormQuant,
+            [max_b, 1, 1],
+            [256, 1, 1],
+            &PDfRmsNormQuant {
+                y_f32: db + df::XN,
+                y_i8: db + df::XN_I8,
+                y_sc: db + df::XN_SC,
+                src: db + df::X,
+                w_bf16: norm_w,
+                row_offset: 0,
+                hidden_size: df.h,
+                batch_ptr,
+            },
+            true,
+        )?;
+        self.push_b_i8_gemm_bp(db + df::DYN, conv_proj_w, db + df::XN_I8, db + df::XN_SC, df.dyn_dim, df.h, 1.0, 0, batch_ptr, true)?;
+        self.push_k(
+            KernelId::DfConv2PreQuant,
+            [max_b, 1, 1],
+            [256, 1, 1],
+            &PDfConv2PreQuant {
+                y_i8: db + df::CONV_I8,
+                y_sc: db + df::CONV_SC,
+                z: db + df::XN,
+                dyn_in: db + df::DYN,
+                base_k: conv_base_w,
+                hidden_size: df.h,
+                block_size,
+                batch_ptr,
+            },
+            true,
+        )
+    }
+
+    fn record_df_conv2_post(
+        &mut self,
+        df: DfConfig,
+        conv_base_w: u64,
+        batch_ptr: u64,
+        max_b: u32,
+        block_size: u32,
+    ) -> Result<(), ExecError> {
+        let db = self.df_va;
+        self.push_k(
+            KernelId::DfConv2PostAdd,
+            [max_b, 1, 1],
+            [256, 1, 1],
+            &PDfConv2PostAdd {
+                x: db + df::X,
+                z: db + df::TMP,
+                dyn_in: db + df::DYN,
+                base_k: conv_base_w,
+                hidden_size: df.h,
+                block_size,
+                batch_ptr,
+            },
+            true,
+        )
+    }
+
+    /// Unified 5-layer sliding-window DFlash2 block drafter for `df_draft` (`Single`) and
+    /// `mb_df_draft_b4` / `mb_df_draft_b8` (`MultiBatch { k_blk }`), PDL ON.
+    pub(super) fn record_df_draft(
+        &mut self,
+        hdr: &ModelHeader,
+        df: DfConfig,
+        mode: DfDraftMode,
+    ) -> Result<GraphSlice, ExecError> {
+        let wb = self.weights_va;
+        let sb = self.scratch_va;
+        let db = self.df_va;
+        let dfh = &hdr.dflash2;
+        let desc = sb + scratch::MB_DESC;
+
+        let (bp, max_b, block_size, is_mb) = match mode {
+            DfDraftMode::Single => (sb + scratch::SCALAR_DF_BATCH_8, 8u32, 8u32, false),
+            DfDraftMode::MultiBatch { k_blk } => (sb + scratch::SCALAR_BATCH, PREFILL_MAX_BATCH as u32, k_blk, true),
+        };
+
+        let start = self.begin_pdl_slice();
+        if is_mb {
+            self.push_k(
+                KernelId::MbDfInitBlock,
+                [max_b, 1, 1],
+                [256, 1, 1],
+                &PMbDfInitBlock {
+                    x_out: db + df::X,
+                    anchors_bf16: db + df::ANCHOR_BF16,
+                    mask_bf16: db + df::MASK_BF16,
+                    desc,
+                    hidden_size: df.h,
+                },
+                true,
+            )?;
+        } else {
+            self.push_k(
+                KernelId::DfInitBlock,
+                [8, 1, 1],
+                [256, 1, 1],
+                &PDfInitBlock {
+                    x_out: db + df::X,
+                    anchor_bf16: db + df::ANCHOR_BF16,
+                    mask_bf16: db + df::MASK_BF16,
+                    hidden_size: df.h,
+                },
+                true,
+            )?;
+        }
+
+        let df_q_per_kv = df.q_heads / df.kv_heads;
+        for dl in 0..DF2_NUM_LAYERS {
+            let dlo = &dfh.layers[dl];
+            let layer_off = (dl as u64) * self.df_ring_layer_stride;
+
+            // Attention sublayer wrapped in 2-tap group-16 dynamic conv
+            self.record_df_conv2_pre(
+                df,
+                wb + dlo.input_layernorm,
+                wb + dlo.attn_conv_proj,
+                wb + dlo.attn_conv_base,
+                bp,
+                max_b,
+                block_size,
+            )?;
+            if is_mb {
+                self.push_tc_nvfp4_gemm_bp(db + df::Q_RAW, wb + dlo.q_proj, db + df::CONV_I8, db + df::CONV_SC, df.q_dim, df.h, 1.0, bp, false)?;
+            } else {
+                self.push_b_nvfp4_gemm_bp(db + df::Q_RAW, wb + dlo.q_proj, db + df::CONV_I8, db + df::CONV_SC, df.q_dim, df.h, 1.0, bp, false)?;
+            }
+            self.push_b_i8_gemm_bp(db + df::K_RAW, wb + dlo.k_proj, db + df::CONV_I8, db + df::CONV_SC, df.kv_dim, df.h, 1.0, 0, bp, false)?;
+            self.push_b_i8_gemm_bp(db + df::V_RAW, wb + dlo.v_proj, db + df::CONV_I8, db + df::CONV_SC, df.kv_dim, df.h, 1.0, 0, bp, true)?;
+
+            if is_mb {
+                self.push_k(
+                    KernelId::MbDfQkRopeRing,
+                    [df.q_heads + df.kv_heads, max_b, 1],
+                    [128, 1, 1],
+                    &PMbDfQkRopeRing {
+                        q_out: db + df::Q_ROT,
+                        q_in: db + df::Q_RAW,
+                        k_in: db + df::K_RAW,
+                        v_in: db + df::V_RAW,
+                        q_norm_w: wb + dlo.q_norm,
+                        k_norm_w: wb + dlo.k_norm,
+                        desc,
+                        ring_layer_off: layer_off,
+                        has_q: 1,
+                        commit_only: 0,
+                        df_q_heads: df.q_heads,
+                        df_kv_heads: df.kv_heads,
+                        rope_inv_step: df.rope_inv_step,
+                    },
+                    true,
+                )?;
+                let mb_df_q_tiles = (max_b * df_q_per_kv).div_ceil(64) + (MAX_BATCH_SLOTS as u32);
+                let mb_df_gqa_p = PMbDfWindowGqa {
+                    attn_out: db + df::ATTN_OUT,
+                    partial_buf: sb + scratch::QSA_SPLIT_PARTIAL,
+                    q: db + df::Q_ROT,
+                    desc,
+                    ring_layer_off: layer_off,
+                    df_q_heads: df.q_heads,
+                    df_kv_heads: df.kv_heads,
+                    is_causal: df.is_causal,
+                };
+                self.push_k(KernelId::MbDfWindowGqa, [df.kv_heads, mb_df_q_tiles, 64], [128, 1, 1], &mb_df_gqa_p, true)?;
+                self.push_k(KernelId::MbDfWindowGqa, [df.q_heads, max_b, 1], [128, 1, 1], &mb_df_gqa_p, true)?;
+            } else {
+                let kr = self.df_k_ring_va + layer_off;
+                let vr = self.df_v_ring_va + layer_off;
+                self.push_k(
+                    KernelId::DfQkRopeRing,
+                    [df.q_heads + df.kv_heads, 8, 1],
+                    [128, 1, 1],
+                    &PDfQkRopeRing {
+                        q_out: db + df::Q_ROT,
+                        k_ring: kr,
+                        v_ring: vr,
+                        q_in: db + df::Q_RAW,
+                        k_in: db + df::K_RAW,
+                        v_in: db + df::V_RAW,
+                        q_norm_w: wb + dlo.q_norm,
+                        k_norm_w: wb + dlo.k_norm,
+                        pos_ptr: sb + scratch::SCALAR_POS,
+                        batch_ptr: bp,
+                        has_q: 1,
+                        df_q_heads: df.q_heads,
+                        df_kv_heads: df.kv_heads,
+                        rope_inv_step: df.rope_inv_step,
+                    },
+                    true,
+                )?;
+                let df_gqa_p = PDfWindowGqa {
+                    attn_out: db + df::ATTN_OUT,
+                    partial_buf: sb + scratch::QSA_SPLIT_PARTIAL,
+                    q: db + df::Q_ROT,
+                    k_ring: kr,
+                    v_ring: vr,
+                    pos_ptr: sb + scratch::SCALAR_POS,
+                    df_q_heads: df.q_heads,
+                    df_kv_heads: df.kv_heads,
+                    is_causal: df.is_causal,
+                    block_size: 8,
+                };
+                // Stage 1: Split-K GQA HMMA.16816.BF16 over 2048-tok BF16 ring (grid.z = 64)
+                self.push_k(
+                    KernelId::DfWindowGqa,
+                    [df.kv_heads, (8 * df_q_per_kv).div_ceil(64), 64],
+                    [128, 1, 1],
+                    &df_gqa_p,
+                    true,
+                )?;
+                // Stage 2: Parallel [df_q_heads, 8, 1] Split-K reduction -> ATTN_OUT + PDL BQuantI8
+                self.push_k(KernelId::DfWindowGqa, [df.q_heads, 8, 1], [128, 1, 1], &df_gqa_p, true)?;
+            }
+
+            self.push_b_quant_i8_bp(db + df::CONV_I8, db + df::CONV_SC, db + df::ATTN_OUT, df.q_dim, bp, max_b, true)?;
+            if is_mb {
+                self.push_tc_nvfp4_gemm_bp(db + df::TMP, wb + dlo.o_proj, db + df::CONV_I8, db + df::CONV_SC, df.h, df.q_dim, 1.0, bp, true)?;
+            } else {
+                self.push_b_nvfp4_gemm_bp(db + df::TMP, wb + dlo.o_proj, db + df::CONV_I8, db + df::CONV_SC, df.h, df.q_dim, 1.0, bp, true)?;
+            }
+            self.record_df_conv2_post(df, wb + dlo.attn_conv_base, bp, max_b, block_size)?;
+
+            // MLP sublayer wrapped in 2-tap group-16 dynamic conv
+            self.record_df_conv2_pre(
+                df,
+                wb + dlo.post_attention_layernorm,
+                wb + dlo.mlp_conv_proj,
+                wb + dlo.mlp_conv_base,
+                bp,
+                max_b,
+                block_size,
+            )?;
+            if is_mb {
+                self.push_tc_nvfp4_swiglu_bp(db + df::GATE, wb + dlo.gate_proj, wb + dlo.up_proj, db + df::CONV_I8, db + df::CONV_SC, df.inter, df.h, bp, true)?;
+                self.push_b_quant_i8_bp(db + df::H_I8, db + df::H_SC, db + df::GATE, df.inter, bp, max_b, true)?;
+                self.push_tc_nvfp4_gemm_bp(db + df::TMP, wb + dlo.down_proj, db + df::H_I8, db + df::H_SC, df.h, df.inter, 1.0, bp, true)?;
+            } else {
+                self.push_b_nvfp4_swiglu_bp(db + df::GATE, wb + dlo.gate_proj, wb + dlo.up_proj, db + df::CONV_I8, db + df::CONV_SC, df.inter, df.h, bp, true)?;
+                self.push_b_quant_i8_bp(db + df::H_I8, db + df::H_SC, db + df::GATE, df.inter, bp, max_b, true)?;
+                self.push_b_nvfp4_gemm_bp(db + df::TMP, wb + dlo.down_proj, db + df::H_I8, db + df::H_SC, df.h, df.inter, 1.0, bp, true)?;
+            }
+            self.record_df_conv2_post(df, wb + dlo.mlp_conv_base, bp, max_b, block_size)?;
+        }
+
+        // Tail: norm -> mapped 42,048-row draft lm_head -> Top-16 -> path selection
+        let (tail_bp, tail_max_b, tail_row_off) = if is_mb {
+            (bp, max_b, 0u32)
+        } else {
+            (sb + scratch::SCALAR_DF_BATCH_7, 7u32, 1u32)
+        };
+        self.push_k(
+            KernelId::DfRmsNormQuant,
+            [tail_max_b, 1, 1],
+            [256, 1, 1],
+            &PDfRmsNormQuant {
+                y_f32: db + df::XN,
+                y_i8: db + df::XN_I8,
+                y_sc: db + df::XN_SC,
+                src: db + df::X,
+                w_bf16: wb + dfh.norm,
+                row_offset: tail_row_off,
+                hidden_size: df.h,
+                batch_ptr: tail_bp,
+            },
+            true,
+        )?;
+        let (mapped_id, mapped_grid_x) = if is_mb {
+            (KernelId::TcI8GemmMapped, (DF2_DRAFT_VOCAB_N as u32).div_ceil(64))
+        } else {
+            (KernelId::BI8Gemm1WMapped, (DF2_DRAFT_VOCAB_N as u32).div_ceil(4))
+        };
+        self.push_k(
+            mapped_id,
+            [mapped_grid_x, 1, 1],
+            [128, 1, 1],
+            &PBI8Gemm1WMapped {
+                out: db + df::LOGITS_B8,
+                w: wb + hdr.lm_head,
+                row_ids: db + df::DRAFT_ROW_IDS,
+                x_i8: db + df::XN_I8,
+                x_sc: db + df::XN_SC,
+                m_mapped: DF2_DRAFT_VOCAB_N as u32,
+                m_full: hdr.vocab_size,
+                k: df.h,
+                scale: 1.0,
+                batch_ptr: tail_bp,
+            },
+            true,
+        )?;
+        self.push_k(
+            KernelId::DfTop16Stage1Mapped,
+            [64, tail_max_b, 1],
+            [256, 1, 1],
+            &PDfTop16Stage1Mapped {
+                part_vals: db + df::PART_VALS,
+                part_ids: db + df::PART_IDS,
+                logits: db + df::LOGITS_B8,
+                row_ids: db + df::DRAFT_ROW_IDS,
+                batch_ptr: tail_bp,
+            },
+            true,
+        )?;
+        self.push_k(
+            KernelId::DfTop16Stage2,
+            [tail_max_b, 1, 1],
+            [256, 1, 1],
+            &PDfTop16Stage2 {
+                cand_vals: db + df::CAND_VALS,
+                cand_ids: db + df::CAND_IDS,
+                out_argmax: db + df::OUT_ARGMAX,
+                part_vals: db + df::PART_VALS,
+                part_ids: db + df::PART_IDS,
+                batch_ptr: tail_bp,
+            },
+            true,
+        )?;
+        self.push_b_gemm_bp(db + df::SEL_G, wb + dfh.sel_hidden_proj, db + df::XN, 256, df.h, 1.0, 0, tail_bp, true)?;
+        if is_mb {
+            self.push_k(
+                KernelId::MbDfSelectPath,
+                [MAX_BATCH_SLOTS as u32, 1, 1],
+                [512, 1, 1],
+                &PMbDfSelectPath {
+                    draft_ids: db + df::DRAFT_IDS,
+                    desc,
+                    cand_vals: db + df::CAND_VALS,
+                    cand_ids: db + df::CAND_IDS,
+                    sel_g: db + df::SEL_G,
+                    pred_cb: wb + dfh.sel_pred_codebook,
+                    succ_cb: wb + dfh.sel_succ_codebook,
+                },
+                true,
+            )?;
+        } else {
+            self.push_k(
+                KernelId::DfPairScores,
+                [16, 7, 1],
+                [512, 1, 1],
+                &PDfPairScores {
+                    pair_dots: db + df::PAIR_DOTS,
+                    anchor_id_ptr: sb + scratch::SCALAR_DF_ANCHOR_ID,
+                    cand_ids: db + df::CAND_IDS,
+                    sel_g: db + df::SEL_G,
+                    pred_cb: wb + dfh.sel_pred_codebook,
+                    succ_cb: wb + dfh.sel_succ_codebook,
+                },
+                true,
+            )?;
+            self.push_k(
+                KernelId::DfSelectWalk,
+                [1, 1, 1],
+                [32, 1, 1],
+                &PDfSelectWalk {
+                    draft_ids: db + df::DRAFT_IDS,
+                    cand_vals: db + df::CAND_VALS,
+                    cand_ids: db + df::CAND_IDS,
+                    pair_dots: db + df::PAIR_DOTS,
+                },
+                true,
+            )?;
+        }
+        self.end_pdl_slice(start)
+    }
+
+    /// Upload the static `<|MASK|>` BF16 embedding row (`hidden_size * 2` B) once for DFlash2 drafting.
+    pub fn set_df_mask(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        mask_bf16: &[u8],
+    ) -> Result<(), ExecError> {
+        let hdr = self.header.ok_or(ExecError::MissingStaticInfo)?;
+        let emb_bytes = hdr.embed_bytes();
+        if !self.graph_ready || !self.df_enabled || mask_bf16.len() < emb_bytes {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        self.rt.upload_vram_dma(bar0, bar1, self.df_va + df::MASK_BF16, &mask_bf16[..emb_bytes])
+    }
+
+    /// Draft 7 candidate tokens from `anchor_id` (`anchor_bf16`, `hidden_size * 2` B) at `self.pos`.
+    pub fn step_draft(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        anchor_id: u32,
+        anchor_bf16: &[u8],
+    ) -> Result<([u32; 7], u64), ExecError> {
+        let hdr = self.header.ok_or(ExecError::MissingStaticInfo)?;
+        let emb_bytes = hdr.embed_bytes();
+        if !self.graph_ready || !self.df_enabled || anchor_bf16.len() < emb_bytes {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        self.note_df_ctx_token(bar0, bar1, anchor_id)?;
+        self.rt.upload_vram_dma(bar0, bar1, self.df_va + df::ANCHOR_BF16, &anchor_bf16[..emb_bytes])?;
+        let pkt = Self::make_scalar_pkt(self.pos, self.inv_temp, self.rng_seed, 8, 0, 0, 8, anchor_id);
+        self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
+
+        let dt = self.rt.submit_slices_and_wait(bar0, bar1, &[self.df_draft], 500_000_000)?;
+        let mut raw = [0u8; 28];
+        self.rt.download_vram_dma(bar0, bar1, self.df_va + df::DRAFT_IDS, &mut raw)?;
+        let mut ids = [0u32; 7];
+        for i in 0..7 {
+            ids[i] = u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        Ok((ids, dt))
+    }
+
+    /// Verify a block of `batch` tokens (`[anchor, draft_0..draft_{batch-2}]`, `2 <= batch <= 8`),
+    /// accept matching prefix + 1 bonus token, commit exact target + DFlash2 states, and return
+    /// `(accept_len, out_tokens[0..8], total_gpu_ns)`.
+    pub fn step_verify(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        pairs_bytes: &[u8],
+        batch: u32,
+        draft_ids: &[u32; 7],
+    ) -> Result<(u32, [u32; 8], u64), ExecError> {
+        let hdr = self.header.ok_or(ExecError::MissingStaticInfo)?;
+        if !self.graph_ready || !self.df_enabled || batch < 2 || batch > 8 {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let byte_len = (batch as usize) * hdr.pair_bytes();
+        if pairs_bytes.len() < byte_len {
+            return Err(ExecError::DmaOutOfMemory);
+        }
+        if self.pos.saturating_add(batch) > self.max_seq_len {
+            return Err(ExecError::DmaOutOfMemory);
+        }
+
+        // Fused single-submit Verify + On-GPU CheckAccept + Commit + DF2 Ring Update!
+        self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::B_PAIRS_BF16, &pairs_bytes[..byte_len])?;
+        let mut draft_bytes = [0u8; 28];
+        for (i, &id) in draft_ids.iter().enumerate() {
+            draft_bytes[i * 4..i * 4 + 4].copy_from_slice(&id.to_le_bytes());
+        }
+        self.rt.upload_vram_dma(bar0, bar1, self.df_va + df::DRAFT_IDS, &draft_bytes)?;
+        let pkt = Self::make_scalar_pkt_rope(
+            self.pos,
+            self.inv_temp,
+            self.rng_seed,
+            batch,
+            1,
+            0,
+            batch,
+            0,
+            self.rope_delta,
+            0,
+        );
+        self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
+        let prefill_s = self.active_prefill_batch();
+        let vc_s = self.active_verify_commit();
+        let dt_total = self.rt.submit_slices_and_wait(
+            bar0,
+            bar1,
+            &[prefill_s, self.verify_head, vc_s],
+            2_000_000_000,
+        )?;
+
+        let mut raw = [0u8; 32];
+        self.rt.download_vram_dma(bar0, bar1, self.df_va + df::OUT_ARGMAX, &mut raw)?;
+        let mut target_toks = [0u32; 8];
+        for i in 0..8 {
+            target_toks[i] = u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+
+        let mut accept_len = 1u32;
+        while accept_len < batch {
+            let idx = (accept_len - 1) as usize;
+            if target_toks[idx] == draft_ids[idx] {
+                accept_len += 1;
+            } else {
+                break;
+            }
+        }
+        self.pos += accept_len;
+        self.active_slots[0].pos = self.pos;
+        for &tok in &target_toks[..(accept_len as usize).min(8)] {
+            self.note_df_ctx_token(bar0, bar1, tok)?;
+        }
+        Ok((accept_len, target_toks, dt_total))
+    }
+}

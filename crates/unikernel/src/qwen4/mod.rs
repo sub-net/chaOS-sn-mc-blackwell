@@ -1,0 +1,1475 @@
+//! Bare-metal Ring-0 `Qwen4-35B-A3B-NVFP4` inference runner on `BlackwellRuntime`.
+//!
+//! Pre-records SKED hardware-chained (`DEPENDENT_QMD0`) GDDR7-resident [`GraphSlice`]
+//! segments for both stock `T=1` (40 layers) and `Looped-Qwen4` `T=3` (72 effective
+//! layers), plus `DFlash2` block speculative drafting and exact Gumbel-max verification.
+
+mod dflash2;
+mod exec;
+mod layers;
+mod prefill_large;
+mod vit;
+
+use core::mem::size_of;
+
+use chaos::gb202::exec::ExecError;
+use chaos::gb202::runtime::{BlackwellRuntime, GraphSlice};
+use chaos::kprintln;
+use chaos::pci::MmioRegion;
+use inference::format::{DF2_NUM_LAYERS, LOOP_MAX_PASSES, ModelHeader};
+use inference::kernels::{
+    DF2_DRAFT_VOCAB_N, KernelBundle, KernelId, KernelMeta, MAX_BATCH_SLOTS, MbBatchDesc,
+    NUM_KERNELS, PREFILL_MAX_BATCH, PBBf16Gemm, PBI8Gemm, PBNvfp4Gemm1W, PBNvfp4Swiglu1W,
+    PBQuantI8, PBf16Matvec, PHcNorm, PI8Matvec, PInitResHc, df, param_bytes, scratch, vis,
+};
+
+use self::dflash2::{DfConfig, DfDraftMode};
+use self::layers::BodyKind;
+use self::prefill_large::PfArena;
+
+/// NVFP4 QSA KV cache row stride per `(kv_head, token)` for `head_dim=256`:
+/// 128 B packed `e2m1x2` + 32 B FP16 block scales (16 blocks of 16 elements) = 160 B (3.2x smaller than BF16).
+pub const KV_NVFP4_ROW_BYTES: u64 = 160;
+/// Default KV cache capacity in tokens (131,072 = 128K context -> 1,440 MiB NVFP4 across 18 QSA slots).
+pub const DEFAULT_MAX_SEQ_LEN: u32 = 131_072;
+/// Maximum prefix length stored per GDDR7 prefix-cache checkpoint slot (32K -> 360 MiB KV + 124 MiB GDN/DF2).
+pub const PREFIX_SLOT_MAX_SEQ: u32 = 32_768;
+/// Maximum KV capacity for extra concurrent batch slots `1..MAX_BATCH_SLOTS` on 32 GiB GPUs (32K).
+pub const BATCH_SLOT_MAX_SEQ: u32 = 32_768;
+/// Maximum KV capacity for extra concurrent batch slots `1..MAX_BATCH_SLOTS` on >= 48 GiB GPUs (64K).
+pub const BATCH_SLOT_MAX_SEQ_LARGE: u32 = 65_536;
+/// Maximum GDDR7 VRAM prefix-cache checkpoint slots allocated from spare VRAM.
+pub const MAX_PREFIX_SLOTS: usize = 16;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ActiveSlot {
+    gdn_s_va: u64,
+    gdn_conv_va: u64,
+    ple_conv_va: u64,
+    k_cache_va: u64,
+    v_cache_va: u64,
+    df_k_ring_va: u64,
+    df_v_ring_va: u64,
+    max_seq: u32,
+    pos: u32,
+    rope_delta: i32,
+    inv_temp: f32,
+    rng_seed: u64,
+    use_t1: bool,
+    allocated: bool,
+}
+
+impl ActiveSlot {
+    /// Populate one lane of `MbBatchDesc` from this active slot's VRAM addresses and scalar state.
+    #[inline]
+    fn fill_mb_lane(&self, desc: &mut MbBatchDesc, lane: usize, accept_len: u32) {
+        desc.pos[lane] = self.pos;
+        desc.kv_max_seq[lane] = self.max_seq;
+        desc.accept_len[lane] = accept_len;
+        desc.inv_temp[lane] = self.inv_temp;
+        desc.seed[lane] = self.rng_seed;
+        desc.gdn_s_base[lane] = self.gdn_s_va;
+        desc.gdn_conv_base[lane] = self.gdn_conv_va;
+        desc.ple_conv_base[lane] = self.ple_conv_va;
+        desc.k_cache_base[lane] = self.k_cache_va;
+        desc.v_cache_base[lane] = self.v_cache_va;
+        desc.df_k_ring_base[lane] = self.df_k_ring_va;
+        desc.df_v_ring_base[lane] = self.df_v_ring_va;
+        desc.rope_delta[lane] = self.rope_delta;
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct PrefixSlot {
+    gdn_s_va: u64,
+    gdn_conv_va: u64,
+    ple_conv_va: u64,
+    df_k_ring_va: u64,
+    df_v_ring_va: u64,
+    k_cache_va: u64,
+    v_cache_va: u64,
+    saved_pos: u32,
+    use_t1: bool,
+    valid: bool,
+}
+
+#[derive(Clone, Copy)]
+struct SlotVramAddrs {
+    gdn_s_va: u64,
+    gdn_conv_va: u64,
+    ple_conv_va: u64,
+    df_k_ring_va: u64,
+    df_v_ring_va: u64,
+    k_cache_va: u64,
+    v_cache_va: u64,
+}
+
+fn alloc_slot_vram(
+    rt: &mut BlackwellRuntime,
+    bar0: &MmioRegion,
+    gdn_s_bytes: u64,
+    gdn_conv_bytes: u64,
+    ple_conv_bytes: u64,
+    df_ring_bytes: u64,
+    kv_bytes: u64,
+) -> Result<SlotVramAddrs, ExecError> {
+    let (_, gdn_s_va) = rt.alloc_vram_mapped_deferred(bar0, gdn_s_bytes, 2 * 1024 * 1024)?;
+    let (_, gdn_conv_va) = rt.alloc_vram_mapped_deferred(bar0, gdn_conv_bytes, 2 * 1024 * 1024)?;
+    let (_, ple_conv_va) = rt.alloc_vram_mapped_deferred(bar0, ple_conv_bytes, 0x1000)?;
+    let (_, df_k_ring_va) = rt.alloc_vram_mapped_deferred(bar0, df_ring_bytes, 2 * 1024 * 1024)?;
+    let (_, df_v_ring_va) = rt.alloc_vram_mapped_deferred(bar0, df_ring_bytes, 2 * 1024 * 1024)?;
+    let (_, k_cache_va) = rt.alloc_vram_mapped_deferred(bar0, kv_bytes, 2 * 1024 * 1024)?;
+    let (_, v_cache_va) = rt.alloc_vram_mapped_deferred(bar0, kv_bytes, 2 * 1024 * 1024)?;
+    Ok(SlotVramAddrs {
+        gdn_s_va,
+        gdn_conv_va,
+        ple_conv_va,
+        df_k_ring_va,
+        df_v_ring_va,
+        k_cache_va,
+        v_cache_va,
+    })
+}
+
+/// Static BSS storage for `ModelHeader` (~9.5 KiB) so we never touch the Ring-0 stack.
+#[repr(C, align(8))]
+struct HeaderStorage([u8; size_of::<ModelHeader>()]);
+static mut HEADER_BUF: HeaderStorage = HeaderStorage([0u8; size_of::<ModelHeader>()]);
+
+/// Static BSS storage for the 42,048-entry DFlash2 draft vocabulary + 1,024-entry context ring.
+static mut DF_ROW_IDS_BUF: [u32; DF2_DRAFT_VOCAB_N] = [0xFFFF_FFFF; DF2_DRAFT_VOCAB_N];
+
+/// Pure `no_std` `1.0 / sqrt(x)` accurate to full FP32 precision via Newton-Raphson in `f64`.
+fn inv_sqrt_f32(x: f32) -> f32 {
+    let xd = x as f64;
+    if xd <= 0.0 {
+        return 0.0;
+    }
+    // Initial guess from half-exponent
+    let mut y = f64::from_bits(0x5FE6_EB50_C7B5_37A9u64.wrapping_sub(xd.to_bits() >> 1));
+    for _ in 0..5 {
+        y = y * (1.5 - 0.5 * xd * y * y);
+    }
+    y as f32
+}
+
+/// Pure `no_std` natural logarithm `ln(x)` accurate to full FP32 precision via range reduction + atanh series in `f64`.
+fn ln_f32(x: f32) -> f32 {
+    let mut m = x as f64;
+    if m <= 0.0 {
+        return 0.0;
+    }
+    let mut k = 0i32;
+    while m >= 2.0 {
+        m *= 0.5;
+        k += 1;
+    }
+    while m < 1.0 {
+        m *= 2.0;
+        k -= 1;
+    }
+    let y = (m - 1.0) / (m + 1.0);
+    let y2 = y * y;
+    let mut term = y;
+    let mut sum = 0.0f64;
+    for d in [1.0, 3.0, 5.0, 7.0, 9.0, 11.0, 13.0, 15.0] {
+        sum += term / d;
+        term *= y2;
+    }
+    ((k as f64) * core::f64::consts::LN_2 + 2.0 * sum) as f32
+}
+
+/// Active Qwen4 model allocations & pre-recorded compute graphs on Blackwell GDDR7.
+pub struct Qwen4Engine {
+    pub rt: BlackwellRuntime,
+    kernels_meta: [KernelMeta; NUM_KERNELS],
+    kernel_vas: [u64; NUM_KERNELS],
+
+    header: Option<&'static ModelHeader>,
+    max_seq_len: u32,
+    weights_va: u64,
+    weights_bytes: u64,
+    scratch_va: u64,
+    gdn_s_va: u64,
+    gdn_s_bytes: u64,
+    gdn_layer_s_bytes: u64,
+    gdn_conv_va: u64,
+    gdn_conv_bytes: u64,
+    gdn_layer_conv_bytes: u64,
+    ple_conv_va: u64,
+    ple_conv_bytes: u64,
+    k_cache_va: u64,
+    v_cache_va: u64,
+    n_gdn_total: u32,
+    n_qsa_total: u32,
+    n_gdn_t1: u32,
+    n_qsa_t1: u32,
+    kv_token_bytes: u32,
+    df_va: u64,
+    df_k_ring_va: u64,
+    df_v_ring_va: u64,
+    df_ring_layer_stride: u64,
+    df_enabled: bool,
+    df_nvfp4_converted: bool,
+    df_ctx_ring_head: usize,
+    loop_depth: u32,
+    n_gdn_active: u32,
+
+    prefix_slots: [PrefixSlot; MAX_PREFIX_SLOTS],
+    num_prefix_slots: usize,
+    prefix_max_seq: u32,
+
+    active_slots: [ActiveSlot; MAX_BATCH_SLOTS],
+    num_active_slots: usize,
+    aux_slot_max_seq: u32,
+
+    decode_body: GraphSlice,
+    decode_head: GraphSlice,
+    prefill_batch: GraphSlice,
+    verify_head: GraphSlice,
+    verify_commit: GraphSlice,
+    decode_body_t1: GraphSlice,
+    prefill_batch_t1: GraphSlice,
+    verify_commit_t1: GraphSlice,
+    mb_decode: GraphSlice,
+    mb_decode_t1: GraphSlice,
+    mb_head: GraphSlice,
+    mb_verify_commit: GraphSlice,
+    mb_verify_commit_t1: GraphSlice,
+    mb_df_commit: GraphSlice,
+    mb_df_draft_b4: GraphSlice,
+    mb_df_draft_b8: GraphSlice,
+    pf: PfArena,
+    pf_large_body: GraphSlice,
+    pf_large_df_commit: GraphSlice,
+    vis_enabled: bool,
+    vis_out_hidden: usize,
+    vis_weights_va: u64,
+    vis_scratch_va: u64,
+    vit_body: GraphSlice,
+    has_dual_t1: bool,
+    active_use_t1: bool,
+    df_commit: GraphSlice,
+    df_draft: GraphSlice,
+    graph_ready: bool,
+    recorded_qmds: usize,
+    pdl_active: bool,
+    pdl_prev_slot: Option<usize>,
+    pdl_next_latch: u32,
+
+    // Active session sampling parameters
+    pos: u32,
+    rope_delta: i32,
+    mrope_active: bool,
+    inv_temp: f32,
+    rng_seed: u64,
+}
+
+impl Qwen4Engine {
+    #[inline]
+    pub fn embed_bytes(&self) -> usize {
+        self.header.as_ref().map_or(4096, |h| h.embed_bytes())
+    }
+
+    #[inline]
+    pub fn pair_bytes(&self) -> usize {
+        self.header.as_ref().map_or(8192, |h| h.pair_bytes())
+    }
+
+    /// Upload the `CHQ4KERN` `sm_120a` shader bundle into GDDR7 and allocate the 24 MiB scratch arena.
+    pub fn new(
+        mut rt: BlackwellRuntime,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        kernel_bundle_bytes: &[u8],
+    ) -> Result<Self, ExecError> {
+        let bundle = KernelBundle::parse(kernel_bundle_bytes).ok_or(ExecError::MissingStaticInfo)?;
+        // Extra 4 KiB guard page after shader bundle prevents instruction-prefetch MMU faults.
+        let code_alloc_sz = (((kernel_bundle_bytes.len() as u64) + 0xFFF) & !0xFFF) + 0x1000;
+        let (_code_pa, code_va) = rt.alloc_vram_mapped_deferred(bar0, code_alloc_sz, 0x1000)?;
+        let (_scr_pa, scratch_va) =
+            rt.alloc_vram_mapped_deferred(bar0, scratch::ARENA_BYTES, 2 * 1024 * 1024)?;
+        rt.flush_mmu(bar0)?;
+
+        rt.upload_vram_dma(bar0, bar1, code_va, kernel_bundle_bytes)?;
+        rt.memset_vram_dma(bar0, bar1, scratch_va, scratch::ARENA_BYTES, 0)?;
+
+        let mut kernel_vas = [0u64; NUM_KERNELS];
+        for (i, entry) in bundle.entries.iter().enumerate() {
+            kernel_vas[i] = code_va + (entry.code_offset as u64);
+        }
+
+        kprintln!(
+            "[q4]   loaded {} sm_120a kernels ({} B) @ {:#018x}, scratch @ {:#018x}",
+            NUM_KERNELS,
+            kernel_bundle_bytes.len(),
+            code_va,
+            scratch_va
+        );
+
+        let mut eng = Self {
+            rt,
+            kernels_meta: bundle.entries,
+            kernel_vas,
+            header: None,
+            max_seq_len: DEFAULT_MAX_SEQ_LEN,
+            weights_va: 0,
+            weights_bytes: 0,
+            scratch_va,
+            gdn_s_va: 0,
+            gdn_s_bytes: 0,
+            gdn_layer_s_bytes: 0,
+            gdn_conv_va: 0,
+            gdn_conv_bytes: 0,
+            gdn_layer_conv_bytes: 0,
+            ple_conv_va: 0,
+            ple_conv_bytes: 0,
+            k_cache_va: 0,
+            v_cache_va: 0,
+            n_gdn_total: 0,
+            n_qsa_total: 0,
+            n_gdn_t1: 0,
+            n_qsa_t1: 0,
+            kv_token_bytes: KV_NVFP4_ROW_BYTES as u32,
+            df_va: 0,
+            df_k_ring_va: 0,
+            df_v_ring_va: 0,
+            df_ring_layer_stride: 0,
+            df_enabled: false,
+            df_nvfp4_converted: false,
+            df_ctx_ring_head: 0,
+            loop_depth: 1,
+            n_gdn_active: 0,
+            prefix_slots: [PrefixSlot::default(); MAX_PREFIX_SLOTS],
+            num_prefix_slots: 0,
+            prefix_max_seq: PREFIX_SLOT_MAX_SEQ,
+            active_slots: [ActiveSlot::default(); MAX_BATCH_SLOTS],
+            num_active_slots: 0,
+            aux_slot_max_seq: BATCH_SLOT_MAX_SEQ,
+            decode_body: GraphSlice::default(),
+            decode_head: GraphSlice::default(),
+            prefill_batch: GraphSlice::default(),
+            verify_head: GraphSlice::default(),
+            verify_commit: GraphSlice::default(),
+            decode_body_t1: GraphSlice::default(),
+            prefill_batch_t1: GraphSlice::default(),
+            verify_commit_t1: GraphSlice::default(),
+            mb_decode: GraphSlice::default(),
+            mb_decode_t1: GraphSlice::default(),
+            mb_head: GraphSlice::default(),
+            mb_verify_commit: GraphSlice::default(),
+            mb_verify_commit_t1: GraphSlice::default(),
+            mb_df_commit: GraphSlice::default(),
+            mb_df_draft_b4: GraphSlice::default(),
+            mb_df_draft_b8: GraphSlice::default(),
+            pf: PfArena::default(),
+            pf_large_body: GraphSlice::default(),
+            pf_large_df_commit: GraphSlice::default(),
+            vis_enabled: false,
+            vis_out_hidden: 0,
+            vis_weights_va: 0,
+            vis_scratch_va: 0,
+            vit_body: GraphSlice::default(),
+            has_dual_t1: false,
+            active_use_t1: false,
+            df_commit: GraphSlice::default(),
+            df_draft: GraphSlice::default(),
+            graph_ready: false,
+            recorded_qmds: 0,
+            pdl_active: false,
+            pdl_prev_slot: None,
+            pdl_next_latch: 1,
+            pos: 0,
+            rope_delta: 0,
+            mrope_active: false,
+            inv_temp: 0.0,
+            rng_seed: 1,
+        };
+
+        // Quick 1-ms boot sanity check (k_init_res_hc + k_hc_norm).
+        let mut ones = [0u8; 4096];
+        for i in 0..2048 {
+            ones[i * 2..i * 2 + 2].copy_from_slice(&0x3F80u16.to_le_bytes());
+        }
+        eng.rt.upload_vram_dma(bar0, bar1, scratch_va + scratch::EMBED_BF16, &ones)?;
+        for c in 0..4u64 {
+            eng.rt.upload_vram_dma(bar0, bar1, scratch_va + scratch::HC_GATE + c * 4096, &ones)?;
+        }
+        eng.rt.begin_compute_batch();
+        let s0 = eng.rt.begin_graph_slice();
+        eng.push_k(
+            KernelId::InitResHc,
+            [8, 1, 1],
+            [256, 1, 1],
+            &PInitResHc {
+                res_hc: scratch_va + scratch::RES_HC,
+                embed_bf16: scratch_va + scratch::EMBED_BF16,
+                hidden_size: 2048,
+            },
+            true,
+        )?;
+        eng.push_k(
+            KernelId::HcNorm,
+            [4, 1, 1],
+            [512, 1, 1],
+            &PHcNorm {
+                x_norm: scratch_va + scratch::X_NORM,
+                x_norm_i8: scratch_va + scratch::X_NORM_I8,
+                x_norm_sc: scratch_va + scratch::X_NORM_SC,
+                res_hc: scratch_va + scratch::RES_HC,
+                w_bf16: scratch_va + scratch::HC_GATE,
+                hidden_size: 2048,
+            },
+            true,
+        )?;
+        let slice = eng.rt.end_graph_slice(s0);
+        eng.rt.sync_graphs_to_vram(bar0, bar1)?;
+        let dt = eng.rt.submit_slices_and_wait(bar0, bar1, &[slice], 50_000_000)?;
+        let mut check = [0u8; 4];
+        eng.rt.download_vram_dma(bar0, bar1, scratch_va + scratch::X_NORM, &mut check)?;
+        kprintln!(
+            "[q4]   boot self-test OK: dt={}ns norm_v0={}",
+            dt,
+            f32::from_le_bytes(check)
+        );
+
+        Ok(eng)
+    }
+
+    /// Handle `MsgType::ModelInit`: validate `ModelHeader` from bulk IPC, allocate VRAM backbone,
+    /// GDN recurrent/conv states, PLE conv state, and QSA KV caches in GDDR7.
+    pub fn init_model(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        hdr_bytes: &[u8],
+        requested_max_seq: u32,
+        requested_loop_depth: u32,
+        want_vision: bool,
+    ) -> Result<(), ExecError> {
+        if hdr_bytes.len() < size_of::<ModelHeader>() {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let hdr: &'static ModelHeader = unsafe {
+            let dst = core::ptr::addr_of_mut!(HEADER_BUF.0) as *mut u8;
+            core::ptr::copy_nonoverlapping(hdr_bytes.as_ptr(), dst, size_of::<ModelHeader>());
+            ModelHeader::from_bytes(&*core::ptr::addr_of!(HEADER_BUF.0))
+                .ok_or(ExecError::MissingStaticInfo)?
+        };
+
+        let max_seq = if (256..=524_288).contains(&requested_max_seq) {
+            requested_max_seq
+        } else {
+            DEFAULT_MAX_SEQ_LEN
+        };
+
+        let max_supported_passes = if hdr.loop_adapter.present != 0 {
+            hdr.loop_adapter.num_passes.clamp(1, LOOP_MAX_PASSES as u32)
+        } else {
+            1
+        };
+        let active_loop_depth = if requested_loop_depth == 0 {
+            max_supported_passes
+        } else {
+            requested_loop_depth.clamp(1, max_supported_passes)
+        };
+
+        if self.weights_va == 0 {
+            let w_bytes = hdr.vram_total_bytes;
+            let (_, weights_va) =
+                self.rt.alloc_vram_mapped_deferred(bar0, w_bytes, 2 * 1024 * 1024)?;
+
+            let num_layers = hdr.num_layers as usize;
+            let mut n_gdn = 0u64;
+            let mut n_qsa = 0u64;
+            for l in 0..num_layers {
+                if hdr.is_full_attn(l) {
+                    n_qsa += 1;
+                } else {
+                    n_gdn += 1;
+                }
+            }
+            let n_gdn_t1 = n_gdn as u32;
+            let n_qsa_t1 = n_qsa as u32;
+            if max_supported_passes > 1 {
+                let cs = hdr.loop_adapter.core_start as usize;
+                let ce = (hdr.loop_adapter.core_end as usize).min(num_layers);
+                let mut core_gdn = 0u64;
+                let mut core_qsa = 0u64;
+                for l in cs..ce {
+                    if hdr.is_full_attn(l) {
+                        core_qsa += 1;
+                    } else {
+                        core_gdn += 1;
+                    }
+                }
+                let extra = (max_supported_passes - 1) as u64;
+                n_gdn += core_gdn * extra;
+                n_qsa += core_qsa * extra;
+            }
+
+            let gdn_layer_s_bytes = (hdr.linear_num_v_heads as u64) * 128 * 128 * 4;
+            let gdn_s_bytes = n_gdn * gdn_layer_s_bytes;
+            let (_, gdn_s_va) =
+                self.rt.alloc_vram_mapped_deferred(bar0, gdn_s_bytes, 2 * 1024 * 1024)?;
+
+            let gdn_layer_conv_bytes = (hdr.gdn_qkv_dim() as u64) * 3 * 4;
+            let gdn_conv_bytes = n_gdn * gdn_layer_conv_bytes;
+            let (_, gdn_conv_va) =
+                self.rt.alloc_vram_mapped_deferred(bar0, gdn_conv_bytes, 2 * 1024 * 1024)?;
+
+            let ple_conv_bytes = 9 * (hdr.hc_dim() as u64) * 4;
+            let (_, ple_conv_va) =
+                self.rt.alloc_vram_mapped_deferred(bar0, ple_conv_bytes, 0x1000)?;
+
+            let kv_tok_bytes = KV_NVFP4_ROW_BYTES;
+            let kv_heads = hdr.num_kv_heads as u64;
+            let kv_bytes = n_qsa * kv_heads * (max_seq as u64) * kv_tok_bytes;
+            let (_, k_cache_va) =
+                self.rt.alloc_vram_mapped_deferred(bar0, kv_bytes, 2 * 1024 * 1024)?;
+            let (_, v_cache_va) =
+                self.rt.alloc_vram_mapped_deferred(bar0, kv_bytes, 2 * 1024 * 1024)?;
+
+            let df_ring_layer_stride = hdr.df2_ring_layer_stride();
+            let df_ring_bytes = (DF2_NUM_LAYERS as u64) * df_ring_layer_stride;
+            let df_ring_aligned = (df_ring_bytes + 0xF_FFFF) & !0xF_FFFF;
+            let df_arena_bytes = df::RING_BASE + 2 * df_ring_aligned;
+            let (_, df_va) =
+                self.rt.alloc_vram_mapped_deferred(bar0, df_arena_bytes, 2 * 1024 * 1024)?;
+            let df_k_ring_va = df_va + df::RING_BASE;
+            let df_v_ring_va = df_k_ring_va + df_ring_aligned;
+
+            // Active concurrent sequence slot 0 aliases the primary buffers (full max_seq).
+            self.active_slots[0] = ActiveSlot {
+                gdn_s_va,
+                gdn_conv_va,
+                ple_conv_va,
+                k_cache_va,
+                v_cache_va,
+                df_k_ring_va,
+                df_v_ring_va,
+                max_seq,
+                pos: 0,
+                rope_delta: 0,
+                inv_temp: 0.0,
+                rng_seed: 1,
+                use_t1: false,
+                allocated: true,
+            };
+            let align2m = |x: u64| (x + (2 * 1024 * 1024 - 1)) & !(2 * 1024 * 1024 - 1);
+            // Allocate extra concurrent active batch slots 1..MAX_BATCH_SLOTS.
+            // On >= 48 GiB GPUs (>= 10 GiB free after primary KV), unlock all 8 slots at 64K NVFP4 KV each;
+            // on 32 GiB GPUs, keep 4 slots at 32K so GDDR7 prefix cache keeps full headroom.
+            let high_vram = self.rt.free_vram_bytes() >= 10 * 1024 * 1024 * 1024;
+            let batch_max_seq = max_seq.min(if high_vram {
+                BATCH_SLOT_MAX_SEQ_LARGE
+            } else {
+                BATCH_SLOT_MAX_SEQ
+            });
+            self.aux_slot_max_seq = batch_max_seq;
+            let batch_kv_bytes = n_qsa * kv_heads * (batch_max_seq as u64) * kv_tok_bytes;
+            let batch_slot_est = align2m(gdn_s_bytes)
+                + align2m(gdn_conv_bytes)
+                + align2m(ple_conv_bytes)
+                + align2m(df_ring_bytes) * 2
+                + align2m(batch_kv_bytes) * 2;
+            let batch_reserve: u64 = 1024 * 1024 * 1024;
+            let active_slot_cap = if high_vram {
+                MAX_BATCH_SLOTS
+            } else {
+                MAX_BATCH_SLOTS.min(4)
+            };
+            let mut n_active = 1usize;
+            while n_active < active_slot_cap
+                && self.rt.free_vram_bytes() >= batch_slot_est.saturating_add(batch_reserve)
+            {
+                let a = alloc_slot_vram(
+                    &mut self.rt,
+                    bar0,
+                    gdn_s_bytes,
+                    gdn_conv_bytes,
+                    ple_conv_bytes,
+                    df_ring_bytes,
+                    batch_kv_bytes,
+                )?;
+                self.active_slots[n_active] = ActiveSlot {
+                    gdn_s_va: a.gdn_s_va,
+                    gdn_conv_va: a.gdn_conv_va,
+                    ple_conv_va: a.ple_conv_va,
+                    k_cache_va: a.k_cache_va,
+                    v_cache_va: a.v_cache_va,
+                    df_k_ring_va: a.df_k_ring_va,
+                    df_v_ring_va: a.df_v_ring_va,
+                    max_seq: batch_max_seq,
+                    pos: 0,
+                    rope_delta: 0,
+                    inv_temp: 0.0,
+                    rng_seed: 1,
+                    use_t1: false,
+                    allocated: true,
+                };
+                n_active += 1;
+            }
+            self.num_active_slots = n_active;
+
+            // Optional Ring-0 Qwen4-VL Vision Encoder (`Qwen3VLVisionModel`, ~852-857 MiB BF16 weights + 144 MiB scratch).
+            // Allocated before prefix cache slots so spare VRAM automatically sizes prefix slots around ViT.
+            if want_vision && (hdr.hidden_size as usize) <= vis::MAX_OUT_HIDDEN {
+                let vis_out = hdr.hidden_size as usize;
+                let vw_bytes = align2m(vis::weights_total_bytes(vis_out));
+                let vs_bytes = align2m(vis::SCRATCH_TOTAL_BYTES);
+                if self.rt.free_vram_bytes() >= vw_bytes.saturating_add(vs_bytes).saturating_add(1024 * 1024 * 1024) {
+                    let (_, vw_va) =
+                        self.rt.alloc_vram_mapped_deferred(bar0, vw_bytes, 2 * 1024 * 1024)?;
+                    let (_, vs_va) =
+                        self.rt.alloc_vram_mapped_deferred(bar0, vs_bytes, 2 * 1024 * 1024)?;
+                    self.vis_out_hidden = vis_out;
+                    self.vis_weights_va = vw_va;
+                    self.vis_scratch_va = vs_va;
+                    self.vis_enabled = true;
+                }
+            }
+
+            // Allocate GDDR7 prefix-cache checkpoint slots from remaining spare VRAM.
+            // Choose the longest prefix_max_seq (128K -> 64K -> 32K) that still fits >= 8 slots
+            // alongside the Tensor Core prefill arena (~1.5 GiB) + 1 GiB reserve.
+            let reserve_bytes: u64 = 1024 * 1024 * 1024;
+            let pf_reserve: u64 = 1536 * 1024 * 1024;
+            let base_slot_est = align2m(gdn_s_bytes)
+                + align2m(gdn_conv_bytes)
+                + align2m(ple_conv_bytes)
+                + align2m(df_ring_bytes) * 2;
+            let mut prefix_max_seq = max_seq.min(PREFIX_SLOT_MAX_SEQ);
+            for &cand_seq in &[131_072u32, 65_536u32, PREFIX_SLOT_MAX_SEQ] {
+                let cseq = max_seq.min(cand_seq);
+                let ckv = n_qsa * kv_heads * (cseq as u64) * kv_tok_bytes;
+                let cest = base_slot_est + align2m(ckv) * 2;
+                if self.rt.free_vram_bytes()
+                    >= cest.saturating_mul(8).saturating_add(reserve_bytes).saturating_add(pf_reserve)
+                {
+                    prefix_max_seq = cseq;
+                    break;
+                }
+            }
+            let slot_kv_bytes = n_qsa * kv_heads * (prefix_max_seq as u64) * kv_tok_bytes;
+            let slot_est = base_slot_est + align2m(slot_kv_bytes) * 2;
+            let mut allocated_slots = 0usize;
+            while allocated_slots < MAX_PREFIX_SLOTS
+                && self.rt.free_vram_bytes()
+                    >= slot_est.saturating_add(reserve_bytes).saturating_add(if prefix_max_seq > PREFIX_SLOT_MAX_SEQ { pf_reserve } else { 0 })
+            {
+                let a = alloc_slot_vram(
+                    &mut self.rt,
+                    bar0,
+                    gdn_s_bytes,
+                    gdn_conv_bytes,
+                    ple_conv_bytes,
+                    df_ring_bytes,
+                    slot_kv_bytes,
+                )?;
+                self.prefix_slots[allocated_slots] = PrefixSlot {
+                    gdn_s_va: a.gdn_s_va,
+                    gdn_conv_va: a.gdn_conv_va,
+                    ple_conv_va: a.ple_conv_va,
+                    df_k_ring_va: a.df_k_ring_va,
+                    df_v_ring_va: a.df_v_ring_va,
+                    k_cache_va: a.k_cache_va,
+                    v_cache_va: a.v_cache_va,
+                    saved_pos: 0,
+                    use_t1: false,
+                    valid: false,
+                };
+                allocated_slots += 1;
+            }
+            self.num_prefix_slots = allocated_slots;
+            self.prefix_max_seq = prefix_max_seq;
+
+            // Allocate dedicated Tensor Core Large-Batch Prefill Arena from spare VRAM (leaving >= 256 MiB headroom).
+            let mut chosen_pf = PfArena::default();
+            for &cand_cap in &[4096u32, 2048u32, 1024u32, 512u32, 256u32] {
+                let probe = PfArena::layout(hdr, cand_cap, 0);
+                let need = align2m(probe.total_bytes);
+                if self.rt.free_vram_bytes() >= need.saturating_add(256 * 1024 * 1024) {
+                    let (_, pf_va) =
+                        self.rt.alloc_vram_mapped_deferred(bar0, need, 2 * 1024 * 1024)?;
+                    chosen_pf = PfArena::layout(hdr, cand_cap, pf_va);
+                    break;
+                }
+            }
+            self.pf = chosen_pf;
+
+            self.rt.flush_mmu(bar0)?;
+
+            self.weights_va = weights_va;
+            self.weights_bytes = w_bytes;
+            self.gdn_s_va = gdn_s_va;
+            self.gdn_s_bytes = gdn_s_bytes;
+            self.gdn_layer_s_bytes = gdn_layer_s_bytes;
+            self.gdn_conv_va = gdn_conv_va;
+            self.gdn_conv_bytes = gdn_conv_bytes;
+            self.gdn_layer_conv_bytes = gdn_layer_conv_bytes;
+            self.ple_conv_va = ple_conv_va;
+            self.ple_conv_bytes = ple_conv_bytes;
+            self.k_cache_va = k_cache_va;
+            self.v_cache_va = v_cache_va;
+            self.n_gdn_total = n_gdn as u32;
+            self.n_qsa_total = n_qsa as u32;
+            self.n_gdn_t1 = n_gdn_t1;
+            self.n_qsa_t1 = n_qsa_t1;
+            self.kv_token_bytes = kv_tok_bytes as u32;
+            self.df_va = df_va;
+            self.df_k_ring_va = df_k_ring_va;
+            self.df_v_ring_va = df_v_ring_va;
+            self.df_ring_layer_stride = df_ring_layer_stride;
+            self.max_seq_len = max_seq;
+
+            self.rt.memset_vram_dma(bar0, bar1, gdn_s_va, gdn_s_bytes, 0)?;
+            self.rt.memset_vram_dma(bar0, bar1, gdn_conv_va, gdn_conv_bytes, 0)?;
+            self.rt.memset_vram_dma(bar0, bar1, ple_conv_va, ple_conv_bytes, 0)?;
+            self.rt.memset_vram_dma(bar0, bar1, df_va, df_arena_bytes, 0)?;
+            if self.pf.cap > 0 {
+                self.rt.memset_vram_dma(bar0, bar1, self.pf.moe_acc, self.pf.moe_acc_bytes, 0)?;
+            }
+            if self.vis_enabled {
+                self.rt.memset_vram_dma(bar0, bar1, self.vis_scratch_va, vis::SCRATCH_TOTAL_BYTES, 0)?;
+            }
+
+            kprintln!(
+                "[q4]   VRAM mapped ({}L/H={}/{}E/K={}): weights={} MiB @ {:#x} | GDN({} slots)={} MiB | KV({} slots, {} tok)={} MiB | DF2={} MiB | PfCap={} ({} MiB) | BatchSlots={} | PrefixCache={} slots ({} MiB free) (df2={} loop_T={}/{} vis={})",
+                hdr.num_layers,
+                hdr.hidden_size,
+                hdr.num_experts,
+                hdr.num_experts_per_tok,
+                w_bytes / (1024 * 1024),
+                weights_va,
+                n_gdn,
+                (gdn_s_bytes + gdn_conv_bytes) / (1024 * 1024),
+                n_qsa,
+                max_seq,
+                (kv_bytes * 2) / (1024 * 1024),
+                df_arena_bytes / (1024 * 1024),
+                self.pf.cap,
+                self.pf.total_bytes / (1024 * 1024),
+                n_active,
+                allocated_slots,
+                self.rt.free_vram_bytes() / (1024 * 1024),
+                hdr.dflash2.present != 0,
+                active_loop_depth,
+                max_supported_passes,
+                self.vis_enabled,
+            );
+        }
+
+        self.header = Some(hdr);
+        self.df_enabled = hdr.dflash2.present != 0;
+        self.df_nvfp4_converted = false;
+        self.df_ctx_ring_head = 0;
+        self.loop_depth = active_loop_depth;
+        self.graph_ready = false;
+        Ok(())
+    }
+
+    /// Handle `MsgType::ModelChunk`: stream a chunk of the GDDR7 weight backbone via CE DMA.
+    pub fn upload_weight_chunk(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        vram_off: u64,
+        bytes: &[u8],
+    ) -> Result<(), ExecError> {
+        if self.weights_va == 0 || vram_off.saturating_add(bytes.len() as u64) > self.weights_bytes {
+            return Err(ExecError::DmaOutOfMemory);
+        }
+        self.rt.upload_vram_dma(bar0, bar1, self.weights_va + vram_off, bytes)
+    }
+
+    #[inline]
+    fn begin_pdl_slice(&mut self) -> usize {
+        self.pdl_prev_slot = None;
+        self.pdl_active = true;
+        self.rt.begin_chained_graph_slice()
+    }
+
+    #[inline]
+    fn end_pdl_slice(&mut self, start: usize) -> Result<GraphSlice, ExecError> {
+        self.pdl_prev_slot = None;
+        self.pdl_active = false;
+        self.rt.end_chained_graph_slice(start)
+    }
+
+    #[inline]
+    fn push_k<T: Copy>(
+        &mut self,
+        id: KernelId,
+        grid: [u32; 3],
+        block: [u16; 3],
+        params: &T,
+        wait_after: bool,
+    ) -> Result<(), ExecError> {
+        let idx = id as usize;
+        let meta = self.kernels_meta[idx];
+        let slot = self.rt.push_kernel(
+            self.kernel_vas[idx],
+            grid,
+            block,
+            meta.regs,
+            meta.smem_bytes,
+            meta.barriers,
+            param_bytes(params),
+            wait_after,
+        )?;
+        self.rt.set_slot_program_prefetch(slot, self.kernel_vas[idx], meta.code_size);
+        if self.pdl_active {
+            if let Some(prev) = self.pdl_prev_slot
+                && id.is_pdl_consumer()
+            {
+                let latch_id = self.pdl_next_latch;
+                self.pdl_next_latch = self.pdl_next_latch.wrapping_add(1).max(1);
+                self.rt.set_pdl_edge(prev, slot, latch_id, true);
+            }
+            self.pdl_prev_slot = if wait_after { Some(slot) } else { None };
+        }
+        self.recorded_qmds += 1;
+        Ok(())
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn push_matvec(
+        &mut self,
+        out: u64,
+        w: u64,
+        x: u64,
+        m: u32,
+        k: u32,
+        scale: f32,
+        act_mode: u32,
+        wait_after: bool,
+    ) -> Result<(), ExecError> {
+        let p = PBf16Matvec {
+            out,
+            w,
+            x,
+            m,
+            k,
+            scale,
+            act_mode,
+        };
+        let (warps_per_blk, block_x): (u32, u16) = if m <= 512 { (1, 32) } else { (4, 128) };
+        let grid_x = m.div_ceil(warps_per_blk);
+        self.push_k(KernelId::Bf16Matvec, [grid_x, 1, 1], [block_x, 1, 1], &p, wait_after)
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn push_b_nvfp4_gemm_bp(
+        &mut self,
+        out: u64,
+        w: u64,
+        x_i8: u64,
+        x_sc: u64,
+        m: u32,
+        k: u32,
+        scale: f32,
+        batch_ptr: u64,
+        wait_after: bool,
+    ) -> Result<(), ExecError> {
+        self.push_k(
+            KernelId::BNvfp4Gemm1W,
+            [m.div_ceil(4), 1, 1],
+            [128, 1, 1],
+            &PBNvfp4Gemm1W {
+                out,
+                w,
+                x_i8,
+                x_sc,
+                m,
+                k,
+                scale,
+                _pad: 0,
+                batch_ptr,
+            },
+            wait_after,
+        )
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn push_b_nvfp4_swiglu_bp(
+        &mut self,
+        out: u64,
+        w_gate: u64,
+        w_up: u64,
+        x_i8: u64,
+        x_sc: u64,
+        m: u32,
+        k: u32,
+        batch_ptr: u64,
+        wait_after: bool,
+    ) -> Result<(), ExecError> {
+        self.push_k(
+            KernelId::BNvfp4Swiglu1W,
+            [m.div_ceil(4), 1, 1],
+            [128, 1, 1],
+            &PBNvfp4Swiglu1W {
+                out,
+                w_gate,
+                w_up,
+                x_i8,
+                x_sc,
+                m,
+                k,
+                batch_ptr,
+            },
+            wait_after,
+        )
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn push_tc_nvfp4_gemm_bp(
+        &mut self,
+        out: u64,
+        w: u64,
+        x_i8: u64,
+        x_sc: u64,
+        m: u32,
+        k: u32,
+        scale: f32,
+        batch_ptr: u64,
+        wait_after: bool,
+    ) -> Result<(), ExecError> {
+        self.push_k(
+            KernelId::TcNvfp4Gemm,
+            [m.div_ceil(64), 1, 1],
+            [128, 1, 1],
+            &PBNvfp4Gemm1W {
+                out,
+                w,
+                x_i8,
+                x_sc,
+                m,
+                k,
+                scale,
+                _pad: 0,
+                batch_ptr,
+            },
+            wait_after,
+        )
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn push_tc_nvfp4_swiglu_bp(
+        &mut self,
+        out: u64,
+        w_gate: u64,
+        w_up: u64,
+        x_i8: u64,
+        x_sc: u64,
+        m: u32,
+        k: u32,
+        batch_ptr: u64,
+        wait_after: bool,
+    ) -> Result<(), ExecError> {
+        self.push_k(
+            KernelId::TcNvfp4Swiglu,
+            [m.div_ceil(64), 1, 1],
+            [128, 1, 1],
+            &PBNvfp4Swiglu1W {
+                out,
+                w_gate,
+                w_up,
+                x_i8,
+                x_sc,
+                m,
+                k,
+                batch_ptr,
+            },
+            wait_after,
+        )
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn push_b_quant_i8_bp(
+        &mut self,
+        dst_i8: u64,
+        dst_sc: u64,
+        src: u64,
+        n: u32,
+        batch_ptr: u64,
+        max_b: u32,
+        wait_after: bool,
+    ) -> Result<(), ExecError> {
+        self.push_k(
+            KernelId::BQuantI8,
+            [max_b, 1, 1],
+            [256, 1, 1],
+            &PBQuantI8 {
+                dst_i8,
+                dst_sc,
+                src,
+                n,
+                _pad: 0,
+                batch_ptr,
+            },
+            wait_after,
+        )
+    }
+
+    #[inline]
+    fn push_b_quant_i8(
+        &mut self,
+        dst_i8: u64,
+        dst_sc: u64,
+        src: u64,
+        n: u32,
+        wait_after: bool,
+    ) -> Result<(), ExecError> {
+        self.push_b_quant_i8_bp(
+            dst_i8,
+            dst_sc,
+            src,
+            n,
+            self.scratch_va + scratch::SCALAR_BATCH,
+            PREFILL_MAX_BATCH as u32,
+            wait_after,
+        )
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn push_i8_matvec(
+        &mut self,
+        out: u64,
+        w: u64,
+        x_i8: u64,
+        x_sc_ptr: u64,
+        m: u32,
+        k: u32,
+        scale: f32,
+        act_mode: u32,
+        wait_after: bool,
+    ) -> Result<(), ExecError> {
+        let p = PI8Matvec {
+            out,
+            w,
+            x_i8,
+            x_sc_ptr,
+            m,
+            k,
+            scale,
+            act_mode,
+        };
+        let (warps_per_blk, block_x): (u32, u16) = if m <= 512 { (1, 32) } else { (4, 128) };
+        let grid_x = m.div_ceil(warps_per_blk);
+        self.push_k(KernelId::I8Matvec, [grid_x, 1, 1], [block_x, 1, 1], &p, wait_after)
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn push_b_i8_gemm_bp(
+        &mut self,
+        out: u64,
+        w: u64,
+        x_i8: u64,
+        x_sc: u64,
+        m: u32,
+        k: u32,
+        scale: f32,
+        act_mode: u32,
+        batch_ptr: u64,
+        wait_after: bool,
+    ) -> Result<(), ExecError> {
+        let p = PBI8Gemm {
+            out,
+            w,
+            x_i8,
+            x_sc,
+            m,
+            k,
+            scale,
+            act_mode,
+            batch_ptr,
+        };
+        if m <= 16384 {
+            let (warps_per_blk, block_x): (u32, u16) = if m <= 512 { (1, 32) } else { (4, 128) };
+            let grid_x = m.div_ceil(warps_per_blk);
+            self.push_k(KernelId::BI8Gemm1W, [grid_x, 1, 1], [block_x, 1, 1], &p, wait_after)
+        } else {
+            let grid_x = m.div_ceil(4);
+            self.push_k(KernelId::B8I8GemmHead, [grid_x, 1, 1], [128, 1, 1], &p, wait_after)
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn push_b_i8_gemm(
+        &mut self,
+        out: u64,
+        w: u64,
+        x_i8: u64,
+        x_sc: u64,
+        m: u32,
+        k: u32,
+        scale: f32,
+        act_mode: u32,
+        wait_after: bool,
+    ) -> Result<(), ExecError> {
+        self.push_b_i8_gemm_bp(
+            out,
+            w,
+            x_i8,
+            x_sc,
+            m,
+            k,
+            scale,
+            act_mode,
+            self.scratch_va + scratch::SCALAR_BATCH,
+            wait_after,
+        )
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn push_b_gemm_bp(
+        &mut self,
+        out: u64,
+        w: u64,
+        x: u64,
+        m: u32,
+        k: u32,
+        scale: f32,
+        act_mode: u32,
+        batch_ptr: u64,
+        wait_after: bool,
+    ) -> Result<(), ExecError> {
+        let p = PBBf16Gemm {
+            out,
+            w,
+            x,
+            m,
+            k,
+            scale,
+            act_mode,
+            batch_ptr,
+        };
+        let (warps_per_blk, block_x): (u32, u16) = if m <= 512 { (1, 32) } else { (4, 128) };
+        let grid_x = m.div_ceil(warps_per_blk);
+        self.push_k(KernelId::BBf16Gemm, [grid_x, 1, 1], [block_x, 1, 1], &p, wait_after)
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn push_b_gemm(
+        &mut self,
+        out: u64,
+        w: u64,
+        x: u64,
+        m: u32,
+        k: u32,
+        scale: f32,
+        act_mode: u32,
+        wait_after: bool,
+    ) -> Result<(), ExecError> {
+        self.push_b_gemm_bp(
+            out,
+            w,
+            x,
+            m,
+            k,
+            scale,
+            act_mode,
+            self.scratch_va + scratch::SCALAR_BATCH,
+            wait_after,
+        )
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn make_scalar_pkt_rope(
+        pos: u32,
+        inv_temp: f32,
+        seed: u64,
+        batch: u32,
+        verify_mode: u32,
+        accept_len: u32,
+        df_batch: u32,
+        df_anchor_id: u32,
+        rope_delta: i32,
+        mrope_mode: u32,
+    ) -> [u8; 60] {
+        let mut pkt = [0u8; 60];
+        pkt[0..4].copy_from_slice(&pos.to_le_bytes());
+        pkt[4..8].copy_from_slice(&inv_temp.to_le_bytes());
+        pkt[8..16].copy_from_slice(&seed.to_le_bytes());
+        pkt[16..20].copy_from_slice(&0u32.to_le_bytes());
+        pkt[20..24].copy_from_slice(&batch.to_le_bytes());
+        pkt[24..28].copy_from_slice(&verify_mode.to_le_bytes());
+        pkt[28..32].copy_from_slice(&accept_len.to_le_bytes());
+        pkt[32..36].copy_from_slice(&df_batch.to_le_bytes());
+        pkt[36..40].copy_from_slice(&df_anchor_id.to_le_bytes());
+        pkt[40..44].copy_from_slice(&8u32.to_le_bytes());
+        pkt[44..48].copy_from_slice(&7u32.to_le_bytes());
+        pkt[48..52].copy_from_slice(&1u32.to_le_bytes());
+        pkt[52..56].copy_from_slice(&rope_delta.to_le_bytes());
+        pkt[56..60].copy_from_slice(&mrope_mode.to_le_bytes());
+        pkt
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn make_scalar_pkt(
+        pos: u32,
+        inv_temp: f32,
+        seed: u64,
+        batch: u32,
+        verify_mode: u32,
+        accept_len: u32,
+        df_batch: u32,
+        df_anchor_id: u32,
+    ) -> [u8; 60] {
+        Self::make_scalar_pkt_rope(
+            pos,
+            inv_temp,
+            seed,
+            batch,
+            verify_mode,
+            accept_len,
+            df_batch,
+            df_anchor_id,
+            0,
+            0,
+        )
+    }
+
+    /// Upload GDN `(a_log_va, dt_bias_va)` pointer table in exact pass/layer execution order
+    /// for single-launch verify commit (30 for 35B T=1, 54 for 35B T=3, 36 for Flash-Next 48L).
+    fn upload_gdn_param_ptrs(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        hdr: &ModelHeader,
+        depth: usize,
+        dst_va: u64,
+    ) -> Result<u32, ExecError> {
+        let wb = self.weights_va;
+        let num_layers = hdr.num_layers as usize;
+        let core_start = if depth > 1 { hdr.loop_adapter.core_start as usize } else { 0 };
+        let core_end = if depth > 1 {
+            (hdr.loop_adapter.core_end as usize).min(num_layers)
+        } else {
+            num_layers
+        };
+        let mut gdn_ptrs = [0u8; 64 * 16];
+        let mut gi = 0usize;
+        let mut push_gdn_ptr = |li: usize| {
+            if !hdr.is_full_attn(li) && gi < 64 {
+                let a_va = wb + hdr.layers[li].attn[5];
+                let d_va = wb + hdr.layers[li].attn[6];
+                gdn_ptrs[gi * 16..gi * 16 + 8].copy_from_slice(&a_va.to_le_bytes());
+                gdn_ptrs[gi * 16 + 8..gi * 16 + 16].copy_from_slice(&d_va.to_le_bytes());
+                gi += 1;
+            }
+        };
+        for li in 0..core_start {
+            push_gdn_ptr(li);
+        }
+        for _pass in 0..depth {
+            for li in core_start..core_end {
+                push_gdn_ptr(li);
+            }
+        }
+        for li in core_end..num_layers {
+            push_gdn_ptr(li);
+        }
+        self.rt.upload_vram_dma(bar0, bar1, dst_va, &gdn_ptrs[..gi * 16])?;
+        Ok(gi as u32)
+    }
+
+    /// Handle `MsgType::ModelFinalize`: pre-record all hardware-chained `sm_120a` graphs into GDDR7.
+    pub fn finalize_graph(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+    ) -> Result<usize, ExecError> {
+        let hdr = self.header.ok_or(ExecError::MissingStaticInfo)?;
+        self.pdl_active = false;
+        self.pdl_prev_slot = None;
+        let sb = self.scratch_va;
+        let db = self.df_va;
+        let loop_depth = self.loop_depth as usize;
+        let dual_t1 = loop_depth > 1;
+
+        self.n_gdn_active =
+            self.upload_gdn_param_ptrs(bar0, bar1, hdr, loop_depth, db + df::GDN_PARAM_PTRS)?;
+        if dual_t1 {
+            let _ = self.upload_gdn_param_ptrs(bar0, bar1, hdr, 1, db + df::GDN_PARAM_PTRS_T1)?;
+        }
+
+        let df = DfConfig::from_header(hdr);
+        if self.df_enabled {
+            self.init_df2_vocab_and_nvfp4(bar0, bar1, hdr, df)?;
+        }
+
+        self.rt.begin_compute_batch();
+        // Stage 4A: Blackwell QMD v5.0 CWD_MEMBAR_TASK_CHASING_ENABLE + c[0x0] PREFETCH_PRE.
+        self.rt.set_qmd_tuning(true, true);
+        self.recorded_qmds = 0;
+
+        // --- Slices 1-3: `decode_body`, `decode_head`, `prefill_batch` ---
+        self.decode_body = self.record_body_slice(hdr, BodyKind::Decode, loop_depth)?;
+        self.decode_head = self.record_decode_head(hdr)?;
+        self.prefill_batch = self.record_body_slice(hdr, BodyKind::Prefill, loop_depth)?;
+
+        // --- Slices 4-7: DFlash2 single-slot verify_head, verify_commit, df_commit, df_draft ---
+        if self.df_enabled {
+            self.verify_head = self.record_verify_head(hdr, df)?;
+            self.verify_commit = self.record_verify_commit(hdr, df, false)?;
+            self.df_commit = self.record_df_commit(hdr, df, None)?;
+            self.df_draft = self.record_df_draft(hdr, df, DfDraftMode::Single)?;
+        }
+
+        // --- Optional Dual Fast T=1 Graphs (0 ms per-request switch alongside T=3!) ---
+        if dual_t1 {
+            self.decode_body_t1 = self.record_body_slice(hdr, BodyKind::Decode, 1)?;
+            self.prefill_batch_t1 = self.record_body_slice(hdr, BodyKind::Prefill, 1)?;
+            if self.df_enabled {
+                self.verify_commit_t1 = self.record_verify_commit(hdr, df, true)?;
+            }
+            self.has_dual_t1 = true;
+        } else {
+            self.has_dual_t1 = false;
+        }
+        self.active_use_t1 = false;
+
+        // --- Multi-Slot Continuous Batching + Multi-Slot DFlash2 Graphs ---
+        self.mb_decode = self.record_body_slice(hdr, BodyKind::MultiBatch, loop_depth)?;
+        if dual_t1 {
+            self.mb_decode_t1 = self.record_body_slice(hdr, BodyKind::MultiBatch, 1)?;
+        }
+        self.mb_head = self.record_mb_head(hdr)?;
+        if self.df_enabled {
+            self.mb_verify_commit = self.record_mb_verify_commit(hdr, false)?;
+            if dual_t1 {
+                self.mb_verify_commit_t1 = self.record_mb_verify_commit(hdr, true)?;
+            }
+            self.mb_df_commit = self.record_df_commit(hdr, df, Some(sb + scratch::MB_DESC))?;
+            self.mb_df_draft_b4 = self.record_df_draft(hdr, df, DfDraftMode::MultiBatch { k_blk: 4 })?;
+            self.mb_df_draft_b8 = self.record_df_draft(hdr, df, DfDraftMode::MultiBatch { k_blk: 8 })?;
+        }
+
+        // --- High-Throughput Tensor Core Large-Batch Prefill Graph (`T=1`, B <= pf.cap) ---
+        if self.pf.cap > 0 {
+            self.record_pf_large_graphs(hdr, df)?;
+        }
+
+        // --- Ring-0 27-layer Qwen4-VL Vision Encoder (`vit_body`, 196 SKED-chained QMDs) ---
+        if self.vis_enabled {
+            self.vit_body = self.record_vit_body()?;
+        }
+
+        let qmd_count = self.recorded_qmds;
+
+        // Sync all QMD + CB0 descriptors ONCE into GDDR7 VRAM!
+        self.rt.sync_graphs_to_vram(bar0, bar1)?;
+        self.graph_ready = true;
+
+        // Warmup + exact GPU timing summary
+        let pkt = Self::make_scalar_pkt(0, 0.0, 1, 16, 0, 1, 1, 0);
+        self.rt.upload_vram_dma(bar0, bar1, sb + scratch::SCALARS, &pkt)?;
+        let _ = self.rt.submit_slices_and_wait(bar0, bar1, &[self.decode_body, self.decode_head], 500_000_000)?;
+        let dt_both = self.rt.submit_slices_and_wait(bar0, bar1, &[self.decode_body, self.decode_head], 500_000_000)?;
+        let dt_pf16 = self.rt.submit_slices_and_wait(bar0, bar1, &[self.prefill_batch], 2_000_000_000)?;
+        let mut dt_vb = 0u64;
+        let mut dt_vh = 0u64;
+        let mut dt_vc = 0u64;
+        let mut dt_df = 0u64;
+        if self.df_enabled {
+            let pkt8 = Self::make_scalar_pkt(0, 0.0, 1, 8, 1, 4, 4, 0);
+            self.rt.upload_vram_dma(bar0, bar1, sb + scratch::SCALARS, &pkt8)?;
+            dt_vb = self.rt.submit_slices_and_wait(bar0, bar1, &[self.prefill_batch], 2_000_000_000)?;
+            dt_vh = self.rt.submit_slices_and_wait(bar0, bar1, &[self.verify_head], 2_000_000_000)?;
+            dt_vc = self.rt.submit_slices_and_wait(bar0, bar1, &[self.verify_commit], 500_000_000)?;
+            dt_df = self.rt.submit_slices_and_wait(bar0, bar1, &[self.df_draft], 500_000_000)?;
+        }
+        let mut dt_t1_dec = 0u64;
+        let mut dt_t1_vb = 0u64;
+        if self.has_dual_t1 {
+            let pkt1 = Self::make_scalar_pkt(0, 0.0, 1, 8, 1, 4, 4, 0);
+            self.rt.upload_vram_dma(bar0, bar1, sb + scratch::SCALARS, &pkt1)?;
+            dt_t1_dec = self.rt.submit_slices_and_wait(bar0, bar1, &[self.decode_body_t1, self.decode_head], 500_000_000)?;
+            dt_t1_vb = self.rt.submit_slices_and_wait(bar0, bar1, &[self.prefill_batch_t1], 2_000_000_000)?;
+        }
+        let mut dt_pf_large = 0u64;
+        if self.pf.cap > 0 {
+            let pkt_pf = Self::make_scalar_pkt(0, 0.0, 1, self.pf.cap, 0, 0, self.pf.cap, 0);
+            self.rt.upload_vram_dma(bar0, bar1, sb + scratch::SCALARS, &pkt_pf)?;
+            dt_pf_large = self.rt.submit_slices_and_wait(bar0, bar1, &[self.pf_large_body], 4_000_000_000)?;
+        }
+        self.rt.memset_vram_dma(bar0, bar1, self.gdn_s_va, self.gdn_s_bytes, 0)?;
+        self.rt.memset_vram_dma(bar0, bar1, self.gdn_conv_va, self.gdn_conv_bytes, 0)?;
+        self.rt.memset_vram_dma(bar0, bar1, self.ple_conv_va, self.ple_conv_bytes, 0)?;
+        if self.pf.cap > 0 {
+            kprintln!(
+                "[q4]   GPU profile (TC prefill B={}): {}us ({} tok/s)",
+                self.pf.cap,
+                dt_pf_large / 1000,
+                if dt_pf_large > 0 { (self.pf.cap as u64) * 1_000_000_000 / dt_pf_large } else { 0 },
+            );
+        }
+
+        if self.vis_enabled {
+            let mut vsc = [0u8; 16];
+            vsc[0..4].copy_from_slice(&1024u32.to_le_bytes());
+            vsc[4..8].copy_from_slice(&256u32.to_le_bytes());
+            vsc[8..12].copy_from_slice(&32u32.to_le_bytes());
+            vsc[12..16].copy_from_slice(&32u32.to_le_bytes());
+            self.rt
+                .upload_vram_dma(bar0, bar1, self.vis_scratch_va + vis::SCALARS, &vsc)?;
+            let dt_vis = self
+                .rt
+                .submit_slices_and_wait(bar0, bar1, &[self.vit_body], 4_000_000_000)?;
+            kprintln!(
+                "[q4]   GPU profile (Ring-0 ViT 512x512 N=1024->256 tok): {}us ({}.{} ms)",
+                dt_vis / 1000,
+                dt_vis / 1_000_000,
+                (dt_vis % 1_000_000) / 100_000,
+            );
+        }
+
+        kprintln!(
+            "[q4]   pre-recorded Qwen4+DF2 graphs: {} sm_120a QMDs (SKED-chained, df2={}, loop_T={}, dual_t1={}, gdn_slots={})",
+            qmd_count,
+            self.df_enabled,
+            self.loop_depth,
+            self.has_dual_t1,
+            self.n_gdn_active,
+        );
+        kprintln!(
+            "[q4]   GPU profile (T={}): dec1={}us ({} tok/s) | pf16={}us | ver8={}+{}us + commit={}us | df2_draft={}us",
+            self.loop_depth,
+            dt_both / 1000,
+            if dt_both > 0 { 1_000_000_000 / dt_both } else { 0 },
+            dt_pf16 / 1000,
+            dt_vb / 1000,
+            dt_vh / 1000,
+            dt_vc / 1000,
+            dt_df / 1000,
+        );
+        if self.has_dual_t1 {
+            kprintln!(
+                "[q4]   GPU profile (T=1 dual): dec1={}us ({} tok/s) | ver8={}us",
+                dt_t1_dec / 1000,
+                if dt_t1_dec > 0 { 1_000_000_000 / dt_t1_dec } else { 0 },
+                dt_t1_vb / 1000,
+            );
+        }
+        Ok(qmd_count)
+    }
+
+    pub fn shutdown(self, bar0: &MmioRegion, session: &mut chaos::gb202::gsp::GspSession) {
+        self.rt.shutdown(bar0, session);
+    }
+}

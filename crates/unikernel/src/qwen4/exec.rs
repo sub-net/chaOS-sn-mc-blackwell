@@ -1,0 +1,790 @@
+//! Runtime session, slot, prefix-cache, and step execution methods for [`Qwen4Engine`].
+
+use chaos::gb202::exec::ExecError;
+use chaos::gb202::runtime::{BlackwellRuntime, GraphSlice};
+use chaos::pci::MmioRegion;
+use inference::format::DF2_NUM_LAYERS;
+use inference::kernels::{
+    MAX_BATCH_SLOTS, MbBatchDesc, PREFILL_MAX_BATCH, df, param_bytes, scratch,
+};
+
+use super::{ActiveSlot, PrefixSlot, Qwen4Engine};
+
+impl Qwen4Engine {
+    #[inline]
+    pub(super) fn active_decode_body(&self) -> GraphSlice {
+        if self.active_use_t1 && self.has_dual_t1 {
+            self.decode_body_t1
+        } else {
+            self.decode_body
+        }
+    }
+
+    #[inline]
+    pub(super) fn active_prefill_batch(&self) -> GraphSlice {
+        if self.active_use_t1 && self.has_dual_t1 {
+            self.prefill_batch_t1
+        } else {
+            self.prefill_batch
+        }
+    }
+
+    #[inline]
+    pub(super) fn active_verify_commit(&self) -> GraphSlice {
+        if self.active_use_t1 && self.has_dual_t1 {
+            self.verify_commit_t1
+        } else {
+            self.verify_commit
+        }
+    }
+
+    #[inline]
+    fn active_mb_decode(&self, use_t1: bool) -> GraphSlice {
+        if use_t1 && self.has_dual_t1 {
+            self.mb_decode_t1
+        } else {
+            self.mb_decode
+        }
+    }
+
+    /// Validate a unique set of active slots against `use_t1` and KV headroom, then populate `desc`.
+    fn validate_and_fill_mb_lanes(
+        &self,
+        desc: &mut MbBatchDesc,
+        lane_slots: &[u32],
+        use_t1: bool,
+        tokens_needed: u32,
+        accept_len: u32,
+    ) -> Result<(), ExecError> {
+        let eff_use_t1 = use_t1 && self.has_dual_t1;
+        let mut seen_slots = 0u16;
+        for (lane, &sid_u32) in lane_slots.iter().enumerate() {
+            let sid = sid_u32 as usize;
+            if sid >= self.num_active_slots
+                || !self.active_slots[sid].allocated
+                || (seen_slots & (1u16 << sid)) != 0
+            {
+                return Err(ExecError::MissingStaticInfo);
+            }
+            seen_slots |= 1u16 << sid;
+            let sl = self.active_slots[sid];
+            if sl.use_t1 != eff_use_t1 {
+                return Err(ExecError::MissingStaticInfo);
+            }
+            if sl.pos.saturating_add(tokens_needed) > sl.max_seq {
+                return Err(ExecError::DmaOutOfMemory);
+            }
+            sl.fill_mb_lane(desc, lane, accept_len);
+        }
+        Ok(())
+    }
+
+    /// Handle `MsgType::SessionReset`: zero GDN + PLE recurrent states, select per-request T=1/T=3, and set sampling params.
+    pub fn reset_session(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        temp: f32,
+        seed: u64,
+        req_loop_depth: u32,
+    ) -> Result<(), ExecError> {
+        self.reset_active_slot(bar0, bar1, 0, temp, seed, req_loop_depth)
+    }
+
+    /// Return `(num_prefix_slots, max_seq_len, kv_token_bytes, prefix_max_seq, num_active_slots, pf_cap, aux_slot_max_seq)`.
+    pub fn cache_info(&self) -> (u32, u32, u32, u32, u32, u32, u32) {
+        (
+            self.num_prefix_slots as u32,
+            self.max_seq_len,
+            self.kv_token_bytes,
+            self.prefix_max_seq,
+            self.num_active_slots as u32,
+            self.pf.cap,
+            self.aux_slot_max_seq,
+        )
+    }
+
+    /// Configure 3D mRoPE positions (`[count, 3] u32`, up to 4096 tokens) for the next
+    /// prefill batch on slot 0 and update `rope_delta` for subsequent 1D decode steps.
+    pub fn set_mrope(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot_id: u32,
+        rope_delta: i32,
+        pos_thw_bytes: &[u8],
+    ) -> Result<(), ExecError> {
+        let sid = slot_id as usize;
+        if !self.graph_ready
+            || sid >= self.num_active_slots
+            || !self.active_slots[sid].allocated
+            || pos_thw_bytes.len() > 4096 * 12
+            || (sid != 0 && !pos_thw_bytes.is_empty())
+        {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        if !pos_thw_bytes.is_empty() {
+            self.rt
+                .upload_vram_dma(bar0, bar1, self.scratch_va + scratch::MROPE_POS, pos_thw_bytes)?;
+            self.mrope_active = true;
+        } else if sid == 0 {
+            self.mrope_active = false;
+        }
+        self.active_slots[sid].rope_delta = rope_delta;
+        if sid == 0 {
+            self.rope_delta = rope_delta;
+        }
+        Ok(())
+    }
+
+    /// Reset any active concurrent sequence slot `0..num_active_slots`.
+    pub fn reset_active_slot(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot_id: u32,
+        temp: f32,
+        seed: u64,
+        req_loop_depth: u32,
+    ) -> Result<(), ExecError> {
+        let sid = slot_id as usize;
+        if !self.graph_ready || sid >= self.num_active_slots || !self.active_slots[sid].allocated {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let inv_temp = if temp > 1e-5 { 1.0 / temp } else { 0.0 };
+        let eff_seed = seed.max(1);
+        let use_t1 = self.has_dual_t1 && req_loop_depth == 1;
+        let gdn_s_va = self.active_slots[sid].gdn_s_va;
+        let gdn_conv_va = self.active_slots[sid].gdn_conv_va;
+        let ple_conv_va = self.active_slots[sid].ple_conv_va;
+        let df_k_va = self.active_slots[sid].df_k_ring_va;
+        let df_v_va = self.active_slots[sid].df_v_ring_va;
+        self.rt.memset_vram_dma(bar0, bar1, gdn_s_va, self.gdn_s_bytes, 0)?;
+        self.rt.memset_vram_dma(bar0, bar1, gdn_conv_va, self.gdn_conv_bytes, 0)?;
+        self.rt.memset_vram_dma(bar0, bar1, ple_conv_va, self.ple_conv_bytes, 0)?;
+        if self.df_enabled {
+            let df_ring_len = (DF2_NUM_LAYERS as u64) * self.df_ring_layer_stride;
+            self.rt.memset_vram_dma(bar0, bar1, df_k_va, df_ring_len, 0)?;
+            self.rt.memset_vram_dma(bar0, bar1, df_v_va, df_ring_len, 0)?;
+        }
+        let sl = &mut self.active_slots[sid];
+        sl.pos = 0;
+        sl.rope_delta = 0;
+        sl.inv_temp = inv_temp;
+        sl.rng_seed = eff_seed;
+        sl.use_t1 = use_t1;
+        if sid == 0 {
+            self.pos = 0;
+            self.rope_delta = 0;
+            self.mrope_active = false;
+            self.inv_temp = inv_temp;
+            self.rng_seed = eff_seed;
+            self.active_use_t1 = use_t1;
+        }
+        Ok(())
+    }
+
+    /// Restore a GDDR7 prefix-cache slot directly into active batch slot `active_slot_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore_prefix_to_slot(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        active_slot_id: u32,
+        cache_slot_id: u32,
+        temp: f32,
+        seed: u64,
+        req_loop_depth: u32,
+    ) -> Result<(u32, u64), ExecError> {
+        let aid = active_slot_id as usize;
+        let cid = cache_slot_id as usize;
+        if !self.graph_ready
+            || aid >= self.num_active_slots
+            || !self.active_slots[aid].allocated
+            || cid >= self.num_prefix_slots
+        {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let cslot = self.prefix_slots[cid];
+        let aslot = self.active_slots[aid];
+        let want_t1 = self.has_dual_t1 && req_loop_depth == 1;
+        if !cslot.valid || cslot.use_t1 != want_t1 || cslot.saved_pos > aslot.max_seq {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let dt_ns = self.copy_slot_vram_state(bar0, bar1, aslot, cslot, cslot.saved_pos, want_t1, false)?;
+        let inv_temp = if temp > 1e-5 { 1.0 / temp } else { 0.0 };
+        let eff_seed = seed.max(1);
+        let sl = &mut self.active_slots[aid];
+        sl.pos = cslot.saved_pos;
+        sl.rope_delta = 0;
+        sl.inv_temp = inv_temp;
+        sl.rng_seed = eff_seed;
+        sl.use_t1 = want_t1;
+        if aid == 0 {
+            self.pos = cslot.saved_pos;
+            self.rope_delta = 0;
+            self.mrope_active = false;
+            self.inv_temp = inv_temp;
+            self.rng_seed = eff_seed;
+            self.active_use_t1 = want_t1;
+        }
+        Ok((cslot.saved_pos, dt_ns))
+    }
+
+    /// Execute one batched forward + sample step across `1..=8` independent active slots simultaneously.
+    pub fn step_multi_batch(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        pairs_bytes: &[u8],
+        lane_slots: &[u32],
+        use_t1: bool,
+    ) -> Result<([u32; MAX_BATCH_SLOTS], u64), ExecError> {
+        let hdr = self.header.ok_or(ExecError::MissingStaticInfo)?;
+        let pair_sz = hdr.pair_bytes();
+        let b = lane_slots.len();
+        if !self.graph_ready || b == 0 || b > MAX_BATCH_SLOTS || pairs_bytes.len() < b * pair_sz {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let mut desc = MbBatchDesc {
+            batch_size: b as u32,
+            tokens_per_lane: 1,
+            verify_mode: 0,
+            ..Default::default()
+        };
+        self.validate_and_fill_mb_lanes(&mut desc, lane_slots, use_t1, 1, 1)?;
+
+        self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::B_PAIRS_BF16, &pairs_bytes[..b * pair_sz])?;
+        let pkt = Self::make_scalar_pkt(0, 0.0, 1, b as u32, 0, 0, b as u32, 0);
+        self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
+        self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::MB_DESC, param_bytes(&desc))?;
+
+        let body = self.active_mb_decode(use_t1);
+        let dt_ns = if self.df_enabled {
+            self.rt.submit_slices_and_wait(bar0, bar1, &[body, self.mb_head, self.mb_df_commit], 2_000_000_000)?
+        } else {
+            self.rt.submit_slices_and_wait(bar0, bar1, &[body, self.mb_head], 2_000_000_000)?
+        };
+
+        let mut raw = [0u8; MAX_BATCH_SLOTS * 4];
+        self.rt.download_vram_dma(bar0, bar1, self.df_va + df::OUT_ARGMAX, &mut raw)?;
+        let mut out_toks = [0u32; MAX_BATCH_SLOTS];
+        for bi in 0..b {
+            out_toks[bi] = u32::from_le_bytes(raw[bi * 4..bi * 4 + 4].try_into().unwrap());
+            let sid = lane_slots[bi] as usize;
+            self.active_slots[sid].pos += 1;
+            if sid == 0 {
+                self.pos = self.active_slots[0].pos;
+            }
+        }
+        Ok((out_toks, dt_ns))
+    }
+
+    /// Batched prefill directly on any active slot `slot_id` (`<= 32` tokens/chunk, updates DF2 rings too).
+    pub fn step_slot_prefill(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot_id: u32,
+        pairs_bytes: &[u8],
+        token_count: u32,
+        want_sample: bool,
+    ) -> Result<(u32, u64), ExecError> {
+        let hdr = self.header.ok_or(ExecError::MissingStaticInfo)?;
+        let sid = slot_id as usize;
+        if !self.graph_ready
+            || sid >= self.num_active_slots
+            || !self.active_slots[sid].allocated
+            || token_count == 0
+        {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let pair_sz = hdr.pair_bytes();
+        let total = token_count as usize;
+        if pairs_bytes.len() < total * pair_sz {
+            return Err(ExecError::DmaOutOfMemory);
+        }
+        if self.active_slots[sid].pos.saturating_add(token_count) > self.active_slots[sid].max_seq {
+            return Err(ExecError::DmaOutOfMemory);
+        }
+        let body = self.active_mb_decode(self.active_slots[sid].use_t1);
+
+        let mut total_gpu_ns = 0u64;
+        let mut out_tok = 0u32;
+        let mut idx = 0usize;
+        while idx < total {
+            let batch = (total - idx).min(PREFILL_MAX_BATCH);
+            let is_last = idx + batch == total;
+            let sl = self.active_slots[sid];
+            let mut desc = MbBatchDesc {
+                batch_size: 1,
+                tokens_per_lane: batch as u32,
+                verify_mode: 0,
+                ..Default::default()
+            };
+            sl.fill_mb_lane(&mut desc, 0, batch as u32);
+
+            let chunk = &pairs_bytes[idx * pair_sz..(idx + batch) * pair_sz];
+            self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::B_PAIRS_BF16, chunk)?;
+            let pkt = Self::make_scalar_pkt(0, 0.0, 1, batch as u32, 0, 0, batch as u32, 0);
+            self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
+            self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::MB_DESC, param_bytes(&desc))?;
+
+            let dt = match (is_last && want_sample, self.df_enabled) {
+                (true, true) => self.rt.submit_slices_and_wait(bar0, bar1, &[body, self.mb_head, self.mb_df_commit], 2_000_000_000)?,
+                (true, false) => self.rt.submit_slices_and_wait(bar0, bar1, &[body, self.mb_head], 2_000_000_000)?,
+                (false, true) => self.rt.submit_slices_and_wait(bar0, bar1, &[body, self.mb_df_commit], 2_000_000_000)?,
+                (false, false) => self.rt.submit_slices_and_wait(bar0, bar1, &[body], 2_000_000_000)?,
+            };
+            total_gpu_ns = total_gpu_ns.saturating_add(dt);
+            if is_last && want_sample {
+                let mut raw = [0u8; 4];
+                self.rt.download_vram_dma(
+                    bar0,
+                    bar1,
+                    self.df_va + df::OUT_ARGMAX + ((batch - 1) as u64) * 4,
+                    &mut raw,
+                )?;
+                out_tok = u32::from_le_bytes(raw);
+            }
+            self.active_slots[sid].pos += batch as u32;
+            if sid == 0 {
+                self.pos = self.active_slots[0].pos;
+            }
+            idx += batch;
+        }
+        Ok((out_tok, total_gpu_ns))
+    }
+
+    /// Multi-slot batched DFlash2 draft across `1..=4` active slots (`k_blk = 4` or `8`, `L * k_blk <= 16`).
+    pub fn step_mb_df_draft(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        lane_slots: &[u32],
+        anchor_ids: &[u32],
+        anchors_bf16: &[u8],
+        k_blk: u32,
+    ) -> Result<([[u32; 7]; MAX_BATCH_SLOTS], u64), ExecError> {
+        let hdr = self.header.ok_or(ExecError::MissingStaticInfo)?;
+        let emb_bytes = hdr.embed_bytes();
+        let l_cnt = lane_slots.len();
+        if !self.graph_ready
+            || !self.df_enabled
+            || l_cnt == 0
+            || l_cnt > MAX_BATCH_SLOTS
+            || (k_blk != 4 && k_blk != 8)
+            || (l_cnt as u32) * k_blk > PREFILL_MAX_BATCH as u32
+            || anchor_ids.len() < l_cnt
+            || anchors_bf16.len() < l_cnt * emb_bytes
+        {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let mut desc = MbBatchDesc {
+            batch_size: l_cnt as u32,
+            tokens_per_lane: k_blk,
+            verify_mode: 0,
+            ..Default::default()
+        };
+        for (li, &sid_u32) in lane_slots.iter().enumerate() {
+            let sid = sid_u32 as usize;
+            if sid >= self.num_active_slots || !self.active_slots[sid].allocated {
+                return Err(ExecError::MissingStaticInfo);
+            }
+            let sl = self.active_slots[sid];
+            desc.pos[li] = sl.pos;
+            desc.kv_max_seq[li] = sl.max_seq;
+            desc.anchor_id[li] = anchor_ids[li];
+            desc.df_k_ring_base[li] = sl.df_k_ring_va;
+            desc.df_v_ring_base[li] = sl.df_v_ring_va;
+        }
+        let total_b = (l_cnt as u32) * k_blk;
+        for &aid in &anchor_ids[..l_cnt] {
+            self.note_df_ctx_token(bar0, bar1, aid)?;
+        }
+        self.rt.upload_vram_dma(bar0, bar1, self.df_va + df::ANCHOR_BF16, &anchors_bf16[..l_cnt * emb_bytes])?;
+        let pkt = Self::make_scalar_pkt(0, 0.0, 1, total_b, 0, 0, total_b, 0);
+        self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
+        self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::MB_DESC, param_bytes(&desc))?;
+
+        let draft_s = if k_blk == 4 { self.mb_df_draft_b4 } else { self.mb_df_draft_b8 };
+        let dt_ns = self.rt.submit_slices_and_wait(bar0, bar1, &[draft_s], 1_000_000_000)?;
+
+        let mut raw = [0u8; MAX_BATCH_SLOTS * 8 * 4];
+        self.rt.download_vram_dma(bar0, bar1, self.df_va + df::DRAFT_IDS, &mut raw)?;
+        let mut out = [[0u32; 7]; MAX_BATCH_SLOTS];
+        for li in 0..l_cnt {
+            for d in 0..(k_blk as usize - 1) {
+                let off = (li * 8 + d) * 4;
+                out[li][d] = u32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
+            }
+        }
+        Ok((out, dt_ns))
+    }
+
+    /// Multi-slot batched DFlash2 verify + commit across `1..=4` active slots (`k_blk = 4` or `8`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_mb_df_verify(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        lane_slots: &[u32],
+        pairs_bytes: &[u8],
+        draft_ids: &[[u32; 7]; MAX_BATCH_SLOTS],
+        k_blk: u32,
+        use_t1: bool,
+    ) -> Result<([u32; MAX_BATCH_SLOTS], [[u32; 8]; MAX_BATCH_SLOTS], u64), ExecError> {
+        let hdr = self.header.ok_or(ExecError::MissingStaticInfo)?;
+        let pair_sz = hdr.pair_bytes();
+        let l_cnt = lane_slots.len();
+        let total_b = (l_cnt as u32) * k_blk;
+        if !self.graph_ready
+            || !self.df_enabled
+            || l_cnt == 0
+            || l_cnt > MAX_BATCH_SLOTS
+            || (k_blk != 4 && k_blk != 8)
+            || total_b > PREFILL_MAX_BATCH as u32
+            || pairs_bytes.len() < (total_b as usize) * pair_sz
+        {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let mut desc = MbBatchDesc {
+            batch_size: l_cnt as u32,
+            tokens_per_lane: k_blk,
+            verify_mode: 1,
+            ..Default::default()
+        };
+        self.validate_and_fill_mb_lanes(&mut desc, lane_slots, use_t1, k_blk, 0)?;
+
+        // Pack IPC-supplied draft_ids into stride-8 per lane for k_mb_df_check_accept!
+        let mut dids_gpu = [0u32; MAX_BATCH_SLOTS * 8];
+        for li in 0..l_cnt {
+            for d in 0..7 {
+                dids_gpu[li * 8 + d] = draft_ids[li][d];
+            }
+        }
+
+        // Fused single-submit Verify + On-GPU CheckAccept + Commit + DF2 Ring Update!
+        self.rt.upload_vram_dma(
+            bar0,
+            bar1,
+            self.scratch_va + scratch::B_PAIRS_BF16,
+            &pairs_bytes[..(total_b as usize) * pair_sz],
+        )?;
+        self.rt.upload_vram_dma(
+            bar0,
+            bar1,
+            self.df_va + df::DRAFT_IDS,
+            param_bytes(&dids_gpu),
+        )?;
+        let pkt = Self::make_scalar_pkt(0, 0.0, 1, total_b, 1, 0, total_b, 0);
+        self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
+        self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::MB_DESC, param_bytes(&desc))?;
+        let body = self.active_mb_decode(use_t1);
+        let vc_s = if use_t1 && self.has_dual_t1 {
+            self.mb_verify_commit_t1
+        } else {
+            self.mb_verify_commit
+        };
+        let dt_total = self.rt.submit_slices_and_wait(
+            bar0,
+            bar1,
+            &[body, self.mb_head, vc_s, self.mb_df_commit],
+            2_000_000_000,
+        )?;
+
+        let mut raw = [0u8; PREFILL_MAX_BATCH * 4];
+        self.rt.download_vram_dma(bar0, bar1, self.df_va + df::OUT_ARGMAX, &mut raw)?;
+
+        let mut acc_lens = [0u32; MAX_BATCH_SLOTS];
+        let mut out_toks = [[0u32; 8]; MAX_BATCH_SLOTS];
+        for li in 0..l_cnt {
+            for t in 0..(k_blk as usize) {
+                let idx = (li * (k_blk as usize) + t) * 4;
+                out_toks[li][t] = u32::from_le_bytes(raw[idx..idx + 4].try_into().unwrap());
+            }
+            let mut acc = 1u32;
+            while acc < k_blk {
+                let d = (acc - 1) as usize;
+                if out_toks[li][d] == draft_ids[li][d] {
+                    acc += 1;
+                } else {
+                    break;
+                }
+            }
+            acc_lens[li] = acc;
+            let sid = lane_slots[li] as usize;
+            self.active_slots[sid].pos += acc;
+            if sid == 0 {
+                self.pos = self.active_slots[0].pos;
+            }
+        }
+        Ok((acc_lens, out_toks, dt_total))
+    }
+
+    /// Unified CE DMA transfer between any `ActiveSlot` and a GDDR7 `PrefixSlot` (`save=true`:
+    /// active -> prefix; `save=false`: prefix -> active). Uses `hdr.num_kv_heads` and flushes in
+    /// 128-op chunks so large head counts never drop DMA copies.
+    #[allow(clippy::too_many_arguments)]
+    fn copy_slot_vram_state(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        aslot: ActiveSlot,
+        cslot: PrefixSlot,
+        pos: u32,
+        use_t1: bool,
+        save: bool,
+    ) -> Result<u64, ExecError> {
+        let kv_heads = self.header.map(|h| h.num_kv_heads as usize).unwrap_or(2);
+        let n_gdn = if use_t1 { self.n_gdn_t1 } else { self.n_gdn_total } as u64;
+        let n_qsa = if use_t1 { self.n_qsa_t1 } else { self.n_qsa_total } as usize;
+        let gdn_s_len = n_gdn * self.gdn_layer_s_bytes;
+        let gdn_conv_len = n_gdn * self.gdn_layer_conv_bytes;
+        let ple_len = self.ple_conv_bytes;
+        let df_ring_len = (DF2_NUM_LAYERS as u64) * self.df_ring_layer_stride;
+
+        let t0 = chaos::time::now_ns();
+        let mut ops = [(0u64, 0u64, 0u64); 128];
+        let mut n_ops = 0usize;
+        let mut enqueue = |rt: &mut BlackwellRuntime, a: u64, c: u64, len: u64| -> Result<(), ExecError> {
+            if len == 0 {
+                return Ok(());
+            }
+            if n_ops == ops.len() {
+                rt.copy_vram_dma_batch(bar0, bar1, &ops[..n_ops])?;
+                n_ops = 0;
+            }
+            ops[n_ops] = if save { (c, a, len) } else { (a, c, len) };
+            n_ops += 1;
+            Ok(())
+        };
+
+        enqueue(&mut self.rt, aslot.gdn_s_va, cslot.gdn_s_va, gdn_s_len)?;
+        enqueue(&mut self.rt, aslot.gdn_conv_va, cslot.gdn_conv_va, gdn_conv_len)?;
+        enqueue(&mut self.rt, aslot.ple_conv_va, cslot.ple_conv_va, ple_len)?;
+        if self.df_enabled {
+            enqueue(&mut self.rt, aslot.df_k_ring_va, cslot.df_k_ring_va, df_ring_len)?;
+            enqueue(&mut self.rt, aslot.df_v_ring_va, cslot.df_v_ring_va, df_ring_len)?;
+        }
+
+        let active_head_stride = (aslot.max_seq as u64) * (self.kv_token_bytes as u64);
+        let cache_head_stride = (self.prefix_max_seq as u64) * (self.kv_token_bytes as u64);
+        let copy_len = (pos as u64) * (self.kv_token_bytes as u64);
+        if copy_len > 0 {
+            let n_heads = n_qsa * kv_heads;
+            for h in 0..n_heads {
+                let a_off = (h as u64) * active_head_stride;
+                let c_off = (h as u64) * cache_head_stride;
+                enqueue(&mut self.rt, aslot.k_cache_va + a_off, cslot.k_cache_va + c_off, copy_len)?;
+                enqueue(&mut self.rt, aslot.v_cache_va + a_off, cslot.v_cache_va + c_off, copy_len)?;
+            }
+        }
+        if n_ops > 0 {
+            self.rt.copy_vram_dma_batch(bar0, bar1, &ops[..n_ops])?;
+        }
+        Ok(chaos::time::now_ns().saturating_sub(t0))
+    }
+
+    /// Snapshot active slot `active_slot_id` GDN/PLE/DFlash2/QSA-KV state into GDDR7 prefix cache slot `slot_id`.
+    pub fn save_prefix_slot_from_active(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot_id: u32,
+        active_slot_id: u32,
+    ) -> Result<(u32, u64), ExecError> {
+        let idx = slot_id as usize;
+        let aid = active_slot_id as usize;
+        if !self.graph_ready
+            || idx >= self.num_prefix_slots
+            || aid >= self.num_active_slots
+            || !self.active_slots[aid].allocated
+        {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let aslot = self.active_slots[aid];
+        let pos = if aid == 0 { self.pos } else { aslot.pos };
+        let use_t1 = if aid == 0 { self.active_use_t1 } else { aslot.use_t1 };
+        let rope_delta = if aid == 0 { self.rope_delta } else { aslot.rope_delta };
+        if pos == 0 || pos > self.prefix_max_seq || rope_delta != 0 {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let cslot = self.prefix_slots[idx];
+        let dt_ns = self.copy_slot_vram_state(bar0, bar1, aslot, cslot, pos, use_t1, true)?;
+        self.prefix_slots[idx].saved_pos = pos;
+        self.prefix_slots[idx].use_t1 = use_t1;
+        self.prefix_slots[idx].valid = true;
+        Ok((pos, dt_ns))
+    }
+
+    /// Restore a GDDR7 prefix cache slot into active session state and configure sampling params.
+    pub fn restore_prefix_slot(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot_id: u32,
+        temp: f32,
+        seed: u64,
+        req_loop_depth: u32,
+    ) -> Result<(u32, u64), ExecError> {
+        self.restore_prefix_to_slot(bar0, bar1, 0, slot_id, temp, seed, req_loop_depth)
+    }
+
+    /// Execute one or more tokens from the bulk `(embed_bf16[2*H B], ple_bf16[2*H B])` array.
+    pub fn step_tokens(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        pairs_bytes: &[u8],
+        token_count: u32,
+        want_sample: bool,
+    ) -> Result<(u32, u64), ExecError> {
+        let hdr = self.header.ok_or(ExecError::MissingStaticInfo)?;
+        if !self.graph_ready || token_count == 0 {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let pair_sz = hdr.pair_bytes();
+        let total = token_count as usize;
+        if pairs_bytes.len() < total * pair_sz {
+            return Err(ExecError::DmaOutOfMemory);
+        }
+        if self.pos.saturating_add(token_count) > self.max_seq_len {
+            return Err(ExecError::DmaOutOfMemory);
+        }
+
+        let mrope_active = core::mem::take(&mut self.mrope_active);
+        let prefill_s = self.active_prefill_batch();
+        let decode_s = self.active_decode_body();
+        let mut total_gpu_ns = 0u64;
+        let prefill_end = if want_sample { total - 1 } else { total };
+        if mrope_active && (prefill_end == 0 || prefill_end > PREFILL_MAX_BATCH) {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let mut idx = 0usize;
+
+        while idx < prefill_end {
+            let rem = prefill_end - idx;
+            let use_mrope = mrope_active && idx == 0;
+            if rem >= 2 || use_mrope {
+                let batch = rem.min(PREFILL_MAX_BATCH);
+                let chunk = &pairs_bytes[idx * pair_sz..(idx + batch) * pair_sz];
+                self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::B_PAIRS_BF16, chunk)?;
+
+                let mrope_mode = if use_mrope { 1u32 } else { 0u32 };
+                let pkt = Self::make_scalar_pkt_rope(
+                    self.pos,
+                    self.inv_temp,
+                    0,
+                    batch as u32,
+                    0,
+                    0,
+                    batch as u32,
+                    0,
+                    self.rope_delta,
+                    mrope_mode,
+                );
+                self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
+
+                let dt = if self.df_enabled {
+                    self.rt.submit_slices_and_wait(
+                        bar0,
+                        bar1,
+                        &[prefill_s, self.df_commit],
+                        2_000_000_000,
+                    )?
+                } else {
+                    self.rt.submit_slices_and_wait(bar0, bar1, &[prefill_s], 2_000_000_000)?
+                };
+                total_gpu_ns = total_gpu_ns.saturating_add(dt);
+                self.pos += batch as u32;
+                self.active_slots[0].pos = self.pos;
+                idx += batch;
+            } else {
+                let pair = &pairs_bytes[idx * pair_sz..(idx + 1) * pair_sz];
+                self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::EMBED_BF16, pair)?;
+
+                let pkt = Self::make_scalar_pkt_rope(
+                    self.pos,
+                    self.inv_temp,
+                    0,
+                    1,
+                    0,
+                    0,
+                    1,
+                    0,
+                    self.rope_delta,
+                    0,
+                );
+                self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
+
+                let dt = if self.df_enabled {
+                    self.rt.submit_slices_and_wait(
+                        bar0,
+                        bar1,
+                        &[decode_s, self.df_commit],
+                        500_000_000,
+                    )?
+                } else {
+                    self.rt.submit_slices_and_wait(bar0, bar1, &[decode_s], 500_000_000)?
+                };
+                total_gpu_ns = total_gpu_ns.saturating_add(dt);
+                self.pos += 1;
+                self.active_slots[0].pos = self.pos;
+                idx += 1;
+            }
+        }
+
+        let mut out_tok = 0u32;
+        if want_sample {
+            let pair = &pairs_bytes[(total - 1) * pair_sz..total * pair_sz];
+            self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::EMBED_BF16, pair)?;
+
+            let step_seed = self
+                .rng_seed
+                .wrapping_add((self.pos as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let pkt = Self::make_scalar_pkt_rope(
+                self.pos,
+                self.inv_temp,
+                step_seed,
+                1,
+                0,
+                0,
+                1,
+                0,
+                self.rope_delta,
+                0,
+            );
+            self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
+
+            let dt = if self.df_enabled {
+                self.rt.submit_slices_and_wait(
+                    bar0,
+                    bar1,
+                    &[decode_s, self.decode_head, self.df_commit],
+                    500_000_000,
+                )?
+            } else {
+                self.rt.submit_slices_and_wait(
+                    bar0,
+                    bar1,
+                    &[decode_s, self.decode_head],
+                    500_000_000,
+                )?
+            };
+            total_gpu_ns = total_gpu_ns.saturating_add(dt);
+            self.pos += 1;
+
+            let mut tok_bytes = [0u8; 4];
+            self.rt.download_vram_dma(
+                bar0,
+                bar1,
+                self.scratch_va + scratch::SCALAR_OUT_TOK,
+                &mut tok_bytes,
+            )?;
+            out_tok = u32::from_le_bytes(tok_bytes);
+        }
+        self.active_slots[0].pos = self.pos;
+        Ok((out_tok, total_gpu_ns))
+    }
+}
