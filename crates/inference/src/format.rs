@@ -207,7 +207,7 @@ impl ModelHeader {
         if bytes.len() < size_of::<Self>() {
             return None;
         }
-        if (bytes.as_ptr() as usize) % align_of::<Self>() != 0 {
+        if !(bytes.as_ptr() as usize).is_multiple_of(align_of::<Self>()) {
             return None;
         }
         // SAFETY: Alignment and length checked; `ModelHeader` is plain POD integers/floats.
@@ -378,8 +378,8 @@ pub fn ple_ngram_rows(
 /// Build a 256-entry lookup table mapping FP8 E4M3 bytes directly to scaled BF16 (`u16`).
 pub fn build_ple_lut(weight_scale: f32) -> [u16; 256] {
     let mut lut = [0u16; 256];
-    for i in 0..256 {
-        lut[i] = f32_to_bf16(fp8_e4m3_to_f32(i as u8) * weight_scale);
+    for (i, slot) in lut.iter_mut().enumerate() {
+        *slot = f32_to_bf16(fp8_e4m3_to_f32(i as u8) * weight_scale);
     }
     lut
 }

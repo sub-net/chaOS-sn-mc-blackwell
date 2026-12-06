@@ -5656,6 +5656,11 @@ impl Qwen4Engine {
 
         // Fused single-submit Verify + On-GPU CheckAccept + Commit + DF2 Ring Update!
         self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::B_PAIRS_BF16, &pairs_bytes[..byte_len])?;
+        let mut draft_bytes = [0u8; 28];
+        for (i, &id) in draft_ids.iter().enumerate() {
+            draft_bytes[i * 4..i * 4 + 4].copy_from_slice(&id.to_le_bytes());
+        }
+        self.rt.upload_vram_dma(bar0, bar1, self.df_va + df::DRAFT_IDS, &draft_bytes)?;
         let pkt = Self::make_scalar_pkt(self.pos, self.inv_temp, self.rng_seed, batch, 1, 0, batch, 0);
         self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
         let prefill_s = self.active_prefill_batch();

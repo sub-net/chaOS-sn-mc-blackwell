@@ -113,22 +113,21 @@ impl MappedModel {
             }
             // If host has plenty of free RAM (> ple_len + 8 GiB), trigger non-blocking kernel readahead
             // so PLE lookups hit RAM with THP instead of random NVMe faults.
-            if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
-                if let Some(avail_kb) = meminfo
+            if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo")
+                && let Some(avail_kb) = meminfo
                     .lines()
                     .find(|l| l.starts_with("MemAvailable:"))
                     .and_then(|l| l.split_whitespace().nth(1))
                     .and_then(|s| s.parse::<usize>().ok())
-                {
-                    let avail_bytes = avail_kb.saturating_mul(1024);
-                    if avail_bytes > ple_len.saturating_add(8 * 1024 * 1024 * 1024) {
-                        unsafe {
-                            libc::madvise(
-                                m.ptr.add(ple_off) as *mut libc::c_void,
-                                ple_len,
-                                libc::MADV_WILLNEED,
-                            );
-                        }
+            {
+                let avail_bytes = avail_kb.saturating_mul(1024);
+                if avail_bytes > ple_len.saturating_add(8 * 1024 * 1024 * 1024) {
+                    unsafe {
+                        libc::madvise(
+                            m.ptr.add(ple_off) as *mut libc::c_void,
+                            ple_len,
+                            libc::MADV_WILLNEED,
+                        );
                     }
                 }
             }
@@ -535,12 +534,13 @@ impl ShmClient {
         }
         // If an identical `(tokens, loop_depth)` is already cached, just refresh LRU.
         for slot in &mut self.prefix_slots {
-            if let Some(ent) = slot.as_mut() {
-                if ent.loop_depth == loop_depth && ent.tokens.as_slice() == tokens {
-                    self.prefix_clock = self.prefix_clock.wrapping_add(1);
-                    ent.last_used = self.prefix_clock;
-                    return Ok(0);
-                }
+            if let Some(ent) = slot.as_mut()
+                && ent.loop_depth == loop_depth
+                && ent.tokens.as_slice() == tokens
+            {
+                self.prefix_clock = self.prefix_clock.wrapping_add(1);
+                ent.last_used = self.prefix_clock;
+                return Ok(0);
             }
         }
         // Pick first empty slot, or evict least-recently-used slot.
@@ -589,6 +589,7 @@ impl ShmClient {
         Ok(dma_ns)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn step_prefill_range(
         &mut self,
         model: &MappedModel,
@@ -699,6 +700,7 @@ impl ShmClient {
     }
 
     /// Prefill `tokens` with GDDR7 prefix-cache lookup, restore, and block/boundary checkpointing.
+    #[allow(clippy::too_many_arguments)]
     pub fn prefill_cached(
         &mut self,
         model: &MappedModel,
@@ -723,10 +725,9 @@ impl ShmClient {
                     && clen > 0
                     && clen < n_tok
                     && tokens.starts_with(&ent.tokens)
+                    && best.is_none_or(|b| clen > b.1)
                 {
-                    if best.is_none_or(|b| clen > b.1) {
-                        best = Some((idx, clen, ent.prev2, ent.prev1));
-                    }
+                    best = Some((idx, clen, ent.prev2, ent.prev1));
                 }
             }
         }
@@ -920,43 +921,24 @@ impl ShmClient {
         Ok((next_tok, gpu_ns, np2, np1))
     }
 
-    /// Execute one DFlash2 speculative round (draft 7 + target verify B<=8) and return
-    /// `(accepted_tokens[1..=8], total_gpu_ns, new_prev2, new_prev1)`.
-    pub fn decode_dflash2(
+    /// Verify `batch - 1` candidate draft tokens starting from `anchor` via `STEP_MODE_DF_VERIFY`
+    /// without invoking `STEP_MODE_DF_DRAFT`, returning
+    /// `(accepted_tokens[1..=batch], dt_verify_ns, new_prev2, new_prev1)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_draft_tokens(
         &mut self,
         model: &MappedModel,
         prev2: u32,
         prev1: u32,
         anchor: u32,
+        draft_ids: &[u32; 7],
+        batch: usize,
         eos_id: u32,
-        max_emit: usize,
     ) -> Result<(Vec<u32>, u64, u32, u32), String> {
-        let batch = max_emit.clamp(2, 8);
+        let batch = batch.clamp(2, 8);
+        let pair_bytes = model.header().expect("validated header").pair_bytes();
 
-        let hdr = model.header().expect("validated header");
-        let embed_bytes = hdr.embed_bytes();
-        let pair_bytes = hdr.pair_bytes();
-
-        // 1. Draft 7 candidate tokens from `anchor`
-        {
-            let bulk = self.bulk_mut(embed_bytes);
-            model.fill_embed_only(anchor, bulk);
-        }
-        let mut dp = [0u8; 8];
-        dp[0..4].copy_from_slice(&anchor.to_le_bytes());
-        dp[4..8].copy_from_slice(&STEP_MODE_DF_DRAFT.to_le_bytes());
-        let dresp = self.rpc(MsgType::TokenStep, &dp, Duration::from_secs(30))?;
-        let drp = dresp.payload_slice();
-        if drp.len() < 36 {
-            return Err("truncated DfDraft reply".into());
-        }
-        let mut draft_ids = [0u32; 7];
-        for i in 0..7 {
-            draft_ids[i] = u32::from_le_bytes(drp[i * 4..i * 4 + 4].try_into().unwrap());
-        }
-        let dt_draft = u64::from_le_bytes(drp[28..36].try_into().unwrap());
-
-        // 2. Build (embed, ple) pairs for [anchor, draft_ids[0..batch-1]] in parallel and record rolling PLE history
+        // Build (embed, ple) pairs for [anchor, draft_ids[0..batch-1]] in parallel and record rolling PLE history
         let mut hist_after = [(eos_id, eos_id); 8];
         let mut triples = [(0u32, 0u32, 0u32); 8];
         {
@@ -978,12 +960,12 @@ impl ShmClient {
             model.fill_token_pairs_par(&triples[..batch], bulk);
         }
 
-        // 3. Target verify + commit
+        // Target verify + commit
         let mut vp = [0u8; 36];
         vp[0..4].copy_from_slice(&(batch as u32).to_le_bytes());
         vp[4..8].copy_from_slice(&STEP_MODE_DF_VERIFY.to_le_bytes());
-        for i in 0..7 {
-            vp[8 + i * 4..12 + i * 4].copy_from_slice(&draft_ids[i].to_le_bytes());
+        for (i, &did) in draft_ids.iter().enumerate() {
+            vp[8 + i * 4..12 + i * 4].copy_from_slice(&did.to_le_bytes());
         }
         let vresp = self.rpc(MsgType::TokenStep, &vp, Duration::from_secs(30))?;
         let vrp = vresp.payload_slice();
@@ -997,6 +979,47 @@ impl ShmClient {
         }
         let dt_verify = u64::from_le_bytes(vrp[36..44].try_into().unwrap());
         let (np2, np1) = hist_after[accept_len - 1];
+        Ok((out_toks, dt_verify, np2, np1))
+    }
+
+    /// Execute one DFlash2 speculative round (draft 7 + target verify B<=8) and return
+    /// `(accepted_tokens[1..=8], total_gpu_ns, new_prev2, new_prev1)`.
+    pub fn decode_dflash2(
+        &mut self,
+        model: &MappedModel,
+        prev2: u32,
+        prev1: u32,
+        anchor: u32,
+        eos_id: u32,
+        max_emit: usize,
+    ) -> Result<(Vec<u32>, u64, u32, u32), String> {
+        let batch = max_emit.clamp(2, 8);
+
+        let hdr = model.header().expect("validated header");
+        let embed_bytes = hdr.embed_bytes();
+
+        // 1. Draft 7 candidate tokens from `anchor`
+        {
+            let bulk = self.bulk_mut(embed_bytes);
+            model.fill_embed_only(anchor, bulk);
+        }
+        let mut dp = [0u8; 8];
+        dp[0..4].copy_from_slice(&anchor.to_le_bytes());
+        dp[4..8].copy_from_slice(&STEP_MODE_DF_DRAFT.to_le_bytes());
+        let dresp = self.rpc(MsgType::TokenStep, &dp, Duration::from_secs(30))?;
+        let drp = dresp.payload_slice();
+        if drp.len() < 36 {
+            return Err("truncated DfDraft reply".into());
+        }
+        let mut draft_ids = [0u32; 7];
+        for (i, slot) in draft_ids.iter_mut().enumerate() {
+            *slot = u32::from_le_bytes(drp[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        let dt_draft = u64::from_le_bytes(drp[28..36].try_into().unwrap());
+
+        // 2 & 3. Build token pairs + target verify + commit
+        let (out_toks, dt_verify, np2, np1) =
+            self.verify_draft_tokens(model, prev2, prev1, anchor, &draft_ids, batch, eos_id)?;
         Ok((out_toks, dt_draft.saturating_add(dt_verify), np2, np1))
     }
 
@@ -1017,10 +1040,9 @@ impl ShmClient {
                     && clen < n_tok
                     && clen <= max_len
                     && tokens.starts_with(&ent.tokens)
+                    && best.is_none_or(|b| clen > b.1)
                 {
-                    if best.is_none_or(|b| clen > b.1) {
-                        best = Some((idx as u32, clen, ent.prev2, ent.prev1));
-                    }
+                    best = Some((idx as u32, clen, ent.prev2, ent.prev1));
                 }
             }
         }
@@ -1125,6 +1147,7 @@ impl ShmClient {
     }
 
     /// Batched prefill directly on active slot `slot_id` (updates GDN, PLE, QSA KV, and DF2 rings).
+    #[allow(clippy::too_many_arguments)]
     pub fn step_slot_prefill(
         &mut self,
         model: &MappedModel,
@@ -1179,6 +1202,7 @@ impl ShmClient {
     /// Execute one multi-slot batched DFlash2 draft + verify + commit round across `1..=MAX_BATCH_SLOTS` slots.
     /// Each lane tuple is `(slot_id, prev2, prev1, anchor_tok, eos_id)`.
     /// Uses `k_blk = 8` for `L <= 4` and `k_blk = 4` for `L = 5..=8` so `L * k_blk <= 32`!
+    #[allow(clippy::type_complexity)]
     pub fn decode_mb_dflash2(
         &mut self,
         model: &MappedModel,
@@ -1227,10 +1251,10 @@ impl ShmClient {
         let dids_len = MAX_BATCH_SLOTS * 7 * 4;
         {
             let obulk = self.bulk_slice(dids_len);
-            for li in 0..l_cnt {
-                for d in 0..(k_blk - 1) {
+            for (li, lane_dids) in draft_ids.iter_mut().enumerate().take(l_cnt) {
+                for (d, slot) in lane_dids.iter_mut().enumerate().take(k_blk - 1) {
                     let o = (li * 7 + d) * 4;
-                    draft_ids[li][d] = u32::from_le_bytes(obulk[o..o + 4].try_into().unwrap());
+                    *slot = u32::from_le_bytes(obulk[o..o + 4].try_into().unwrap());
                 }
             }
         }
@@ -1256,10 +1280,10 @@ impl ShmClient {
         {
             let bulk = self.bulk_mut(pairs_len + dids_len);
             model.fill_token_pairs_par(&triples, &mut bulk[..pairs_len]);
-            for li in 0..MAX_BATCH_SLOTS {
-                for d in 0..7 {
+            for (li, lane_dids) in draft_ids.iter().enumerate() {
+                for (d, &did) in lane_dids.iter().enumerate() {
                     let o = pairs_len + (li * 7 + d) * 4;
-                    bulk[o..o + 4].copy_from_slice(&draft_ids[li][d].to_le_bytes());
+                    bulk[o..o + 4].copy_from_slice(&did.to_le_bytes());
                 }
             }
         }

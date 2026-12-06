@@ -3,6 +3,7 @@
 
 mod model_store;
 mod server;
+mod suffix_drafter;
 mod tokenizer;
 
 use std::env;
@@ -155,7 +156,11 @@ fn print_status(shm: &ShmLayout) {
         if telem.vram_used_mib > 0 {
             println!("gpu_vram_used   : {} MiB", telem.vram_used_mib);
         }
-        println!("gpu_pstate      : {:#x} (seq={})", telem.pstate, telem.seq);
+        if telem.pstate != u32::MAX {
+            println!("gpu_pstate      : {:#x} (seq={})", telem.pstate, telem.seq);
+        } else {
+            println!("gpu_pstate      : n/a (seq={})", telem.seq);
+        }
     }
     if vid != 0 {
         let chip = ChipId::decode(boot0, boot42);
@@ -417,7 +422,7 @@ fn main() -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("error: {e}");
-                    return ExitCode::FAILURE;
+                    ExitCode::FAILURE
                 }
             }
         }
@@ -477,7 +482,14 @@ fn main() -> ExitCode {
                 let max_seq_len = client.max_seq_len();
                 let batch_slots = client.active_slot_count();
                 let model = Arc::new(model);
-                let job_tx = server::spawn_gpu_scheduler(Arc::clone(&model), client);
+                let metrics = Arc::new(ProxyMetrics::default());
+                let digit0 = tokenizer.digit0_token_id();
+                let job_tx = server::spawn_gpu_scheduler(
+                    Arc::clone(&model),
+                    client,
+                    digit0,
+                    Arc::clone(&metrics),
+                );
                 let state = Arc::new(ServerState {
                     model_name,
                     default_loop_depth: loop_depth,
@@ -489,7 +501,7 @@ fn main() -> ExitCode {
                     tokenizer,
                     job_tx,
                     shm: Arc::clone(&mapped),
-                    metrics: ProxyMetrics::default(),
+                    metrics,
                 });
                 if let Err(e) = run_http_server(&listen, state) {
                     eprintln!("http server error: {e}");
@@ -503,7 +515,7 @@ fn main() -> ExitCode {
                     &[],
                 );
                 let toks = tokenizer.encode(&formatted);
-                eprintln!("[gen]  prompt tokens ({}): {:?}", toks.len(), &toks);
+                eprintln!("[gen]  prompt tokens ({}): {:?}", toks.len(), toks);
                 let eos_id = model
                     .header()
                     .map(|h| h.ple_eos_token_id)

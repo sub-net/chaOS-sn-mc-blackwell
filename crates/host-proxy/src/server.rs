@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 
 use crate::MappedShm;
 use crate::model_store::{MappedModel, ShmClient};
+use crate::suffix_drafter::{DraftSource, SuffixDrafter};
 use crate::tokenizer::{
     Qwen4Tokenizer, StreamDecoder, TOK_ENDOFTEXT, TOK_IM_END, TOK_IM_START, TOK_THINK_END,
     TOK_THINK_START,
@@ -79,12 +80,40 @@ struct ActiveJob {
     df_dirty: bool,
     df_ema_acc: f32,
     committed_tokens: Vec<u32>,
+    drafter: SuffixDrafter,
+}
+
+fn make_job_drafter(
+    prompt_tokens: &[u32],
+    max_tokens: u32,
+    digit0: Option<u32>,
+    enabled: bool,
+) -> SuffixDrafter {
+    let cap = if enabled {
+        prompt_tokens
+            .len()
+            .saturating_add(max_tokens as usize)
+            .clamp(2048, 32_768)
+    } else {
+        64
+    };
+    let mut drafter = SuffixDrafter::new(3, 64, cap, digit0);
+    drafter.set_consensus(8);
+    if enabled {
+        drafter.append(prompt_tokens);
+    }
+    drafter
 }
 
 /// Spawn the single GPU scheduler thread that owns `ShmClient` and runs:
-/// - `c = 1` solo fast path: `B=16` prefill + GDDR7 prefix cache + `DFlash2` speculative decode
+/// - `c = 1` solo fast path: `B=16` prefill + GDDR7 prefix cache + `DFlash2` / host suffix speculative decode
 /// - `c = 2..MAX_BATCH_SLOTS` continuous batching: true multi-slot `STEP_MODE_MB_*` sharing weight reads
-pub fn spawn_gpu_scheduler(model: Arc<MappedModel>, mut client: ShmClient) -> mpsc::Sender<ChatJob> {
+pub fn spawn_gpu_scheduler(
+    model: Arc<MappedModel>,
+    mut client: ShmClient,
+    digit0: Option<u32>,
+    metrics: Arc<ProxyMetrics>,
+) -> mpsc::Sender<ChatJob> {
     let (job_tx, job_rx) = mpsc::channel::<ChatJob>();
     std::thread::spawn(move || {
         let max_slots = client.active_slot_count().clamp(1, MAX_BATCH_SLOTS);
@@ -92,6 +121,9 @@ pub fn spawn_gpu_scheduler(model: Arc<MappedModel>, mut client: ShmClient) -> mp
         let extra_slot_max_seq = slot0_max_seq.min(client.aux_slot_max_seq());
         let use_dflash2 = model.has_dflash2();
         let adaptive_df2 = model.header().is_some_and(|h| h.num_experts >= 512);
+        let host_draft_enabled = std::env::var("CHAOS_HOST_DRAFT")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
         let mut free_slots = [false; MAX_BATCH_SLOTS];
         for s in free_slots.iter_mut().take(max_slots) {
             *s = true;
@@ -189,6 +221,12 @@ pub fn spawn_gpu_scheduler(model: Arc<MappedModel>, mut client: ShmClient) -> mp
                                 continue;
                             }
                             let committed = job.prompt_tokens.clone();
+                            let drafter = make_job_drafter(
+                                &job.prompt_tokens,
+                                job.max_tokens,
+                                digit0,
+                                host_draft_enabled,
+                            );
                             active.push(ActiveJob {
                                 slot_id: 0,
                                 slot_max_seq,
@@ -203,6 +241,7 @@ pub fn spawn_gpu_scheduler(model: Arc<MappedModel>, mut client: ShmClient) -> mp
                                 df_dirty: false,
                                 df_ema_acc: 8.0,
                                 committed_tokens: committed,
+                                drafter,
                             });
                         }
                         Err(e) => {
@@ -261,6 +300,12 @@ pub fn spawn_gpu_scheduler(model: Arc<MappedModel>, mut client: ShmClient) -> mp
                         continue;
                     }
                     let committed = job.prompt_tokens[..start_idx].to_vec();
+                    let drafter = make_job_drafter(
+                        &job.prompt_tokens,
+                        job.max_tokens,
+                        digit0,
+                        host_draft_enabled,
+                    );
                     active.push(ActiveJob {
                         slot_id,
                         slot_max_seq,
@@ -275,6 +320,7 @@ pub fn spawn_gpu_scheduler(model: Arc<MappedModel>, mut client: ShmClient) -> mp
                         df_dirty: false,
                         df_ema_acc: 8.0,
                         committed_tokens: committed,
+                        drafter,
                     });
                 }
             }
@@ -312,16 +358,57 @@ pub fn spawn_gpu_scheduler(model: Arc<MappedModel>, mut client: ShmClient) -> mp
                     } else {
                         rem
                     };
-                    match client.decode_dflash2(&model, aj.prev2, aj.prev1, last_tok, eos_id, max_emit) {
+                    let mut host_buf = [0u32; 7];
+                    let max_host_k = (max_emit - 1).min(7);
+                    let (host_k, host_src) = if host_draft_enabled && max_host_k >= 2 {
+                        aj.drafter
+                            .propose_after(&[last_tok], max_host_k, &mut host_buf)
+                    } else {
+                        (0, DraftSource::None)
+                    };
+                    let use_host = host_k >= 4
+                        || (host_src == DraftSource::Numeric && host_k >= 2)
+                        || (host_k == max_emit - 1 && host_k >= 2);
+                    let step_res = if use_host {
+                        client.verify_draft_tokens(
+                            &model,
+                            aj.prev2,
+                            aj.prev1,
+                            last_tok,
+                            &host_buf,
+                            host_k + 1,
+                            eos_id,
+                        )
+                    } else {
+                        client.decode_dflash2(
+                            &model, aj.prev2, aj.prev1, last_tok, eos_id, max_emit,
+                        )
+                    };
+                    match step_res {
                         Ok((toks, dt_ns, np2, np1)) => {
+                            let n_toks = toks.len();
+                            if use_host {
+                                metrics
+                                    .host_draft_rounds_total
+                                    .fetch_add(1, Ordering::Relaxed);
+                                metrics
+                                    .host_draft_accepted_total
+                                    .fetch_add(n_toks as u64, Ordering::Relaxed);
+                            } else {
+                                aj.df_ema_acc = 0.6 * aj.df_ema_acc + 0.4 * (n_toks as f32);
+                            }
                             aj.prev2 = np2;
                             aj.prev1 = np1;
                             aj.committed_tokens.push(last_tok);
-                            for &t in &toks[..toks.len().saturating_sub(1)] {
+                            for &t in &toks[..n_toks.saturating_sub(1)] {
                                 aj.committed_tokens.push(t);
                             }
-                            let n_toks = toks.len();
-                            aj.df_ema_acc = 0.6 * aj.df_ema_acc + 0.4 * (n_toks as f32);
+                            if host_draft_enabled {
+                                aj.drafter.append(&[last_tok]);
+                                if n_toks > 1 {
+                                    aj.drafter.append(&toks[..n_toks - 1]);
+                                }
+                            }
                             for (ti, &t) in toks.iter().enumerate() {
                                 if is_stop_tok(t) {
                                     finished = Some("stop");
@@ -358,6 +445,9 @@ pub fn spawn_gpu_scheduler(model: Arc<MappedModel>, mut client: ShmClient) -> mp
                             aj.prev2 = np2;
                             aj.prev1 = np1;
                             aj.committed_tokens.push(last_tok);
+                            if host_draft_enabled {
+                                aj.drafter.append(&[last_tok]);
+                            }
                             if is_stop_tok(next_tok) {
                                 finished = Some("stop");
                                 clean_save = true;
@@ -535,6 +625,12 @@ pub fn spawn_gpu_scheduler(model: Arc<MappedModel>, mut client: ShmClient) -> mp
                             for &t in &toks[..n_toks.saturating_sub(1)] {
                                 aj.committed_tokens.push(t);
                             }
+                            if host_draft_enabled {
+                                aj.drafter.append(&[anchor_tok]);
+                                if n_toks > 1 {
+                                    aj.drafter.append(&toks[..n_toks - 1]);
+                                }
+                            }
                             for (ti, &t) in toks.iter().enumerate() {
                                 if is_stop_tok(t) {
                                     let _ = aj.job.tx.send(JobEvent::Done { finish_reason: "stop" });
@@ -668,6 +764,9 @@ pub fn spawn_gpu_scheduler(model: Arc<MappedModel>, mut client: ShmClient) -> mp
                                 }
                             }
                             SlotPhase::Decode { .. } => {
+                                if host_draft_enabled {
+                                    aj.drafter.append(&[cur_tok]);
+                                }
                                 if is_stop_tok(sampled) {
                                     let _ = aj.job.tx.send(JobEvent::Done {
                                         finish_reason: "stop",
@@ -735,6 +834,8 @@ pub struct ProxyMetrics {
     pub prefix_cached_tokens_total: AtomicU64,
     pub spec_rounds_total: AtomicU64,
     pub spec_accepted_tokens_total: AtomicU64,
+    pub host_draft_rounds_total: AtomicU64,
+    pub host_draft_accepted_total: AtomicU64,
     pub last_decode_tps_milli: AtomicU64,
 }
 
@@ -764,7 +865,7 @@ pub struct ServerState {
     pub tokenizer: Qwen4Tokenizer,
     pub job_tx: mpsc::Sender<ChatJob>,
     pub shm: Arc<MappedShm>,
-    pub metrics: ProxyMetrics,
+    pub metrics: Arc<ProxyMetrics>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -882,9 +983,11 @@ fn format_prometheus_metrics(state: &ServerState) -> String {
     let _ = writeln!(out, "# HELP chaos_blackwell_gpu_vram_used_bytes Allocated GPU VRAM in bytes.");
     let _ = writeln!(out, "# TYPE chaos_blackwell_gpu_vram_used_bytes gauge");
     let _ = writeln!(out, "chaos_blackwell_gpu_vram_used_bytes{{model=\"{m}\"}} {}", (t.vram_used_mib as u64) * 1024 * 1024);
-    let _ = writeln!(out, "# HELP chaos_blackwell_gpu_pstate_mask Current GPU P-state bitmask (1 = P0).");
-    let _ = writeln!(out, "# TYPE chaos_blackwell_gpu_pstate_mask gauge");
-    let _ = writeln!(out, "chaos_blackwell_gpu_pstate_mask{{model=\"{m}\"}} {}", t.pstate);
+    if t.pstate != u32::MAX {
+        let _ = writeln!(out, "# HELP chaos_blackwell_gpu_pstate_mask Current GPU P-state bitmask (1 = P0).");
+        let _ = writeln!(out, "# TYPE chaos_blackwell_gpu_pstate_mask gauge");
+        let _ = writeln!(out, "chaos_blackwell_gpu_pstate_mask{{model=\"{m}\"}} {}", t.pstate);
+    }
     let _ = writeln!(out, "# HELP chaos_blackwell_gpu_telemetry_updates_total Number of Ring-0 telemetry updates written to shared memory.");
     let _ = writeln!(out, "# TYPE chaos_blackwell_gpu_telemetry_updates_total counter");
     let _ = writeln!(out, "chaos_blackwell_gpu_telemetry_updates_total{{model=\"{m}\"}} {}", t.seq);
@@ -924,6 +1027,12 @@ fn format_prometheus_metrics(state: &ServerState) -> String {
     let _ = writeln!(out, "# HELP chaos_blackwell_dflash2_accepted_tokens_total Total tokens accepted via DFlash2 speculative decoding.");
     let _ = writeln!(out, "# TYPE chaos_blackwell_dflash2_accepted_tokens_total counter");
     let _ = writeln!(out, "chaos_blackwell_dflash2_accepted_tokens_total{{model=\"{m}\"}} {}", pm.spec_accepted_tokens_total.load(Ordering::Relaxed));
+    let _ = writeln!(out, "# HELP chaos_blackwell_host_draft_rounds_total Total host-side suffix/numeric speculative draft rounds.");
+    let _ = writeln!(out, "# TYPE chaos_blackwell_host_draft_rounds_total counter");
+    let _ = writeln!(out, "chaos_blackwell_host_draft_rounds_total{{model=\"{m}\"}} {}", pm.host_draft_rounds_total.load(Ordering::Relaxed));
+    let _ = writeln!(out, "# HELP chaos_blackwell_host_draft_accepted_total Total tokens accepted via host-side speculative drafting.");
+    let _ = writeln!(out, "# TYPE chaos_blackwell_host_draft_accepted_total counter");
+    let _ = writeln!(out, "chaos_blackwell_host_draft_accepted_total{{model=\"{m}\"}} {}", pm.host_draft_accepted_total.load(Ordering::Relaxed));
     let _ = writeln!(out, "# HELP chaos_blackwell_last_decode_tokens_per_second Wall-clock decode throughput of the most recent completed request.");
     let _ = writeln!(out, "# TYPE chaos_blackwell_last_decode_tokens_per_second gauge");
     let _ = writeln!(out, "chaos_blackwell_last_decode_tokens_per_second{{model=\"{m}\"}} {:.3}", (pm.last_decode_tps_milli.load(Ordering::Relaxed) as f64) / 1000.0);
@@ -984,10 +1093,10 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
         if trimmed.is_empty() {
             break;
         }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            if k.eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse().unwrap_or(0);
-            }
+        if let Some((k, v)) = trimmed.split_once(':')
+            && k.eq_ignore_ascii_case("content-length")
+        {
+            content_length = v.trim().parse().unwrap_or(0);
         }
     }
 
@@ -1014,6 +1123,11 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
             } else {
                 Value::Null
             };
+            let pstate = if t.pstate != u32::MAX {
+                json!(t.pstate)
+            } else {
+                Value::Null
+            };
             write_json_response(
                 &mut stream,
                 "200 OK",
@@ -1026,7 +1140,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     "gpu_temp_c": temp_c,
                     "gpu_power_w": power_w,
                     "gpu_power_limit_w": power_limit_w,
-                    "gpu_pstate": t.pstate,
+                    "gpu_pstate": pstate,
                     "gpu_telemetry_seq": t.seq,
                     "prefix_slots": state.prefix_slots,
                     "batch_slots": state.batch_slots,
@@ -1115,15 +1229,15 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
     }
 
     let mut enable_thinking = true;
-    if let Some(ref eff) = req.reasoning_effort {
-        if eff.eq_ignore_ascii_case("off") || eff.eq_ignore_ascii_case("none") {
-            enable_thinking = false;
-        }
+    if let Some(ref eff) = req.reasoning_effort
+        && (eff.eq_ignore_ascii_case("off") || eff.eq_ignore_ascii_case("none"))
+    {
+        enable_thinking = false;
     }
-    if let Some(ref kwargs) = req.chat_template_kwargs {
-        if let Some(b) = kwargs.get("enable_thinking").and_then(|v| v.as_bool()) {
-            enable_thinking = b;
-        }
+    if let Some(ref kwargs) = req.chat_template_kwargs
+        && let Some(b) = kwargs.get("enable_thinking").and_then(|v| v.as_bool())
+    {
+        enable_thinking = b;
     }
 
     let tools_json: Vec<String> = req

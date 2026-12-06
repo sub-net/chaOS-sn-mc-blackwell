@@ -403,6 +403,9 @@ fn try_boot_gsp(
     );
     sys_info.gpu_phys_inst_addr = gpu.bar2.map_or(0, |b| b.addr);
     sys_info.pci_sub_id = gpu.subsystem_id;
+    if let Some(ecam) = ctx.ecam {
+        sys_info.populate_host_bridge(&ecam);
+    }
     kprintln!(
         "[gpu]  BAR2/INST={:#018x} ({} MiB)  subsys={:#010x}",
         sys_info.gpu_phys_inst_addr,
@@ -503,24 +506,33 @@ fn refresh_gpu_telemetry(
 ) {
     if let (Some(eng), Some((session, bar0, _))) = (qwen4_engine, active_gsp.as_mut()) {
         let t = eng.rt.query_telemetry(bar0, session);
-        shm.record_gpu_telemetry(
-            t.temp_mc,
-            t.power_mw,
-            t.power_limit_mw,
-            t.pstate,
-            t.vram_used_mib,
-        );
-        if log_reading {
-            kprintln!(
-                "[telem] temp={}.{}C (raw={} st={:#x}) pwr={}W/{}W pstate={:#x} vram={}MiB",
-                t.temp_mc / 1000,
-                (t.temp_mc % 1000) / 100,
-                t.raw_temp,
-                t.temp_status,
-                t.power_mw / 1000,
-                t.power_limit_mw / 1000,
+        if t.is_fresh() {
+            shm.record_gpu_telemetry(
+                t.temp_mc,
+                t.power_mw,
+                t.power_limit_mw,
                 t.pstate,
                 t.vram_used_mib,
+            );
+            if log_reading {
+                kprintln!(
+                    "[telem] temp={}.{}C (raw={} st={:#x}) pwr={}W/{}W pstate={:#x} vram={}MiB",
+                    t.temp_mc / 1000,
+                    (t.temp_mc % 1000) / 100,
+                    t.raw_temp,
+                    t.temp_status,
+                    t.power_mw / 1000,
+                    t.power_limit_mw / 1000,
+                    t.pstate,
+                    t.vram_used_mib,
+                );
+            }
+        } else {
+            shm.invalidate_gpu_telemetry(t.power_limit_mw, t.vram_used_mib);
+            kprintln!(
+                "[telem] STALE/BUS_LOST (bus_lost={} st={:#x})",
+                t.bus_lost,
+                t.temp_status,
             );
         }
     }

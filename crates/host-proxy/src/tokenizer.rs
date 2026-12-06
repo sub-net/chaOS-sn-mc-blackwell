@@ -137,10 +137,10 @@ impl Qwen4Tokenizer {
             // Find earliest matching special token.
             let mut earliest: Option<(usize, &str, u32)> = None;
             for &(tok, id) in SPECIAL_TOKENS {
-                if let Some(pos) = rest.find(tok) {
-                    if earliest.is_none_or(|(bp, _, _)| pos < bp) {
-                        earliest = Some((pos, tok, id));
-                    }
+                if let Some(pos) = rest.find(tok)
+                    && earliest.is_none_or(|(bp, _, _)| pos < bp)
+                {
+                    earliest = Some((pos, tok, id));
                 }
             }
             if let Some((pos, tok, id)) = earliest {
@@ -232,6 +232,19 @@ impl Qwen4Tokenizer {
 
     pub fn is_stop_token(&self, id: u32) -> bool {
         id == TOK_IM_END || id == TOK_ENDOFTEXT
+    }
+
+    /// Return the token ID of ASCII `'0'` if `'0'`..=`'9'` exist as 10 consecutive token IDs `d0..d0+10`.
+    pub fn digit0_token_id(&self) -> Option<u32> {
+        let d0 = *self.encoder.get(b"0".as_slice())?;
+        for offset in 1u32..10 {
+            let byte = b'0' + (offset as u8);
+            let expected = d0.checked_add(offset)?;
+            if self.encoder.get([byte].as_slice()).copied() != Some(expected) {
+                return None;
+            }
+        }
+        Some(d0)
     }
 
     /// Format OpenAI chat messages using Qwen4's exact `<|im_start|>` template
@@ -383,23 +396,23 @@ fn pretokenize_chunks(s: &str) -> Vec<&str> {
             continue;
         }
 
-        if ch != '\r' && ch != '\n' {
-            if let Some(next_c) = s[i + ch_len..].chars().next() {
-                if next_c.is_alphabetic() {
-                    let start = i;
-                    i += ch_len + next_c.len_utf8();
-                    while i < s.len() {
-                        let c = s[i..].chars().next().unwrap();
-                        if c.is_alphabetic() {
-                            i += c.len_utf8();
-                        } else {
-                            break;
-                        }
-                    }
-                    chunks.push(&s[start..i]);
-                    continue;
+        if ch != '\r'
+            && ch != '\n'
+            && let Some(next_c) = s[i + ch_len..].chars().next()
+            && next_c.is_alphabetic()
+        {
+            let start = i;
+            i += ch_len + next_c.len_utf8();
+            while i < s.len() {
+                let c = s[i..].chars().next().unwrap();
+                if c.is_alphabetic() {
+                    i += c.len_utf8();
+                } else {
+                    break;
                 }
             }
+            chunks.push(&s[start..i]);
+            continue;
         }
 
         // 4. Optional single space + non-whitespace/non-letter/non-digit punctuation + optional [\r\n]*

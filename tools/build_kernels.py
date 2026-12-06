@@ -14,7 +14,11 @@ import os
 import re
 import struct
 import subprocess
+import sys
 import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import check_pdl_order
 
 MAGIC = b"CHQ4KERN"
 VERSION = 1
@@ -146,7 +150,7 @@ def parse_elf64_sections(elf: bytes) -> dict[str, tuple[int, int, int, int]]:
     return out
 
 
-def inspect_metadata(ptxas_log: str, cuobjdump: str, cubin_path: str) -> dict[str, dict]:
+def inspect_metadata(ptxas_log: str, cuobjdump: str, cubin_path: str) -> tuple[dict[str, dict], str]:
     """Parse ptxas -v output + cuobjdump -sass to verify zero relocations/calls/cmem."""
     sass_out = subprocess.check_output(
         [cuobjdump, "-sass", cubin_path], text=True, stderr=subprocess.STDOUT
@@ -194,15 +198,26 @@ def inspect_metadata(ptxas_log: str, cuobjdump: str, cubin_path: str) -> dict[st
                 meta[cur_fn]["has_call"] = True
             for cm in re.findall(r"c\[0x([1-9a-fA-F][0-9a-fA-F]*)\]", line):
                 meta[cur_fn]["bad_cmem"].append(cm)
-    return meta
+    return meta, sass_out
 
 
 def main() -> None:
+    default_pdl_allow = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pdl_order.allow")
     ap = argparse.ArgumentParser()
     ap.add_argument("--src", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--nvcc", default="/usr/local/cuda-13.5/bin/nvcc")
     ap.add_argument("--cuobjdump", default="/usr/local/cuda-13.5/bin/cuobjdump")
+    ap.add_argument(
+        "--pdl-allow",
+        default=default_pdl_allow if os.path.isfile(default_pdl_allow) else None,
+        help="Optional path to PDL SASS allowlist (default: tools/pdl_order.allow if present)",
+    )
+    ap.add_argument(
+        "--strict-pdl",
+        action="store_true",
+        help="Fail build if any unallowed pre-wait LDG*.CONSTANT load precedes ACQBULK",
+    )
     args = ap.parse_args()
 
     with tempfile.TemporaryDirectory() as td:
@@ -228,7 +243,33 @@ def main() -> None:
 
         elf = open(cubin, "rb").read()
         sections = parse_elf64_sections(elf)
-        meta = inspect_metadata((proc.stdout or "") + "\n" + (proc.stderr or ""), args.cuobjdump, cubin)
+        meta, sass_out = inspect_metadata((proc.stdout or "") + "\n" + (proc.stderr or ""), args.cuobjdump, cubin)
+
+        pdl_findings = check_pdl_order.scan_sass_text(sass_out)
+        pdl_ok, pdl_violations = check_pdl_order.audit_sass_text(
+            sass_out, args.pdl_allow, findings=pdl_findings
+        )
+        if pdl_findings:
+            total_pre_wait = sum(len(v) for v in pdl_findings.values())
+            if pdl_ok:
+                print(
+                    f"[pdl-audit] OK: {len(pdl_findings)} PDL kernel(s) ({total_pre_wait} pre-wait "
+                    f"LDG*.CONSTANT load(s)), all allowed by {args.pdl_allow}"
+                )
+            else:
+                print(
+                    f"[pdl-audit] WARNING: {len(pdl_violations)} unallowed pre-wait LDG*.CONSTANT load(s) "
+                    f"across {len(pdl_findings)} PDL kernel(s) (allowlist={args.pdl_allow or 'none'}):"
+                )
+                for vline in pdl_violations:
+                    print(f"[pdl-audit]   {vline}")
+                if args.strict_pdl:
+                    raise RuntimeError(
+                        f"PDL SASS audit failed: {len(pdl_violations)} unallowed pre-wait "
+                        "LDG*.CONSTANT load(s) before ACQBULK"
+                    )
+        else:
+            print("[pdl-audit] OK: 0 pre-wait LDG*.CONSTANT loads before ACQBULK")
 
         # Header layout (256-byte aligned blobs):
         #   magic[8] = "CHQ4KERN"
