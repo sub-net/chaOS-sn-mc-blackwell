@@ -2975,22 +2975,60 @@ impl Qwen4Engine {
             self.push_tc_i8(pf.z_buf, 0, 0, wb + l.attn[1], pf.cur_i8, pf.cur_sc, gdn_v_dim, h, h, 0, 0, 1.0, cap, false)?;
             self.push_tc_bf16(pf.a_buf, wb + l.attn[2], pf.cur, gdn_v_heads, h, 0, 1.0, cap, false)?;
             self.push_tc_bf16(pf.b_buf, wb + l.attn[3], pf.cur, gdn_v_heads, h, 0, 1.0, cap, true)?;
-            self.push_k(
-                KernelId::BGdnConvSilu,
-                [gdn_qkv.div_ceil(256), 1, 1],
-                [256, 1, 1],
-                &PBGdnConvSilu {
-                    qkv: pf.qkv,
-                    conv_w: wb + l.attn[4],
-                    conv_state: self.gdn_conv_va + gi * self.gdn_layer_conv_bytes,
-                    batch_ptr: bp,
-                    verify_mode_ptr: sb + scratch::SCALAR_VERIFY_MODE,
-                    save_conv_in: self.df_va + df::GDN_SAVE_CONV_IN,
-                    save_qkv: self.df_va + df::GDN_SAVE_QKV,
-                    gdn_qkv,
-                },
-                true,
-            )?;
+            if cap >= 256 {
+                // Fast 2-pass parallel conv1d across all 64-token tiles (64x more CTAs than serial loop).
+                // `pf.qsa_gate` is unused until `PGdnChunk64Prep` below and easily holds the <= 7.5 MiB halo.
+                self.push_k(
+                    KernelId::BGdnConvSilu,
+                    [gdn_qkv.div_ceil(256), 2, 1],
+                    [256, 1, 1],
+                    &PBGdnConvSilu {
+                        qkv: pf.qkv,
+                        conv_w: wb + l.attn[4],
+                        conv_state: self.gdn_conv_va + gi * self.gdn_layer_conv_bytes,
+                        batch_ptr: bp,
+                        verify_mode_ptr: sb + scratch::SCALAR_VERIFY_MODE,
+                        save_conv_in: pf.qsa_gate,
+                        save_qkv: 0,
+                        gdn_qkv,
+                    },
+                    true,
+                )?;
+                self.push_k(
+                    KernelId::BGdnConvSilu,
+                    [gdn_qkv.div_ceil(256), cap.div_ceil(64), 1],
+                    [256, 1, 1],
+                    &PBGdnConvSilu {
+                        qkv: pf.qkv,
+                        conv_w: wb + l.attn[4],
+                        conv_state: self.gdn_conv_va + gi * self.gdn_layer_conv_bytes,
+                        batch_ptr: bp,
+                        verify_mode_ptr: sb + scratch::SCALAR_VERIFY_MODE,
+                        save_conv_in: pf.qsa_gate,
+                        save_qkv: 0,
+                        gdn_qkv,
+                    },
+                    true,
+                )?;
+                q += 1;
+            } else {
+                self.push_k(
+                    KernelId::BGdnConvSilu,
+                    [gdn_qkv.div_ceil(256), 1, 1],
+                    [256, 1, 1],
+                    &PBGdnConvSilu {
+                        qkv: pf.qkv,
+                        conv_w: wb + l.attn[4],
+                        conv_state: self.gdn_conv_va + gi * self.gdn_layer_conv_bytes,
+                        batch_ptr: bp,
+                        verify_mode_ptr: sb + scratch::SCALAR_VERIFY_MODE,
+                        save_conv_in: self.df_va + df::GDN_SAVE_CONV_IN,
+                        save_qkv: self.df_va + df::GDN_SAVE_QKV,
+                        gdn_qkv,
+                    },
+                    true,
+                )?;
+            }
             let w_out = pf.qsa_gate;
             let u_out = pf.qsa_gate + (cap as u64) * (gdn_v_heads as u64) * 256;
             self.push_k(

@@ -780,7 +780,7 @@ impl ShmClient {
 
         // Large-batch TC prefill for T=1 chunks (`<= min(pf_cap, 4096)`) with full 3D mRoPE.
         let pf_cap = self.pf_cap.min(4096);
-        while pf_cap >= 128 && use_t1 && (prefill_end - i) >= 128 {
+        while pf_cap >= 48 && use_t1 && (prefill_end - i) >= 48 {
             if cancel.load(Ordering::Relaxed) {
                 return Err("client disconnected".into());
             }
@@ -1012,13 +1012,13 @@ impl ShmClient {
         let mut sampled = 0u32;
         let mut i = 0usize;
 
-        // Stage C: High-throughput Tensor Core chunked prefill (B <= pf_cap) for non-sampled T=1 prefix chunks >= 128 tok.
+        // Stage C: High-throughput Tensor Core chunked prefill (B <= pf_cap) for non-sampled T=1 prefix chunks >= 48 tok.
         let prefill_end = if want_sample_last {
             tokens.len().saturating_sub(1)
         } else {
             tokens.len()
         };
-        while self.pf_cap >= 128 && use_t1 && (prefill_end - i) >= 128 {
+        while self.pf_cap >= 48 && use_t1 && (prefill_end - i) >= 48 {
             if cancel.load(Ordering::Relaxed) {
                 return Err("client disconnected".into());
             }
@@ -1184,7 +1184,13 @@ impl ShmClient {
         let cp_cap = (n_tok - 1).min(self.prefix_max_seq);
         if !self.prefix_slots.is_empty() && n_tok >= 32 && cp_cap > cur_pos {
             for &sp in split_points {
-                if sp >= 64 && sp > cur_pos && sp <= cp_cap {
+                // Only split at intermediate checkpoints when both halves are substantial;
+                // otherwise a short follow-up turn (e.g. 444 tok) gets split into two full-model
+                // passes (373 + 70) instead of one single TC prefill chunk.
+                if sp >= 64
+                    && sp >= cur_pos.saturating_add(512)
+                    && cp_cap >= sp.saturating_add(256)
+                {
                     cps.push(sp);
                 }
             }

@@ -192,9 +192,9 @@ pub fn spawn_gpu_scheduler(
                 }
                 let is_vision = job.vision.is_some();
                 // Auxiliary slots use slow B=16 non-TC prefill (~400 tok/s) and stall active
-                // decodes. Hold prompts with >512 uncached tokens (and all vision jobs) for
-                // slot 0's Tensor Core B=4096 prefill (~3,500-5,500 tok/s) + prefix caching.
-                const TC_PREFILL_THRESHOLD: usize = 512;
+                // decodes. Hold prompts with >256 uncached tokens (and all vision jobs) for
+                // slot 0's Tensor Core B=4096 prefill (~4,500-6,500 tok/s) + prefix caching.
+                const TC_PREFILL_THRESHOLD: usize = 256;
                 let cached_hit = if is_vision {
                     0
                 } else {
@@ -342,7 +342,7 @@ pub fn spawn_gpu_scheduler(
                                 &job.prompt_tokens,
                                 job.max_tokens,
                                 digit0,
-                                host_draft_enabled && !is_vision,
+                                host_draft_enabled,
                             );
                             active.push(ActiveJob {
                                 slot_id: 0,
@@ -355,7 +355,7 @@ pub fn spawn_gpu_scheduler(
                                 cached_tokens: pf.cached_tokens,
                                 restore_ns: pf.restore_ns,
                                 prefill_gpu_ns: pf.prefill_gpu_ns,
-                                df_dirty: is_vision,
+                                df_dirty: false,
                                 df_ema_acc: 8.0,
                                 committed_tokens: committed,
                                 drafter,
@@ -741,6 +741,7 @@ pub fn spawn_gpu_scheduler(
                     let cur_len = aj.job.prompt_tokens.len() + (aj.comp_tokens as usize);
                     matches!(aj.phase, SlotPhase::Decode { .. })
                         && !aj.df_dirty
+                        && aj.job.vision.is_none()
                         && rem >= 2
                         && (cur_len + k_blk_try) < aj.slot_max_seq
                 });
