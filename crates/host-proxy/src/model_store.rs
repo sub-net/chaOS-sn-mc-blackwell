@@ -16,8 +16,9 @@ use inference::kernels::{
     STEP_MODE_CACHE_SAVE, STEP_MODE_DF_DRAFT, STEP_MODE_DF_MASK_INIT, STEP_MODE_DF_VERIFY,
     STEP_MODE_MB_DF_DRAFT, STEP_MODE_MB_DF_VERIFY, STEP_MODE_MB_STEP, STEP_MODE_PF_EXEC,
     STEP_MODE_PF_STAGE, STEP_MODE_SET_MROPE, STEP_MODE_SLOT_CACHE_RESTORE, STEP_MODE_SLOT_PREFILL,
-    STEP_MODE_SLOT_RESET,
+    STEP_MODE_SLOT_RESET, STEP_MODE_VIS_EXEC, STEP_MODE_VIS_STAGE, STEP_MODE_VIS_UPLOAD, vis,
 };
+use crate::vision::{PreprocessedImage, pack_vision_weights_bf16};
 
 #[derive(Debug, Clone)]
 pub struct VisionSpan {
@@ -447,25 +448,29 @@ impl ShmClient {
         }
     }
 
-    /// Stream the GDDR7 weight backbone into the RTX 5090 and finalize the compute graph.
+    /// Stream the GDDR7 weight backbone (and optional Ring-0 ViT weights) into the GPU
+    /// and finalize all pre-recorded compute graphs.
     pub fn load_model(
         &mut self,
         model: &MappedModel,
         max_seq_len: u32,
         loop_depth: u32,
         weights_already_loaded: bool,
+        vision_safetensors: Option<&Path>,
     ) -> Result<u32, String> {
         let t0 = Instant::now();
         let bytes = model.as_bytes();
         let hdr = model.header().ok_or("invalid ModelHeader")?;
         let hdr_len = size_of::<ModelHeader>();
+        let want_vision: u32 = if vision_safetensors.is_some() { 1 } else { 0 };
 
         // 1. ModelInit
         self.bulk_mut(hdr_len).copy_from_slice(&bytes[0..hdr_len]);
-        let mut init_p = [0u8; 12];
+        let mut init_p = [0u8; 16];
         init_p[0..4].copy_from_slice(&(hdr_len as u32).to_le_bytes());
         init_p[4..8].copy_from_slice(&max_seq_len.to_le_bytes());
         init_p[8..12].copy_from_slice(&loop_depth.to_le_bytes());
+        init_p[12..16].copy_from_slice(&want_vision.to_le_bytes());
         let _ = self.rpc(MsgType::ModelInit, &init_p, Duration::from_secs(30))?;
 
         // 2. Stream Region A in 8 MiB chunks via Copy Engine DMA (unless reusing VRAM weights)
@@ -498,6 +503,30 @@ impl ShmClient {
 
             // Release Linux page cache for Region A immediately so host RAM stays minimal!
             model.release_backbone_page_cache();
+
+            // 2b. Optional Ring-0 Qwen4-VL ViT BF16 weights (`~852 MiB`), streamed and freed immediately.
+            if let Some(vpath) = vision_safetensors {
+                let vblob = pack_vision_weights_bf16(vpath)?;
+                let tv = Instant::now();
+                let vtotal = vblob.len();
+                let mut voff = 0usize;
+                while voff < vtotal {
+                    let chunk = (vtotal - voff).min(BULK_CHUNK_MAX);
+                    self.bulk_mut(chunk).copy_from_slice(&vblob[voff..voff + chunk]);
+                    let mut vp = [0u8; 16];
+                    vp[0..4].copy_from_slice(&(chunk as u32).to_le_bytes());
+                    vp[4..8].copy_from_slice(&STEP_MODE_VIS_UPLOAD.to_le_bytes());
+                    vp[8..16].copy_from_slice(&(voff as u64).to_le_bytes());
+                    let _ = self.rpc(MsgType::TokenStep, &vp, Duration::from_secs(30))?;
+                    voff += chunk;
+                }
+                let vdt = tv.elapsed().as_secs_f64().max(1e-6);
+                eprintln!(
+                    "[load] {:.2} MiB Ring-0 ViT weights streamed to GB202 GDDR7 ({:.2} GiB/s)",
+                    (vtotal as f64) / (1024.0 * 1024.0),
+                    (vtotal as f64) / (1024.0 * 1024.0 * 1024.0) / vdt,
+                );
+            }
         }
 
         // 3. Finalize pre-recorded 40-layer QMD compute graph
@@ -551,6 +580,41 @@ impl ShmClient {
         p[12..16].copy_from_slice(&loop_depth.to_le_bytes());
         let _ = self.rpc(MsgType::SessionReset, &p, Duration::from_secs(10))?;
         Ok(())
+    }
+
+    /// Encode one preprocessed image (`patches_bf16`, `grid_h`, `grid_w`) on the Ring-0
+    /// Blackwell Tensor Core ViT and return `(embeds_bf16, gpu_ns)`.
+    pub fn encode_vision_gpu(
+        &mut self,
+        img: &PreprocessedImage,
+    ) -> Result<(Vec<u8>, u64), String> {
+        let total = img.patches_bf16.len();
+        let mut off = 0usize;
+        while off < total {
+            let chunk = (total - off).min(BULK_CHUNK_MAX);
+            self.bulk_mut(chunk)
+                .copy_from_slice(&img.patches_bf16[off..off + chunk]);
+            let mut sp = [0u8; 12];
+            sp[0..4].copy_from_slice(&(chunk as u32).to_le_bytes());
+            sp[4..8].copy_from_slice(&STEP_MODE_VIS_STAGE.to_le_bytes());
+            sp[8..12].copy_from_slice(&(off as u32).to_le_bytes());
+            let _ = self.rpc(MsgType::TokenStep, &sp, Duration::from_secs(30))?;
+            off += chunk;
+        }
+        let mut ep = [0u8; 12];
+        ep[0..4].copy_from_slice(&img.grid_h.to_le_bytes());
+        ep[4..8].copy_from_slice(&STEP_MODE_VIS_EXEC.to_le_bytes());
+        ep[8..12].copy_from_slice(&img.grid_w.to_le_bytes());
+        let resp = self.rpc(MsgType::TokenStep, &ep, Duration::from_secs(30))?;
+        let rp = resp.payload_slice();
+        if rp.len() < 12 {
+            return Err("truncated VisExec reply".into());
+        }
+        let n_merged = u32::from_le_bytes(rp[0..4].try_into().unwrap()) as usize;
+        let gpu_ns = u64::from_le_bytes(rp[4..12].try_into().unwrap());
+        let out_bytes = n_merged * vis::OUT_HIDDEN * 2;
+        let embeds_bf16 = self.bulk_slice(out_bytes).to_vec();
+        Ok((embeds_bf16, gpu_ns))
     }
 
     /// Upload 3D mRoPE positions (`pos_thw[i] = [t, h, w]`) for the next prefill batch on

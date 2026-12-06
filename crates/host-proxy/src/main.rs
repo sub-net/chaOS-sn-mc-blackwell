@@ -23,7 +23,7 @@ use chaos_ipc::{GuestState, HostState, MIN_SHM_SIZE, Message, MsgType, ShmLayout
 use crate::model_store::{MappedModel, ShmClient};
 use crate::server::{ProxyMetrics, ServerState, run_http_server};
 use crate::tokenizer::{Qwen4Tokenizer, StreamDecoder, TOK_ENDOFTEXT};
-use crate::vision::{DEFAULT_VISION_MAX_PIXELS, VisionEncoder};
+use crate::vision::DEFAULT_VISION_MAX_PIXELS;
 
 const DEFAULT_SHM_PATH: &str = "/dev/shm/chaos-blackwell-ipc";
 const DEFAULT_LISTEN: &str = "[::]:8004";
@@ -214,7 +214,6 @@ fn usage() {
     eprintln!("  host-proxy shutdown [--shm PATH] [--timeout-ms MS]");
     eprintln!("  host-proxy serve    --model-bin PATH --tokenizer PATH [--shm PATH] [--listen ADDR] [--model NAME] [--max-seq N] [--loop-depth 0|1|2|3] [--vision-safetensors PATH] [--vision-max-pixels N] [--skip-load] [--regraph]");
     eprintln!("  host-proxy generate --model-bin PATH --tokenizer PATH --prompt TEXT [--shm PATH] [--max-tokens N] [--temp F] [--no-think] [--loop-depth 0|1|2|3] [--skip-load] [--regraph]");
-    eprintln!("  host-proxy encode-vision --vision-safetensors PATH --image PATH [--vision-max-pixels N] [--out-bin PATH]");
 }
 
 fn main() -> ExitCode {
@@ -242,8 +241,6 @@ fn main() -> ExitCode {
     let mut enable_thinking = true;
     let mut vision_safetensors: Option<PathBuf> = None;
     let mut vision_max_pixels: usize = DEFAULT_VISION_MAX_PIXELS;
-    let mut image_path: Option<PathBuf> = None;
-    let mut out_bin_path: Option<PathBuf> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -326,14 +323,6 @@ fn main() -> ExitCode {
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(DEFAULT_VISION_MAX_PIXELS);
             }
-            "--image" => {
-                i += 1;
-                image_path = args.get(i).map(PathBuf::from);
-            }
-            "--out-bin" => {
-                i += 1;
-                out_bin_path = args.get(i).map(PathBuf::from);
-            }
             other => {
                 eprintln!("unknown argument: {other}");
                 usage();
@@ -341,52 +330,6 @@ fn main() -> ExitCode {
             }
         }
         i += 1;
-    }
-
-    if cmd == "encode-vision" {
-        let Some(vpath) = vision_safetensors else {
-            eprintln!("--vision-safetensors PATH is required for encode-vision");
-            return ExitCode::from(2);
-        };
-        let Some(ipath) = image_path else {
-            eprintln!("--image PATH is required for encode-vision");
-            return ExitCode::from(2);
-        };
-        let enc = match VisionEncoder::load(&vpath, vision_max_pixels) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("vision load failed: {e}");
-                return ExitCode::FAILURE;
-            }
-        };
-        let img_bytes = match std::fs::read(&ipath) {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!("read {}: {e}", ipath.display());
-                return ExitCode::FAILURE;
-            }
-        };
-        let out = match enc.encode_image_bytes(&img_bytes) {
-            Ok(o) => o,
-            Err(e) => {
-                eprintln!("encode failed: {e}");
-                return ExitCode::FAILURE;
-            }
-        };
-        println!(
-            "grid_thw=[1, {}, {}] num_tokens={} bytes={}",
-            out.grid_h,
-            out.grid_w,
-            out.num_tokens,
-            out.embeds_bf16.len()
-        );
-        if let Some(op) = out_bin_path {
-            if let Err(e) = std::fs::write(&op, &out.embeds_bf16) {
-                eprintln!("write {}: {e}", op.display());
-                return ExitCode::FAILURE;
-            }
-        }
-        return ExitCode::SUCCESS;
     }
 
     let mapped = match MappedShm::open(&shm_path) {
@@ -541,7 +484,13 @@ fn main() -> ExitCode {
                 }
             };
             if !skip_load {
-                if let Err(e) = client.load_model(&model, max_seq, loop_depth, regraph) {
+                if let Err(e) = client.load_model(
+                    &model,
+                    max_seq,
+                    loop_depth,
+                    regraph,
+                    vision_safetensors.as_deref(),
+                ) {
                     eprintln!("model load failed: {e}");
                     return ExitCode::FAILURE;
                 }
@@ -550,17 +499,7 @@ fn main() -> ExitCode {
             }
 
             if cmd == "serve" {
-                let vision = if let Some(ref vpath) = vision_safetensors {
-                    match VisionEncoder::load(vpath, vision_max_pixels) {
-                        Ok(v) => Some(Arc::new(v)),
-                        Err(e) => {
-                            eprintln!("vision load failed: {e}");
-                            return ExitCode::FAILURE;
-                        }
-                    }
-                } else {
-                    None
-                };
+                let vision_enabled = vision_safetensors.is_some();
                 let prefix_slots = client.prefix_slot_count();
                 let max_seq_len = client.max_seq_len();
                 let batch_slots = client.active_slot_count();
@@ -581,7 +520,8 @@ fn main() -> ExitCode {
                     max_seq_len,
                     batch_slots,
                     model,
-                    vision,
+                    vision_enabled,
+                    vision_max_pixels,
                     tokenizer,
                     job_tx,
                     shm: Arc::clone(&mapped),

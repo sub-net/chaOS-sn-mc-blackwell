@@ -1,9 +1,11 @@
-//! Pure-Rust Qwen4-VL (`Qwen3VLVisionModel`) vision encoder for `host-proxy`.
+//! Qwen4-VL (`Qwen3VLVisionModel`) image preprocessing & Ring-0 weight packing for `host-proxy`.
 //!
-//! Runs the 27-layer ViT + 2×2 spatial PatchMerger on host CPU using AVX2+FMA
-//! `gemm` + `rayon` parallelism, producing `[N_merged, 2048]` BF16 vision
-//! embeddings that replace `<|image_pad|>` token embeddings streamed over
-//! `ivshmem` to the Ring-0 `chaOS-sn-mc-blackwell` unikernel.
+//! All 27 ViT layers + 2×2 spatial PatchMerger execute natively on Blackwell Tensor Cores
+//! inside the Ring-0 `chaOS-sn-mc-blackwell` unikernel. `host-proxy` only:
+//! 1. Packs the 333 raw BF16 vision tensors from `model-00006-of-00011.safetensors` at startup
+//!    and streams them once over `ivshmem` into GB202 GDDR7 (then drops the host buffer).
+//! 2. Decodes, `smart_resize`s, normalizes, and patchifies incoming request images into
+//!    `[N_patches, 1536]` BF16 patches on HTTP worker threads before GPU ViT execution.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -11,74 +13,23 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use gemm::Parallelism;
 use image::imageops::FilterType;
-use rayon::prelude::*;
+use inference::kernels::vis;
 use serde_json::Value;
 
-pub const VIT_DEPTH: usize = 27;
-pub const VIT_HIDDEN: usize = 1152;
-pub const VIT_INTER: usize = 4304;
-pub const VIT_HEADS: usize = 16;
-pub const VIT_HEAD_DIM: usize = 72; // 1152 / 16
 pub const VIT_PATCH: usize = 16;
 pub const VIT_TEMPORAL: usize = 2;
 pub const VIT_MERGE: usize = 2;
 pub const VIT_PATCH_DIM: usize = 3 * VIT_TEMPORAL * VIT_PATCH * VIT_PATCH; // 1536
-pub const VIT_POS_SIDE: usize = 48; // 48 * 48 = 2304
-pub const VIT_POS_COUNT: usize = VIT_POS_SIDE * VIT_POS_SIDE;
-pub const VIT_MERGER_DIM: usize = VIT_HIDDEN * VIT_MERGE * VIT_MERGE; // 4608
-pub const VIT_OUT_HIDDEN: usize = 2048;
-pub const VIT_ROPE_THETA: f32 = 10_000.0;
-pub const VIT_NORM_EPS: f32 = 1e-6;
 pub const DEFAULT_VISION_MIN_PIXELS: usize = 65_536; // 256 * 256 -> 64 vision tokens
-pub const DEFAULT_VISION_MAX_PIXELS: usize = 589_824; // 768 * 768 -> 576 vision tokens
+pub const DEFAULT_VISION_MAX_PIXELS: usize = 1_048_576; // 1024 * 1024 -> 1024 vision tokens (4096 patches)
 
 #[derive(Debug, Clone)]
-pub struct EncodedImage {
-    /// Patch grid height before 2×2 spatial merge (`resized_h / 16`, even).
+pub struct PreprocessedImage {
     pub grid_h: u32,
-    /// Patch grid width before 2×2 spatial merge (`resized_w / 16`, even).
     pub grid_w: u32,
-    /// Number of merged vision tokens (`(grid_h / 2) * (grid_w / 2)`).
     pub num_tokens: usize,
-    /// Raw BF16 embeddings (`num_tokens * VIT_OUT_HIDDEN * 2` bytes, LE).
-    pub embeds_bf16: Vec<u8>,
-}
-
-struct VitBlock {
-    norm1_w: Vec<f32>,
-    norm1_b: Vec<f32>,
-    qkv_w: Vec<f32>,  // [3456, 1152]
-    qkv_b: Vec<f32>,  // [3456]
-    proj_w: Vec<f32>, // [1152, 1152]
-    proj_b: Vec<f32>, // [1152]
-    norm2_w: Vec<f32>,
-    norm2_b: Vec<f32>,
-    fc1_w: Vec<f32>,  // [4304, 1152]
-    fc1_b: Vec<f32>,  // [4304]
-    fc2_w: Vec<f32>,  // [1152, 4304]
-    fc2_b: Vec<f32>,  // [1152]
-}
-
-pub struct VisionEncoder {
-    patch_w: Vec<f32>,        // [1152, 1536]
-    patch_b: Vec<f32>,        // [1152]
-    pos_embed: Vec<f32>,      // [2304, 1152]
-    blocks: Vec<VitBlock>,    // 27 blocks
-    merger_norm_w: Vec<f32>,  // [1152]
-    merger_norm_b: Vec<f32>,  // [1152]
-    merger_fc1_w: Vec<f32>,   // [4608, 4608]
-    merger_fc1_b: Vec<f32>,   // [4608]
-    merger_fc2_w: Vec<f32>,   // [2048, 4608]
-    merger_fc2_b: Vec<f32>,   // [2048]
-    inv_freq: [f32; VIT_HEAD_DIM / 4], // 18 frequencies
-    max_pixels: usize,
-}
-
-#[inline]
-fn bf16_to_f32(u: u16) -> f32 {
-    f32::from_bits((u as u32) << 16)
+    pub patches_bf16: Vec<u8>,
 }
 
 #[inline]
@@ -92,34 +43,10 @@ fn f32_to_bf16(x: f32) -> u16 {
     (rounded >> 16) as u16
 }
 
-/// Fast pure-Rust `erf(x)` (Abramowitz & Stegun 7.1.26, max error < 1.5e-7).
-#[inline]
-fn erf_approx(x: f32) -> f32 {
-    let sign = if x < 0.0 { -1.0f32 } else { 1.0f32 };
-    let ax = x.abs();
-    let t = 1.0 / (1.0 + 0.3275911 * ax);
-    let poly = t
-        * (0.254829592
-            + t * (-0.284496736
-                + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
-    sign * (1.0 - poly * (-ax * ax).exp())
-}
-
-#[inline]
-fn gelu_pytorch_tanh(x: f32) -> f32 {
-    const SQRT_2_OVER_PI: f32 = 0.7978845608028654;
-    0.5 * x * (1.0 + (SQRT_2_OVER_PI * (x + 0.044715 * x * x * x)).tanh())
-}
-
-#[inline]
-fn gelu_exact(x: f32) -> f32 {
-    0.5 * x * (1.0 + erf_approx(x * std::f32::consts::FRAC_1_SQRT_2))
-}
-
 struct SafetensorsFile {
     file: File,
     data_start: u64,
-    tensors: HashMap<String, (String, Vec<usize>, u64, u64)>,
+    tensors: HashMap<String, (String, u64, u64)>,
 }
 
 impl SafetensorsFile {
@@ -147,15 +74,6 @@ impl SafetensorsFile {
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .to_string();
-            let shape: Vec<usize> = v
-                .get("shape")
-                .and_then(|x| x.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|n| n.as_u64().map(|u| u as usize))
-                        .collect()
-                })
-                .unwrap_or_default();
             let offs = v
                 .get("data_offsets")
                 .and_then(|x| x.as_array())
@@ -168,7 +86,7 @@ impl SafetensorsFile {
                 .get(1)
                 .and_then(|x| x.as_u64())
                 .ok_or_else(|| format!("bad end offset for {k}"))?;
-            tensors.insert(k.clone(), (dtype, shape, start, end));
+            tensors.insert(k.clone(), (dtype, start, end));
         }
         Ok(Self {
             file,
@@ -177,53 +95,239 @@ impl SafetensorsFile {
         })
     }
 
-    fn load_f32(&mut self, name: &str, expected_len: usize) -> Result<Vec<f32>, String> {
-        let (dtype, _shape, start, end) = self
+    fn load_bf16_raw_into(
+        &mut self,
+        name: &str,
+        expected_elems: usize,
+        dst: &mut [u8],
+    ) -> Result<(), String> {
+        let (dtype, start, end) = self
             .tensors
             .get(name)
             .cloned()
             .ok_or_else(|| format!("missing vision tensor {name}"))?;
         let byte_len = (end - start) as usize;
-        let mut raw = vec![0u8; byte_len];
+        if dtype != "BF16" || byte_len != expected_elems * 2 {
+            return Err(format!(
+                "tensor {name} dtype={dtype} bytes={byte_len} != expected BF16 {} bytes",
+                expected_elems * 2
+            ));
+        }
         self.file
             .seek(SeekFrom::Start(self.data_start + start))
             .map_err(|e| format!("seek {name}: {e}"))?;
         self.file
-            .read_exact(&mut raw)
+            .read_exact(&mut dst[..byte_len])
             .map_err(|e| format!("read {name}: {e}"))?;
-        let out = match dtype.as_str() {
-            "BF16" => {
-                if byte_len != expected_len * 2 {
-                    return Err(format!(
-                        "tensor {name} byte_len={byte_len} != expected {}",
-                        expected_len * 2
-                    ));
-                }
-                let mut v = Vec::with_capacity(expected_len);
-                for chunk in raw.chunks_exact(2) {
-                    v.push(bf16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]])));
-                }
-                v
-            }
-            "F32" => {
-                if byte_len != expected_len * 4 {
-                    return Err(format!(
-                        "tensor {name} byte_len={byte_len} != expected {}",
-                        expected_len * 4
-                    ));
-                }
-                let mut v = Vec::with_capacity(expected_len);
-                for chunk in raw.chunks_exact(4) {
-                    v.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-                }
-                v
-            }
-            other => {
-                return Err(format!("unsupported vision tensor dtype {other} for {name}"));
-            }
-        };
-        Ok(out)
+        Ok(())
     }
+}
+
+/// Pack all 333 BF16 vision tensors from `model-00006-of-00011.safetensors` into the
+/// exact 256-byte-aligned GDDR7 layout defined by `inference::kernels::vis`.
+pub fn pack_vision_weights_bf16(path: &Path) -> Result<Vec<u8>, String> {
+    let t0 = Instant::now();
+    let shard_path = resolve_vision_safetensors_path(path)?;
+    let mut st = SafetensorsFile::open(&shard_path)?;
+    let mut buf = vec![0u8; vis::WEIGHTS_TOTAL_BYTES as usize];
+
+    let mut put = |name: &str, off: u64, elems: usize| -> Result<(), String> {
+        let o = off as usize;
+        st.load_bf16_raw_into(name, elems, &mut buf[o..o + elems * 2])
+    };
+
+    put(
+        "model.visual.patch_embed.proj.weight",
+        vis::W_PATCH_W,
+        vis::HIDDEN * vis::PATCH_DIM,
+    )?;
+    put(
+        "model.visual.patch_embed.proj.bias",
+        vis::W_PATCH_B,
+        vis::HIDDEN,
+    )?;
+    put(
+        "model.visual.pos_embed.weight",
+        vis::W_POS_EMBED,
+        vis::POS_COUNT * vis::HIDDEN,
+    )?;
+
+    for i in 0..vis::DEPTH {
+        let p = format!("model.visual.blocks.{i}");
+        let bb = vis::W_BLOCKS_BASE + (i as u64) * vis::BLK_STRIDE;
+        put(&format!("{p}.norm1.weight"), bb + vis::BLK_NORM1_W, vis::HIDDEN)?;
+        put(&format!("{p}.norm1.bias"), bb + vis::BLK_NORM1_B, vis::HIDDEN)?;
+        put(
+            &format!("{p}.attn.qkv.weight"),
+            bb + vis::BLK_QKV_W,
+            vis::HIDDEN * 3 * vis::HIDDEN,
+        )?;
+        put(
+            &format!("{p}.attn.qkv.bias"),
+            bb + vis::BLK_QKV_B,
+            vis::HIDDEN * 3,
+        )?;
+        put(
+            &format!("{p}.attn.proj.weight"),
+            bb + vis::BLK_PROJ_W,
+            vis::HIDDEN * vis::HIDDEN,
+        )?;
+        put(
+            &format!("{p}.attn.proj.bias"),
+            bb + vis::BLK_PROJ_B,
+            vis::HIDDEN,
+        )?;
+        put(&format!("{p}.norm2.weight"), bb + vis::BLK_NORM2_W, vis::HIDDEN)?;
+        put(&format!("{p}.norm2.bias"), bb + vis::BLK_NORM2_B, vis::HIDDEN)?;
+        put(
+            &format!("{p}.mlp.linear_fc1.weight"),
+            bb + vis::BLK_FC1_W,
+            vis::INTER * vis::HIDDEN,
+        )?;
+        put(
+            &format!("{p}.mlp.linear_fc1.bias"),
+            bb + vis::BLK_FC1_B,
+            vis::INTER,
+        )?;
+        put(
+            &format!("{p}.mlp.linear_fc2.weight"),
+            bb + vis::BLK_FC2_W,
+            vis::HIDDEN * vis::INTER,
+        )?;
+        put(
+            &format!("{p}.mlp.linear_fc2.bias"),
+            bb + vis::BLK_FC2_B,
+            vis::HIDDEN,
+        )?;
+    }
+
+    put(
+        "model.visual.merger.norm.weight",
+        vis::W_MERGER_NORM_W,
+        vis::HIDDEN,
+    )?;
+    put(
+        "model.visual.merger.norm.bias",
+        vis::W_MERGER_NORM_B,
+        vis::HIDDEN,
+    )?;
+    put(
+        "model.visual.merger.linear_fc1.weight",
+        vis::W_MERGER_FC1_W,
+        vis::MERGER_DIM * vis::MERGER_DIM,
+    )?;
+    put(
+        "model.visual.merger.linear_fc1.bias",
+        vis::W_MERGER_FC1_B,
+        vis::MERGER_DIM,
+    )?;
+    put(
+        "model.visual.merger.linear_fc2.weight",
+        vis::W_MERGER_FC2_W,
+        vis::OUT_HIDDEN * vis::MERGER_DIM,
+    )?;
+    put(
+        "model.visual.merger.linear_fc2.bias",
+        vis::W_MERGER_FC2_B,
+        vis::OUT_HIDDEN,
+    )?;
+
+    eprintln!(
+        "[vis]  packed {:.1} MiB BF16 ViT weights from {} in {:.2}s",
+        (buf.len() as f64) / (1024.0 * 1024.0),
+        shard_path.display(),
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(buf)
+}
+
+/// Decode, `smart_resize`, normalize, and patchify an image URL into BF16 patches ready
+/// for Ring-0 Blackwell Tensor Core ViT execution (`grid_h * grid_w <= 4096`).
+pub fn preprocess_image_url(url: &str, max_pixels: usize) -> Result<PreprocessedImage, String> {
+    let bytes = decode_image_url_bytes(url)?;
+    preprocess_image_bytes(&bytes, max_pixels)
+}
+
+pub fn preprocess_image_bytes(bytes: &[u8], max_pixels: usize) -> Result<PreprocessedImage, String> {
+    let cap_pixels = max_pixels.min((vis::MAX_PATCHES as usize) * VIT_PATCH * VIT_PATCH);
+    let dyn_img = image::load_from_memory(bytes)
+        .map_err(|e| format!("decode image failed: {e}"))?;
+    let orig_w = dyn_img.width() as usize;
+    let orig_h = dyn_img.height() as usize;
+    let (rh, rw) = smart_resize(
+        orig_h,
+        orig_w,
+        VIT_PATCH * VIT_MERGE,
+        DEFAULT_VISION_MIN_PIXELS,
+        cap_pixels,
+    )?;
+    let rgb = if orig_h == rh && orig_w == rw {
+        dyn_img.to_rgb8()
+    } else {
+        image::imageops::resize(&dyn_img.to_rgb8(), rw as u32, rh as u32, FilterType::CatmullRom)
+    };
+    let raw_rgb = rgb.as_raw();
+
+    let grid_h = rh / VIT_PATCH;
+    let grid_w = rw / VIT_PATCH;
+    let n_patches = grid_h * grid_w;
+    if n_patches > vis::MAX_PATCHES as usize {
+        return Err(format!(
+            "image patch count {n_patches} exceeds Ring-0 ViT cap {}",
+            vis::MAX_PATCHES
+        ));
+    }
+    let blocks_h = grid_h / VIT_MERGE;
+    let blocks_w = grid_w / VIT_MERGE;
+
+    let mut patches_bf16 = vec![0u8; n_patches * VIT_PATCH_DIM * 2];
+    let mut p_idx = 0usize;
+    for bh in 0..blocks_h {
+        for bw in 0..blocks_w {
+            for mh in 0..VIT_MERGE {
+                for mw in 0..VIT_MERGE {
+                    let row = bh * VIT_MERGE + mh;
+                    let col = bw * VIT_MERGE + mw;
+                    let dst = &mut patches_bf16
+                        [p_idx * VIT_PATCH_DIM * 2..(p_idx + 1) * VIT_PATCH_DIM * 2];
+                    let y0 = row * VIT_PATCH;
+                    let x0 = col * VIT_PATCH;
+                    for py in 0..VIT_PATCH {
+                        let y = y0 + py;
+                        for px in 0..VIT_PATCH {
+                            let x = x0 + px;
+                            let rgb_off = (y * rw + x) * 3;
+                            let r = f32_to_bf16((raw_rgb[rgb_off] as f32) * (2.0 / 255.0) - 1.0)
+                                .to_le_bytes();
+                            let g = f32_to_bf16((raw_rgb[rgb_off + 1] as f32) * (2.0 / 255.0) - 1.0)
+                                .to_le_bytes();
+                            let b = f32_to_bf16((raw_rgb[rgb_off + 2] as f32) * (2.0 / 255.0) - 1.0)
+                                .to_le_bytes();
+                            let pxy = py * VIT_PATCH + px;
+                            let put_bf16 = |dst: &mut [u8], elem: usize, v: [u8; 2]| {
+                                dst[elem * 2] = v[0];
+                                dst[elem * 2 + 1] = v[1];
+                            };
+                            put_bf16(dst, pxy, r);
+                            put_bf16(dst, 256 + pxy, r);
+                            put_bf16(dst, 512 + pxy, g);
+                            put_bf16(dst, 768 + pxy, g);
+                            put_bf16(dst, 1024 + pxy, b);
+                            put_bf16(dst, 1280 + pxy, b);
+                        }
+                    }
+                    p_idx += 1;
+                }
+            }
+        }
+    }
+
+    Ok(PreprocessedImage {
+        grid_h: grid_h as u32,
+        grid_w: grid_w as u32,
+        num_tokens: n_patches / (VIT_MERGE * VIT_MERGE),
+        patches_bf16,
+    })
 }
 
 fn resolve_vision_safetensors_path(path: &Path) -> Result<PathBuf, String> {
@@ -254,83 +358,6 @@ fn resolve_vision_safetensors_path(path: &Path) -> Result<PathBuf, String> {
         "cannot locate vision safetensors from {}",
         path.display()
     ))
-}
-
-/// Compute `dst[m, n] = (add ? dst : 0) + lhs[m, k] @ rhs_t[n, k]^T` (all row-major).
-#[inline]
-fn linear_gemm(
-    m: usize,
-    n: usize,
-    k: usize,
-    lhs: &[f32],
-    rhs_t: &[f32],
-    dst: &mut [f32],
-    add: bool,
-    par: Parallelism,
-) {
-    debug_assert_eq!(lhs.len(), m * k);
-    debug_assert_eq!(rhs_t.len(), n * k);
-    debug_assert_eq!(dst.len(), m * n);
-    // In `gemm::gemm`: dst = (read_dst ? alpha * dst : 0) + beta * (lhs * rhs).
-    // Row-major [m, n]: dst_cs = 1, dst_rs = n.
-    // lhs row-major [m, k]: lhs_cs = 1, lhs_rs = k.
-    // rhs = rhs_t^T [k, n] where rhs_t is row-major [n, k]:
-    //   rhs(depth, col) = rhs_t[col * k + depth] => rhs_rs = 1, rhs_cs = k.
-    unsafe {
-        gemm::gemm(
-            m,
-            n,
-            k,
-            dst.as_mut_ptr(),
-            1,
-            n as isize,
-            add,
-            lhs.as_ptr(),
-            1,
-            k as isize,
-            rhs_t.as_ptr(),
-            k as isize,
-            1,
-            if add { 1.0f32 } else { 0.0f32 },
-            1.0f32,
-            false,
-            false,
-            false,
-            par,
-        );
-    }
-}
-
-/// Add row-broadcast bias `b[n]` to `x[m, n]`.
-fn add_bias(x: &mut [f32], bias: &[f32], n: usize) {
-    x.par_chunks_exact_mut(n).for_each(|row| {
-        for j in 0..n {
-            row[j] += bias[j];
-        }
-    });
-}
-
-/// LayerNorm over last dim `d` for `x[m, d]` -> `out[m, d]`.
-fn layer_norm(x: &[f32], w: &[f32], b: &[f32], out: &mut [f32], d: usize) {
-    let inv_d = 1.0f32 / (d as f32);
-    x.par_chunks_exact(d)
-        .zip(out.par_chunks_exact_mut(d))
-        .for_each(|(src, dst)| {
-            let mut sum = 0.0f32;
-            for &v in src {
-                sum += v;
-            }
-            let mean = sum * inv_d;
-            let mut var = 0.0f32;
-            for &v in src {
-                let diff = v - mean;
-                var += diff * diff;
-            }
-            let inv_std = 1.0f32 / (var * inv_d + VIT_NORM_EPS).sqrt();
-            for j in 0..d {
-                dst[j] = (src[j] - mean) * inv_std * w[j] + b[j];
-            }
-        });
 }
 
 /// `smart_resize` matching `transformers.models.qwen2_vl.image_processing_qwen2_vl.smart_resize`.
@@ -424,462 +451,4 @@ pub fn decode_image_url_bytes(url: &str) -> Result<Vec<u8>, String> {
         );
     }
     decode_b64_bytes(trimmed)
-}
-
-impl VisionEncoder {
-    pub fn load(path: &Path, max_pixels: usize) -> Result<Self, String> {
-        let t0 = Instant::now();
-        let shard_path = resolve_vision_safetensors_path(path)?;
-        let mut st = SafetensorsFile::open(&shard_path)?;
-
-        let patch_w = st.load_f32(
-            "model.visual.patch_embed.proj.weight",
-            VIT_HIDDEN * VIT_PATCH_DIM,
-        )?;
-        let patch_b = st.load_f32("model.visual.patch_embed.proj.bias", VIT_HIDDEN)?;
-        let pos_embed = st.load_f32("model.visual.pos_embed.weight", VIT_POS_COUNT * VIT_HIDDEN)?;
-
-        let mut blocks = Vec::with_capacity(VIT_DEPTH);
-        for i in 0..VIT_DEPTH {
-            let p = format!("model.visual.blocks.{i}");
-            blocks.push(VitBlock {
-                norm1_w: st.load_f32(&format!("{p}.norm1.weight"), VIT_HIDDEN)?,
-                norm1_b: st.load_f32(&format!("{p}.norm1.bias"), VIT_HIDDEN)?,
-                qkv_w: st.load_f32(&format!("{p}.attn.qkv.weight"), VIT_HIDDEN * 3 * VIT_HIDDEN)?,
-                qkv_b: st.load_f32(&format!("{p}.attn.qkv.bias"), VIT_HIDDEN * 3)?,
-                proj_w: st.load_f32(&format!("{p}.attn.proj.weight"), VIT_HIDDEN * VIT_HIDDEN)?,
-                proj_b: st.load_f32(&format!("{p}.attn.proj.bias"), VIT_HIDDEN)?,
-                norm2_w: st.load_f32(&format!("{p}.norm2.weight"), VIT_HIDDEN)?,
-                norm2_b: st.load_f32(&format!("{p}.norm2.bias"), VIT_HIDDEN)?,
-                fc1_w: st.load_f32(&format!("{p}.mlp.linear_fc1.weight"), VIT_INTER * VIT_HIDDEN)?,
-                fc1_b: st.load_f32(&format!("{p}.mlp.linear_fc1.bias"), VIT_INTER)?,
-                fc2_w: st.load_f32(&format!("{p}.mlp.linear_fc2.weight"), VIT_HIDDEN * VIT_INTER)?,
-                fc2_b: st.load_f32(&format!("{p}.mlp.linear_fc2.bias"), VIT_HIDDEN)?,
-            });
-        }
-
-        let merger_norm_w = st.load_f32("model.visual.merger.norm.weight", VIT_HIDDEN)?;
-        let merger_norm_b = st.load_f32("model.visual.merger.norm.bias", VIT_HIDDEN)?;
-        let merger_fc1_w = st.load_f32(
-            "model.visual.merger.linear_fc1.weight",
-            VIT_MERGER_DIM * VIT_MERGER_DIM,
-        )?;
-        let merger_fc1_b = st.load_f32("model.visual.merger.linear_fc1.bias", VIT_MERGER_DIM)?;
-        let merger_fc2_w = st.load_f32(
-            "model.visual.merger.linear_fc2.weight",
-            VIT_OUT_HIDDEN * VIT_MERGER_DIM,
-        )?;
-        let merger_fc2_b = st.load_f32("model.visual.merger.linear_fc2.bias", VIT_OUT_HIDDEN)?;
-
-        let spatial_dim = (VIT_HEAD_DIM / 2) as f32; // 36.0
-        let mut inv_freq = [0.0f32; VIT_HEAD_DIM / 4];
-        for (k, slot) in inv_freq.iter_mut().enumerate() {
-            *slot = 1.0 / VIT_ROPE_THETA.powf((2 * k) as f32 / spatial_dim);
-        }
-
-        eprintln!(
-            "[vis]  loaded Qwen4 ViT ({} blocks, {}H -> {} out, max_pixels={}) from {} in {:.2}s",
-            VIT_DEPTH,
-            VIT_HIDDEN,
-            VIT_OUT_HIDDEN,
-            max_pixels,
-            shard_path.display(),
-            t0.elapsed().as_secs_f64()
-        );
-
-        Ok(Self {
-            patch_w,
-            patch_b,
-            pos_embed,
-            blocks,
-            merger_norm_w,
-            merger_norm_b,
-            merger_fc1_w,
-            merger_fc1_b,
-            merger_fc2_w,
-            merger_fc2_b,
-            inv_freq,
-            max_pixels,
-        })
-    }
-
-    pub fn encode_image_url(&self, url: &str) -> Result<EncodedImage, String> {
-        let bytes = decode_image_url_bytes(url)?;
-        self.encode_image_bytes(&bytes)
-    }
-
-    pub fn encode_image_bytes(&self, bytes: &[u8]) -> Result<EncodedImage, String> {
-        let t0 = Instant::now();
-        let dyn_img = image::load_from_memory(bytes)
-            .map_err(|e| format!("decode image failed: {e}"))?;
-        let orig_w = dyn_img.width() as usize;
-        let orig_h = dyn_img.height() as usize;
-        let (rh, rw) = smart_resize(
-            orig_h,
-            orig_w,
-            VIT_PATCH * VIT_MERGE,
-            DEFAULT_VISION_MIN_PIXELS,
-            self.max_pixels,
-        )?;
-        let rgb = if orig_h == rh && orig_w == rw {
-            dyn_img.to_rgb8()
-        } else {
-            image::imageops::resize(&dyn_img.to_rgb8(), rw as u32, rh as u32, FilterType::CatmullRom)
-        };
-        let raw_rgb = rgb.as_raw();
-
-        let grid_h = rh / VIT_PATCH;
-        let grid_w = rw / VIT_PATCH;
-        let n_patches = grid_h * grid_w;
-        let blocks_h = grid_h / VIT_MERGE;
-        let blocks_w = grid_w / VIT_MERGE;
-
-        // 1. Patchify in spatial-merge-block order `(bh, bw, mh, mw)` with temporal dup `t=2`.
-        let mut patches = vec![0.0f32; n_patches * VIT_PATCH_DIM];
-        let mut coords: Vec<(usize, usize)> = Vec::with_capacity(n_patches);
-        for bh in 0..blocks_h {
-            for bw in 0..blocks_w {
-                for mh in 0..VIT_MERGE {
-                    for mw in 0..VIT_MERGE {
-                        let row = bh * VIT_MERGE + mh;
-                        let col = bw * VIT_MERGE + mw;
-                        let p_idx = coords.len();
-                        coords.push((row, col));
-                        let dst = &mut patches[p_idx * VIT_PATCH_DIM..(p_idx + 1) * VIT_PATCH_DIM];
-                        let y0 = row * VIT_PATCH;
-                        let x0 = col * VIT_PATCH;
-                        for py in 0..VIT_PATCH {
-                            let y = y0 + py;
-                            for px in 0..VIT_PATCH {
-                                let x = x0 + px;
-                                let rgb_off = (y * rw + x) * 3;
-                                let r = (raw_rgb[rgb_off] as f32) * (2.0 / 255.0) - 1.0;
-                                let g = (raw_rgb[rgb_off + 1] as f32) * (2.0 / 255.0) - 1.0;
-                                let b = (raw_rgb[rgb_off + 2] as f32) * (2.0 / 255.0) - 1.0;
-                                let pxy = py * VIT_PATCH + px;
-                                // Layout: [ch=0..3, t=0..2, py=0..16, px=0..16]
-                                dst[pxy] = r;
-                                dst[256 + pxy] = r;
-                                dst[512 + pxy] = g;
-                                dst[768 + pxy] = g;
-                                dst[1024 + pxy] = b;
-                                dst[1280 + pxy] = b;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 2. Patch embedding: X[N, 1152] = patches[N, 1536] @ patch_w^T + patch_b.
-        let mut x = vec![0.0f32; n_patches * VIT_HIDDEN];
-        linear_gemm(
-            n_patches,
-            VIT_HIDDEN,
-            VIT_PATCH_DIM,
-            &patches,
-            &self.patch_w,
-            &mut x,
-            false,
-            Parallelism::Rayon(0),
-        );
-        add_bias(&mut x, &self.patch_b, VIT_HIDDEN);
-
-        // 3. Bilinear pos_embed interpolation (`side=48`, `align_corners=true`).
-        let h_denom = ((grid_h - 1).max(1)) as f32;
-        let w_denom = ((grid_w - 1).max(1)) as f32;
-        let side_m1 = (VIT_POS_SIDE - 1) as f32;
-        x.par_chunks_exact_mut(VIT_HIDDEN)
-            .enumerate()
-            .for_each(|(p, row_out)| {
-                let (r, c) = coords[p];
-                let sh = (r as f32) * side_m1 / h_denom;
-                let sw = (c as f32) * side_m1 / w_denom;
-                let h0 = (sh.floor() as usize).min(VIT_POS_SIDE - 1);
-                let h1 = (h0 + 1).min(VIT_POS_SIDE - 1);
-                let w0 = (sw.floor() as usize).min(VIT_POS_SIDE - 1);
-                let w1 = (w0 + 1).min(VIT_POS_SIDE - 1);
-                let wh1 = sh - (h0 as f32);
-                let wh0 = 1.0 - wh1;
-                let ww1 = sw - (w0 as f32);
-                let ww0 = 1.0 - ww1;
-                let k00 = wh0 * ww0;
-                let k01 = wh0 * ww1;
-                let k10 = wh1 * ww0;
-                let k11 = wh1 * ww1;
-                let e00 = &self.pos_embed[(h0 * VIT_POS_SIDE + w0) * VIT_HIDDEN..];
-                let e01 = &self.pos_embed[(h0 * VIT_POS_SIDE + w1) * VIT_HIDDEN..];
-                let e10 = &self.pos_embed[(h1 * VIT_POS_SIDE + w0) * VIT_HIDDEN..];
-                let e11 = &self.pos_embed[(h1 * VIT_POS_SIDE + w1) * VIT_HIDDEN..];
-                for j in 0..VIT_HIDDEN {
-                    row_out[j] += k00 * e00[j] + k01 * e01[j] + k10 * e10[j] + k11 * e11[j];
-                }
-            });
-
-        // 4. Precompute 2D axial vision RoPE cos/sin `[N, 36]`.
-        let half_hd = VIT_HEAD_DIM / 2; // 36
-        let quarter_hd = VIT_HEAD_DIM / 4; // 18
-        let mut rope_cos = vec![0.0f32; n_patches * half_hd];
-        let mut rope_sin = vec![0.0f32; n_patches * half_hd];
-        for (p, &(r, c)) in coords.iter().enumerate() {
-            let rf = r as f32;
-            let cf = c as f32;
-            let base = p * half_hd;
-            for k in 0..quarter_hd {
-                let (sh, ch) = (rf * self.inv_freq[k]).sin_cos();
-                rope_cos[base + k] = ch;
-                rope_sin[base + k] = sh;
-                let (sw, cw) = (cf * self.inv_freq[k]).sin_cos();
-                rope_cos[base + quarter_hd + k] = cw;
-                rope_sin[base + quarter_hd + k] = sw;
-            }
-        }
-
-        // 5. Run 27 ViT transformer blocks.
-        let mut norm_buf = vec![0.0f32; n_patches * VIT_HIDDEN];
-        let mut qkv_buf = vec![0.0f32; n_patches * VIT_HIDDEN * 3];
-        let mut attn_out = vec![0.0f32; n_patches * VIT_HIDDEN];
-        let mut mlp_buf = vec![0.0f32; n_patches * VIT_INTER];
-        let attn_scale = 1.0f32 / (VIT_HEAD_DIM as f32).sqrt();
-
-        for blk in &self.blocks {
-            // 5a. norm1 + QKV projection
-            layer_norm(&x, &blk.norm1_w, &blk.norm1_b, &mut norm_buf, VIT_HIDDEN);
-            linear_gemm(
-                n_patches,
-                VIT_HIDDEN * 3,
-                VIT_HIDDEN,
-                &norm_buf,
-                &blk.qkv_w,
-                &mut qkv_buf,
-                false,
-                Parallelism::Rayon(0),
-            );
-            add_bias(&mut qkv_buf, &blk.qkv_b, VIT_HIDDEN * 3);
-
-            // 5b. Multi-head bidirectional self-attention (16 heads in parallel across CPU cores).
-            let head_outputs: Vec<Vec<f32>> = (0..VIT_HEADS)
-                .into_par_iter()
-                .map(|h| {
-                    let mut q_h = vec![0.0f32; n_patches * VIT_HEAD_DIM];
-                    let mut k_h = vec![0.0f32; n_patches * VIT_HEAD_DIM];
-                    let mut v_h = vec![0.0f32; n_patches * VIT_HEAD_DIM];
-                    let h_off = h * VIT_HEAD_DIM;
-                    for p in 0..n_patches {
-                        let qkv_p = &qkv_buf[p * VIT_HIDDEN * 3..];
-                        let q_src = &qkv_p[h_off..h_off + VIT_HEAD_DIM];
-                        let k_src = &qkv_p[VIT_HIDDEN + h_off..VIT_HIDDEN + h_off + VIT_HEAD_DIM];
-                        let v_src =
-                            &qkv_p[2 * VIT_HIDDEN + h_off..2 * VIT_HIDDEN + h_off + VIT_HEAD_DIM];
-                        let cs = &rope_cos[p * half_hd..(p + 1) * half_hd];
-                        let sn = &rope_sin[p * half_hd..(p + 1) * half_hd];
-                        let q_dst = &mut q_h[p * VIT_HEAD_DIM..(p + 1) * VIT_HEAD_DIM];
-                        let k_dst = &mut k_h[p * VIT_HEAD_DIM..(p + 1) * VIT_HEAD_DIM];
-                        for j in 0..half_hd {
-                            let c = cs[j];
-                            let s = sn[j];
-                            let q0 = q_src[j];
-                            let q1 = q_src[j + half_hd];
-                            q_dst[j] = q0 * c - q1 * s;
-                            q_dst[j + half_hd] = q1 * c + q0 * s;
-                            let k0 = k_src[j];
-                            let k1 = k_src[j + half_hd];
-                            k_dst[j] = k0 * c - k1 * s;
-                            k_dst[j + half_hd] = k1 * c + k0 * s;
-                        }
-                        v_h[p * VIT_HEAD_DIM..(p + 1) * VIT_HEAD_DIM].copy_from_slice(v_src);
-                    }
-
-                    // S[N, N] = scale * Q_h[N, 72] @ K_h[N, 72]^T
-                    let mut scores = vec![0.0f32; n_patches * n_patches];
-                    unsafe {
-                        gemm::gemm(
-                            n_patches,
-                            n_patches,
-                            VIT_HEAD_DIM,
-                            scores.as_mut_ptr(),
-                            1,
-                            n_patches as isize,
-                            false,
-                            q_h.as_ptr(),
-                            1,
-                            VIT_HEAD_DIM as isize,
-                            k_h.as_ptr(),
-                            VIT_HEAD_DIM as isize,
-                            1,
-                            0.0f32,
-                            attn_scale,
-                            false,
-                            false,
-                            false,
-                            Parallelism::None,
-                        );
-                    }
-
-                    // Row-wise softmax
-                    for p in 0..n_patches {
-                        let row = &mut scores[p * n_patches..(p + 1) * n_patches];
-                        let mut mx = f32::NEG_INFINITY;
-                        for &v in row.iter() {
-                            if v > mx {
-                                mx = v;
-                            }
-                        }
-                        let mut sum = 0.0f32;
-                        for v in row.iter_mut() {
-                            let e = (*v - mx).exp();
-                            *v = e;
-                            sum += e;
-                        }
-                        let inv = 1.0f32 / sum;
-                        for v in row.iter_mut() {
-                            *v *= inv;
-                        }
-                    }
-
-                    // O_h[N, 72] = S[N, N] @ V_h[N, 72]
-                    let mut out_h = vec![0.0f32; n_patches * VIT_HEAD_DIM];
-                    unsafe {
-                        gemm::gemm(
-                            n_patches,
-                            VIT_HEAD_DIM,
-                            n_patches,
-                            out_h.as_mut_ptr(),
-                            1,
-                            VIT_HEAD_DIM as isize,
-                            false,
-                            scores.as_ptr(),
-                            1,
-                            n_patches as isize,
-                            v_h.as_ptr(),
-                            1,
-                            VIT_HEAD_DIM as isize,
-                            0.0f32,
-                            1.0f32,
-                            false,
-                            false,
-                            false,
-                            Parallelism::None,
-                        );
-                    }
-                    out_h
-                })
-                .collect();
-
-            // Concatenate heads back into `attn_out[N, 1152]`
-            attn_out
-                .par_chunks_exact_mut(VIT_HIDDEN)
-                .enumerate()
-                .for_each(|(p, dst_row)| {
-                    for (h, oh) in head_outputs.iter().enumerate() {
-                        let src = &oh[p * VIT_HEAD_DIM..(p + 1) * VIT_HEAD_DIM];
-                        dst_row[h * VIT_HEAD_DIM..(h + 1) * VIT_HEAD_DIM].copy_from_slice(src);
-                    }
-                });
-
-            // 5c. Output projection + residual add: x += attn_out @ proj_w^T + proj_b
-            linear_gemm(
-                n_patches,
-                VIT_HIDDEN,
-                VIT_HIDDEN,
-                &attn_out,
-                &blk.proj_w,
-                &mut x,
-                true,
-                Parallelism::Rayon(0),
-            );
-            add_bias(&mut x, &blk.proj_b, VIT_HIDDEN);
-
-            // 5d. norm2 + MLP (fc1 -> gelu_pytorch_tanh -> fc2) + residual add
-            layer_norm(&x, &blk.norm2_w, &blk.norm2_b, &mut norm_buf, VIT_HIDDEN);
-            linear_gemm(
-                n_patches,
-                VIT_INTER,
-                VIT_HIDDEN,
-                &norm_buf,
-                &blk.fc1_w,
-                &mut mlp_buf,
-                false,
-                Parallelism::Rayon(0),
-            );
-            mlp_buf.par_chunks_exact_mut(VIT_INTER).for_each(|row| {
-                for j in 0..VIT_INTER {
-                    row[j] = gelu_pytorch_tanh(row[j] + blk.fc1_b[j]);
-                }
-            });
-            linear_gemm(
-                n_patches,
-                VIT_HIDDEN,
-                VIT_INTER,
-                &mlp_buf,
-                &blk.fc2_w,
-                &mut x,
-                true,
-                Parallelism::Rayon(0),
-            );
-            add_bias(&mut x, &blk.fc2_b, VIT_HIDDEN);
-        }
-
-        // 6. PatchMerger (`use_postshuffle_norm = False`):
-        //    LayerNorm([N, 1152]) -> view([N/4, 4608]) -> fc1 -> GELU(exact) -> fc2 -> [N/4, 2048]
-        layer_norm(
-            &x,
-            &self.merger_norm_w,
-            &self.merger_norm_b,
-            &mut norm_buf,
-            VIT_HIDDEN,
-        );
-        let n_merged = n_patches / (VIT_MERGE * VIT_MERGE);
-        let mut m_mid = vec![0.0f32; n_merged * VIT_MERGER_DIM];
-        linear_gemm(
-            n_merged,
-            VIT_MERGER_DIM,
-            VIT_MERGER_DIM,
-            &norm_buf,
-            &self.merger_fc1_w,
-            &mut m_mid,
-            false,
-            Parallelism::Rayon(0),
-        );
-        m_mid.par_chunks_exact_mut(VIT_MERGER_DIM).for_each(|row| {
-            for j in 0..VIT_MERGER_DIM {
-                row[j] = gelu_exact(row[j] + self.merger_fc1_b[j]);
-            }
-        });
-        let mut out_f32 = vec![0.0f32; n_merged * VIT_OUT_HIDDEN];
-        linear_gemm(
-            n_merged,
-            VIT_OUT_HIDDEN,
-            VIT_MERGER_DIM,
-            &m_mid,
-            &self.merger_fc2_w,
-            &mut out_f32,
-            false,
-            Parallelism::Rayon(0),
-        );
-        add_bias(&mut out_f32, &self.merger_fc2_b, VIT_OUT_HIDDEN);
-
-        let mut embeds_bf16 = Vec::with_capacity(n_merged * VIT_OUT_HIDDEN * 2);
-        for &v in &out_f32 {
-            embeds_bf16.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
-        }
-
-        eprintln!(
-            "[vis]  encoded {}x{} -> {}x{} ({} patches -> {} vision tok) in {:.1}ms",
-            orig_w,
-            orig_h,
-            rw,
-            rh,
-            n_patches,
-            n_merged,
-            t0.elapsed().as_secs_f64() * 1000.0
-        );
-
-        Ok(EncodedImage {
-            grid_h: grid_h as u32,
-            grid_w: grid_w as u32,
-            num_tokens: n_merged,
-            embeds_bf16,
-        })
-    }
 }

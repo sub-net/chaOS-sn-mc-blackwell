@@ -581,12 +581,14 @@ fn ipc_poll_loop(
                     } else {
                         0
                     };
+                    let want_vision = p.len() >= 16
+                        && u32::from_le_bytes(p[12..16].try_into().unwrap()) != 0;
                     if let (Some(eng), Some((_, bar0, bar1)), Some(bulk)) = (
                         qwen4_engine.as_mut(),
                         active_gsp.as_ref(),
                         shm_bulk_slice(shm, hdr_len),
                     ) {
-                        match eng.init_model(bar0, bar1.as_ref(), bulk, max_seq, loop_depth) {
+                        match eng.init_model(bar0, bar1.as_ref(), bulk, max_seq, loop_depth, want_vision) {
                             Ok(()) => {
                                 push_reply(shm, Message::new(MsgType::ModelAck, msg.seq, &[]));
                             }
@@ -1210,6 +1212,109 @@ fn ipc_poll_loop(
                                     }
                                 } else {
                                     send_error(shm, msg.seq, 38);
+                                }
+                            }
+                            inference::kernels::STEP_MODE_VIS_UPLOAD => {
+                                let len = arg0 as usize;
+                                let vram_off = if p.len() >= 16 {
+                                    u64::from_le_bytes(p[8..16].try_into().unwrap())
+                                } else {
+                                    0
+                                };
+                                if let Some(bulk) = shm_bulk_slice(shm, len) {
+                                    match eng.upload_vis_weight_chunk(
+                                        bar0,
+                                        bar1.as_ref(),
+                                        vram_off,
+                                        bulk,
+                                    ) {
+                                        Ok(()) => {
+                                            push_reply(
+                                                shm,
+                                                Message::new(MsgType::ModelAck, msg.seq, &[]),
+                                            );
+                                        }
+                                        Err(err) => {
+                                            kprintln!(
+                                                "[q4]   VisUpload@{:#x} failed: {:?}",
+                                                vram_off, err
+                                            );
+                                            send_error(shm, msg.seq, 39);
+                                        }
+                                    }
+                                } else {
+                                    send_error(shm, msg.seq, 40);
+                                }
+                            }
+                            inference::kernels::STEP_MODE_VIS_STAGE => {
+                                let len = arg0 as usize;
+                                let byte_off = if p.len() >= 12 {
+                                    u32::from_le_bytes(p[8..12].try_into().unwrap())
+                                } else {
+                                    0
+                                };
+                                if let Some(bulk) = shm_bulk_slice(shm, len) {
+                                    match eng.stage_vis_patches(
+                                        bar0,
+                                        bar1.as_ref(),
+                                        byte_off,
+                                        bulk,
+                                    ) {
+                                        Ok(()) => {
+                                            push_reply(
+                                                shm,
+                                                Message::new(MsgType::ModelAck, msg.seq, &[]),
+                                            );
+                                        }
+                                        Err(err) => {
+                                            kprintln!(
+                                                "[q4]   VisStage@{:#x} failed: {:?}",
+                                                byte_off, err
+                                            );
+                                            send_error(shm, msg.seq, 41);
+                                        }
+                                    }
+                                } else {
+                                    send_error(shm, msg.seq, 42);
+                                }
+                            }
+                            inference::kernels::STEP_MODE_VIS_EXEC => {
+                                let grid_h = arg0;
+                                let grid_w = if p.len() >= 12 {
+                                    u32::from_le_bytes(p[8..12].try_into().unwrap())
+                                } else {
+                                    0
+                                };
+                                let n_merged = (grid_h.saturating_mul(grid_w)) / 4;
+                                let out_bytes =
+                                    (n_merged as usize).saturating_mul(inference::kernels::vis::OUT_HIDDEN * 2);
+                                if let Some(obulk) = shm_bulk_slice_mut(shm, out_bytes) {
+                                    match eng.exec_vis_encode(
+                                        bar0,
+                                        bar1.as_ref(),
+                                        grid_h,
+                                        grid_w,
+                                        obulk,
+                                    ) {
+                                        Ok((nm, gpu_ns)) => {
+                                            let mut out = [0u8; 12];
+                                            out[0..4].copy_from_slice(&nm.to_le_bytes());
+                                            out[4..12].copy_from_slice(&gpu_ns.to_le_bytes());
+                                            push_reply(
+                                                shm,
+                                                Message::new(MsgType::ModelAck, msg.seq, &out),
+                                            );
+                                        }
+                                        Err(err) => {
+                                            kprintln!(
+                                                "[q4]   VisExec {}x{} failed: {:?}",
+                                                grid_h, grid_w, err
+                                            );
+                                            send_error(shm, msg.seq, 43);
+                                        }
+                                    }
+                                } else {
+                                    send_error(shm, msg.seq, 44);
                                 }
                             }
                             _ => {

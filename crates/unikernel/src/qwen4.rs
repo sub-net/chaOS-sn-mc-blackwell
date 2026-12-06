@@ -30,8 +30,9 @@ use inference::kernels::{
     PMoeNvfp4GateUp, PMoeRouterTopk8, PPGdnChunk64Out, PPGdnChunk64Prep, PPGdnChunk64Recur,
     PPHcMixQuant, PPMoeAddHc, PPMoeGroupCsr, PPMoeNvfp4DownAcc, PPMoeNvfp4GateUp,
     PPQsaGqaPrefill, PPleCommitConv, PPleFused, PQsaGqaDecode, PQsaQkRopeCache, PQsaQkvProj,
-    PQuantI8ToNvfp4, PSampleStage1, PSampleStage2, PSharedGateUpSilu, PTcBf16Gemm, PTcI8Gemm, df,
-    param_bytes, scratch,
+    PQuantI8ToNvfp4, PSampleStage1, PSampleStage2, PSharedGateUpSilu, PTcBf16Gemm, PTcI8Gemm,
+    PVitBf16ToF32, PVitF32ToBf16, PVitFlashAttn, PVitLayerNorm, PVitPosAdd, PVitTcGemm, df,
+    param_bytes, scratch, vis,
 };
 
 /// NVFP4 QSA KV cache row stride per `(kv_head, token)` for `head_dim=256`:
@@ -338,6 +339,10 @@ pub struct Qwen4Engine {
     pf: PfArena,
     pf_large_body: GraphSlice,
     pf_large_df_commit: GraphSlice,
+    vis_enabled: bool,
+    vis_weights_va: u64,
+    vis_scratch_va: u64,
+    vit_body: GraphSlice,
     has_dual_t1: bool,
     active_use_t1: bool,
     df_commit: GraphSlice,
@@ -455,6 +460,10 @@ impl Qwen4Engine {
             pf: PfArena::default(),
             pf_large_body: GraphSlice::default(),
             pf_large_df_commit: GraphSlice::default(),
+            vis_enabled: false,
+            vis_weights_va: 0,
+            vis_scratch_va: 0,
+            vit_body: GraphSlice::default(),
             has_dual_t1: false,
             active_use_t1: false,
             df_commit: GraphSlice::default(),
@@ -529,6 +538,7 @@ impl Qwen4Engine {
         hdr_bytes: &[u8],
         requested_max_seq: u32,
         requested_loop_depth: u32,
+        want_vision: bool,
     ) -> Result<(), ExecError> {
         if hdr_bytes.len() < size_of::<ModelHeader>() {
             return Err(ExecError::MissingStaticInfo);
@@ -700,6 +710,22 @@ impl Qwen4Engine {
             }
             self.num_active_slots = n_active;
 
+            // Optional Ring-0 Qwen4-VL Vision Encoder (`Qwen3VLVisionModel`, ~852 MiB BF16 weights + 140 MiB scratch).
+            // Allocated before prefix cache slots so spare VRAM automatically sizes prefix slots around ViT.
+            if want_vision {
+                let vw_bytes = align2m(vis::WEIGHTS_TOTAL_BYTES);
+                let vs_bytes = align2m(vis::SCRATCH_TOTAL_BYTES);
+                if self.rt.free_vram_bytes() >= vw_bytes.saturating_add(vs_bytes).saturating_add(1024 * 1024 * 1024) {
+                    let (_, vw_va) =
+                        self.rt.alloc_vram_mapped_deferred(bar0, vw_bytes, 2 * 1024 * 1024)?;
+                    let (_, vs_va) =
+                        self.rt.alloc_vram_mapped_deferred(bar0, vs_bytes, 2 * 1024 * 1024)?;
+                    self.vis_weights_va = vw_va;
+                    self.vis_scratch_va = vs_va;
+                    self.vis_enabled = true;
+                }
+            }
+
             // Allocate GDDR7 prefix-cache checkpoint slots from remaining spare VRAM (leaving >= 1 GiB headroom).
             let prefix_max_seq = max_seq.min(PREFIX_SLOT_MAX_SEQ);
             let slot_kv_bytes = n_qsa * kv_heads * (prefix_max_seq as u64) * kv_tok_bytes;
@@ -790,9 +816,12 @@ impl Qwen4Engine {
             if self.pf.cap > 0 {
                 self.rt.memset_vram_dma(bar0, bar1, self.pf.moe_acc, self.pf.moe_acc_bytes, 0)?;
             }
+            if self.vis_enabled {
+                self.rt.memset_vram_dma(bar0, bar1, self.vis_scratch_va, vis::SCRATCH_TOTAL_BYTES, 0)?;
+            }
 
             kprintln!(
-                "[q4]   VRAM mapped ({}L/H={}/{}E/K={}): weights={} MiB @ {:#x} | GDN({} slots)={} MiB | KV({} slots, {} tok)={} MiB | DF2={} MiB | PfCap={} ({} MiB) | BatchSlots={} | PrefixCache={} slots ({} MiB free) (df2={} loop_T={}/{})",
+                "[q4]   VRAM mapped ({}L/H={}/{}E/K={}): weights={} MiB @ {:#x} | GDN({} slots)={} MiB | KV({} slots, {} tok)={} MiB | DF2={} MiB | PfCap={} ({} MiB) | BatchSlots={} | PrefixCache={} slots ({} MiB free) (df2={} loop_T={}/{} vis={})",
                 hdr.num_layers,
                 hdr.hidden_size,
                 hdr.num_experts,
@@ -813,6 +842,7 @@ impl Qwen4Engine {
                 hdr.dflash2.present != 0,
                 active_loop_depth,
                 max_supported_passes,
+                self.vis_enabled,
             );
         }
 
@@ -4808,6 +4838,243 @@ impl Qwen4Engine {
             }
         }
 
+        // Pre-record the full 27-layer Qwen4-VL Vision Encoder (`vit_body`, 196 SKED-chained QMDs).
+        if self.vis_enabled {
+            let vw = self.vis_weights_va;
+            let vs = self.vis_scratch_va;
+            let np_ptr = vs + vis::SCALAR_N_PATCHES;
+            let nm_ptr = vs + vis::SCALAR_N_MERGED;
+            let p_tiles = vis::MAX_PATCHES.div_ceil(64);
+            let m_tiles = vis::MAX_MERGED.div_ceil(64);
+
+            let v_start = self.rt.begin_chained_graph_slice();
+            // 1. Unpack BF16 image patches [N, 1536] -> F32 in BIG
+            self.push_k(
+                KernelId::VitBf16ToF32,
+                [vis::MAX_PATCHES, 1, 1],
+                [256, 1, 1],
+                &PVitBf16ToF32 {
+                    out: vs + vis::BIG,
+                    in_bf16: vs + vis::PATCHES_BF16,
+                    n_patches_ptr: np_ptr,
+                    dim: vis::PATCH_DIM as u32,
+                },
+                true,
+            )?;
+            // 2. PatchEmbed: BIG[N, 1536] @ W_PATCH_W^T + W_PATCH_B -> X[N, 1152]
+            self.push_k(
+                KernelId::VitTcGemm,
+                [(vis::HIDDEN as u32).div_ceil(64), p_tiles, 1],
+                [256, 1, 1],
+                &PVitTcGemm {
+                    out: vs + vis::X,
+                    w: vw + vis::W_PATCH_W,
+                    bias: vw + vis::W_PATCH_B,
+                    x: vs + vis::BIG,
+                    batch_ptr: np_ptr,
+                    m: vis::HIDDEN as u32,
+                    k: vis::PATCH_DIM as u32,
+                    act_mode: 0,
+                    add_res: 0,
+                },
+                true,
+            )?;
+            // 3. Bilinear pos_embed add + precompute 2D axial vision RoPE cos/sin
+            self.push_k(
+                KernelId::VitPosAdd,
+                [vis::MAX_PATCHES, 1, 1],
+                [256, 1, 1],
+                &PVitPosAdd {
+                    x: vs + vis::X,
+                    rope_cos: vs + vis::ROPE_COS,
+                    rope_sin: vs + vis::ROPE_SIN,
+                    pos_embed: vw + vis::W_POS_EMBED,
+                    scalars_ptr: vs + vis::SCALARS,
+                },
+                true,
+            )?;
+            qmd_count += 3;
+
+            // 4. 27 ViT Transformer Blocks
+            for li in 0..vis::DEPTH {
+                let bb = vw + vis::W_BLOCKS_BASE + (li as u64) * vis::BLK_STRIDE;
+                self.push_k(
+                    KernelId::VitLayerNorm,
+                    [vis::MAX_PATCHES, 1, 1],
+                    [256, 1, 1],
+                    &PVitLayerNorm {
+                        out: vs + vis::NORM,
+                        x: vs + vis::X,
+                        w: bb + vis::BLK_NORM1_W,
+                        b: bb + vis::BLK_NORM1_B,
+                        n_patches_ptr: np_ptr,
+                        dim: vis::HIDDEN as u32,
+                    },
+                    true,
+                )?;
+                self.push_k(
+                    KernelId::VitTcGemm,
+                    [((vis::HIDDEN * 3) as u32).div_ceil(64), p_tiles, 1],
+                    [256, 1, 1],
+                    &PVitTcGemm {
+                        out: vs + vis::BIG,
+                        w: bb + vis::BLK_QKV_W,
+                        bias: bb + vis::BLK_QKV_B,
+                        x: vs + vis::NORM,
+                        batch_ptr: np_ptr,
+                        m: (vis::HIDDEN * 3) as u32,
+                        k: vis::HIDDEN as u32,
+                        act_mode: 0,
+                        add_res: 0,
+                    },
+                    true,
+                )?;
+                self.push_k(
+                    KernelId::VitFlashAttn,
+                    [vis::MAX_PATCHES.div_ceil(64), vis::HEADS as u32, 1],
+                    [128, 1, 1],
+                    &PVitFlashAttn {
+                        out: vs + vis::ATTN_OUT,
+                        qkv: vs + vis::BIG,
+                        rope_cos: vs + vis::ROPE_COS,
+                        rope_sin: vs + vis::ROPE_SIN,
+                        n_patches_ptr: np_ptr,
+                    },
+                    true,
+                )?;
+                self.push_k(
+                    KernelId::VitTcGemm,
+                    [(vis::HIDDEN as u32).div_ceil(64), p_tiles, 1],
+                    [256, 1, 1],
+                    &PVitTcGemm {
+                        out: vs + vis::X,
+                        w: bb + vis::BLK_PROJ_W,
+                        bias: bb + vis::BLK_PROJ_B,
+                        x: vs + vis::ATTN_OUT,
+                        batch_ptr: np_ptr,
+                        m: vis::HIDDEN as u32,
+                        k: vis::HIDDEN as u32,
+                        act_mode: 0,
+                        add_res: 1,
+                    },
+                    true,
+                )?;
+                self.push_k(
+                    KernelId::VitLayerNorm,
+                    [vis::MAX_PATCHES, 1, 1],
+                    [256, 1, 1],
+                    &PVitLayerNorm {
+                        out: vs + vis::NORM,
+                        x: vs + vis::X,
+                        w: bb + vis::BLK_NORM2_W,
+                        b: bb + vis::BLK_NORM2_B,
+                        n_patches_ptr: np_ptr,
+                        dim: vis::HIDDEN as u32,
+                    },
+                    true,
+                )?;
+                self.push_k(
+                    KernelId::VitTcGemm,
+                    [(vis::INTER as u32).div_ceil(64), p_tiles, 1],
+                    [256, 1, 1],
+                    &PVitTcGemm {
+                        out: vs + vis::BIG,
+                        w: bb + vis::BLK_FC1_W,
+                        bias: bb + vis::BLK_FC1_B,
+                        x: vs + vis::NORM,
+                        batch_ptr: np_ptr,
+                        m: vis::INTER as u32,
+                        k: vis::HIDDEN as u32,
+                        act_mode: 1, // gelu_pytorch_tanh
+                        add_res: 0,
+                    },
+                    true,
+                )?;
+                self.push_k(
+                    KernelId::VitTcGemm,
+                    [(vis::HIDDEN as u32).div_ceil(64), p_tiles, 1],
+                    [256, 1, 1],
+                    &PVitTcGemm {
+                        out: vs + vis::X,
+                        w: bb + vis::BLK_FC2_W,
+                        bias: bb + vis::BLK_FC2_B,
+                        x: vs + vis::BIG,
+                        batch_ptr: np_ptr,
+                        m: vis::HIDDEN as u32,
+                        k: vis::INTER as u32,
+                        act_mode: 0,
+                        add_res: 1,
+                    },
+                    true,
+                )?;
+                qmd_count += 7;
+            }
+
+            // 5. PatchMerger: norm([N, 1152]) -> view([N/4, 4608]) -> fc1(exact GELU) -> fc2 -> BF16
+            self.push_k(
+                KernelId::VitLayerNorm,
+                [vis::MAX_PATCHES, 1, 1],
+                [256, 1, 1],
+                &PVitLayerNorm {
+                    out: vs + vis::NORM,
+                    x: vs + vis::X,
+                    w: vw + vis::W_MERGER_NORM_W,
+                    b: vw + vis::W_MERGER_NORM_B,
+                    n_patches_ptr: np_ptr,
+                    dim: vis::HIDDEN as u32,
+                },
+                true,
+            )?;
+            self.push_k(
+                KernelId::VitTcGemm,
+                [(vis::MERGER_DIM as u32).div_ceil(64), m_tiles, 1],
+                [256, 1, 1],
+                &PVitTcGemm {
+                    out: vs + vis::BIG,
+                    w: vw + vis::W_MERGER_FC1_W,
+                    bias: vw + vis::W_MERGER_FC1_B,
+                    x: vs + vis::NORM,
+                    batch_ptr: nm_ptr,
+                    m: vis::MERGER_DIM as u32,
+                    k: vis::MERGER_DIM as u32,
+                    act_mode: 2, // exact erf GELU
+                    add_res: 0,
+                },
+                true,
+            )?;
+            self.push_k(
+                KernelId::VitTcGemm,
+                [(vis::OUT_HIDDEN as u32).div_ceil(64), m_tiles, 1],
+                [256, 1, 1],
+                &PVitTcGemm {
+                    out: vs + vis::ATTN_OUT,
+                    w: vw + vis::W_MERGER_FC2_W,
+                    bias: vw + vis::W_MERGER_FC2_B,
+                    x: vs + vis::BIG,
+                    batch_ptr: nm_ptr,
+                    m: vis::OUT_HIDDEN as u32,
+                    k: vis::MERGER_DIM as u32,
+                    act_mode: 0,
+                    add_res: 0,
+                },
+                true,
+            )?;
+            self.push_k(
+                KernelId::VitF32ToBf16,
+                [vis::MAX_MERGED, 1, 1],
+                [256, 1, 1],
+                &PVitF32ToBf16 {
+                    out_bf16: vs + vis::OUT_BF16,
+                    in_f32: vs + vis::ATTN_OUT,
+                    n_rows_ptr: nm_ptr,
+                    dim: vis::OUT_HIDDEN as u32,
+                },
+                true,
+            )?;
+            qmd_count += 4;
+            self.vit_body = self.rt.end_chained_graph_slice(v_start)?;
+        }
+
         // Sync all QMD + CB0 descriptors ONCE into GDDR7 VRAM!
         self.rt.sync_graphs_to_vram(bar0, bar1)?;
         self.graph_ready = true;
@@ -4853,6 +5120,25 @@ impl Qwen4Engine {
                 self.pf.cap,
                 dt_pf_large / 1000,
                 if dt_pf_large > 0 { (self.pf.cap as u64) * 1_000_000_000 / dt_pf_large } else { 0 },
+            );
+        }
+
+        if self.vis_enabled {
+            let mut vsc = [0u8; 16];
+            vsc[0..4].copy_from_slice(&1024u32.to_le_bytes());
+            vsc[4..8].copy_from_slice(&256u32.to_le_bytes());
+            vsc[8..12].copy_from_slice(&32u32.to_le_bytes());
+            vsc[12..16].copy_from_slice(&32u32.to_le_bytes());
+            self.rt
+                .upload_vram_dma(bar0, bar1, self.vis_scratch_va + vis::SCALARS, &vsc)?;
+            let dt_vis = self
+                .rt
+                .submit_slices_and_wait(bar0, bar1, &[self.vit_body], 4_000_000_000)?;
+            kprintln!(
+                "[q4]   GPU profile (Ring-0 ViT 512x512 N=1024->256 tok): {}us ({}.{} ms)",
+                dt_vis / 1000,
+                dt_vis / 1_000_000,
+                (dt_vis % 1_000_000) / 100_000,
             );
         }
 
@@ -4975,6 +5261,92 @@ impl Qwen4Engine {
         }
         let dst = self.pf.pairs_bf16 + (tok_off as u64) * (pair_sz as u64);
         self.rt.upload_vram_dma(bar0, bar1, dst, &pairs_bytes[..byte_len])
+    }
+
+    /// Stream one chunk of BF16 vision weights into GDDR7 VRAM (`vis_weights_va + vram_off`).
+    pub fn upload_vis_weight_chunk(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        vram_off: u64,
+        data: &[u8],
+    ) -> Result<(), ExecError> {
+        if !self.vis_enabled || vram_off.saturating_add(data.len() as u64) > vis::WEIGHTS_TOTAL_BYTES
+        {
+            return Err(ExecError::DmaOutOfMemory);
+        }
+        self.rt
+            .upload_vram_dma(bar0, bar1, self.vis_weights_va + vram_off, data)
+    }
+
+    /// Stage one chunk of BF16 image patches into `vis_scratch_va + vis::PATCHES_BF16 + byte_off`.
+    pub fn stage_vis_patches(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        byte_off: u32,
+        data: &[u8],
+    ) -> Result<(), ExecError> {
+        let max_bytes = (vis::MAX_PATCHES as usize) * vis::PATCH_DIM * 2;
+        if !self.graph_ready
+            || !self.vis_enabled
+            || (byte_off as usize).saturating_add(data.len()) > max_bytes
+        {
+            return Err(ExecError::DmaOutOfMemory);
+        }
+        self.rt.upload_vram_dma(
+            bar0,
+            bar1,
+            self.vis_scratch_va + vis::PATCHES_BF16 + (byte_off as u64),
+            data,
+        )
+    }
+
+    /// Execute the Ring-0 27-layer Blackwell Tensor Core ViT + PatchMerger in one SKED pass
+    /// and download `[n_merged, 2048]` BF16 vision embeddings into `out_buf`.
+    pub fn exec_vis_encode(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        grid_h: u32,
+        grid_w: u32,
+        out_buf: &mut [u8],
+    ) -> Result<(u32, u64), ExecError> {
+        if !self.graph_ready
+            || !self.vis_enabled
+            || grid_h == 0
+            || grid_w == 0
+            || (grid_h & 1) != 0
+            || (grid_w & 1) != 0
+        {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let n_patches = grid_h.saturating_mul(grid_w);
+        if n_patches == 0 || n_patches > vis::MAX_PATCHES {
+            return Err(ExecError::DmaOutOfMemory);
+        }
+        let n_merged = n_patches / 4;
+        let out_bytes = (n_merged as usize) * vis::OUT_HIDDEN * 2;
+        if out_buf.len() < out_bytes {
+            return Err(ExecError::DmaOutOfMemory);
+        }
+        let mut sc = [0u8; 16];
+        sc[0..4].copy_from_slice(&n_patches.to_le_bytes());
+        sc[4..8].copy_from_slice(&n_merged.to_le_bytes());
+        sc[8..12].copy_from_slice(&grid_h.to_le_bytes());
+        sc[12..16].copy_from_slice(&grid_w.to_le_bytes());
+        self.rt
+            .upload_vram_dma(bar0, bar1, self.vis_scratch_va + vis::SCALARS, &sc)?;
+        let dt_ns = self
+            .rt
+            .submit_slices_and_wait(bar0, bar1, &[self.vit_body], 4_000_000_000)?;
+        self.rt.download_vram_dma(
+            bar0,
+            bar1,
+            self.vis_scratch_va + vis::OUT_BF16,
+            &mut out_buf[..out_bytes],
+        )?;
+        Ok((n_merged, dt_ns))
     }
 
     /// Configure 3D mRoPE positions (`[count, 3] u32`, up to 4096 tokens) for the next

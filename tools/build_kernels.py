@@ -127,6 +127,12 @@ KERNEL_NAMES = [
     "k_tc_i8_gemm_mapped",
     "k_tc_nvfp4_gemm",
     "k_tc_nvfp4_swiglu",
+    "k_vit_bf16_to_f32",
+    "k_vit_pos_add",
+    "k_vit_layernorm",
+    "k_vit_tc_gemm",
+    "k_vit_flash_attn",
+    "k_vit_f32_to_bf16",
 ]
 
 

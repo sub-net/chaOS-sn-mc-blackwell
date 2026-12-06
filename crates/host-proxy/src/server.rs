@@ -24,7 +24,13 @@ use crate::tokenizer::{
     ChatPart, Qwen4Tokenizer, StreamDecoder, TOK_ENDOFTEXT, TOK_IM_END, TOK_IM_START,
     TOK_THINK_END, TOK_THINK_START,
 };
-use crate::vision::VisionEncoder;
+use crate::vision::{PreprocessedImage, preprocess_image_url};
+
+pub struct PendingVision {
+    pub images: Vec<(usize, PreprocessedImage)>,
+    pub pos_thw: Vec<[u32; 3]>,
+    pub rope_delta: i32,
+}
 
 #[inline]
 fn is_stop_tok(tok: u32) -> bool {
@@ -52,7 +58,7 @@ pub enum JobEvent {
 
 pub struct ChatJob {
     pub prompt_tokens: Vec<u32>,
-    pub vision: Option<VisionPayload>,
+    pub vision: Option<PendingVision>,
     pub split_points: Vec<usize>,
     pub max_tokens: u32,
     pub temperature: f32,
@@ -186,16 +192,49 @@ pub fn spawn_gpu_scheduler(
 
                 // Solo `c=1` fast path (and all multimodal jobs): run directly on slot 0!
                 if active.is_empty() && slot_id == 0 && (waiting.is_empty() || is_vision) {
-                    let pf_res = if let Some(ref vis) = job.vision {
-                        client.prefill_multimodal(
-                            &model,
-                            &job.prompt_tokens,
-                            vis,
-                            job.eos_id,
-                            job.temperature,
-                            job.seed,
-                            job.loop_depth,
-                        )
+                    let pf_res = if let Some(ref pend) = job.vision {
+                        let mut spans = Vec::with_capacity(pend.images.len());
+                        let mut vis_err: Option<String> = None;
+                        for (start_idx, prep) in &pend.images {
+                            match client.encode_vision_gpu(prep) {
+                                Ok((embeds_bf16, v_ns)) => {
+                                    eprintln!(
+                                        "[vis]  Ring-0 GPU ViT {}x{} ({} tok) in {:.2}ms",
+                                        prep.grid_w * 16,
+                                        prep.grid_h * 16,
+                                        prep.num_tokens,
+                                        (v_ns as f64) * 1e-6,
+                                    );
+                                    spans.push(VisionSpan {
+                                        start_idx: *start_idx,
+                                        num_tokens: prep.num_tokens,
+                                        embeds_bf16,
+                                    });
+                                }
+                                Err(e) => {
+                                    vis_err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(e) = vis_err {
+                            Err(format!("Ring-0 GPU ViT failed: {e}"))
+                        } else {
+                            let vis_payload = VisionPayload {
+                                spans,
+                                pos_thw: pend.pos_thw.clone(),
+                                rope_delta: pend.rope_delta,
+                            };
+                            client.prefill_multimodal(
+                                &model,
+                                &job.prompt_tokens,
+                                &vis_payload,
+                                job.eos_id,
+                                job.temperature,
+                                job.seed,
+                                job.loop_depth,
+                            )
+                        }
                     } else {
                         client.prefill_cached(
                             &model,
@@ -884,7 +923,8 @@ pub struct ServerState {
     pub max_seq_len: u32,
     pub batch_slots: usize,
     pub model: Arc<MappedModel>,
-    pub vision: Option<Arc<VisionEncoder>>,
+    pub vision_enabled: bool,
+    pub vision_max_pixels: usize,
     pub tokenizer: Qwen4Tokenizer,
     pub job_tx: mpsc::Sender<ChatJob>,
     pub shm: Arc<MappedShm>,
@@ -1237,7 +1277,8 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     "prefix_slots": state.prefix_slots,
                     "batch_slots": state.batch_slots,
                     "max_seq_len": state.max_seq_len,
-                    "vision": state.vision.is_some(),
+                    "vision": state.vision_enabled,
+                    "vision_backend": if state.vision_enabled { "chaOS-Ring0-GB202-ViT" } else { "none" },
                 }),
             );
         }
@@ -1344,32 +1385,32 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
         .any(|(_, parts)| parts.iter().any(|p| matches!(p, RawPart::ImageUrl(_))));
 
     let (prompt_tokens, vision_payload) = if has_images {
-        let Some(vis_enc) = state.vision.as_ref() else {
+        if !state.vision_enabled {
             write_json_response(
                 stream,
                 "400 Bad Request",
                 &json!({"error": {"message": "vision encoder is not enabled on this endpoint"}}),
             );
             return;
-        };
-        let mut encoded_imgs = Vec::new();
+        }
+        let mut prep_imgs = Vec::new();
         let mut chat_msgs: Vec<(String, Vec<ChatPart>)> = Vec::with_capacity(raw_msgs.len());
         for (role, parts) in raw_msgs {
             let mut out_parts = Vec::with_capacity(parts.len());
             for part in parts {
                 match part {
                     RawPart::Text(t) => out_parts.push(ChatPart::Text(t)),
-                    RawPart::ImageUrl(url) => match vis_enc.encode_image_url(&url) {
-                        Ok(enc) => {
-                            let n_tok = enc.num_tokens;
-                            encoded_imgs.push(enc);
+                    RawPart::ImageUrl(url) => match preprocess_image_url(&url, state.vision_max_pixels) {
+                        Ok(prep) => {
+                            let n_tok = prep.num_tokens;
+                            prep_imgs.push(prep);
                             out_parts.push(ChatPart::ImageTokens(n_tok));
                         }
                         Err(e) => {
                             write_json_response(
                                 stream,
                                 "400 Bad Request",
-                                &json!({"error": {"message": format!("image encode failed: {e}")}}),
+                                &json!({"error": {"message": format!("image preprocess failed: {e}")}}),
                             );
                             return;
                         }
@@ -1382,23 +1423,19 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
             state
                 .tokenizer
                 .encode_multimodal_chat(&chat_msgs, enable_thinking, &tools_json);
-        let mut spans = Vec::with_capacity(encoded_imgs.len());
-        let mut grids = Vec::with_capacity(encoded_imgs.len());
-        for (enc, start_idx) in encoded_imgs.into_iter().zip(starts.into_iter()) {
-            let llm_h = enc.grid_h / 2;
-            let llm_w = enc.grid_w / 2;
+        let mut images = Vec::with_capacity(prep_imgs.len());
+        let mut grids = Vec::with_capacity(prep_imgs.len());
+        for (prep, start_idx) in prep_imgs.into_iter().zip(starts.into_iter()) {
+            let llm_h = prep.grid_h / 2;
+            let llm_w = prep.grid_w / 2;
             grids.push((start_idx, llm_h, llm_w));
-            spans.push(VisionSpan {
-                start_idx,
-                num_tokens: enc.num_tokens,
-                embeds_bf16: enc.embeds_bf16,
-            });
+            images.push((start_idx, prep));
         }
         let (pos_thw, rope_delta) = build_mrope_positions(toks.len(), &grids);
         (
             toks,
-            Some(VisionPayload {
-                spans,
+            Some(PendingVision {
+                images,
                 pos_thw,
                 rope_delta,
             }),

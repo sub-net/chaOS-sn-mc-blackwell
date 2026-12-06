@@ -5,7 +5,7 @@ use core::mem::size_of;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHQ4KERN";
 pub const KERNEL_VERSION: u32 = 1;
-pub const NUM_KERNELS: usize = 102;
+pub const NUM_KERNELS: usize = 108;
 pub const PREFILL_MAX_BATCH: usize = 32;
 pub const MAX_BATCH_SLOTS: usize = 8;
 
@@ -35,6 +35,9 @@ pub const STEP_MODE_SLOT_PREFILL: u32 = 13;
 pub const STEP_MODE_PF_STAGE: u32 = 14;
 pub const STEP_MODE_PF_EXEC: u32 = 15;
 pub const STEP_MODE_SET_MROPE: u32 = 16;
+pub const STEP_MODE_VIS_UPLOAD: u32 = 17;
+pub const STEP_MODE_VIS_STAGE: u32 = 18;
+pub const STEP_MODE_VIS_EXEC: u32 = 19;
 
 /// Canonical kernel indices matching `tools/build_kernels.py` `KERNEL_NAMES`.
 #[repr(usize)]
@@ -142,6 +145,12 @@ pub enum KernelId {
     TcI8GemmMapped = 99,
     TcNvfp4Gemm = 100,
     TcNvfp4Swiglu = 101,
+    VitBf16ToF32 = 102,
+    VitPosAdd = 103,
+    VitLayerNorm = 104,
+    VitTcGemm = 105,
+    VitFlashAttn = 106,
+    VitF32ToBf16 = 107,
 }
 
 impl KernelId {
@@ -1744,4 +1753,131 @@ pub struct PMbDfCheckAccept {
     pub desc: u64,
     pub out_argmax: u64,
     pub draft_ids: u64,
+}
+
+// --- Ring-0 Qwen4-VL Vision Encoder (`Qwen3VLVisionModel`, 27L / 1152H / 16 heads) ---
+
+pub mod vis {
+    pub const DEPTH: usize = 27;
+    pub const HIDDEN: usize = 1152;
+    pub const INTER: usize = 4304;
+    pub const HEADS: usize = 16;
+    pub const HEAD_DIM: usize = 72;
+    pub const PATCH_DIM: usize = 1536; // 3 * 2 * 16 * 16
+    pub const POS_SIDE: usize = 48;
+    pub const POS_COUNT: usize = POS_SIDE * POS_SIDE; // 2304
+    pub const MERGER_DIM: usize = HIDDEN * 4; // 4608
+    pub const OUT_HIDDEN: usize = 2048;
+    pub const MAX_PATCHES: u32 = 4096; // up to 1024x1024 -> 1024 merged vision tokens
+    pub const MAX_MERGED: u32 = MAX_PATCHES / 4; // 1024
+
+    const fn a256(x: u64) -> u64 {
+        (x + 255) & !255
+    }
+
+    // Deterministic 256-byte-aligned BF16 vision weight blob layout in GDDR7 VRAM.
+    pub const W_PATCH_W: u64 = 0;
+    pub const W_PATCH_B: u64 = a256(W_PATCH_W + (HIDDEN * PATCH_DIM * 2) as u64);
+    pub const W_POS_EMBED: u64 = a256(W_PATCH_B + (HIDDEN * 2) as u64);
+    pub const W_BLOCKS_BASE: u64 = a256(W_POS_EMBED + (POS_COUNT * HIDDEN * 2) as u64);
+
+    // Per-block relative offsets (27 identical blocks).
+    pub const BLK_NORM1_W: u64 = 0;
+    pub const BLK_NORM1_B: u64 = a256(BLK_NORM1_W + (HIDDEN * 2) as u64);
+    pub const BLK_QKV_W: u64 = a256(BLK_NORM1_B + (HIDDEN * 2) as u64);
+    pub const BLK_QKV_B: u64 = a256(BLK_QKV_W + (HIDDEN * 3 * HIDDEN * 2) as u64);
+    pub const BLK_PROJ_W: u64 = a256(BLK_QKV_B + (HIDDEN * 3 * 2) as u64);
+    pub const BLK_PROJ_B: u64 = a256(BLK_PROJ_W + (HIDDEN * HIDDEN * 2) as u64);
+    pub const BLK_NORM2_W: u64 = a256(BLK_PROJ_B + (HIDDEN * 2) as u64);
+    pub const BLK_NORM2_B: u64 = a256(BLK_NORM2_W + (HIDDEN * 2) as u64);
+    pub const BLK_FC1_W: u64 = a256(BLK_NORM2_B + (HIDDEN * 2) as u64);
+    pub const BLK_FC1_B: u64 = a256(BLK_FC1_W + (INTER * HIDDEN * 2) as u64);
+    pub const BLK_FC2_W: u64 = a256(BLK_FC1_B + (INTER * 2) as u64);
+    pub const BLK_FC2_B: u64 = a256(BLK_FC2_W + (HIDDEN * INTER * 2) as u64);
+    pub const BLK_STRIDE: u64 = a256(BLK_FC2_B + (HIDDEN * 2) as u64);
+
+    pub const W_MERGER_NORM_W: u64 = W_BLOCKS_BASE + (DEPTH as u64) * BLK_STRIDE;
+    pub const W_MERGER_NORM_B: u64 = a256(W_MERGER_NORM_W + (HIDDEN * 2) as u64);
+    pub const W_MERGER_FC1_W: u64 = a256(W_MERGER_NORM_B + (HIDDEN * 2) as u64);
+    pub const W_MERGER_FC1_B: u64 = a256(W_MERGER_FC1_W + (MERGER_DIM * MERGER_DIM * 2) as u64);
+    pub const W_MERGER_FC2_W: u64 = a256(W_MERGER_FC1_B + (MERGER_DIM * 2) as u64);
+    pub const W_MERGER_FC2_B: u64 = a256(W_MERGER_FC2_W + (OUT_HIDDEN * MERGER_DIM * 2) as u64);
+    pub const WEIGHTS_TOTAL_BYTES: u64 = a256(W_MERGER_FC2_B + (OUT_HIDDEN * 2) as u64);
+
+    // Dedicated 140 MiB ViT activation scratch arena in GDDR7 VRAM (for N <= 4096 patches).
+    pub const SCALARS: u64 = 0x0000_0000;       // [n_patches, n_merged, grid_h, grid_w] u32
+    pub const SCALAR_N_PATCHES: u64 = SCALARS;
+    pub const SCALAR_N_MERGED: u64 = SCALARS + 4;
+    pub const ROPE_COS: u64 = 0x0000_1000;      // 1 MiB  [4096, 36] F32
+    pub const ROPE_SIN: u64 = 0x0010_1000;      // 1 MiB  [4096, 36] F32
+    pub const PATCHES_BF16: u64 = 0x0020_1000;  // 12 MiB [4096, 1536] BF16
+    pub const X: u64 = 0x00E0_1000;             // 18 MiB [4096, 1152] F32
+    pub const NORM: u64 = 0x0200_1000;          // 18 MiB [4096, 1152] F32
+    pub const ATTN_OUT: u64 = 0x0320_1000;      // 18 MiB [4096, 1152] F32 (also final [1024, 2048] F32)
+    pub const BIG: u64 = 0x0440_1000;           // 68 MiB [4096, 4304] F32 (patches_f32 / qkv / mlp / merger_mid)
+    pub const OUT_BF16: u64 = 0x0880_1000;      // 4 MiB  [1024, 2048] BF16
+    pub const SCRATCH_TOTAL_BYTES: u64 = 0x08C0_0000; // 140 MiB
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PVitBf16ToF32 {
+    pub out: u64,
+    pub in_bf16: u64,
+    pub n_patches_ptr: u64,
+    pub dim: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PVitPosAdd {
+    pub x: u64,
+    pub rope_cos: u64,
+    pub rope_sin: u64,
+    pub pos_embed: u64,
+    pub scalars_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PVitLayerNorm {
+    pub out: u64,
+    pub x: u64,
+    pub w: u64,
+    pub b: u64,
+    pub n_patches_ptr: u64,
+    pub dim: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PVitTcGemm {
+    pub out: u64,
+    pub w: u64,
+    pub bias: u64,
+    pub x: u64,
+    pub batch_ptr: u64,
+    pub m: u32,
+    pub k: u32,
+    pub act_mode: u32,
+    pub add_res: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PVitFlashAttn {
+    pub out: u64,
+    pub qkv: u64,
+    pub rope_cos: u64,
+    pub rope_sin: u64,
+    pub n_patches_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PVitF32ToBf16 {
+    pub out_bf16: u64,
+    pub in_f32: u64,
+    pub n_rows_ptr: u64,
+    pub dim: u32,
 }
