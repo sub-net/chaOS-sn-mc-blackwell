@@ -24,3 +24,6 @@ rustc-ice-*.txt
 *.tfstate
 *.tfstate.*
 *.tfvars
+
+__pycache__/
+*.pyc
