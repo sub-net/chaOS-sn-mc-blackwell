@@ -1185,8 +1185,7 @@ pub struct PDfQkRopeRing {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct PDfWindowGqa {
-    pub attn_out_i8: u64,
-    pub attn_out_sc: u64,
+    pub attn_out: u64,
     pub partial_buf: u64,
     pub q: u64,
     pub k_ring: u64,
@@ -1496,8 +1495,7 @@ pub struct PMbDfQkRopeRing {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct PMbDfWindowGqa {
-    pub attn_out_i8: u64,
-    pub attn_out_sc: u64,
+    pub attn_out: u64,
     pub partial_buf: u64,
     pub q: u64,
     pub desc: u64,

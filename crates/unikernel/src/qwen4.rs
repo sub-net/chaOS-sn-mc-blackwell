@@ -3736,10 +3736,9 @@ impl Qwen4Engine {
             let df_rope_theta = if dfh.rope_theta > 1.0 { dfh.rope_theta } else { 10_000_000.0 };
             let df_rope_inv_step = ln_f32(df_rope_theta) / (df_hd as f32);
 
-            // --- Slice 4: `verify_head` (batched final HC + overlapped 5-layer df_commit + lm_head + argmax for B<=8) ---
-            // Basalt 7e84cb35: project all B verify tap rows into the 5-layer DFlash2 KV rings concurrently
-            // alongside `lm_head` and `BArgmaxS1` (zero buffer overlap; rejected positions >= pos+accept_len
-            // sit inside the next draft block and are overwritten by DfQkRopeRing before DfWindowGqa reads them).
+            // --- Slice 4: `verify_head` (batched final HC + lm_head || df_commit fc + BArgmaxS1 || DfRmsNormQuant) ---
+            // Zero added critical-path stages: `fc` runs in `lm_head`'s ~400us shadow, `DfRmsNormQuant` runs in
+            // `BArgmaxS1`'s shadow, and the 10 k/v GEMMs run inside `GdnCommitSAll`'s ~125us shadow in `verify_commit`.
             let df_kv_scratch = sb + scratch::QSA_SPLIT_PARTIAL;
             let df_kv_buf_stride = (PREFILL_MAX_BATCH as u64) * (df_kv_dim as u64) * 4;
             let vh_start = self.begin_pdl_slice();
@@ -3752,24 +3751,7 @@ impl Qwen4Engine {
             )?;
             self.push_b_quant_i8_bp(sb + scratch::B_CUR_I8, sb + scratch::B_CUR_SC, sb + scratch::B_CUR, h, bp, 8, false)?;
             self.push_b_quant_i8_bp(db + df::TAPS_I8, db + df::TAPS_SC, db + df::TAPS, df_taps_dim, bp, 8, true)?;
-            self.push_b_i8_gemm_bp(db + df::CTX_F32, wb + dfh.fc, db + df::TAPS_I8, db + df::TAPS_SC, df_h, df_taps_dim, 1.0, 0, bp, true)?;
-            self.push_k(
-                KernelId::DfRmsNormQuant,
-                [8, 1, 1],
-                [256, 1, 1],
-                &PDfRmsNormQuant {
-                    y_f32: 0,
-                    y_i8: db + df::CTX_I8,
-                    y_sc: db + df::CTX_SC,
-                    src: db + df::CTX_F32,
-                    w_bf16: wb + dfh.hidden_norm,
-                    row_offset: 0,
-                    hidden_size: df_h,
-                    batch_ptr: bp,
-                },
-                true,
-            )?;
-            // Launch lm_head alongside all 10 parallel DFlash2 k_proj / v_proj GEMMs.
+            // Launch lm_head alongside DFlash2 `fc` (hides ~60us `fc` completely inside `lm_head`!).
             self.push_tc_i8(
                 db + df::LOGITS_B8,
                 0,
@@ -3786,14 +3768,8 @@ impl Qwen4Engine {
                 PREFILL_MAX_BATCH as u32,
                 false,
             )?;
-            for dl in 0..DF2_NUM_LAYERS {
-                let dlo = &dfh.layers[dl];
-                let k_buf = df_kv_scratch + (dl as u64 * 2) * df_kv_buf_stride;
-                let v_buf = df_kv_scratch + (dl as u64 * 2 + 1) * df_kv_buf_stride;
-                self.push_b_i8_gemm_bp(k_buf, wb + dlo.k_proj, db + df::CTX_I8, db + df::CTX_SC, df_kv_dim, df_h, 1.0, 0, bp, false)?;
-                self.push_b_i8_gemm_bp(v_buf, wb + dlo.v_proj, db + df::CTX_I8, db + df::CTX_SC, df_kv_dim, df_h, 1.0, 0, bp, dl + 1 == DF2_NUM_LAYERS)?;
-            }
-            // Launch BArgmaxS1 alongside all 5 parallel DFlash2 DfQkRopeRing ring commits.
+            self.push_b_i8_gemm_bp(db + df::CTX_F32, wb + dfh.fc, db + df::TAPS_I8, db + df::TAPS_SC, df_h, df_taps_dim, 1.0, 0, bp, true)?;
+            // Launch BArgmaxS1 alongside DFlash2 `DfRmsNormQuant`.
             self.push_k(
                 KernelId::BArgmaxS1,
                 [64, 8, 1],
@@ -3809,35 +3785,22 @@ impl Qwen4Engine {
                 },
                 false,
             )?;
-            for dl in 0..DF2_NUM_LAYERS {
-                let dlo = &dfh.layers[dl];
-                let kr = self.df_k_ring_va + (dl as u64) * self.df_ring_layer_stride;
-                let vr = self.df_v_ring_va + (dl as u64) * self.df_ring_layer_stride;
-                let k_buf = df_kv_scratch + (dl as u64 * 2) * df_kv_buf_stride;
-                let v_buf = df_kv_scratch + (dl as u64 * 2 + 1) * df_kv_buf_stride;
-                self.push_k(
-                    KernelId::DfQkRopeRing,
-                    [df_kv_heads, 8, 1],
-                    [128, 1, 1],
-                    &PDfQkRopeRing {
-                        q_out: 0,
-                        k_ring: kr,
-                        v_ring: vr,
-                        q_in: 0,
-                        k_in: k_buf,
-                        v_in: v_buf,
-                        q_norm_w: wb + dlo.q_norm,
-                        k_norm_w: wb + dlo.k_norm,
-                        pos_ptr: sb + scratch::SCALAR_POS,
-                        batch_ptr: bp,
-                        has_q: 0,
-                        df_q_heads,
-                        df_kv_heads,
-                        rope_inv_step: df_rope_inv_step,
-                    },
-                    dl + 1 == DF2_NUM_LAYERS,
-                )?;
-            }
+            self.push_k(
+                KernelId::DfRmsNormQuant,
+                [8, 1, 1],
+                [256, 1, 1],
+                &PDfRmsNormQuant {
+                    y_f32: 0,
+                    y_i8: db + df::CTX_I8,
+                    y_sc: db + df::CTX_SC,
+                    src: db + df::CTX_F32,
+                    w_bf16: wb + dfh.hidden_norm,
+                    row_offset: 0,
+                    hidden_size: df_h,
+                    batch_ptr: bp,
+                },
+                true,
+            )?;
             self.push_k(
                 KernelId::BArgmaxS2,
                 [8, 1, 1],
@@ -3850,12 +3813,13 @@ impl Qwen4Engine {
                 },
                 true,
             )?;
-            qmd_count += 22;
+            qmd_count += 7;
             self.verify_head = self.end_pdl_slice(vh_start)?;
 
-            // --- Slice 5: `verify_commit` (on-GPU acceptance check + parallel GDN conv/S + PLE conv commit) ---
+            // --- Slice 5: `verify_commit` (on-GPU acceptance check + parallel GDN/PLE + 10 DFlash2 k/v + 5 DfQkRopeRing) ---
             let vc_start = self.rt.begin_chained_graph_slice();
             let acc_p = sb + scratch::SCALAR_ACCEPT_LEN;
+            let df_bp = sb + scratch::SCALAR_DF_BATCH;
             let n_gdn_y = self.n_gdn_active;
             self.push_k(
                 KernelId::DfCheckAccept,
@@ -3863,7 +3827,7 @@ impl Qwen4Engine {
                 [32, 1, 1],
                 &PDfCheckAccept {
                     accept_len_out: acc_p,
-                    df_batch_out: sb + scratch::SCALAR_DF_BATCH,
+                    df_batch_out: df_bp,
                     out_argmax: db + df::OUT_ARGMAX,
                     draft_ids: db + df::DRAFT_IDS,
                     batch_ptr: bp,
@@ -3910,9 +3874,45 @@ impl Qwen4Engine {
                     accept_len_ptr: acc_p,
                     hidden_size: h,
                 },
-                true,
+                false,
             )?;
-            qmd_count += 4;
+            for dl in 0..DF2_NUM_LAYERS {
+                let dlo = &dfh.layers[dl];
+                let k_buf = df_kv_scratch + (dl as u64 * 2) * df_kv_buf_stride;
+                let v_buf = df_kv_scratch + (dl as u64 * 2 + 1) * df_kv_buf_stride;
+                self.push_b_i8_gemm_bp(k_buf, wb + dlo.k_proj, db + df::CTX_I8, db + df::CTX_SC, df_kv_dim, df_h, 1.0, 0, df_bp, false)?;
+                self.push_b_i8_gemm_bp(v_buf, wb + dlo.v_proj, db + df::CTX_I8, db + df::CTX_SC, df_kv_dim, df_h, 1.0, 0, df_bp, dl + 1 == DF2_NUM_LAYERS)?;
+            }
+            for dl in 0..DF2_NUM_LAYERS {
+                let dlo = &dfh.layers[dl];
+                let kr = self.df_k_ring_va + (dl as u64) * self.df_ring_layer_stride;
+                let vr = self.df_v_ring_va + (dl as u64) * self.df_ring_layer_stride;
+                let k_buf = df_kv_scratch + (dl as u64 * 2) * df_kv_buf_stride;
+                let v_buf = df_kv_scratch + (dl as u64 * 2 + 1) * df_kv_buf_stride;
+                self.push_k(
+                    KernelId::DfQkRopeRing,
+                    [df_kv_heads, 8, 1],
+                    [128, 1, 1],
+                    &PDfQkRopeRing {
+                        q_out: 0,
+                        k_ring: kr,
+                        v_ring: vr,
+                        q_in: 0,
+                        k_in: k_buf,
+                        v_in: v_buf,
+                        q_norm_w: wb + dlo.q_norm,
+                        k_norm_w: wb + dlo.k_norm,
+                        pos_ptr: sb + scratch::SCALAR_POS,
+                        batch_ptr: df_bp,
+                        has_q: 0,
+                        df_q_heads,
+                        df_kv_heads,
+                        rope_inv_step: df_rope_inv_step,
+                    },
+                    dl + 1 == DF2_NUM_LAYERS,
+                )?;
+            }
+            qmd_count += 19;
             self.verify_commit = self.rt.end_chained_graph_slice(vc_start)?;
 
             // --- Slice 6: `df_commit` (project SCALAR_DF_BATCH tap rows into 5-layer KV rings, full PDL + parallel 5L) ---
@@ -4060,8 +4060,7 @@ impl Qwen4Engine {
                 )?;
                 let df_q_per_kv = df_q_heads / df_kv_heads;
                 let df_gqa_p = PDfWindowGqa {
-                    attn_out_i8: db + df::CONV_I8,
-                    attn_out_sc: db + df::CONV_SC,
+                    attn_out: db + df::ATTN_OUT,
                     partial_buf: sb + scratch::QSA_SPLIT_PARTIAL,
                     q: db + df::Q_ROT,
                     k_ring: kr,
@@ -4072,22 +4071,23 @@ impl Qwen4Engine {
                     is_causal: if (dfh.flags & inference::format::DF2_FLAG_NON_CAUSAL) == 0 { 1 } else { 0 },
                     block_size: 8,
                 };
-                // Stage 1: Split-K GQA HMMA.16816.BF16 FlashAttention over 2048-tok BF16 ring (grid.z = 32)
+                // Stage 1: Split-K GQA HMMA.16816.BF16 over 2048-tok BF16 ring (grid.z = 64)
                 self.push_k(
                     KernelId::DfWindowGqa,
-                    [df_kv_heads, (8 * df_q_per_kv).div_ceil(64), 32],
+                    [df_kv_heads, (8 * df_q_per_kv).div_ceil(64), 64],
                     [128, 1, 1],
                     &df_gqa_p,
                     true,
                 )?;
-                // Stage 2: Split-K reduction + fused per-token INT8 quant directly into CONV_I8 / CONV_SC (grid.z = 1)
+                // Stage 2: Parallel [df_q_heads, 8, 1] Split-K reduction -> ATTN_OUT + PDL BQuantI8
                 self.push_k(
                     KernelId::DfWindowGqa,
-                    [8, 1, 1],
+                    [df_q_heads, 8, 1],
                     [128, 1, 1],
                     &df_gqa_p,
                     true,
                 )?;
+                self.push_b_quant_i8_bp(db + df::CONV_I8, db + df::CONV_SC, db + df::ATTN_OUT, df_q_dim, bp8, 8, true)?;
                 self.push_b_nvfp4_gemm_bp(db + df::TMP, wb + dlo.o_proj, db + df::CONV_I8, db + df::CONV_SC, df_h, df_q_dim, 1.0, bp8, true)?;
                 self.push_k(
                     KernelId::DfConv2PostAdd,
@@ -4308,8 +4308,20 @@ impl Qwen4Engine {
             self.prefill_batch_t1 = self.end_pdl_slice(p1_start)?;
 
             if self.df_enabled {
+                let dfh = &hdr.dflash2;
+                let df_h = if dfh.hidden_size != 0 { dfh.hidden_size } else { h };
+                let df_q_heads = if dfh.num_q_heads != 0 { dfh.num_q_heads } else { 16 };
+                let df_kv_heads = if dfh.num_kv_heads != 0 { dfh.num_kv_heads } else { 2 };
+                let df_hd = if dfh.head_dim != 0 { dfh.head_dim } else { 128 };
+                let df_kv_dim = df_kv_heads * df_hd;
+                let df_rope_theta = if dfh.rope_theta > 1.0 { dfh.rope_theta } else { 10_000_000.0 };
+                let df_rope_inv_step = ln_f32(df_rope_theta) / (df_hd as f32);
+                let df_kv_scratch = sb + scratch::QSA_SPLIT_PARTIAL;
+                let df_kv_buf_stride = (PREFILL_MAX_BATCH as u64) * (df_kv_dim as u64) * 4;
+
                 let vc1_start = self.rt.begin_chained_graph_slice();
                 let acc_p = sb + scratch::SCALAR_ACCEPT_LEN;
+                let df_bp = sb + scratch::SCALAR_DF_BATCH;
                 let n_gdn_t1 = self.n_gdn_t1;
                 self.push_k(
                     KernelId::DfCheckAccept,
@@ -4317,7 +4329,7 @@ impl Qwen4Engine {
                     [32, 1, 1],
                     &PDfCheckAccept {
                         accept_len_out: acc_p,
-                        df_batch_out: sb + scratch::SCALAR_DF_BATCH,
+                        df_batch_out: df_bp,
                         out_argmax: db + df::OUT_ARGMAX,
                         draft_ids: db + df::DRAFT_IDS,
                         batch_ptr: bp,
@@ -4364,9 +4376,45 @@ impl Qwen4Engine {
                         accept_len_ptr: acc_p,
                         hidden_size: h,
                     },
-                    true,
+                    false,
                 )?;
-                qmd_count += 4;
+                for dl in 0..DF2_NUM_LAYERS {
+                    let dlo = &dfh.layers[dl];
+                    let k_buf = df_kv_scratch + (dl as u64 * 2) * df_kv_buf_stride;
+                    let v_buf = df_kv_scratch + (dl as u64 * 2 + 1) * df_kv_buf_stride;
+                    self.push_b_i8_gemm_bp(k_buf, wb + dlo.k_proj, db + df::CTX_I8, db + df::CTX_SC, df_kv_dim, df_h, 1.0, 0, df_bp, false)?;
+                    self.push_b_i8_gemm_bp(v_buf, wb + dlo.v_proj, db + df::CTX_I8, db + df::CTX_SC, df_kv_dim, df_h, 1.0, 0, df_bp, dl + 1 == DF2_NUM_LAYERS)?;
+                }
+                for dl in 0..DF2_NUM_LAYERS {
+                    let dlo = &dfh.layers[dl];
+                    let kr = self.df_k_ring_va + (dl as u64) * self.df_ring_layer_stride;
+                    let vr = self.df_v_ring_va + (dl as u64) * self.df_ring_layer_stride;
+                    let k_buf = df_kv_scratch + (dl as u64 * 2) * df_kv_buf_stride;
+                    let v_buf = df_kv_scratch + (dl as u64 * 2 + 1) * df_kv_buf_stride;
+                    self.push_k(
+                        KernelId::DfQkRopeRing,
+                        [df_kv_heads, 8, 1],
+                        [128, 1, 1],
+                        &PDfQkRopeRing {
+                            q_out: 0,
+                            k_ring: kr,
+                            v_ring: vr,
+                            q_in: 0,
+                            k_in: k_buf,
+                            v_in: v_buf,
+                            q_norm_w: wb + dlo.q_norm,
+                            k_norm_w: wb + dlo.k_norm,
+                            pos_ptr: sb + scratch::SCALAR_POS,
+                            batch_ptr: df_bp,
+                            has_q: 0,
+                            df_q_heads,
+                            df_kv_heads,
+                            rope_inv_step: df_rope_inv_step,
+                        },
+                        dl + 1 == DF2_NUM_LAYERS,
+                    )?;
+                }
+                qmd_count += 19;
                 self.verify_commit_t1 = self.rt.end_chained_graph_slice(vc1_start)?;
             }
             self.has_dual_t1 = true;
@@ -4784,8 +4832,7 @@ impl Qwen4Engine {
                         let df_q_per_kv = df_q_heads / df_kv_heads;
                         let mb_df_q_tiles = (mb_max * df_q_per_kv).div_ceil(64) + (MAX_BATCH_SLOTS as u32);
                         let mb_df_gqa_p = PMbDfWindowGqa {
-                            attn_out_i8: db + df::CONV_I8,
-                            attn_out_sc: db + df::CONV_SC,
+                            attn_out: db + df::ATTN_OUT,
                             partial_buf: sb + scratch::QSA_SPLIT_PARTIAL,
                             q: db + df::Q_ROT,
                             desc,
@@ -4796,18 +4843,19 @@ impl Qwen4Engine {
                         };
                         self.push_k(
                             KernelId::MbDfWindowGqa,
-                            [df_kv_heads, mb_df_q_tiles, 32],
+                            [df_kv_heads, mb_df_q_tiles, 64],
                             [128, 1, 1],
                             &mb_df_gqa_p,
                             true,
                         )?;
                         self.push_k(
                             KernelId::MbDfWindowGqa,
-                            [mb_max, 1, 1],
+                            [df_q_heads, mb_max, 1],
                             [128, 1, 1],
                             &mb_df_gqa_p,
                             true,
                         )?;
+                        self.push_b_quant_i8_bp(db + df::CONV_I8, db + df::CONV_SC, db + df::ATTN_OUT, df_q_dim, bp, mb_max, true)?;
                         self.push_tc_nvfp4_gemm_bp(db + df::TMP, wb + dlo.o_proj, db + df::CONV_I8, db + df::CONV_SC, df_h, df_q_dim, 1.0, bp, true)?;
                         self.push_k(
                             KernelId::DfConv2PostAdd,

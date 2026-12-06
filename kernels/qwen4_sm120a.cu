@@ -4381,14 +4381,13 @@ extern "C" __global__ void k_df_qk_rope_ring(
 }
 
 // ---------------------------------------------------------------------------
-// 50. DFlash2 Split-K GQA HMMA.16816.BF16 Sliding-Window Attention + Fused INT8 Quant
-//     Stage 1 (gridDim.z > 1): Grid (df_kv_heads, ceil(block_size*q_per_kv/64), 32), Block (128,1,1)
-//     Stage 2 (gridDim.z == 1): Grid (block_size, 1, 1), Block (128,1,1) — writes CONV_I8 / CONV_SC!
+// 50. DFlash2 Split-K GQA HMMA.16816.BF16 Sliding-Window Attention
+//     Stage 1 (gridDim.z > 1): Grid (df_kv_heads, ceil(block_size*q_per_kv/64), 64), Block (128,1,1)
+//     Stage 2 (gridDim.z == 1): Grid (df_q_heads, block_size, 1), Block (128,1,1) — 192 parallel CTAs!
 //     24 KiB smem total: s_q (16 KiB) + s_u (8 KiB), 0 spills, full PDL!
 // ---------------------------------------------------------------------------
 extern "C" __global__ void k_df_window_gqa(
-    int8_t *__restrict__ attn_out_i8,
-    float *__restrict__ attn_out_sc,
+    float *__restrict__ attn_out,
     float *__restrict__ partial_buf,
     const float *__restrict__ q,
     const uint16_t *__restrict__ k_ring,
@@ -4404,67 +4403,53 @@ extern "C" __global__ void k_df_window_gqa(
     uint32_t blk_lo = (base_pos >= 2047u) ? (base_pos - 2047u) : 0u;
     uint32_t blk_hi = base_pos + block_size;
     uint32_t win_len = blk_hi - blk_lo;
-    constexpr uint32_t MAX_SPLITS = 32u;
+    constexpr uint32_t MAX_SPLITS = 64u;
     constexpr uint64_t ML_BASE = 2u * 1024u * 1024u; // 8 MiB / 4 B
     uint32_t split_len = (((win_len + MAX_SPLITS - 1u) / MAX_SPLITS) + 31u) & ~31u;
     if (split_len < 64u) split_len = 64u;
     uint32_t eff_splits = (win_len + split_len - 1u) / split_len;
 
-    __shared__ union {
+    __shared__ struct {
         uint16_t q[64][128];   // 16 KiB BF16 (XOR-swizzled by 8-bf16 chunk ^ (r & 7))
-        float s2_out[4096];    // 16 KiB F32 for Stage 2 fused per-token INT8 quant (<= 32 heads * 128)
     } s_q;
     __shared__ union {
         uint16_t k[32][128];   // 8 KiB BF16 (XOR-swizzled by 8-bf16 chunk ^ (kr & 7))
         uint16_t vt[128][32];  // 8 KiB BF16 (transposed V[d][vr], 2-bf16 pairs swizzled by (d & 7))
-        float red[4];
+        struct {
+            float m[64];
+            float l[64];
+        } s2;
     } s_u;
 
-    // ---- Stage 2: Split-K reduction + fused per-token INT8 quant ----
+    // ---- Stage 2: Parallel [df_q_heads, block_size, 1] Split-K reduction ----
     if (gridDim.z == 1u) {
-        uint32_t bi = blockIdx.x;
+        uint32_t h = blockIdx.x;
+        uint32_t bi = blockIdx.y;
         if (bi >= block_size) return;
         uint32_t tid = threadIdx.x; // 0..127 == head dim d
-        uint32_t warp_id = tid >> 5;
-        uint32_t lane = tid & 31u;
-        uint32_t q_dim = df_q_heads * 128u;
-
-        float am = 0.0f;
-        for (uint32_t h = 0u; h < df_q_heads; ++h) {
-            uint64_t slot_base = (static_cast<uint64_t>(bi) * df_q_heads + h) * MAX_SPLITS;
-            float g_m = -1e30f;
-            for (uint32_t s = 0u; s < eff_splits; ++s) {
-                uint64_t ml_off = ML_BASE + (slot_base + s) * 2u;
-                if (__ldg(partial_buf + ml_off + 1u) > 0.0f) {
-                    g_m = fmaxf(g_m, __ldg(partial_buf + ml_off));
-                }
-            }
-            float g_l = 0.0f;
-            float g_acc = 0.0f;
-            for (uint32_t s = 0u; s < eff_splits; ++s) {
-                uint64_t ml_off = ML_BASE + (slot_base + s) * 2u;
-                float ls = __ldg(partial_buf + ml_off + 1u);
-                if (ls > 0.0f) {
-                    float sc = __expf(__ldg(partial_buf + ml_off) - g_m);
-                    g_l += ls * sc;
-                    g_acc += partial_buf[(slot_base + s) * 128u + tid] * sc;
-                }
-            }
-            float y = g_acc / fmaxf(g_l, 1e-12f);
-            s_q.s2_out[h * 128u + tid] = y;
-            am = fmaxf(am, fabsf(y));
+        uint64_t slot_base = (static_cast<uint64_t>(bi) * df_q_heads + h) * MAX_SPLITS;
+        if (tid < eff_splits) {
+            uint64_t ml_off = ML_BASE + (slot_base + tid) * 2u;
+            s_u.s2.m[tid] = partial_buf[ml_off];
+            s_u.s2.l[tid] = partial_buf[ml_off + 1u];
         }
-        am = warp_max(am);
-        if (lane == 0u) s_u.red[warp_id] = am;
         __syncthreads();
-        float mx = fmaxf(fmaxf(s_u.red[0], s_u.red[1]), fmaxf(s_u.red[2], s_u.red[3]));
-        float qsc = fmaxf(mx, 1e-12f) * (1.0f / 127.0f);
-        float inv_qsc = 1.0f / qsc;
-        if (tid == 0u) attn_out_sc[bi] = qsc;
-        int8_t *dst_i8 = attn_out_i8 + static_cast<uint64_t>(bi) * q_dim;
-        for (uint32_t h = 0u; h < df_q_heads; ++h) {
-            dst_i8[h * 128u + tid] = f32_to_i8(s_q.s2_out[h * 128u + tid], inv_qsc);
+
+        float g_m = -1e30f;
+        for (uint32_t s = 0u; s < eff_splits; ++s) {
+            if (s_u.s2.l[s] > 0.0f) g_m = fmaxf(g_m, s_u.s2.m[s]);
         }
+        float g_l = 0.0f;
+        float g_acc = 0.0f;
+        for (uint32_t s = 0u; s < eff_splits; ++s) {
+            float ls = s_u.s2.l[s];
+            if (ls > 0.0f) {
+                float sc = __expf(s_u.s2.m[s] - g_m);
+                g_l += ls * sc;
+                g_acc += partial_buf[(slot_base + s) * 128u + tid] * sc;
+            }
+        }
+        attn_out[static_cast<uint64_t>(bi) * (df_q_heads * 128u) + h * 128u + tid] = g_acc / fmaxf(g_l, 1e-12f);
         return;
     }
 
@@ -7024,14 +7009,13 @@ extern "C" __global__ void k_mb_df_qk_rope_ring(
 }
 
 // ---------------------------------------------------------------------------
-// 77. Multi-Slot DFlash2 Split-K GQA HMMA.16816.BF16 Sliding-Window Attention + Fused INT8 Quant
-//     Stage 1 (gridDim.z > 1): Grid (df_kv_heads, ceil(32*q_per_kv/64)+8, 32), Block (128,1,1)
-//     Stage 2 (gridDim.z == 1): Grid (PREFILL_MAX_BATCH, 1, 1), Block (128,1,1) — writes CONV_I8 / CONV_SC!
+// 77. Multi-Slot DFlash2 Split-K GQA HMMA.16816.BF16 Sliding-Window Attention
+//     Stage 1 (gridDim.z > 1): Grid (df_kv_heads, ceil(32*q_per_kv/64)+8, 64), Block (128,1,1)
+//     Stage 2 (gridDim.z == 1): Grid (df_q_heads, PREFILL_MAX_BATCH, 1), Block (128,1,1) — 768 parallel CTAs!
 //     24 KiB smem total: s_q (16 KiB) + s_u (8 KiB), 0 spills, full PDL!
 // ---------------------------------------------------------------------------
 extern "C" __global__ void k_mb_df_window_gqa(
-    int8_t *__restrict__ attn_out_i8,
-    float *__restrict__ attn_out_sc,
+    float *__restrict__ attn_out,
     float *__restrict__ partial_buf,
     const float *__restrict__ q,
     const MbBatchDesc *__restrict__ desc,
@@ -7046,28 +7030,28 @@ extern "C" __global__ void k_mb_df_window_gqa(
     uint32_t total_bi = batch_size * k_blk;
     if (total_bi == 0u) return;
 
-    uint32_t max_splits = (total_bi <= 8u) ? 32u : 16u;
+    uint32_t max_splits = (total_bi <= 8u) ? 64u : 16u;
     constexpr uint64_t ML_BASE = 2u * 1024u * 1024u; // 8 MiB / 4 B
 
-    __shared__ union {
+    __shared__ struct {
         uint16_t q[64][128];   // 16 KiB BF16
-        float s2_out[4096];    // 16 KiB F32 for Stage 2 fused per-token INT8 quant
     } s_q;
     __shared__ union {
         uint16_t k[32][128];   // 8 KiB BF16
         uint16_t vt[128][32];  // 8 KiB BF16
-        float red[4];
+        struct {
+            float m[64];
+            float l[64];
+        } s2;
     } s_u;
 
-    // ---- Stage 2: Split-K reduction + fused per-token INT8 quant ----
+    // ---- Stage 2: Parallel [df_q_heads, PREFILL_MAX_BATCH, 1] Split-K reduction ----
     if (gridDim.z == 1u) {
-        uint32_t bi = blockIdx.x;
+        uint32_t h = blockIdx.x;
+        uint32_t bi = blockIdx.y;
         if (bi >= total_bi) return;
         uint32_t l = bi / k_blk;
         uint32_t tid = threadIdx.x; // 0..127
-        uint32_t warp_id = tid >> 5;
-        uint32_t lane = tid & 31u;
-        uint32_t q_dim = df_q_heads * 128u;
 
         uint32_t base_pos = desc->pos[l];
         uint32_t blk_lo = (base_pos >= 2047u) ? (base_pos - 2047u) : 0u;
@@ -7077,42 +7061,29 @@ extern "C" __global__ void k_mb_df_window_gqa(
         if (split_len < 64u) split_len = 64u;
         uint32_t eff_splits = (win_len + split_len - 1u) / split_len;
 
-        float am = 0.0f;
-        for (uint32_t h = 0u; h < df_q_heads; ++h) {
-            uint64_t slot_base = (static_cast<uint64_t>(bi) * df_q_heads + h) * max_splits;
-            float g_m = -1e30f;
-            for (uint32_t s = 0u; s < eff_splits; ++s) {
-                uint64_t ml_off = ML_BASE + (slot_base + s) * 2u;
-                if (__ldg(partial_buf + ml_off + 1u) > 0.0f) {
-                    g_m = fmaxf(g_m, __ldg(partial_buf + ml_off));
-                }
-            }
-            float g_l = 0.0f;
-            float g_acc = 0.0f;
-            for (uint32_t s = 0u; s < eff_splits; ++s) {
-                uint64_t ml_off = ML_BASE + (slot_base + s) * 2u;
-                float ls = __ldg(partial_buf + ml_off + 1u);
-                if (ls > 0.0f) {
-                    float sc = __expf(__ldg(partial_buf + ml_off) - g_m);
-                    g_l += ls * sc;
-                    g_acc += partial_buf[(slot_base + s) * 128u + tid] * sc;
-                }
-            }
-            float y = g_acc / fmaxf(g_l, 1e-12f);
-            s_q.s2_out[h * 128u + tid] = y;
-            am = fmaxf(am, fabsf(y));
+        uint64_t slot_base = (static_cast<uint64_t>(bi) * df_q_heads + h) * max_splits;
+        if (tid < eff_splits) {
+            uint64_t ml_off = ML_BASE + (slot_base + tid) * 2u;
+            s_u.s2.m[tid] = partial_buf[ml_off];
+            s_u.s2.l[tid] = partial_buf[ml_off + 1u];
         }
-        am = warp_max(am);
-        if (lane == 0u) s_u.red[warp_id] = am;
         __syncthreads();
-        float mx = fmaxf(fmaxf(s_u.red[0], s_u.red[1]), fmaxf(s_u.red[2], s_u.red[3]));
-        float qsc = fmaxf(mx, 1e-12f) * (1.0f / 127.0f);
-        float inv_qsc = 1.0f / qsc;
-        if (tid == 0u) attn_out_sc[bi] = qsc;
-        int8_t *dst_i8 = attn_out_i8 + static_cast<uint64_t>(bi) * q_dim;
-        for (uint32_t h = 0u; h < df_q_heads; ++h) {
-            dst_i8[h * 128u + tid] = f32_to_i8(s_q.s2_out[h * 128u + tid], inv_qsc);
+
+        float g_m = -1e30f;
+        for (uint32_t s = 0u; s < eff_splits; ++s) {
+            if (s_u.s2.l[s] > 0.0f) g_m = fmaxf(g_m, s_u.s2.m[s]);
         }
+        float g_l = 0.0f;
+        float g_acc = 0.0f;
+        for (uint32_t s = 0u; s < eff_splits; ++s) {
+            float ls = s_u.s2.l[s];
+            if (ls > 0.0f) {
+                float sc = __expf(s_u.s2.m[s] - g_m);
+                g_l += ls * sc;
+                g_acc += partial_buf[(slot_base + s) * 128u + tid] * sc;
+            }
+        }
+        attn_out[static_cast<uint64_t>(bi) * (df_q_heads * 128u) + h * 128u + tid] = g_acc / fmaxf(g_l, 1e-12f);
         return;
     }
 
