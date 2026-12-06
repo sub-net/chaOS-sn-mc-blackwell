@@ -9,9 +9,25 @@
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
+
+const MAX_HTTP_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+#[inline]
+fn peer_disconnected(stream: &TcpStream) -> bool {
+    let mut pfd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR,
+        revents: 0,
+    };
+    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+    rc > 0 && (pfd.revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+}
 
 use inference::kernels::MAX_BATCH_SLOTS;
 use serde::Deserialize;
@@ -66,6 +82,7 @@ pub struct ChatJob {
     pub loop_depth: u32,
     pub eos_id: u32,
     pub created_at: Instant,
+    pub cancelled: Arc<AtomicBool>,
     pub tx: mpsc::Sender<JobEvent>,
 }
 
@@ -139,8 +156,20 @@ pub fn spawn_gpu_scheduler(
         let mut waiting: VecDeque<ChatJob> = VecDeque::new();
         let mut active: Vec<ActiveJob> = Vec::with_capacity(max_slots);
         let mut rr_prefer_t1 = false;
+        let mut last_was_b0_prefill = false;
 
         loop {
+            // Drop any cancelled active jobs before scheduling the next GPU step.
+            active.retain(|aj| {
+                if aj.job.cancelled.load(Ordering::Relaxed) {
+                    free_slots[aj.slot_id as usize] = true;
+                    false
+                } else {
+                    true
+                }
+            });
+            waiting.retain(|j| !j.cancelled.load(Ordering::Relaxed));
+
             if active.is_empty() && waiting.is_empty() {
                 match job_rx.recv() {
                     Ok(j) => waiting.push_back(j),
@@ -148,16 +177,19 @@ pub fn spawn_gpu_scheduler(
                 }
             }
             while let Ok(j) = job_rx.try_recv() {
-                waiting.push_back(j);
+                if !j.cancelled.load(Ordering::Relaxed) {
+                    waiting.push_back(j);
+                }
             }
 
             // Admit waiting jobs into free GPU active slots (prefer slot 0 for 128K + DFlash2).
-            let mut admit_tries = waiting.len();
-            while admit_tries > 0 {
-                admit_tries -= 1;
-                let Some(job) = waiting.pop_front() else {
-                    break;
-                };
+            // Preserve FIFO order: if the head job requires slot 0 (vision, >512 uncached tokens,
+            // or long context) and cannot enter yet, stop admitting bypassing jobs so active drains
+            // cleanly without starving the head job.
+            while let Some(job) = waiting.pop_front() {
+                if job.cancelled.load(Ordering::Relaxed) {
+                    continue;
+                }
                 let is_vision = job.vision.is_some();
                 // Auxiliary slots use slow B=16 non-TC prefill (~400 tok/s) and stall active
                 // decodes. Hold prompts with >512 uncached tokens (and all vision jobs) for
@@ -174,8 +206,8 @@ pub fn spawn_gpu_scheduler(
                 let uncached_tokens = job.prompt_tokens.len().saturating_sub(cached_hit);
                 let want_tc_solo = is_vision || uncached_tokens > TC_PREFILL_THRESHOLD;
                 if want_tc_solo && (!active.is_empty() || !free_slots[0]) {
-                    waiting.push_back(job);
-                    continue;
+                    waiting.push_front(job);
+                    break;
                 }
                 let need_long = job.prompt_tokens.len() + (job.max_tokens as usize) > extra_slot_max_seq;
                 let chosen_slot = if free_slots[0] {
@@ -186,8 +218,8 @@ pub fn spawn_gpu_scheduler(
                     None
                 };
                 let Some(slot_id) = chosen_slot else {
-                    waiting.push_back(job);
-                    continue;
+                    waiting.push_front(job);
+                    break;
                 };
                 let slot_max_seq = if slot_id == 0 {
                     slot0_max_seq
@@ -196,7 +228,7 @@ pub fn spawn_gpu_scheduler(
                 };
                 if job.prompt_tokens.len() >= slot_max_seq {
                     let _ = job.tx.send(JobEvent::Error(format!(
-                        "prompt length {} exceeds slot capacity {}",
+                        "400:prompt length {} exceeds slot capacity {}",
                         job.prompt_tokens.len(),
                         slot_max_seq
                     )));
@@ -205,7 +237,16 @@ pub fn spawn_gpu_scheduler(
                 free_slots[slot_id as usize] = false;
 
                 // Solo `c=1` fast path (and all multimodal / large-uncached TC prefill jobs): run directly on slot 0!
-                if active.is_empty() && slot_id == 0 && (waiting.is_empty() || want_tc_solo) {
+                // Also run solo fast path if the next waiting job cannot be admitted concurrently anyway.
+                let next_blocks_concurrent = waiting.front().is_some_and(|nj| {
+                    nj.vision.is_some()
+                        || nj.prompt_tokens.len() + (nj.max_tokens as usize) > extra_slot_max_seq
+                        || nj.prompt_tokens.len() > TC_PREFILL_THRESHOLD
+                });
+                if active.is_empty()
+                    && slot_id == 0
+                    && (waiting.is_empty() || want_tc_solo || next_blocks_concurrent)
+                {
                     let pf_res = if let Some(ref pend) = job.vision {
                         let mut spans = Vec::with_capacity(pend.images.len());
                         let mut vis_err: Option<String> = None;
@@ -248,6 +289,7 @@ pub fn spawn_gpu_scheduler(
                                 job.temperature,
                                 job.seed,
                                 job.loop_depth,
+                                &job.cancelled,
                             )
                         }
                     } else {
@@ -259,6 +301,7 @@ pub fn spawn_gpu_scheduler(
                             job.seed,
                             job.loop_depth,
                             &job.split_points,
+                            &job.cancelled,
                         )
                     };
                     match pf_res {
@@ -287,7 +330,7 @@ pub fn spawn_gpu_scheduler(
                                 free_slots[0] = true;
                                 continue;
                             }
-                            if job.max_tokens <= 1 {
+                            if job.max_tokens <= 1 || job.prompt_tokens.len() + 1 >= slot_max_seq {
                                 let _ = job.tx.send(JobEvent::Done {
                                     finish_reason: "length",
                                 });
@@ -403,12 +446,11 @@ pub fn spawn_gpu_scheduler(
                 continue;
             }
 
-            // Case A: Solo `c=1` in slot 0 with clean DFlash2 ring -> run full-speed DFlash2 speculative round!
+            // Case A: Solo `c=1` in slot 0 -> run full-speed DFlash2 (text) or `decode_one` (vision/dirty).
             // Any job still in `waiting` after the admission loop above is waiting for slot 0 to drain,
-            // so keeping full DFlash2 speed here clears slot 0 as fast as possible.
+            // so keeping full speed here clears slot 0 as fast as possible.
             if active.len() == 1
                 && active[0].slot_id == 0
-                && !active[0].df_dirty
                 && matches!(active[0].phase, SlotPhase::Decode { .. })
             {
                 let aj = &mut active[0];
@@ -420,7 +462,11 @@ pub fn spawn_gpu_scheduler(
                 let mut finished: Option<&'static str> = None;
                 let mut clean_save = false;
 
-                if use_dflash2 && rem >= 2 && (aj.committed_tokens.len() + 8) < aj.slot_max_seq {
+                if use_dflash2
+                    && !aj.df_dirty
+                    && rem >= 2
+                    && (aj.committed_tokens.len() + 8) < aj.slot_max_seq
+                {
                     let max_emit = if adaptive_df2 {
                         let cap = if aj.df_ema_acc < 3.6 {
                             5
@@ -537,7 +583,9 @@ pub fn spawn_gpu_scheduler(
                                     finished = Some("abort");
                                 } else {
                                     aj.phase = SlotPhase::Decode { last_tok: next_tok };
-                                    if aj.comp_tokens >= aj.job.max_tokens {
+                                    if aj.comp_tokens >= aj.job.max_tokens
+                                        || aj.committed_tokens.len() + 1 >= aj.slot_max_seq
+                                    {
                                         finished = Some("length");
                                         clean_save = true;
                                     }
@@ -575,14 +623,22 @@ pub fn spawn_gpu_scheduler(
                 continue;
             }
 
-            // Case B0: Fast batched slot prefill for any concurrently admitted job still in Prefill!
-            if let Some(pidx) = active.iter().position(|a| matches!(a.phase, SlotPhase::Prefill { .. })) {
+            // Case B0: Fast batched slot prefill for any concurrently admitted job still in Prefill.
+            // Alternate 1 prefill chunk (64 tok) with 1 decode step when decoders are active so
+            // concurrent decoders never stall during auxiliary prefill.
+            let has_active_decoders = active
+                .iter()
+                .any(|a| matches!(a.phase, SlotPhase::Decode { .. }));
+            if (!last_was_b0_prefill || !has_active_decoders)
+                && let Some(pidx) = active
+                    .iter()
+                    .position(|a| matches!(a.phase, SlotPhase::Prefill { .. }))
+            {
                 let mut remove_it = false;
                 {
                     let aj = &mut active[pidx];
                     let SlotPhase::Prefill { next_idx } = aj.phase else { unreachable!() };
                     let plen = aj.job.prompt_tokens.len();
-                    // Prefill up to 64 tokens per turn so concurrent decoders stay low-latency
                     let end = (next_idx + 64).min(plen);
                     let is_last = end == plen;
                     match client.step_slot_prefill(
@@ -619,7 +675,9 @@ pub fn spawn_gpu_scheduler(
                                         spec_acc_inc: 0,
                                     }).is_err() {
                                         remove_it = true;
-                                    } else if aj.comp_tokens >= aj.job.max_tokens {
+                                    } else if aj.comp_tokens >= aj.job.max_tokens
+                                        || aj.committed_tokens.len() + 1 >= aj.slot_max_seq
+                                    {
                                         let _ = aj.job.tx.send(JobEvent::Done { finish_reason: "length" });
                                         remove_it = true;
                                     } else {
@@ -640,12 +698,18 @@ pub fn spawn_gpu_scheduler(
                     let slot = active.remove(pidx).slot_id as usize;
                     free_slots[slot] = true;
                 }
+                last_was_b0_prefill = true;
                 continue;
             }
+            last_was_b0_prefill = false;
 
             // Case B: Multi-slot continuous batching (`bs = 1..MAX_BATCH_SLOTS` sharing weights in one GPU launch!)
-            let has_t1 = active.iter().any(|a| a.job.loop_depth == 1);
-            let has_t3 = active.iter().any(|a| a.job.loop_depth != 1);
+            let has_t1 = active
+                .iter()
+                .any(|a| matches!(a.phase, SlotPhase::Decode { .. }) && a.job.loop_depth == 1);
+            let has_t3 = active
+                .iter()
+                .any(|a| matches!(a.phase, SlotPhase::Decode { .. }) && a.job.loop_depth != 1);
             let step_use_t1 = if has_t1 && has_t3 {
                 rr_prefer_t1 = !rr_prefer_t1;
                 rr_prefer_t1
@@ -655,7 +719,9 @@ pub fn spawn_gpu_scheduler(
 
             let mut selected: Vec<usize> = Vec::with_capacity(MAX_BATCH_SLOTS);
             for (idx, aj) in active.iter().enumerate() {
-                if (aj.job.loop_depth == 1) != step_use_t1 {
+                if !matches!(aj.phase, SlotPhase::Decode { .. })
+                    || (aj.job.loop_depth == 1) != step_use_t1
+                {
                     continue;
                 }
                 if selected.len() >= MAX_BATCH_SLOTS {
@@ -674,6 +740,7 @@ pub fn spawn_gpu_scheduler(
                     let rem = aj.job.max_tokens.saturating_sub(aj.comp_tokens) as usize;
                     let cur_len = aj.job.prompt_tokens.len() + (aj.comp_tokens as usize);
                     matches!(aj.phase, SlotPhase::Decode { .. })
+                        && !aj.df_dirty
                         && rem >= 2
                         && (cur_len + k_blk_try) < aj.slot_max_seq
                 });
@@ -789,6 +856,7 @@ pub fn spawn_gpu_scheduler(
                 Ok((out_toks, dt_ns)) => {
                     let per_lane_ns = dt_ns / (lanes.len() as u64).max(1);
                     let mut remove_flags = vec![false; active.len()];
+                    let mut save_flags = vec![false; active.len()];
                     for (bi, &idx) in selected.iter().enumerate() {
                         let aj = &mut active[idx];
                         let cur_tok = lanes[bi].3;
@@ -800,83 +868,58 @@ pub fn spawn_gpu_scheduler(
                             aj.prev2 = aj.prev1;
                             aj.prev1 = cur_tok;
                         }
+                        aj.committed_tokens.push(cur_tok);
                         let sampled = out_toks[bi];
-                        match aj.phase {
-                            SlotPhase::Prefill { next_idx } => {
-                                aj.prefill_gpu_ns = aj.prefill_gpu_ns.saturating_add(per_lane_ns);
-                                let next_i = next_idx + 1;
-                                if next_i >= aj.job.prompt_tokens.len() {
-                                    let ttft_ms = aj.job.created_at.elapsed().as_secs_f64() * 1e3;
-                                    let _ = aj.job.tx.send(JobEvent::PrefillDone {
-                                        ttft_ms,
-                                        prefill_gpu_ns: aj.prefill_gpu_ns,
-                                        cached_tokens: aj.cached_tokens,
-                                        cache_restore_ms: (aj.restore_ns as f64) * 1e-6,
-                                    });
-                                    if is_stop_tok(sampled) {
-                                        let _ = aj.job.tx.send(JobEvent::Done {
-                                            finish_reason: "stop",
-                                        });
-                                        remove_flags[idx] = true;
-                                    } else {
-                                        aj.comp_tokens += 1;
-                                        if aj.job.tx.send(JobEvent::Token {
-                                            tok: sampled,
-                                            gpu_ns: 0,
-                                            spec_round_inc: 0,
-                                            spec_acc_inc: 0,
-                                        }).is_err() {
-                                            remove_flags[idx] = true;
-                                        } else if aj.comp_tokens >= aj.job.max_tokens {
-                                            let _ = aj.job.tx.send(JobEvent::Done {
-                                                finish_reason: "length",
-                                            });
-                                            remove_flags[idx] = true;
-                                        } else {
-                                            aj.phase = SlotPhase::Decode { last_tok: sampled };
-                                        }
-                                    }
-                                } else {
-                                    aj.phase = SlotPhase::Prefill { next_idx: next_i };
-                                }
-                            }
-                            SlotPhase::Decode { .. } => {
-                                if host_draft_enabled {
-                                    aj.drafter.append(&[cur_tok]);
-                                }
-                                if is_stop_tok(sampled) {
-                                    let _ = aj.job.tx.send(JobEvent::Done {
-                                        finish_reason: "stop",
-                                    });
-                                    remove_flags[idx] = true;
-                                } else {
-                                    aj.comp_tokens += 1;
-                                    if aj.job.tx.send(JobEvent::Token {
-                                        tok: sampled,
-                                        gpu_ns: per_lane_ns,
-                                        spec_round_inc: 0,
-                                        spec_acc_inc: 0,
-                                    }).is_err() {
-                                        remove_flags[idx] = true;
-                                    } else if aj.comp_tokens >= aj.job.max_tokens
-                                        || (aj.job.prompt_tokens.len() + aj.comp_tokens as usize) >= aj.slot_max_seq
-                                    {
-                                        let _ = aj.job.tx.send(JobEvent::Done {
-                                            finish_reason: "length",
-                                        });
-                                        remove_flags[idx] = true;
-                                    } else {
-                                        aj.phase = SlotPhase::Decode { last_tok: sampled };
-                                    }
-                                }
+                        if host_draft_enabled {
+                            aj.drafter.append(&[cur_tok]);
+                        }
+                        if is_stop_tok(sampled) {
+                            let _ = aj.job.tx.send(JobEvent::Done {
+                                finish_reason: "stop",
+                            });
+                            remove_flags[idx] = true;
+                            save_flags[idx] = true;
+                        } else {
+                            aj.comp_tokens += 1;
+                            if aj.job.tx.send(JobEvent::Token {
+                                tok: sampled,
+                                gpu_ns: per_lane_ns,
+                                spec_round_inc: 0,
+                                spec_acc_inc: 0,
+                            }).is_err() {
+                                remove_flags[idx] = true;
+                            } else if aj.comp_tokens >= aj.job.max_tokens
+                                || aj.committed_tokens.len() + 1 >= aj.slot_max_seq
+                            {
+                                let _ = aj.job.tx.send(JobEvent::Done {
+                                    finish_reason: "length",
+                                });
+                                remove_flags[idx] = true;
+                                save_flags[idx] = true;
+                            } else {
+                                aj.phase = SlotPhase::Decode { last_tok: sampled };
                             }
                         }
                     }
                     let mut i = 0usize;
                     active.retain(|aj| {
                         let rm = remove_flags[i];
+                        let sv = save_flags[i];
                         i += 1;
                         if rm {
+                            if sv
+                                && aj.job.vision.is_none()
+                                && aj.committed_tokens.len() > aj.job.prompt_tokens.len()
+                                && aj.committed_tokens.len() >= 64
+                            {
+                                let _ = client.save_prefix_checkpoint_from_slot(
+                                    aj.slot_id,
+                                    &aj.committed_tokens,
+                                    aj.job.loop_depth,
+                                    aj.prev2,
+                                    aj.prev1,
+                                );
+                            }
                             free_slots[aj.slot_id as usize] = true;
                         }
                         !rm
@@ -1215,6 +1258,8 @@ pub fn run_http_server(listen: &str, state: Arc<ServerState>) -> Result<(), Stri
 }
 
 fn handle_connection(mut stream: TcpStream, state: &ServerState) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
     let mut reader = match stream.try_clone() {
         Ok(s) => BufReader::new(s),
         Err(_) => return,
@@ -1231,7 +1276,9 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
     let method = parts[0];
     let path = parts[1].split('?').next().unwrap_or(parts[1]);
 
-    let mut content_length = 0usize;
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    let mut expect_continue = false;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).unwrap_or(0) == 0 {
@@ -1241,17 +1288,92 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
         if trimmed.is_empty() {
             break;
         }
-        if let Some((k, v)) = trimmed.split_once(':')
-            && k.eq_ignore_ascii_case("content-length")
-        {
-            content_length = v.trim().parse().unwrap_or(0);
+        if let Some((k, v)) = trimmed.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                match v.trim().parse::<usize>() {
+                    Ok(n) => content_length = Some(n),
+                    Err(_) => {
+                        write_json_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            &json!({"error": {"message": "invalid Content-Length header"}}),
+                        );
+                        return;
+                    }
+                }
+            } else if k.eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            } else if k.eq_ignore_ascii_case("expect")
+                && v.trim().eq_ignore_ascii_case("100-continue")
+            {
+                expect_continue = true;
+            }
         }
     }
 
-    let mut body = vec![0u8; content_length.min(32 * 1024 * 1024)];
-    if !body.is_empty() && reader.read_exact(&mut body).is_err() {
+    if let Some(cl) = content_length
+        && cl > MAX_HTTP_BODY_BYTES
+    {
+        write_json_response(
+            &mut stream,
+            "413 Payload Too Large",
+            &json!({"error": {"message": format!("request body {cl} bytes exceeds 32 MiB limit")}}),
+        );
         return;
     }
+    if expect_continue && stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() {
+        return;
+    }
+
+    let body = if is_chunked {
+        let mut buf = Vec::new();
+        loop {
+            let mut sz_line = String::new();
+            if reader.read_line(&mut sz_line).unwrap_or(0) == 0 {
+                return;
+            }
+            let sz_hex = sz_line.trim().split(';').next().unwrap_or("");
+            let Ok(chunk_sz) = usize::from_str_radix(sz_hex, 16) else {
+                write_json_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({"error": {"message": "invalid chunked encoding"}}),
+                );
+                return;
+            };
+            if chunk_sz == 0 {
+                let mut crlf = String::new();
+                let _ = reader.read_line(&mut crlf);
+                break;
+            }
+            if buf.len().saturating_add(chunk_sz) > MAX_HTTP_BODY_BYTES {
+                write_json_response(
+                    &mut stream,
+                    "413 Payload Too Large",
+                    &json!({"error": {"message": "chunked request body exceeds 32 MiB limit"}}),
+                );
+                return;
+            }
+            let old_len = buf.len();
+            buf.resize(old_len + chunk_sz, 0);
+            if reader.read_exact(&mut buf[old_len..]).is_err() {
+                return;
+            }
+            let mut crlf = [0u8; 2];
+            if reader.read_exact(&mut crlf).is_err() {
+                return;
+            }
+        }
+        buf
+    } else {
+        let mut buf = vec![0u8; content_length.unwrap_or(0)];
+        if !buf.is_empty() && reader.read_exact(&mut buf).is_err() {
+            return;
+        }
+        buf
+    };
 
     match (method, path) {
         ("GET", "/health") => {
@@ -1474,6 +1596,14 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
         .unwrap_or(512)
         .clamp(1, 8192);
     let temperature = req.temperature.unwrap_or(0.0);
+    if !temperature.is_finite() || temperature < 0.0 {
+        write_json_response(
+            stream,
+            "400 Bad Request",
+            &json!({"error": {"message": "temperature must be finite and >= 0.0"}}),
+        );
+        return;
+    }
     let seed = req.seed.unwrap_or_else(unix_ts);
     let is_stream = req.stream.unwrap_or(false);
     let include_usage = req
@@ -1481,14 +1611,27 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
         .as_ref()
         .is_some_and(|o| o.include_usage);
     let model_id = req.model.unwrap_or_else(|| state.model_name.clone());
-    let req_loop_depth = if model_id.ends_with("-fast") || model_id.ends_with("-t1") {
+    // Normalize loop_depth to the effective execution mode so prefix cache keys never miss on 0 vs 1/3.
+    let raw_loop_depth = if model_id.ends_with("-fast") || model_id.ends_with("-t1") {
         1u32
     } else if model_id.ends_with("-loop") || model_id.ends_with("-t3") {
         3u32
     } else {
         state.default_loop_depth
     };
-    let req_id = format!("chatcmpl-chaos-{}", unix_ts());
+    let req_loop_depth = if !state.model.has_loop_adapter() || raw_loop_depth == 1 {
+        1u32
+    } else if raw_loop_depth == 0 {
+        state
+            .model
+            .header()
+            .map(|h| h.loop_adapter.num_passes.max(1))
+            .unwrap_or(1)
+    } else {
+        raw_loop_depth
+    };
+    let req_seq = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
+    let req_id = format!("chatcmpl-chaos-{}-{req_seq}", unix_ts());
     let created = unix_ts();
     let eos_id = state
         .model
@@ -1496,13 +1639,16 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
         .map(|h| h.ple_eos_token_id)
         .unwrap_or(TOK_ENDOFTEXT);
 
-    // Identify exact message boundary before the last user turn so shared system/context prefixes cache cleanly.
-    let mut im_starts: Vec<usize> = prompt_tokens
+    // Identify semantic message boundaries (system+tools end + before last user turn) so shared prefixes cache cleanly.
+    let im_starts: Vec<usize> = prompt_tokens
         .iter()
         .enumerate()
         .filter_map(|(idx, &t)| if t == TOK_IM_START { Some(idx) } else { None })
         .collect();
     let mut split_points: Vec<usize> = Vec::new();
+    if im_starts.len() >= 2 && im_starts[1] >= 64 {
+        split_points.push(im_starts[1]);
+    }
     // Last `<|im_start|>` is `assistant`; second-to-last is the latest user message.
     if im_starts.len() >= 3 {
         let before_last_user = im_starts[im_starts.len() - 2];
@@ -1510,7 +1656,15 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
             split_points.push(before_last_user);
         }
     }
-    im_starts.clear();
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    struct CancelOnDrop(Arc<AtomicBool>);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let _cancel_guard = CancelOnDrop(Arc::clone(&cancelled));
 
     let (ev_tx, ev_rx) = mpsc::channel::<JobEvent>();
     let job = ChatJob {
@@ -1523,6 +1677,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
         loop_depth: req_loop_depth,
         eos_id,
         created_at: Instant::now(),
+        cancelled: Arc::clone(&cancelled),
         tx: ev_tx,
     };
     let _active_guard = ActiveRequestGuard::enter(&state.metrics.requests_active);
@@ -1558,15 +1713,34 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
     let mut spec_accepted = 0u32;
     let mut finish_reason = "length";
 
-    while let Ok(ev) = ev_rx.recv() {
+    loop {
+        let ev = match ev_rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(ev) => ev,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if peer_disconnected(stream) {
+                    cancelled.store(true, Ordering::Relaxed);
+                    return;
+                }
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         match ev {
             JobEvent::Error(e) => {
+                if e == "client disconnected" {
+                    return;
+                }
                 state.metrics.requests_errors_total.fetch_add(1, Ordering::Relaxed);
                 if !sse_headers_sent {
+                    let (status, msg) = if let Some(rest) = e.strip_prefix("400:") {
+                        ("400 Bad Request", rest)
+                    } else {
+                        ("500 Internal Server Error", e.as_str())
+                    };
                     write_json_response(
                         stream,
-                        "500 Internal Server Error",
-                        &json!({"error": {"message": e}}),
+                        status,
+                        &json!({"error": {"message": msg}}),
                     );
                 } else {
                     eprintln!("[http] mid-stream error: {e}");
@@ -1590,6 +1764,20 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
                         return;
                     }
                     sse_headers_sent = true;
+                    let role_chunk = json!({
+                        "id": req_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_id,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {"role": "assistant"},
+                            "finish_reason": Value::Null,
+                        }]
+                    });
+                    if write_sse_chunk(stream, &role_chunk).is_err() {
+                        return;
+                    }
                 }
             }
             JobEvent::Token {
@@ -1638,8 +1826,25 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
                             in_tool_call = true;
                             tool_call_buf.push_str(&piece);
                             if tool_call_buf.contains("</tool_call>") {
-                                let (_, parsed) = parse_qwen4_tool_calls(&tool_call_buf);
+                                let (surrounding, parsed) = parse_qwen4_tool_calls(&tool_call_buf);
+                                if !surrounding.is_empty() {
+                                    let chunk = json!({
+                                        "id": req_id,
+                                        "object": "chat.completion.chunk",
+                                        "created": created,
+                                        "model": model_id,
+                                        "choices": [{
+                                            "index": 0,
+                                            "delta": {"content": surrounding},
+                                            "finish_reason": Value::Null,
+                                        }]
+                                    });
+                                    if write_sse_chunk(stream, &chunk).is_err() {
+                                        return;
+                                    }
+                                }
                                 for mut tc in parsed {
+                                    tc["id"] = json!(format!("call_chaos_{streamed_tool_calls}"));
                                     tc["index"] = json!(streamed_tool_calls);
                                     streamed_tool_calls += 1;
                                     let chunk = json!({
@@ -1690,6 +1895,44 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
     let tail_c = dec_content.flush();
     full_think.push_str(&tail_t);
     full_content.push_str(&tail_c);
+    if is_stream && sse_headers_sent {
+        if !tail_t.is_empty() {
+            let chunk = json!({
+                "id": req_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model_id,
+                "choices": [{
+                    "index": 0,
+                    "delta": {"reasoning_content": tail_t},
+                    "finish_reason": Value::Null,
+                }]
+            });
+            let _ = write_sse_chunk(stream, &chunk);
+        }
+        let mut flush_content = String::new();
+        if !tool_call_buf.is_empty() {
+            flush_content.push_str(&tool_call_buf);
+            tool_call_buf.clear();
+        }
+        if !tail_c.is_empty() {
+            flush_content.push_str(&tail_c);
+        }
+        if !flush_content.is_empty() {
+            let chunk = json!({
+                "id": req_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model_id,
+                "choices": [{
+                    "index": 0,
+                    "delta": {"content": flush_content},
+                    "finish_reason": Value::Null,
+                }]
+            });
+            let _ = write_sse_chunk(stream, &chunk);
+        }
+    }
 
     let decode_sec = decode_t0.elapsed().as_secs_f64().max(1e-6);
     let decode_tps = (comp_tokens as f64) / decode_sec;

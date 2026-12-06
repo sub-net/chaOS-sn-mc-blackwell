@@ -1810,7 +1810,7 @@ pub mod vis {
         a256(w_merger_fc2_b(out_hidden) + (out_hidden * 2) as u64)
     }
 
-    // Dedicated 144 MiB ViT activation scratch arena in GDDR7 VRAM (for N <= 4096 patches, out_hidden <= 4096).
+    // Dedicated 146 MiB ViT activation scratch arena in GDDR7 VRAM (for N <= 4096 patches, out_hidden <= 4096).
     pub const SCALARS: u64 = 0x0000_0000;       // [n_patches, n_merged, grid_h, grid_w] u32
     pub const SCALAR_N_PATCHES: u64 = SCALARS;
     pub const SCALAR_N_MERGED: u64 = SCALARS + 4;
@@ -1821,8 +1821,8 @@ pub mod vis {
     pub const NORM: u64 = 0x0200_1000;          // 18 MiB [4096, 1152] F32
     pub const ATTN_OUT: u64 = 0x0320_1000;      // 18 MiB [4096, 1152] F32 (also final [1024, out_hidden] F32)
     pub const BIG: u64 = 0x0440_1000;           // 68 MiB [4096, 4304] F32 (patches_f32 / qkv / mlp / merger_mid)
-    pub const OUT_BF16: u64 = 0x0880_1000;      // ~8 MiB [1024, out_hidden <= 4096] BF16
-    pub const SCRATCH_TOTAL_BYTES: u64 = 0x0900_0000; // 144 MiB
+    pub const OUT_BF16: u64 = 0x0880_1000;      // ~10 MiB [1024, out_hidden <= 4096] BF16
+    pub const SCRATCH_TOTAL_BYTES: u64 = 0x0920_0000; // 146 MiB
 }
 
 #[repr(C)]

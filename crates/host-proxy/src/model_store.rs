@@ -6,7 +6,7 @@ use std::mem::size_of;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use chaos_ipc::{BULK_CHUNK_MAX, BULK_OFFSET, Message, MsgType, ShmLayout};
@@ -98,9 +98,9 @@ impl MappedModel {
             Some(h) => (
                 h.ple_weight_scale,
                 h.embed_tokens_file_off as usize,
-                (h.vocab_size as usize) * h.embed_bytes(),
+                (h.vocab_size as usize).saturating_mul(h.embed_bytes()),
                 h.ple_table_file_off as usize,
-                (h.ple_table_rows as usize) * h.ple_head_dim(),
+                (h.ple_table_rows as usize).saturating_mul(h.ple_head_dim()),
             ),
             None => {
                 return Err(format!(
@@ -109,9 +109,16 @@ impl MappedModel {
                 ));
             }
         };
+        if emb_off.saturating_add(emb_len) > len || ple_off.saturating_add(ple_len) > len {
+            return Err(format!(
+                "{} is truncated: file len={} < embed/ple table end",
+                path.display(),
+                len
+            ));
+        }
         m.ple_lut = build_ple_lut(ple_scale);
-        // Pre-warm the 969 MiB embed_tokens slice asynchronously so first-request token lookups never fault.
-        if emb_off + emb_len <= len && emb_len > 0 {
+        // Pre-warm embed_tokens asynchronously; PLE readahead runs after Region A page cache is dropped.
+        if emb_len > 0 {
             unsafe {
                 libc::madvise(
                     m.ptr.add(emb_off) as *mut libc::c_void,
@@ -121,31 +128,11 @@ impl MappedModel {
             }
         }
         // Disable 128 KiB sequential readahead on the 19 GiB random-access PLE n-gram table (32x less NVMe I/O on cold miss).
-        if ple_off + ple_len <= len && ple_len > 0 {
+        if ple_len > 0 {
             unsafe {
                 let ple_ptr = m.ptr.add(ple_off) as *mut libc::c_void;
                 libc::madvise(ple_ptr, ple_len, libc::MADV_RANDOM);
                 libc::madvise(ple_ptr, ple_len, libc::MADV_HUGEPAGE);
-            }
-            // If host has plenty of free RAM (> ple_len + 8 GiB), trigger non-blocking kernel readahead
-            // so PLE lookups hit RAM with THP instead of random NVMe faults.
-            if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo")
-                && let Some(avail_kb) = meminfo
-                    .lines()
-                    .find(|l| l.starts_with("MemAvailable:"))
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .and_then(|s| s.parse::<usize>().ok())
-            {
-                let avail_bytes = avail_kb.saturating_mul(1024);
-                if avail_bytes > ple_len.saturating_add(8 * 1024 * 1024 * 1024) {
-                    unsafe {
-                        libc::madvise(
-                            m.ptr.add(ple_off) as *mut libc::c_void,
-                            ple_len,
-                            libc::MADV_WILLNEED,
-                        );
-                    }
-                }
             }
         }
         Ok(m)
@@ -180,18 +167,54 @@ impl MappedModel {
         ModelHeader::from_bytes(self.as_bytes())
     }
 
-    /// Advise Linux to release page cache for Region A (GDDR7 backbone) after GPU DMA upload.
+    /// Evict Region A (GDDR7 backbone) from the Linux page cache via `posix_fadvise`
+    /// (not `madvise(MADV_DONTNEED)`, which only zaps PTEs on `MAP_SHARED`), then warm
+    /// `embed_tokens` + `ple_table` if sufficient host RAM is available.
     pub fn release_backbone_page_cache(&self) {
         if let Some(hdr) = self.header() {
-            let off = hdr.vram_file_off as usize;
-            let len = hdr.vram_total_bytes as usize;
-            if off + len <= self.len {
+            let off = hdr.vram_file_off;
+            let len = hdr.vram_total_bytes;
+            if (off as usize).saturating_add(len as usize) <= self.len {
+                unsafe {
+                    libc::posix_fadvise(
+                        self.file.as_raw_fd(),
+                        off as libc::off_t,
+                        len as libc::off_t,
+                        libc::POSIX_FADV_DONTNEED,
+                    );
+                }
+            }
+            let emb_off = hdr.embed_tokens_file_off as usize;
+            let emb_len = (hdr.vocab_size as usize).saturating_mul(hdr.embed_bytes());
+            if emb_len > 0 && emb_off.saturating_add(emb_len) <= self.len {
                 unsafe {
                     libc::madvise(
-                        self.ptr.add(off) as *mut libc::c_void,
-                        len,
-                        libc::MADV_DONTNEED,
+                        self.ptr.add(emb_off) as *mut libc::c_void,
+                        emb_len,
+                        libc::MADV_WILLNEED,
                     );
+                }
+            }
+            let ple_off = hdr.ple_table_file_off as usize;
+            let ple_len = (hdr.ple_table_rows as usize).saturating_mul(hdr.ple_head_dim());
+            if ple_len > 0
+                && ple_off.saturating_add(ple_len) <= self.len
+                && let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo")
+                && let Some(avail_kb) = meminfo
+                    .lines()
+                    .find(|l| l.starts_with("MemAvailable:"))
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .and_then(|s| s.parse::<usize>().ok())
+            {
+                let avail_bytes = avail_kb.saturating_mul(1024);
+                if avail_bytes > ple_len.saturating_add(4 * 1024 * 1024 * 1024) {
+                    unsafe {
+                        libc::madvise(
+                            self.ptr.add(ple_off) as *mut libc::c_void,
+                            ple_len,
+                            libc::MADV_WILLNEED,
+                        );
+                    }
                 }
             }
         }
@@ -238,19 +261,19 @@ impl MappedModel {
         );
     }
 
-    /// Fill multiple `(embed_bf16, ple_bf16)` pairs in parallel across scoped worker threads so
-    /// random-access NVMe PLE table page faults overlap across concurrent I/O queues.
+    /// Fill multiple `(embed_bf16, ple_bf16)` pairs. Runs inline for small batches (`<= 16`, e.g.
+    /// every speculative decode/verify round) to avoid OS thread-spawn overhead, and fans out
+    /// across up to 8 scoped workers for large prefill chunks.
     pub fn fill_token_pairs_par(&self, triples: &[(u32, u32, u32)], out_bulk: &mut [u8]) {
         let pb = self.header().expect("validated header").pair_bytes();
         let n = triples.len();
-        if n <= 1 {
-            if n == 1 {
-                let (p2, p1, cur) = triples[0];
-                self.fill_token_pair(p2, p1, cur, &mut out_bulk[0..pb]);
+        if n <= 16 {
+            for (k, &(p2, p1, cur)) in triples.iter().enumerate() {
+                self.fill_token_pair(p2, p1, cur, &mut out_bulk[k * pb..(k + 1) * pb]);
             }
             return;
         }
-        let n_threads = n.min(8);
+        let n_threads = (n / 32).clamp(2, 8);
         let per = n.div_ceil(n_threads);
         std::thread::scope(|s| {
             let mut rest = out_bulk;
@@ -426,8 +449,12 @@ impl ShmClient {
             }
             std::hint::spin_loop();
         }
+        let mut spins = 0u32;
         loop {
             if let Some(reply) = shm.g2h.try_pop() {
+                if reply.seq != seq {
+                    continue;
+                }
                 if reply.kind() == MsgType::ErrorResponse {
                     let code = if reply.payload_slice().len() >= 4 {
                         u32::from_le_bytes(reply.payload_slice()[0..4].try_into().unwrap())
@@ -436,15 +463,19 @@ impl ShmClient {
                     };
                     return Err(format!("guest returned ErrorResponse(code={code}) for {:?} seq={seq}", kind));
                 }
-                if reply.seq != seq {
-                    continue;
-                }
                 return Ok(reply);
             }
             if start.elapsed() > timeout {
                 return Err(format!("timeout waiting for {:?} reply seq={seq}", kind));
             }
-            std::hint::spin_loop();
+            spins = spins.wrapping_add(1);
+            if spins < 4096 {
+                std::hint::spin_loop();
+            } else if (spins & 0x3F) == 0 && start.elapsed() > Duration::from_millis(5) {
+                std::thread::sleep(Duration::from_micros(50));
+            } else {
+                std::thread::yield_now();
+            }
         }
     }
 
@@ -613,7 +644,16 @@ impl ShmClient {
         }
         let n_merged = u32::from_le_bytes(rp[0..4].try_into().unwrap()) as usize;
         let gpu_ns = u64::from_le_bytes(rp[4..12].try_into().unwrap());
-        let out_bytes = n_merged * out_hidden * 2;
+        let out_bytes = n_merged
+            .checked_mul(out_hidden)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| "vision output byte size overflow".to_string())?;
+        if BULK_OFFSET.saturating_add(out_bytes) > self.len {
+            return Err(format!(
+                "vision output {out_bytes}B exceeds ivshmem bulk capacity {}",
+                self.len.saturating_sub(BULK_OFFSET)
+            ));
+        }
         let embeds_bf16 = self.bulk_slice(out_bytes).to_vec();
         Ok((embeds_bf16, gpu_ns))
     }
@@ -650,6 +690,7 @@ impl ShmClient {
 
     /// Prefill a multimodal prompt on slot 0 with vision embedding injection and exact 3D mRoPE.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub fn prefill_multimodal(
         &mut self,
         model: &MappedModel,
@@ -659,6 +700,7 @@ impl ShmClient {
         temperature: f32,
         seed: u64,
         loop_depth: u32,
+        cancel: &AtomicBool,
     ) -> Result<PrefillResult, String> {
         if tokens.is_empty() {
             return Err("empty prompt".into());
@@ -670,20 +712,63 @@ impl ShmClient {
                 tokens.len()
             ));
         }
-        self.reset_session(temperature, seed, loop_depth)?;
+        // Pure-text tokens strictly before the first image span have 1D RoPE (`t=h=w=pos`) and
+        // can reuse GDDR7 prefix-cache checkpoints (system prompt + tools + prior text turns).
+        let first_img_start = vision
+            .spans
+            .iter()
+            .map(|s| s.start_idx)
+            .min()
+            .unwrap_or(tokens.len());
+        let (mut i, mut prev2, mut prev1, restore_ns, cached_tokens) = if first_img_start >= 64
+            && let Some((slot_idx, hit_len, p2, p1)) =
+                self.find_prefix_match(&tokens[..first_img_start], loop_depth, first_img_start)
+        {
+            let mut rp_req = [0u8; 24];
+            rp_req[0..4].copy_from_slice(&(slot_idx as u32).to_le_bytes());
+            rp_req[4..8].copy_from_slice(&STEP_MODE_CACHE_RESTORE.to_le_bytes());
+            rp_req[8..12].copy_from_slice(&temperature.to_le_bytes());
+            rp_req[12..20].copy_from_slice(&seed.to_le_bytes());
+            rp_req[20..24].copy_from_slice(&loop_depth.to_le_bytes());
+            let resp = self.rpc(MsgType::TokenStep, &rp_req, Duration::from_secs(30))?;
+            let rp = resp.payload_slice();
+            let restored_pos = if rp.len() >= 4 {
+                u32::from_le_bytes(rp[0..4].try_into().unwrap()) as usize
+            } else {
+                0
+            };
+            let dma_ns = if rp.len() >= 12 {
+                u64::from_le_bytes(rp[4..12].try_into().unwrap())
+            } else {
+                0
+            };
+            if restored_pos == hit_len {
+                self.prefix_clock = self.prefix_clock.wrapping_add(1);
+                if let Some(ent) = self.prefix_slots[slot_idx as usize].as_mut() {
+                    ent.last_used = self.prefix_clock;
+                }
+                (hit_len, p2, p1, dma_ns, hit_len)
+            } else {
+                self.reset_session(temperature, seed, loop_depth)?;
+                (0, eos_id, eos_id, 0, 0)
+            }
+        } else {
+            self.reset_session(temperature, seed, loop_depth)?;
+            (0, eos_id, eos_id, 0, 0)
+        };
 
         let pair_bytes = model.header().expect("validated header").pair_bytes();
-        let batch_max = (4 * 1024 * 1024) / pair_bytes;
+        let batch_max = BULK_CHUNK_MAX / pair_bytes;
         let use_t1 = loop_depth == 1 || !model.has_loop_adapter();
         let prefill_end = tokens.len().saturating_sub(1);
-        let mut prev2 = eos_id;
-        let mut prev1 = eos_id;
         let mut total_gpu_ns = 0u64;
-        let mut i = 0usize;
 
         // Large-batch TC prefill for T=1 chunks (`<= min(pf_cap, 4096)`) with full 3D mRoPE.
         let pf_cap = self.pf_cap.min(4096);
         while pf_cap >= 128 && use_t1 && (prefill_end - i) >= 128 {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("client disconnected".into());
+            }
             let chunk = (prefill_end - i).min(pf_cap);
             let mut staged = 0usize;
             while staged < chunk {
@@ -717,9 +802,11 @@ impl ShmClient {
                 staged += sub;
             }
             self.set_mrope(0, vision.rope_delta, &vision.pos_thw[i..i + chunk])?;
-            let mut ep = [0u8; 8];
+            let skip_df = if (tokens.len() - (i + chunk)) > 2048 { 1u32 } else { 0u32 };
+            let mut ep = [0u8; 12];
             ep[0..4].copy_from_slice(&(chunk as u32).to_le_bytes());
             ep[4..8].copy_from_slice(&STEP_MODE_PF_EXEC.to_le_bytes());
+            ep[8..12].copy_from_slice(&skip_df.to_le_bytes());
             let resp = self.rpc(MsgType::TokenStep, &ep, Duration::from_secs(120))?;
             let rp = resp.payload_slice();
             if rp.len() >= 8 {
@@ -731,6 +818,9 @@ impl ShmClient {
 
         // Remaining prefill tokens in `<= PREFILL_MAX_BATCH` (32) chunks with exact 3D mRoPE.
         while i < prefill_end {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("client disconnected".into());
+            }
             let n = (prefill_end - i).min(PREFILL_MAX_BATCH);
             let mut triples = Vec::with_capacity(n);
             for k in 0..n {
@@ -761,6 +851,9 @@ impl ShmClient {
             i += n;
         }
 
+        if cancel.load(Ordering::Relaxed) {
+            return Err("client disconnected".into());
+        }
         // Final prompt token (`<think>` / `</think>`): text token with `t == h == w == pos + rope_delta`.
         let last_idx = tokens.len() - 1;
         let last_tok = tokens[last_idx];
@@ -792,8 +885,8 @@ impl ShmClient {
         Ok(PrefillResult {
             first_tok,
             prefill_gpu_ns: total_gpu_ns,
-            restore_ns: 0,
-            cached_tokens: 0,
+            restore_ns,
+            cached_tokens,
             prev2,
             prev1,
         })
@@ -853,6 +946,9 @@ impl ShmClient {
                 }
             }
         }
+        // Invalidate host metadata BEFORE overwriting VRAM slot `target_idx` so a length
+        // mismatch or RPC error can never leave stale metadata pointing at overwritten KV.
+        self.prefix_slots[target_idx] = None;
         let mut p = [0u8; 12];
         p[0..4].copy_from_slice(&(target_idx as u32).to_le_bytes());
         p[4..8].copy_from_slice(&STEP_MODE_CACHE_SAVE.to_le_bytes());
@@ -892,9 +988,11 @@ impl ShmClient {
         mut prev1: u32,
         want_sample_last: bool,
         use_t1: bool,
+        tail_after_range: usize,
+        cancel: &AtomicBool,
     ) -> Result<(u32, u64, u32, u32), String> {
         let pair_bytes = model.header().expect("validated header").pair_bytes();
-        let batch_max = (4 * 1024 * 1024) / pair_bytes; // <= 4 MiB (< 8 MiB bulk buffer)
+        let batch_max = BULK_CHUNK_MAX / pair_bytes; // full 8 MiB bulk buffer
         let mut total_gpu_ns = 0u64;
         let mut sampled = 0u32;
         let mut i = 0usize;
@@ -906,6 +1004,9 @@ impl ShmClient {
             tokens.len()
         };
         while self.pf_cap >= 128 && use_t1 && (prefill_end - i) >= 128 {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("client disconnected".into());
+            }
             let chunk = (prefill_end - i).min(self.pf_cap);
             let t_st = Instant::now();
             let mut staged = 0usize;
@@ -936,9 +1037,20 @@ impl ShmClient {
             }
             let stage_ms = t_st.elapsed().as_secs_f64() * 1000.0;
             let t_ex = Instant::now();
-            let mut ep = [0u8; 8];
+            // Skip DFlash2 ring commit on intermediate chunks > 2048 tokens before prompt end (only needed
+            // within DF2_WINDOW of a saved checkpoint or generation start).
+            let rem_in_range = tokens.len() - (i + chunk);
+            let skip_df = if tail_after_range == 0 && rem_in_range > 2048 {
+                1u32
+            } else if tail_after_range > 0 && rem_in_range > 2048 {
+                1u32
+            } else {
+                0u32
+            };
+            let mut ep = [0u8; 12];
             ep[0..4].copy_from_slice(&(chunk as u32).to_le_bytes());
             ep[4..8].copy_from_slice(&STEP_MODE_PF_EXEC.to_le_bytes());
+            ep[8..12].copy_from_slice(&skip_df.to_le_bytes());
             let resp = self.rpc(MsgType::TokenStep, &ep, Duration::from_secs(120))?;
             let rp = resp.payload_slice();
             let gpu_ns = if rp.len() >= 8 {
@@ -959,6 +1071,9 @@ impl ShmClient {
         }
 
         while i < tokens.len() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("client disconnected".into());
+            }
             let n = (tokens.len() - i).min(batch_max);
             let is_last = want_sample_last && (i + n == tokens.len());
             let mut triples = Vec::with_capacity(n);
@@ -992,7 +1107,7 @@ impl ShmClient {
         Ok((sampled, total_gpu_ns, prev2, prev1))
     }
 
-    /// Prefill `tokens` with GDDR7 prefix-cache lookup, restore, and block/boundary checkpointing.
+    /// Prefill `tokens` with GDDR7 prefix-cache lookup, restore, and semantic boundary checkpointing.
     #[allow(clippy::too_many_arguments)]
     pub fn prefill_cached(
         &mut self,
@@ -1003,6 +1118,7 @@ impl ShmClient {
         seed: u64,
         loop_depth: u32,
         split_points: &[usize],
+        cancel: &AtomicBool,
     ) -> Result<PrefillResult, String> {
         if tokens.is_empty() {
             return Err("empty prompt".into());
@@ -1010,20 +1126,7 @@ impl ShmClient {
         let n_tok = tokens.len();
 
         // 1. Find longest strict prefix match (`cached_len < n_tok`) with matching `loop_depth`.
-        let mut best: Option<(usize, usize, u32, u32)> = None;
-        for (idx, slot) in self.prefix_slots.iter().enumerate() {
-            if let Some(ent) = slot {
-                let clen = ent.tokens.len();
-                if ent.loop_depth == loop_depth
-                    && clen > 0
-                    && clen < n_tok
-                    && tokens.starts_with(&ent.tokens)
-                    && best.is_none_or(|b| clen > b.1)
-                {
-                    best = Some((idx, clen, ent.prev2, ent.prev1));
-                }
-            }
-        }
+        let best = self.find_prefix_match(tokens, loop_depth, n_tok);
 
         let (mut cur_pos, mut prev2, mut prev1, restore_ns, cached_tokens) =
             if let Some((slot_idx, hit_len, p2, p1)) = best {
@@ -1047,7 +1150,7 @@ impl ShmClient {
                 };
                 if restored_pos == hit_len {
                     self.prefix_clock = self.prefix_clock.wrapping_add(1);
-                    if let Some(ent) = self.prefix_slots[slot_idx].as_mut() {
+                    if let Some(ent) = self.prefix_slots[slot_idx as usize].as_mut() {
                         ent.last_used = self.prefix_clock;
                     }
                     (hit_len, p2, p1, dma_ns, hit_len)
@@ -1060,7 +1163,8 @@ impl ShmClient {
                 (0, eos_id, eos_id, 0, 0)
             };
 
-        // 2. Build sorted checkpoint boundaries strictly inside `(cur_pos .. n_tok)` within `prefix_max_seq`.
+        // 2. Build sorted semantic checkpoint boundaries strictly inside `(cur_pos .. n_tok)` within `prefix_max_seq`.
+        // Avoid fixed 2K/4K stride checkpoints so one long prompt doesn't thrash all LRU prefix slots.
         let mut cps: Vec<usize> = Vec::new();
         let cp_cap = (n_tok - 1).min(self.prefix_max_seq);
         if !self.prefix_slots.is_empty() && n_tok >= 32 && cp_cap > cur_pos {
@@ -1069,12 +1173,6 @@ impl ShmClient {
                     cps.push(sp);
                 }
             }
-            let ckpt_stride = self.pf_cap.clamp(2048, 4096);
-            let mut blk = ((cur_pos / ckpt_stride) + 1) * ckpt_stride;
-            while blk < cp_cap {
-                cps.push(blk);
-                blk += ckpt_stride;
-            }
             if cp_cap >= 32 && cp_cap > cur_pos {
                 cps.push(cp_cap);
             }
@@ -1082,7 +1180,7 @@ impl ShmClient {
             cps.dedup();
         }
 
-        // 3. Prefill up to each checkpoint and save snapshot in GDDR7.
+        // 3. Prefill up to each semantic checkpoint and save snapshot in GDDR7.
         let use_t1 = loop_depth == 1 || !model.has_loop_adapter();
         let mut total_gpu_ns = 0u64;
         for cp in cps {
@@ -1095,6 +1193,8 @@ impl ShmClient {
                     prev1,
                     false,
                     use_t1,
+                    n_tok - cp,
+                    cancel,
                 )?;
                 total_gpu_ns = total_gpu_ns.saturating_add(dt);
                 prev2 = p2;
@@ -1113,6 +1213,8 @@ impl ShmClient {
             prev1,
             true,
             use_t1,
+            0,
+            cancel,
         )?;
         total_gpu_ns = total_gpu_ns.saturating_add(dt);
 

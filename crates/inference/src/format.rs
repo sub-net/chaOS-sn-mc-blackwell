@@ -220,8 +220,9 @@ impl ModelHeader {
             return None;
         }
         if hdr.hidden_size < 512
-            || hdr.hidden_size > 4096
+            || hdr.hidden_size > 2560
             || (hdr.hidden_size & 255) != 0
+            || hdr.vocab_size == 0
             || hdr.hc_count != 4
             || hdr.hc_lowrank == 0
             || hdr.hc_lowrank > 512
@@ -229,14 +230,23 @@ impl ModelHeader {
             || hdr.num_experts == 0
             || hdr.num_experts > 512
             || hdr.num_experts_per_tok == 0
-            || hdr.num_experts_per_tok > 16
+            || hdr.num_experts_per_tok > 12
+            || hdr.head_dim != 256
+            || hdr.linear_head_dim != 128
             || hdr.linear_num_k_heads == 0
             || hdr.linear_num_v_heads == 0
             || (hdr.linear_num_v_heads % hdr.linear_num_k_heads) != 0
-            || hdr.num_kv_heads == 0
+            || hdr.num_kv_heads != 2
+            || hdr.num_attn_heads == 0
             || (hdr.num_attn_heads % hdr.num_kv_heads) != 0
+            || (hdr.num_attn_heads / hdr.num_kv_heads) > 16
         {
             return None;
+        }
+        for &vs in &hdr.ple_head_vocab_sizes {
+            if vs <= 0 {
+                return None;
+            }
         }
         Some(hdr)
     }

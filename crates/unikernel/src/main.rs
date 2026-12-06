@@ -996,33 +996,41 @@ fn ipc_poll_loop(
                             }
                             inference::kernels::STEP_MODE_MB_DF_DRAFT => {
                                 let l_cnt = arg0 as usize;
-                                let emb_total = l_cnt.saturating_mul(eng.embed_bytes());
+                                let emb_total = l_cnt.checked_mul(eng.embed_bytes());
                                 let anc_bytes = inference::kernels::MAX_BATCH_SLOTS * 4;
                                 if l_cnt >= 1
                                     && l_cnt <= inference::kernels::MAX_BATCH_SLOTS
                                     && p.len() >= 20
-                                    && let Some(bulk) = shm_bulk_slice(shm, emb_total + anc_bytes)
+                                    && let Some(emb_len) = emb_total
+                                    && let Some(in_len) = emb_len.checked_add(anc_bytes)
                                 {
                                     let k_blk = u32::from_le_bytes(p[8..12].try_into().unwrap());
                                     let packed_slots = u64::from_le_bytes(p[12..20].try_into().unwrap());
                                     let mut slots = [0u32; inference::kernels::MAX_BATCH_SLOTS];
-                                    let mut anchors = [0u32; inference::kernels::MAX_BATCH_SLOTS];
                                     for li in 0..l_cnt {
                                         slots[li] = ((packed_slots >> (li * 8)) & 0xFF) as u32;
-                                        let ao = emb_total + li * 4;
-                                        anchors[li] = u32::from_le_bytes(
-                                            bulk[ao..ao + 4].try_into().unwrap(),
-                                        );
                                     }
-                                    match eng.step_mb_df_draft(
-                                        bar0,
-                                        bar1.as_ref(),
-                                        &slots[..l_cnt],
-                                        &anchors[..l_cnt],
-                                        &bulk[..emb_total],
-                                        k_blk,
-                                    ) {
-                                        Ok((draft_ids, gpu_ns)) => {
+                                    let step_res = if let Some(bulk) = shm_bulk_slice(shm, in_len) {
+                                        let mut anchors = [0u32; inference::kernels::MAX_BATCH_SLOTS];
+                                        for li in 0..l_cnt {
+                                            let ao = emb_len + li * 4;
+                                            anchors[li] = u32::from_le_bytes(
+                                                bulk[ao..ao + 4].try_into().unwrap(),
+                                            );
+                                        }
+                                        Some(eng.step_mb_df_draft(
+                                            bar0,
+                                            bar1.as_ref(),
+                                            &slots[..l_cnt],
+                                            &anchors[..l_cnt],
+                                            &bulk[..emb_len],
+                                            k_blk,
+                                        ))
+                                    } else {
+                                        None
+                                    };
+                                    match step_res {
+                                        Some(Ok((draft_ids, gpu_ns))) => {
                                             let obulk_len = inference::kernels::MAX_BATCH_SLOTS * 7 * 4;
                                             if let Some(obulk) = shm_bulk_slice_mut(shm, obulk_len) {
                                                 for li in 0..inference::kernels::MAX_BATCH_SLOTS {
@@ -1039,9 +1047,12 @@ fn ipc_poll_loop(
                                                 send_error(shm, msg.seq, 27);
                                             }
                                         }
-                                        Err(err) => {
+                                        Some(Err(err)) => {
                                             kprintln!("[q4]   MbDfDraft l={} k={} failed: {:?}", l_cnt, k_blk, err);
                                             send_error(shm, msg.seq, 28);
+                                        }
+                                        None => {
+                                            send_error(shm, msg.seq, 29);
                                         }
                                     }
                                 } else {
@@ -1061,9 +1072,18 @@ fn ipc_poll_loop(
                                     for li in 0..l_cnt {
                                         slots[li] = ((packed_slots >> (li * 8)) & 0xFF) as u32;
                                     }
-                                    let pairs_len = (l_cnt * (k_blk as usize)).saturating_mul(eng.pair_bytes());
                                     let dids_len = inference::kernels::MAX_BATCH_SLOTS * 7 * 4;
-                                    if let Some(bulk) = shm_bulk_slice(shm, pairs_len + dids_len) {
+                                    let checked_lens = if k_blk == 4 || k_blk == 8 {
+                                        l_cnt
+                                            .checked_mul(k_blk as usize)
+                                            .and_then(|t| t.checked_mul(eng.pair_bytes()))
+                                            .and_then(|pl| pl.checked_add(dids_len).map(|tot| (pl, tot)))
+                                    } else {
+                                        None
+                                    };
+                                    let step_res = if let Some((pairs_len, tot_len)) = checked_lens
+                                        && let Some(bulk) = shm_bulk_slice(shm, tot_len)
+                                    {
                                         let mut draft_ids = [[0u32; 7]; inference::kernels::MAX_BATCH_SLOTS];
                                         for li in 0..inference::kernels::MAX_BATCH_SLOTS {
                                             for d in 0..7 {
@@ -1071,7 +1091,7 @@ fn ipc_poll_loop(
                                                 draft_ids[li][d] = u32::from_le_bytes(bulk[o..o + 4].try_into().unwrap());
                                             }
                                         }
-                                        match eng.step_mb_df_verify(
+                                        Some(eng.step_mb_df_verify(
                                             bar0,
                                             bar1.as_ref(),
                                             &slots[..l_cnt],
@@ -1079,38 +1099,42 @@ fn ipc_poll_loop(
                                             &draft_ids,
                                             k_blk,
                                             use_t1,
-                                        ) {
-                                            Ok((acc_lens, out_toks, gpu_ns)) => {
-                                                let obulk_len = inference::kernels::MAX_BATCH_SLOTS * 8 * 4;
-                                                if let Some(obulk) = shm_bulk_slice_mut(shm, obulk_len) {
-                                                    for li in 0..inference::kernels::MAX_BATCH_SLOTS {
-                                                        for t in 0..8 {
-                                                            let o = (li * 8 + t) * 4;
-                                                            obulk[o..o + 4].copy_from_slice(&out_toks[li][t].to_le_bytes());
-                                                        }
+                                        ))
+                                    } else {
+                                        None
+                                    };
+                                    match step_res {
+                                        Some(Ok((acc_lens, out_toks, gpu_ns))) => {
+                                            let obulk_len = inference::kernels::MAX_BATCH_SLOTS * 8 * 4;
+                                            if let Some(obulk) = shm_bulk_slice_mut(shm, obulk_len) {
+                                                for li in 0..inference::kernels::MAX_BATCH_SLOTS {
+                                                    for t in 0..8 {
+                                                        let o = (li * 8 + t) * 4;
+                                                        obulk[o..o + 4].copy_from_slice(&out_toks[li][t].to_le_bytes());
                                                     }
-                                                    let mut out = [0u8; inference::kernels::MAX_BATCH_SLOTS * 4 + 8];
-                                                    for li in 0..inference::kernels::MAX_BATCH_SLOTS {
-                                                        out[li * 4..li * 4 + 4].copy_from_slice(&acc_lens[li].to_le_bytes());
-                                                    }
-                                                    let g_off = inference::kernels::MAX_BATCH_SLOTS * 4;
-                                                    out[g_off..g_off + 8].copy_from_slice(&gpu_ns.to_le_bytes());
-                                                    push_reply(shm, Message::new(MsgType::OutputToken, msg.seq, &out));
-                                                } else {
-                                                    send_error(shm, msg.seq, 30);
                                                 }
-                                            }
-                                            Err(err) => {
-                                                let (gg, gp, pb, qm) = eng.rt.debug_gr_state(bar0);
-                                                kprintln!(
-                                                    "[q4]   MbDfVerify l={} k={} failed: {:?} (GP_GET={} GP_PUT={} pb={}B qmds={})",
-                                                    l_cnt, k_blk, err, gg, gp, pb, qm
-                                                );
-                                                send_error(shm, msg.seq, 31);
+                                                let mut out = [0u8; inference::kernels::MAX_BATCH_SLOTS * 4 + 8];
+                                                for li in 0..inference::kernels::MAX_BATCH_SLOTS {
+                                                    out[li * 4..li * 4 + 4].copy_from_slice(&acc_lens[li].to_le_bytes());
+                                                }
+                                                let g_off = inference::kernels::MAX_BATCH_SLOTS * 4;
+                                                out[g_off..g_off + 8].copy_from_slice(&gpu_ns.to_le_bytes());
+                                                push_reply(shm, Message::new(MsgType::OutputToken, msg.seq, &out));
+                                            } else {
+                                                send_error(shm, msg.seq, 30);
                                             }
                                         }
-                                    } else {
-                                        send_error(shm, msg.seq, 32);
+                                        Some(Err(err)) => {
+                                            let (gg, gp, pb, qm) = eng.rt.debug_gr_state(bar0);
+                                            kprintln!(
+                                                "[q4]   MbDfVerify l={} k={} failed: {:?} (GP_GET={} GP_PUT={} pb={}B qmds={})",
+                                                l_cnt, k_blk, err, gg, gp, pb, qm
+                                            );
+                                            send_error(shm, msg.seq, 31);
+                                        }
+                                        None => {
+                                            send_error(shm, msg.seq, 32);
+                                        }
                                     }
                                 } else {
                                     send_error(shm, msg.seq, 33);
@@ -1150,7 +1174,9 @@ fn ipc_poll_loop(
                             }
                             inference::kernels::STEP_MODE_PF_EXEC => {
                                 let tok_count = arg0;
-                                match eng.exec_pf_large(bar0, bar1.as_ref(), tok_count) {
+                                let skip_df = p.len() >= 12
+                                    && (u32::from_le_bytes(p[8..12].try_into().unwrap()) & 1) != 0;
+                                match eng.exec_pf_large(bar0, bar1.as_ref(), tok_count, skip_df) {
                                     Ok(gpu_ns) => {
                                         push_reply(
                                             shm,
@@ -1317,9 +1343,10 @@ fn ipc_poll_loop(
                                     send_error(shm, msg.seq, 44);
                                 }
                             }
-                            _ => {
+                            inference::kernels::STEP_MODE_PREFILL
+                            | inference::kernels::STEP_MODE_SAMPLE => {
                                 let tok_count = arg0;
-                                let want_sample = mode != 0;
+                                let want_sample = mode == inference::kernels::STEP_MODE_SAMPLE;
                                 let byte_len =
                                     (tok_count as usize).saturating_mul(eng.pair_bytes());
                                 if let Some(bulk) = shm_bulk_slice(shm, byte_len) {
@@ -1351,14 +1378,13 @@ fn ipc_poll_loop(
                                     send_error(shm, msg.seq, 11);
                                 }
                             }
+                            _ => {
+                                kprintln!("[q4]   unknown TokenStep mode={}", mode);
+                                send_error(shm, msg.seq, 45);
+                            }
                         }
                     } else {
                         send_error(shm, msg.seq, 12);
-                    }
-                    let now_ns = chaos::time::now_ns();
-                    if now_ns.saturating_sub(last_telem_ns) >= TELEM_INTERVAL_NS {
-                        refresh_gpu_telemetry(shm, &mut active_gsp, qwen4_engine.as_ref(), false);
-                        last_telem_ns = now_ns;
                     }
                 }
                 MsgType::Shutdown => {

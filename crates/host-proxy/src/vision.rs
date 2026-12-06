@@ -9,11 +9,13 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use image::imageops::FilterType;
+use image::metadata::Orientation;
+use image::{DynamicImage, ImageDecoder, ImageReader, RgbImage};
 use inference::kernels::vis;
 use serde_json::Value;
 
@@ -250,21 +252,47 @@ pub fn preprocess_image_url(url: &str, max_pixels: usize) -> Result<Preprocessed
 
 pub fn preprocess_image_bytes(bytes: &[u8], max_pixels: usize) -> Result<PreprocessedImage, String> {
     let cap_pixels = max_pixels.min((vis::MAX_PATCHES as usize) * VIT_PATCH * VIT_PATCH);
-    let dyn_img = image::load_from_memory(bytes)
+    let mut decoder = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("guess image format failed: {e}"))?
+        .into_decoder()
+        .map_err(|e| format!("decode image header failed: {e}"))?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut dyn_img = DynamicImage::from_decoder(decoder)
         .map_err(|e| format!("decode image failed: {e}"))?;
-    let orig_w = dyn_img.width() as usize;
-    let orig_h = dyn_img.height() as usize;
+    dyn_img.apply_orientation(orientation);
+
+    // Alpha-composite transparent images onto white so dark text/diagrams on transparent
+    // backgrounds don't collapse into black-on-black when converting to RGB.
+    let rgb_src: RgbImage = if dyn_img.color().has_alpha() {
+        let rgba = dyn_img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        let mut out = RgbImage::new(w, h);
+        for (dst, src) in out.chunks_exact_mut(3).zip(rgba.chunks_exact(4)) {
+            let a = src[3] as u32;
+            let inv_a = 255 - a;
+            dst[0] = ((src[0] as u32 * a + 255 * inv_a + 127) / 255) as u8;
+            dst[1] = ((src[1] as u32 * a + 255 * inv_a + 127) / 255) as u8;
+            dst[2] = ((src[2] as u32 * a + 255 * inv_a + 127) / 255) as u8;
+        }
+        out
+    } else {
+        dyn_img.to_rgb8()
+    };
+
+    let orig_w = rgb_src.width() as usize;
+    let orig_h = rgb_src.height() as usize;
     let (rh, rw) = smart_resize(
         orig_h,
         orig_w,
         VIT_PATCH * VIT_MERGE,
-        DEFAULT_VISION_MIN_PIXELS,
+        DEFAULT_VISION_MIN_PIXELS.min(cap_pixels),
         cap_pixels,
     )?;
     let rgb = if orig_h == rh && orig_w == rw {
-        dyn_img.to_rgb8()
+        rgb_src
     } else {
-        image::imageops::resize(&dyn_img.to_rgb8(), rw as u32, rh as u32, FilterType::CatmullRom)
+        image::imageops::resize(&rgb_src, rw as u32, rh as u32, FilterType::CatmullRom)
     };
     let raw_rgb = rgb.as_raw();
 
@@ -386,6 +414,15 @@ pub fn smart_resize(
         let beta = ((min_pixels as f64) / ((height * width) as f64)).sqrt();
         h_bar = (((height as f64) * beta / f).ceil() as usize * factor).max(factor);
         w_bar = (((width as f64) * beta / f).ceil() as usize * factor).max(factor);
+        while h_bar * w_bar > max_pixels && (h_bar > factor || w_bar > factor) {
+            if h_bar >= w_bar && h_bar > factor {
+                h_bar -= factor;
+            } else if w_bar > factor {
+                w_bar -= factor;
+            } else {
+                break;
+            }
+        }
     }
     Ok((h_bar, w_bar))
 }
@@ -435,16 +472,20 @@ fn decode_b64_bytes(input: &str) -> Result<Vec<u8>, String> {
 /// Decode an OpenAI `image_url` string (`data:image/...;base64,...` or raw base64) into image bytes.
 pub fn decode_image_url_bytes(url: &str) -> Result<Vec<u8>, String> {
     let trimmed = url.trim();
-    if let Some(rest) = trimmed.strip_prefix("data:") {
+    if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("data:") {
+        let rest = &trimmed[5..];
         let Some((meta, data)) = rest.split_once(',') else {
             return Err("malformed data: URI (missing comma)".into());
         };
-        if !meta.contains(";base64") {
+        if !meta.to_ascii_lowercase().contains(";base64") {
             return Err("only base64 data: image URIs are supported".into());
         }
         return decode_b64_bytes(data);
     }
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    if trimmed.len() >= 7
+        && (trimmed[..7].eq_ignore_ascii_case("http://")
+            || (trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://")))
+    {
         return Err(
             "remote HTTP image URLs are not fetched directly by host-proxy; pass data:image/...;base64,..."
                 .into(),

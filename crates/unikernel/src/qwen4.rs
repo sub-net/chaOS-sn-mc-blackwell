@@ -730,18 +730,33 @@ impl Qwen4Engine {
                 }
             }
 
-            // Allocate GDDR7 prefix-cache checkpoint slots from remaining spare VRAM (leaving >= 1 GiB headroom).
-            let prefix_max_seq = max_seq.min(PREFIX_SLOT_MAX_SEQ);
-            let slot_kv_bytes = n_qsa * kv_heads * (prefix_max_seq as u64) * kv_tok_bytes;
-            let slot_est = align2m(gdn_s_bytes)
+            // Allocate GDDR7 prefix-cache checkpoint slots from remaining spare VRAM.
+            // Choose the longest prefix_max_seq (128K -> 64K -> 32K) that still fits >= 8 slots
+            // alongside the Tensor Core prefill arena (~1.5 GiB) + 1 GiB reserve.
+            let reserve_bytes: u64 = 1024 * 1024 * 1024;
+            let pf_reserve: u64 = 1536 * 1024 * 1024;
+            let base_slot_est = align2m(gdn_s_bytes)
                 + align2m(gdn_conv_bytes)
                 + align2m(ple_conv_bytes)
-                + align2m(df_ring_bytes) * 2
-                + align2m(slot_kv_bytes) * 2;
-            let reserve_bytes: u64 = 1024 * 1024 * 1024;
+                + align2m(df_ring_bytes) * 2;
+            let mut prefix_max_seq = max_seq.min(PREFIX_SLOT_MAX_SEQ);
+            for &cand_seq in &[131_072u32, 65_536u32, PREFIX_SLOT_MAX_SEQ] {
+                let cseq = max_seq.min(cand_seq);
+                let ckv = n_qsa * kv_heads * (cseq as u64) * kv_tok_bytes;
+                let cest = base_slot_est + align2m(ckv) * 2;
+                if self.rt.free_vram_bytes()
+                    >= cest.saturating_mul(8).saturating_add(reserve_bytes).saturating_add(pf_reserve)
+                {
+                    prefix_max_seq = cseq;
+                    break;
+                }
+            }
+            let slot_kv_bytes = n_qsa * kv_heads * (prefix_max_seq as u64) * kv_tok_bytes;
+            let slot_est = base_slot_est + align2m(slot_kv_bytes) * 2;
             let mut allocated_slots = 0usize;
             while allocated_slots < MAX_PREFIX_SLOTS
-                && self.rt.free_vram_bytes() >= slot_est.saturating_add(reserve_bytes)
+                && self.rt.free_vram_bytes()
+                    >= slot_est.saturating_add(reserve_bytes).saturating_add(if prefix_max_seq > PREFIX_SLOT_MAX_SEQ { pf_reserve } else { 0 })
             {
                 let (_, s_gdn_s) =
                     self.rt.alloc_vram_mapped_deferred(bar0, gdn_s_bytes, 2 * 1024 * 1024)?;
@@ -3299,6 +3314,8 @@ impl Qwen4Engine {
         bar1: Option<&MmioRegion>,
     ) -> Result<usize, ExecError> {
         let hdr = self.header.ok_or(ExecError::MissingStaticInfo)?;
+        self.pdl_active = false;
+        self.pdl_prev_slot = None;
         let wb = self.weights_va;
         let sb = self.scratch_va;
         let db = self.df_va;
@@ -3741,11 +3758,11 @@ impl Qwen4Engine {
             // --- Slice 6: `df_commit` (project SCALAR_DF_BATCH tap rows into 5-layer KV rings) ---
             let dc_start = self.rt.begin_chained_graph_slice();
             let df_bp = sb + scratch::SCALAR_DF_BATCH;
-            self.push_b_quant_i8_bp(db + df::TAPS_I8, db + df::TAPS_SC, db + df::TAPS, df_taps_dim, df_bp, 16, true)?;
+            self.push_b_quant_i8_bp(db + df::TAPS_I8, db + df::TAPS_SC, db + df::TAPS, df_taps_dim, df_bp, PREFILL_MAX_BATCH as u32, true)?;
             self.push_b_i8_gemm_bp(db + df::CTX_F32, wb + dfh.fc, db + df::TAPS_I8, db + df::TAPS_SC, df_h, df_taps_dim, 1.0, 0, df_bp, true)?;
             self.push_k(
                 KernelId::DfRmsNormQuant,
-                [16, 1, 1],
+                [PREFILL_MAX_BATCH as u32, 1, 1],
                 [256, 1, 1],
                 &PDfRmsNormQuant {
                     y_f32: 0,
@@ -3768,7 +3785,7 @@ impl Qwen4Engine {
                 self.push_b_i8_gemm_bp(db + df::V_RAW, wb + dlo.v_proj, db + df::CTX_I8, db + df::CTX_SC, df_kv_dim, df_h, 1.0, 0, df_bp, true)?;
                 self.push_k(
                     KernelId::DfQkRopeRing,
-                    [df_kv_heads, 16, 1],
+                    [df_kv_heads, PREFILL_MAX_BATCH as u32, 1],
                     [128, 1, 1],
                     &PDfQkRopeRing {
                         q_out: 0,
@@ -4199,7 +4216,7 @@ impl Qwen4Engine {
             let mut mg = 0u32;
             let mut mq = 0u32;
             for li in 0..core_start {
-                qmd_count += self.record_mb_layer(hdr, li, loop_depth == 1, &mut mg, &mut mq)?;
+                qmd_count += self.record_mb_layer(hdr, li, true, &mut mg, &mut mq)?;
             }
             if loop_depth > 1 {
                 qmd_count += self.record_loop_copy_hc(
@@ -5216,6 +5233,14 @@ impl Qwen4Engine {
         if !self.graph_ready {
             return Err(ExecError::MissingStaticInfo);
         }
+        self.rt.memset_vram_dma(bar0, bar1, self.gdn_s_va, self.gdn_s_bytes, 0)?;
+        self.rt.memset_vram_dma(bar0, bar1, self.gdn_conv_va, self.gdn_conv_bytes, 0)?;
+        self.rt.memset_vram_dma(bar0, bar1, self.ple_conv_va, self.ple_conv_bytes, 0)?;
+        if self.df_enabled {
+            let df_ring_len = (DF2_NUM_LAYERS as u64) * self.df_ring_layer_stride;
+            self.rt.memset_vram_dma(bar0, bar1, self.df_k_ring_va, df_ring_len, 0)?;
+            self.rt.memset_vram_dma(bar0, bar1, self.df_v_ring_va, df_ring_len, 0)?;
+        }
         self.pos = 0;
         self.rope_delta = 0;
         self.mrope_active = false;
@@ -5227,9 +5252,6 @@ impl Qwen4Engine {
         self.active_slots[0].inv_temp = self.inv_temp;
         self.active_slots[0].rng_seed = self.rng_seed;
         self.active_slots[0].use_t1 = self.active_use_t1;
-        self.rt.memset_vram_dma(bar0, bar1, self.gdn_s_va, self.gdn_s_bytes, 0)?;
-        self.rt.memset_vram_dma(bar0, bar1, self.gdn_conv_va, self.gdn_conv_bytes, 0)?;
-        self.rt.memset_vram_dma(bar0, bar1, self.ple_conv_va, self.ple_conv_bytes, 0)?;
         Ok(())
     }
 
@@ -5373,30 +5395,33 @@ impl Qwen4Engine {
             || sid >= self.num_active_slots
             || !self.active_slots[sid].allocated
             || pos_thw_bytes.len() > 4096 * 12
+            || (sid != 0 && !pos_thw_bytes.is_empty())
         {
             return Err(ExecError::MissingStaticInfo);
-        }
-        self.active_slots[sid].rope_delta = rope_delta;
-        if sid == 0 {
-            self.rope_delta = rope_delta;
         }
         if !pos_thw_bytes.is_empty() {
             self.rt
                 .upload_vram_dma(bar0, bar1, self.scratch_va + scratch::MROPE_POS, pos_thw_bytes)?;
             self.mrope_active = true;
-        } else {
+        } else if sid == 0 {
             self.mrope_active = false;
+        }
+        self.active_slots[sid].rope_delta = rope_delta;
+        if sid == 0 {
+            self.rope_delta = rope_delta;
         }
         Ok(())
     }
 
-    /// Execute one large-batch (`<= pf.cap`) Tensor Core prefill pass + DFlash2 ring commit on slot 0 (`T=1`).
+    /// Execute one large-batch (`<= pf.cap`) Tensor Core prefill pass + optional DFlash2 ring commit on slot 0 (`T=1`).
     pub fn exec_pf_large(
         &mut self,
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
         tok_count: u32,
+        skip_df_commit: bool,
     ) -> Result<u64, ExecError> {
+        let mrope_active = core::mem::take(&mut self.mrope_active);
         if !self.graph_ready
             || self.pf.cap == 0
             || tok_count == 0
@@ -5408,7 +5433,7 @@ impl Qwen4Engine {
         if self.pos.saturating_add(tok_count) > self.max_seq_len {
             return Err(ExecError::DmaOutOfMemory);
         }
-        let mrope_mode = if self.mrope_active { 1u32 } else { 0u32 };
+        let mrope_mode = if mrope_active { 1u32 } else { 0u32 };
         let pkt = Self::make_scalar_pkt_rope(
             self.pos,
             self.inv_temp,
@@ -5422,7 +5447,7 @@ impl Qwen4Engine {
             mrope_mode,
         );
         self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
-        let dt = if self.df_enabled {
+        let dt = if self.df_enabled && !skip_df_commit {
             self.rt.submit_slices_and_wait(
                 bar0,
                 bar1,
@@ -5432,7 +5457,6 @@ impl Qwen4Engine {
         } else {
             self.rt.submit_slices_and_wait(bar0, bar1, &[self.pf_large_body], 4_000_000_000)?
         };
-        self.mrope_active = false;
         self.pos += tok_count;
         self.active_slots[0].pos = self.pos;
         Ok(dt)
@@ -5455,15 +5479,25 @@ impl Qwen4Engine {
         let inv_temp = if temp > 1e-5 { 1.0 / temp } else { 0.0 };
         let eff_seed = seed.max(1);
         let use_t1 = self.has_dual_t1 && req_loop_depth == 1;
+        let gdn_s_va = self.active_slots[sid].gdn_s_va;
+        let gdn_conv_va = self.active_slots[sid].gdn_conv_va;
+        let ple_conv_va = self.active_slots[sid].ple_conv_va;
+        let df_k_va = self.active_slots[sid].df_k_ring_va;
+        let df_v_va = self.active_slots[sid].df_v_ring_va;
+        self.rt.memset_vram_dma(bar0, bar1, gdn_s_va, self.gdn_s_bytes, 0)?;
+        self.rt.memset_vram_dma(bar0, bar1, gdn_conv_va, self.gdn_conv_bytes, 0)?;
+        self.rt.memset_vram_dma(bar0, bar1, ple_conv_va, self.ple_conv_bytes, 0)?;
+        if self.df_enabled {
+            let df_ring_len = (DF2_NUM_LAYERS as u64) * self.df_ring_layer_stride;
+            self.rt.memset_vram_dma(bar0, bar1, df_k_va, df_ring_len, 0)?;
+            self.rt.memset_vram_dma(bar0, bar1, df_v_va, df_ring_len, 0)?;
+        }
         let sl = &mut self.active_slots[sid];
         sl.pos = 0;
         sl.rope_delta = 0;
         sl.inv_temp = inv_temp;
         sl.rng_seed = eff_seed;
         sl.use_t1 = use_t1;
-        let gdn_s_va = sl.gdn_s_va;
-        let gdn_conv_va = sl.gdn_conv_va;
-        let ple_conv_va = sl.ple_conv_va;
         if sid == 0 {
             self.pos = 0;
             self.rope_delta = 0;
@@ -5472,9 +5506,6 @@ impl Qwen4Engine {
             self.rng_seed = eff_seed;
             self.active_use_t1 = use_t1;
         }
-        self.rt.memset_vram_dma(bar0, bar1, gdn_s_va, self.gdn_s_bytes, 0)?;
-        self.rt.memset_vram_dma(bar0, bar1, gdn_conv_va, self.gdn_conv_bytes, 0)?;
-        self.rt.memset_vram_dma(bar0, bar1, ple_conv_va, self.ple_conv_bytes, 0)?;
         Ok(())
     }
 
@@ -5583,12 +5614,21 @@ impl Qwen4Engine {
             verify_mode: 0,
             ..Default::default()
         };
+        let eff_use_t1 = use_t1 && self.has_dual_t1;
+        let mut seen_slots = 0u16;
         for (bi, &sid_u32) in lane_slots.iter().enumerate() {
             let sid = sid_u32 as usize;
-            if sid >= self.num_active_slots || !self.active_slots[sid].allocated {
+            if sid >= self.num_active_slots
+                || !self.active_slots[sid].allocated
+                || (seen_slots & (1u16 << sid)) != 0
+            {
                 return Err(ExecError::MissingStaticInfo);
             }
+            seen_slots |= 1u16 << sid;
             let sl = self.active_slots[sid];
+            if sl.use_t1 != eff_use_t1 {
+                return Err(ExecError::MissingStaticInfo);
+            }
             if sl.pos >= sl.max_seq {
                 return Err(ExecError::DmaOutOfMemory);
             }
@@ -5827,12 +5867,21 @@ impl Qwen4Engine {
             verify_mode: 1,
             ..Default::default()
         };
+        let eff_use_t1 = use_t1 && self.has_dual_t1;
+        let mut seen_slots = 0u16;
         for (li, &sid_u32) in lane_slots.iter().enumerate() {
             let sid = sid_u32 as usize;
-            if sid >= self.num_active_slots || !self.active_slots[sid].allocated {
+            if sid >= self.num_active_slots
+                || !self.active_slots[sid].allocated
+                || (seen_slots & (1u16 << sid)) != 0
+            {
                 return Err(ExecError::MissingStaticInfo);
             }
+            seen_slots |= 1u16 << sid;
             let sl = self.active_slots[sid];
+            if sl.use_t1 != eff_use_t1 {
+                return Err(ExecError::MissingStaticInfo);
+            }
             if sl.pos.saturating_add(k_blk) > sl.max_seq {
                 return Err(ExecError::DmaOutOfMemory);
             }
@@ -5850,12 +5899,26 @@ impl Qwen4Engine {
             desc.rope_delta[li] = sl.rope_delta;
         }
 
+        // Pack IPC-supplied draft_ids into stride-8 per lane for k_mb_df_check_accept!
+        let mut dids_gpu = [0u32; MAX_BATCH_SLOTS * 8];
+        for li in 0..l_cnt {
+            for d in 0..7 {
+                dids_gpu[li * 8 + d] = draft_ids[li][d];
+            }
+        }
+
         // Fused single-submit Verify + On-GPU CheckAccept + Commit + DF2 Ring Update!
         self.rt.upload_vram_dma(
             bar0,
             bar1,
             self.scratch_va + scratch::B_PAIRS_BF16,
             &pairs_bytes[..(total_b as usize) * pair_sz],
+        )?;
+        self.rt.upload_vram_dma(
+            bar0,
+            bar1,
+            self.df_va + df::DRAFT_IDS,
+            param_bytes(&dids_gpu),
         )?;
         let pkt = Self::make_scalar_pkt(0, 0.0, 1, total_b, 1, 0, total_b, 0);
         self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
@@ -5981,7 +6044,7 @@ impl Qwen4Engine {
             return Err(ExecError::MissingStaticInfo);
         }
         if aid == 0 {
-            if self.pos == 0 || self.pos > self.prefix_max_seq {
+            if self.pos == 0 || self.pos > self.prefix_max_seq || self.rope_delta != 0 {
                 return Err(ExecError::MissingStaticInfo);
             }
             let pos = self.pos;
@@ -5993,7 +6056,7 @@ impl Qwen4Engine {
             return Ok((pos, dt_ns));
         }
         let aslot = self.active_slots[aid];
-        if aslot.pos == 0 || aslot.pos > self.prefix_max_seq {
+        if aslot.pos == 0 || aslot.pos > self.prefix_max_seq || aslot.rope_delta != 0 {
             return Err(ExecError::MissingStaticInfo);
         }
         let cslot = self.prefix_slots[idx];
@@ -6068,6 +6131,11 @@ impl Qwen4Engine {
         self.inv_temp = if temp > 1e-5 { 1.0 / temp } else { 0.0 };
         self.rng_seed = seed.max(1);
         self.active_use_t1 = want_t1;
+        self.active_slots[0].pos = self.pos;
+        self.active_slots[0].rope_delta = 0;
+        self.active_slots[0].inv_temp = self.inv_temp;
+        self.active_slots[0].rng_seed = self.rng_seed;
+        self.active_slots[0].use_t1 = want_t1;
         Ok((slot.saved_pos, dt_ns))
     }
 
@@ -6212,15 +6280,19 @@ impl Qwen4Engine {
             return Err(ExecError::DmaOutOfMemory);
         }
 
+        let mrope_active = core::mem::take(&mut self.mrope_active);
         let prefill_s = self.active_prefill_batch();
         let decode_s = self.active_decode_body();
         let mut total_gpu_ns = 0u64;
         let prefill_end = if want_sample { total - 1 } else { total };
+        if mrope_active && (prefill_end == 0 || prefill_end > PREFILL_MAX_BATCH) {
+            return Err(ExecError::MissingStaticInfo);
+        }
         let mut idx = 0usize;
 
         while idx < prefill_end {
             let rem = prefill_end - idx;
-            let use_mrope = self.mrope_active && idx == 0 && rem <= PREFILL_MAX_BATCH;
+            let use_mrope = mrope_active && idx == 0;
             if rem >= 2 || use_mrope {
                 let batch = rem.min(PREFILL_MAX_BATCH);
                 let chunk = &pairs_bytes[idx * pair_sz..(idx + batch) * pair_sz];
@@ -6251,11 +6323,9 @@ impl Qwen4Engine {
                 } else {
                     self.rt.submit_slices_and_wait(bar0, bar1, &[prefill_s], 2_000_000_000)?
                 };
-                if use_mrope {
-                    self.mrope_active = false;
-                }
                 total_gpu_ns = total_gpu_ns.saturating_add(dt);
                 self.pos += batch as u32;
+                self.active_slots[0].pos = self.pos;
                 idx += batch;
             } else {
                 let pair = &pairs_bytes[idx * pair_sz..(idx + 1) * pair_sz];
@@ -6287,6 +6357,7 @@ impl Qwen4Engine {
                 };
                 total_gpu_ns = total_gpu_ns.saturating_add(dt);
                 self.pos += 1;
+                self.active_slots[0].pos = self.pos;
                 idx += 1;
             }
         }
