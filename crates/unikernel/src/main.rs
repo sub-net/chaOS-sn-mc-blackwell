@@ -200,7 +200,9 @@ impl Module for BlackwellModule {
                             let bar1_region = g.bar1.map(|b1| {
                                 #[cfg(feature = "pvh")]
                                 unsafe {
-                                    let _ = chaos::paging::ensure_identity_mapped(b1.addr, 0x20_0000);
+                                    let _ = chaos::paging::ensure_identity_mapped_mmio(
+                                        b1.addr, 0x20_0000,
+                                    );
                                 }
                                 unsafe { MmioRegion::new(b1.addr as usize, 0x20_0000) }
                             });
