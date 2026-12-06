@@ -8,6 +8,9 @@ use std::path::Path;
 pub const TOK_ENDOFTEXT: u32 = 248_044;
 pub const TOK_IM_START: u32 = 248_045;
 pub const TOK_IM_END: u32 = 248_046;
+pub const TOK_VISION_START: u32 = 248_053;
+pub const TOK_VISION_END: u32 = 248_054;
+pub const TOK_IMAGE_PAD: u32 = 248_056;
 pub const TOK_THINK_START: u32 = 248_068;
 pub const TOK_THINK_END: u32 = 248_069;
 
@@ -289,6 +292,73 @@ impl Qwen4Tokenizer {
         }
         s
     }
+
+    /// Encode a multimodal OpenAI conversation where each message holds a sequence of
+    /// text segments and pre-encoded image token counts (`Some(n_img_tokens)`), emitting
+    /// exact `<|vision_start|><|image_pad|>×N<|vision_end|>` token spans and returning
+    /// `(prompt_tokens, image_start_indices)`.
+    pub fn encode_multimodal_chat(
+        &self,
+        messages: &[(String, Vec<ChatPart>)],
+        enable_thinking: bool,
+        tools_json: &[String],
+    ) -> (Vec<u32>, Vec<usize>) {
+        let effort = if enable_thinking { "high" } else { "off" };
+        let mut sys = String::new();
+        sys.push_str("<|im_start|>system\nReasoning effort is set to ");
+        sys.push_str(effort);
+        sys.push('.');
+        if !tools_json.is_empty() {
+            sys.push_str("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+            for tj in tools_json {
+                sys.push_str(tj);
+                sys.push('\n');
+            }
+            sys.push_str("</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>");
+        }
+        sys.push_str("<|im_end|>\n");
+
+        let mut tokens = self.encode(&sys);
+        let mut image_starts = Vec::new();
+
+        for (role, parts) in messages {
+            let eff_role = if role == "system" || role == "developer" {
+                "developer"
+            } else {
+                role.as_str()
+            };
+            tokens.extend(self.encode(&format!("<|im_start|>{eff_role}\n")));
+            for part in parts {
+                match part {
+                    ChatPart::Text(t) => {
+                        if !t.is_empty() {
+                            self.encode_ordinary(t, &mut tokens);
+                        }
+                    }
+                    ChatPart::ImageTokens(n_tok) => {
+                        tokens.push(TOK_VISION_START);
+                        image_starts.push(tokens.len());
+                        tokens.resize(tokens.len() + *n_tok, TOK_IMAGE_PAD);
+                        tokens.push(TOK_VISION_END);
+                    }
+                }
+            }
+            tokens.extend(self.encode("<|im_end|>\n"));
+        }
+
+        let tail = if enable_thinking {
+            "<|im_start|>assistant\n<think>"
+        } else {
+            "<|im_start|>assistant\n<think></think>"
+        };
+        tokens.extend(self.encode(tail));
+        (tokens, image_starts)
+    }
+}
+
+pub enum ChatPart {
+    Text(String),
+    ImageTokens(usize),
 }
 
 /// Streaming UTF-8 decoder that buffers incomplete multi-byte sequences across tokens.

@@ -59,6 +59,7 @@ struct ActiveSlot {
     df_v_ring_va: u64,
     max_seq: u32,
     pos: u32,
+    rope_delta: i32,
     inv_temp: f32,
     rng_seed: u64,
     use_t1: bool,
@@ -348,6 +349,8 @@ pub struct Qwen4Engine {
 
     // Active session sampling parameters
     pos: u32,
+    rope_delta: i32,
+    mrope_active: bool,
     inv_temp: f32,
     rng_seed: u64,
 }
@@ -461,6 +464,8 @@ impl Qwen4Engine {
             pdl_prev_slot: None,
             pdl_next_latch: 1,
             pos: 0,
+            rope_delta: 0,
+            mrope_active: false,
             inv_temp: 0.0,
             rng_seed: 1,
         };
@@ -628,6 +633,7 @@ impl Qwen4Engine {
                 df_v_ring_va,
                 max_seq,
                 pos: 0,
+                rope_delta: 0,
                 inv_temp: 0.0,
                 rng_seed: 1,
                 use_t1: false,
@@ -684,6 +690,7 @@ impl Qwen4Engine {
                     df_v_ring_va: b_df_v,
                     max_seq: batch_max_seq,
                     pos: 0,
+                    rope_delta: 0,
                     inv_temp: 0.0,
                     rng_seed: 1,
                     use_t1: false,
@@ -1455,6 +1462,7 @@ impl Qwen4Engine {
                 pos_ptr: sb + scratch::SCALAR_POS,
                 max_seq_len: max_seq,
                 q_heads,
+                rope_delta_ptr: sb + scratch::SCALAR_ROPE_DELTA,
             },
             true,
         )?;
@@ -1818,6 +1826,9 @@ impl Qwen4Engine {
                 max_seq_len: max_seq,
                 q_heads,
                 batch_ptr: bp,
+                rope_delta_ptr: sb + scratch::SCALAR_ROPE_DELTA,
+                mrope_pos: sb + scratch::MROPE_POS,
+                mrope_mode_ptr: sb + scratch::SCALAR_MROPE_MODE,
             },
             true,
         )?;
@@ -3006,6 +3017,9 @@ impl Qwen4Engine {
                     max_seq_len: self.max_seq_len,
                     q_heads,
                     batch_ptr: bp,
+                    rope_delta_ptr: sb + scratch::SCALAR_ROPE_DELTA,
+                    mrope_pos: sb + scratch::MROPE_POS,
+                    mrope_mode_ptr: sb + scratch::SCALAR_MROPE_MODE,
                 },
                 true,
             )?;
@@ -3188,7 +3202,8 @@ impl Qwen4Engine {
     }
 
     #[inline]
-    fn make_scalar_pkt(
+    #[allow(clippy::too_many_arguments)]
+    fn make_scalar_pkt_rope(
         pos: u32,
         inv_temp: f32,
         seed: u64,
@@ -3197,8 +3212,10 @@ impl Qwen4Engine {
         accept_len: u32,
         df_batch: u32,
         df_anchor_id: u32,
-    ) -> [u8; 52] {
-        let mut pkt = [0u8; 52];
+        rope_delta: i32,
+        mrope_mode: u32,
+    ) -> [u8; 60] {
+        let mut pkt = [0u8; 60];
         pkt[0..4].copy_from_slice(&pos.to_le_bytes());
         pkt[4..8].copy_from_slice(&inv_temp.to_le_bytes());
         pkt[8..16].copy_from_slice(&seed.to_le_bytes());
@@ -3211,7 +3228,34 @@ impl Qwen4Engine {
         pkt[40..44].copy_from_slice(&8u32.to_le_bytes());
         pkt[44..48].copy_from_slice(&7u32.to_le_bytes());
         pkt[48..52].copy_from_slice(&1u32.to_le_bytes());
+        pkt[52..56].copy_from_slice(&rope_delta.to_le_bytes());
+        pkt[56..60].copy_from_slice(&mrope_mode.to_le_bytes());
         pkt
+    }
+
+    #[inline]
+    fn make_scalar_pkt(
+        pos: u32,
+        inv_temp: f32,
+        seed: u64,
+        batch: u32,
+        verify_mode: u32,
+        accept_len: u32,
+        df_batch: u32,
+        df_anchor_id: u32,
+    ) -> [u8; 60] {
+        Self::make_scalar_pkt_rope(
+            pos,
+            inv_temp,
+            seed,
+            batch,
+            verify_mode,
+            accept_len,
+            df_batch,
+            df_anchor_id,
+            0,
+            0,
+        )
     }
 
     /// Handle `MsgType::ModelFinalize`: pre-record all hardware-chained `sm_120a` graphs into GDDR7.
@@ -4882,10 +4926,13 @@ impl Qwen4Engine {
             return Err(ExecError::MissingStaticInfo);
         }
         self.pos = 0;
+        self.rope_delta = 0;
+        self.mrope_active = false;
         self.inv_temp = if temp > 1e-5 { 1.0 / temp } else { 0.0 };
         self.rng_seed = seed.max(1);
         self.active_use_t1 = self.has_dual_t1 && req_loop_depth == 1;
         self.active_slots[0].pos = 0;
+        self.active_slots[0].rope_delta = 0;
         self.active_slots[0].inv_temp = self.inv_temp;
         self.active_slots[0].rng_seed = self.rng_seed;
         self.active_slots[0].use_t1 = self.active_use_t1;
@@ -4930,6 +4977,38 @@ impl Qwen4Engine {
         self.rt.upload_vram_dma(bar0, bar1, dst, &pairs_bytes[..byte_len])
     }
 
+    /// Configure 3D mRoPE positions (`[count, 3] u32`, up to 4096 tokens) for the next
+    /// prefill batch on slot 0 and update `rope_delta` for subsequent 1D decode steps.
+    pub fn set_mrope(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot_id: u32,
+        rope_delta: i32,
+        pos_thw_bytes: &[u8],
+    ) -> Result<(), ExecError> {
+        let sid = slot_id as usize;
+        if !self.graph_ready
+            || sid >= self.num_active_slots
+            || !self.active_slots[sid].allocated
+            || pos_thw_bytes.len() > 4096 * 12
+        {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        self.active_slots[sid].rope_delta = rope_delta;
+        if sid == 0 {
+            self.rope_delta = rope_delta;
+        }
+        if !pos_thw_bytes.is_empty() {
+            self.rt
+                .upload_vram_dma(bar0, bar1, self.scratch_va + scratch::MROPE_POS, pos_thw_bytes)?;
+            self.mrope_active = true;
+        } else {
+            self.mrope_active = false;
+        }
+        Ok(())
+    }
+
     /// Execute one large-batch (`<= pf.cap`) Tensor Core prefill pass + DFlash2 ring commit on slot 0 (`T=1`).
     pub fn exec_pf_large(
         &mut self,
@@ -4948,7 +5027,19 @@ impl Qwen4Engine {
         if self.pos.saturating_add(tok_count) > self.max_seq_len {
             return Err(ExecError::DmaOutOfMemory);
         }
-        let pkt = Self::make_scalar_pkt(self.pos, self.inv_temp, 0, tok_count, 0, 0, tok_count, 0);
+        let mrope_mode = if self.mrope_active { 1u32 } else { 0u32 };
+        let pkt = Self::make_scalar_pkt_rope(
+            self.pos,
+            self.inv_temp,
+            0,
+            tok_count,
+            0,
+            0,
+            tok_count,
+            0,
+            self.rope_delta,
+            mrope_mode,
+        );
         self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
         let dt = if self.df_enabled {
             self.rt.submit_slices_and_wait(
@@ -4960,6 +5051,7 @@ impl Qwen4Engine {
         } else {
             self.rt.submit_slices_and_wait(bar0, bar1, &[self.pf_large_body], 4_000_000_000)?
         };
+        self.mrope_active = false;
         self.pos += tok_count;
         self.active_slots[0].pos = self.pos;
         Ok(dt)
@@ -4984,6 +5076,7 @@ impl Qwen4Engine {
         let use_t1 = self.has_dual_t1 && req_loop_depth == 1;
         let sl = &mut self.active_slots[sid];
         sl.pos = 0;
+        sl.rope_delta = 0;
         sl.inv_temp = inv_temp;
         sl.rng_seed = eff_seed;
         sl.use_t1 = use_t1;
@@ -4992,6 +5085,8 @@ impl Qwen4Engine {
         let ple_conv_va = sl.ple_conv_va;
         if sid == 0 {
             self.pos = 0;
+            self.rope_delta = 0;
+            self.mrope_active = false;
             self.inv_temp = inv_temp;
             self.rng_seed = eff_seed;
             self.active_use_t1 = use_t1;
@@ -5025,6 +5120,7 @@ impl Qwen4Engine {
         if aid == 0 {
             let res = self.restore_prefix_slot(bar0, bar1, cache_slot_id, temp, seed, req_loop_depth)?;
             self.active_slots[0].pos = self.pos;
+            self.active_slots[0].rope_delta = 0;
             self.active_slots[0].inv_temp = self.inv_temp;
             self.active_slots[0].rng_seed = self.rng_seed;
             self.active_slots[0].use_t1 = self.active_use_t1;
@@ -5078,6 +5174,7 @@ impl Qwen4Engine {
 
         let sl = &mut self.active_slots[aid];
         sl.pos = cslot.saved_pos;
+        sl.rope_delta = 0;
         sl.inv_temp = if temp > 1e-5 { 1.0 / temp } else { 0.0 };
         sl.rng_seed = seed.max(1);
         sl.use_t1 = want_t1;
@@ -5126,6 +5223,7 @@ impl Qwen4Engine {
             desc.v_cache_base[bi] = sl.v_cache_va;
             desc.df_k_ring_base[bi] = sl.df_k_ring_va;
             desc.df_v_ring_base[bi] = sl.df_v_ring_va;
+            desc.rope_delta[bi] = sl.rope_delta;
         }
 
         self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::B_PAIRS_BF16, &pairs_bytes[..b * pair_sz])?;
@@ -5217,6 +5315,7 @@ impl Qwen4Engine {
             desc.v_cache_base[0] = sl.v_cache_va;
             desc.df_k_ring_base[0] = sl.df_k_ring_va;
             desc.df_v_ring_base[0] = sl.df_v_ring_va;
+            desc.rope_delta[0] = sl.rope_delta;
 
             let chunk = &pairs_bytes[idx * pair_sz..(idx + batch) * pair_sz];
             self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::B_PAIRS_BF16, chunk)?;
@@ -5367,6 +5466,7 @@ impl Qwen4Engine {
             desc.v_cache_base[li] = sl.v_cache_va;
             desc.df_k_ring_base[li] = sl.df_k_ring_va;
             desc.df_v_ring_base[li] = sl.df_v_ring_va;
+            desc.rope_delta[li] = sl.rope_delta;
         }
 
         // Fused single-submit Verify + On-GPU CheckAccept + Commit + DF2 Ring Update!
@@ -5582,6 +5682,8 @@ impl Qwen4Engine {
         }
         let dt_ns = self.copy_prefix_state(bar0, bar1, idx, slot.saved_pos, want_t1, false)?;
         self.pos = slot.saved_pos;
+        self.rope_delta = 0;
+        self.mrope_active = false;
         self.inv_temp = if temp > 1e-5 { 1.0 / temp } else { 0.0 };
         self.rng_seed = seed.max(1);
         self.active_use_t1 = want_t1;
@@ -5661,7 +5763,18 @@ impl Qwen4Engine {
             draft_bytes[i * 4..i * 4 + 4].copy_from_slice(&id.to_le_bytes());
         }
         self.rt.upload_vram_dma(bar0, bar1, self.df_va + df::DRAFT_IDS, &draft_bytes)?;
-        let pkt = Self::make_scalar_pkt(self.pos, self.inv_temp, self.rng_seed, batch, 1, 0, batch, 0);
+        let pkt = Self::make_scalar_pkt_rope(
+            self.pos,
+            self.inv_temp,
+            self.rng_seed,
+            batch,
+            1,
+            0,
+            batch,
+            0,
+            self.rope_delta,
+            0,
+        );
         self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
         let prefill_s = self.active_prefill_batch();
         let vc_s = self.active_verify_commit();
@@ -5726,12 +5839,25 @@ impl Qwen4Engine {
 
         while idx < prefill_end {
             let rem = prefill_end - idx;
-            if rem >= 2 {
+            let use_mrope = self.mrope_active && idx == 0 && rem <= PREFILL_MAX_BATCH;
+            if rem >= 2 || use_mrope {
                 let batch = rem.min(PREFILL_MAX_BATCH);
                 let chunk = &pairs_bytes[idx * pair_sz..(idx + batch) * pair_sz];
                 self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::B_PAIRS_BF16, chunk)?;
 
-                let pkt = Self::make_scalar_pkt(self.pos, self.inv_temp, 0, batch as u32, 0, 0, batch as u32, 0);
+                let mrope_mode = if use_mrope { 1u32 } else { 0u32 };
+                let pkt = Self::make_scalar_pkt_rope(
+                    self.pos,
+                    self.inv_temp,
+                    0,
+                    batch as u32,
+                    0,
+                    0,
+                    batch as u32,
+                    0,
+                    self.rope_delta,
+                    mrope_mode,
+                );
                 self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
 
                 let dt = if self.df_enabled {
@@ -5744,6 +5870,9 @@ impl Qwen4Engine {
                 } else {
                     self.rt.submit_slices_and_wait(bar0, bar1, &[prefill_s], 2_000_000_000)?
                 };
+                if use_mrope {
+                    self.mrope_active = false;
+                }
                 total_gpu_ns = total_gpu_ns.saturating_add(dt);
                 self.pos += batch as u32;
                 idx += batch;
@@ -5751,7 +5880,18 @@ impl Qwen4Engine {
                 let pair = &pairs_bytes[idx * pair_sz..(idx + 1) * pair_sz];
                 self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::EMBED_BF16, pair)?;
 
-                let pkt = Self::make_scalar_pkt(self.pos, self.inv_temp, 0, 1, 0, 0, 1, 0);
+                let pkt = Self::make_scalar_pkt_rope(
+                    self.pos,
+                    self.inv_temp,
+                    0,
+                    1,
+                    0,
+                    0,
+                    1,
+                    0,
+                    self.rope_delta,
+                    0,
+                );
                 self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
 
                 let dt = if self.df_enabled {
@@ -5778,7 +5918,18 @@ impl Qwen4Engine {
             let step_seed = self
                 .rng_seed
                 .wrapping_add((self.pos as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-            let pkt = Self::make_scalar_pkt(self.pos, self.inv_temp, step_seed, 1, 0, 0, 1, 0);
+            let pkt = Self::make_scalar_pkt_rope(
+                self.pos,
+                self.inv_temp,
+                step_seed,
+                1,
+                0,
+                0,
+                1,
+                0,
+                self.rope_delta,
+                0,
+            );
             self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
 
             let dt = if self.df_enabled {

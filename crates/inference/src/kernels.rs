@@ -34,6 +34,7 @@ pub const STEP_MODE_MB_DF_VERIFY: u32 = 12;
 pub const STEP_MODE_SLOT_PREFILL: u32 = 13;
 pub const STEP_MODE_PF_STAGE: u32 = 14;
 pub const STEP_MODE_PF_EXEC: u32 = 15;
+pub const STEP_MODE_SET_MROPE: u32 = 16;
 
 /// Canonical kernel indices matching `tools/build_kernels.py` `KERNEL_NAMES`.
 #[repr(usize)]
@@ -260,7 +261,9 @@ pub mod scratch {
     pub const SCALAR_DF_BATCH_8: u64 = SCALARS + 40;  // u32 (constant 8)
     pub const SCALAR_DF_BATCH_7: u64 = SCALARS + 44;  // u32 (constant 7)
     pub const SCALAR_ONE: u64 = SCALARS + 48;         // u32 (constant 1)
-    pub const MB_DESC: u64 = 0x0000_4400;             // 248 B MbBatchDesc for multi-slot batching
+    pub const SCALAR_ROPE_DELTA: u64 = SCALARS + 52;  // i32 (mRoPE decode offset: rope_pos = pos + delta)
+    pub const SCALAR_MROPE_MODE: u64 = SCALARS + 56;  // u32 (0 = 1D pos+delta, 1 = 3D MROPE_POS)
+    pub const MB_DESC: u64 = 0x0000_4400;             // 720 B MbBatchDesc for multi-slot batching
 
     pub const RES_HC: u64 = 0x0001_0000;          // 64 KiB [4, <=2560] F32
     pub const X_NORM: u64 = 0x0002_0000;          // 64 KiB [4, <=2560] F32
@@ -354,6 +357,7 @@ pub mod scratch {
     pub const LOOP_MID: u64 = 0x01F8_0000;        // 128 KiB [32, <=256] F32
     pub const LOOP_DELTA: u64 = 0x01FA_0000;      // 1.5 MiB [32, <=10240] F32
     pub const LOOP_A_RMS: u64 = 0x0212_0000;      // 4 KiB   [32, 4] F32
+    pub const MROPE_POS: u64 = 0x0213_0000;       // 48 KiB  [4096, 3] U32 (pos_t, pos_h, pos_w)
 }
 
 /// Fixed offsets inside the GDDR7 DFlash2 + Verify workspace arena (B <= 32, MAX_BATCH_SLOTS = 8).
@@ -588,6 +592,7 @@ pub struct PQsaQkRopeCache {
     pub pos_ptr: u64,
     pub max_seq_len: u32,
     pub q_heads: u32,
+    pub rope_delta_ptr: u64,
 }
 
 #[repr(C)]
@@ -868,6 +873,9 @@ pub struct PBQsaQkRopeCache {
     pub max_seq_len: u32,
     pub q_heads: u32,
     pub batch_ptr: u64,
+    pub rope_delta_ptr: u64,
+    pub mrope_pos: u64,
+    pub mrope_mode_ptr: u64,
 }
 
 #[repr(C)]
@@ -1293,10 +1301,11 @@ pub struct MbBatchDesc {
     pub v_cache_base: [u64; MAX_BATCH_SLOTS],
     pub df_k_ring_base: [u64; MAX_BATCH_SLOTS],
     pub df_v_ring_base: [u64; MAX_BATCH_SLOTS],
+    pub rope_delta: [i32; MAX_BATCH_SLOTS],
 }
 
 const _: () = {
-    assert!(size_of::<MbBatchDesc>() == 688);
+    assert!(size_of::<MbBatchDesc>() == 720);
 };
 
 #[repr(C)]

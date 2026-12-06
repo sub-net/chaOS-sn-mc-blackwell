@@ -12,11 +12,26 @@ use std::time::{Duration, Instant};
 use chaos_ipc::{BULK_CHUNK_MAX, BULK_OFFSET, Message, MsgType, ShmLayout};
 use inference::format::{ModelHeader, build_ple_lut, ple_lookup_bf16_bytes};
 use inference::kernels::{
-    MAX_BATCH_SLOTS, STEP_MODE_CACHE_INFO, STEP_MODE_CACHE_RESTORE, STEP_MODE_CACHE_SAVE,
-    STEP_MODE_DF_DRAFT, STEP_MODE_DF_MASK_INIT, STEP_MODE_DF_VERIFY, STEP_MODE_MB_DF_DRAFT,
-    STEP_MODE_MB_DF_VERIFY, STEP_MODE_MB_STEP, STEP_MODE_PF_EXEC, STEP_MODE_PF_STAGE,
-    STEP_MODE_SLOT_CACHE_RESTORE, STEP_MODE_SLOT_PREFILL, STEP_MODE_SLOT_RESET,
+    MAX_BATCH_SLOTS, PREFILL_MAX_BATCH, STEP_MODE_CACHE_INFO, STEP_MODE_CACHE_RESTORE,
+    STEP_MODE_CACHE_SAVE, STEP_MODE_DF_DRAFT, STEP_MODE_DF_MASK_INIT, STEP_MODE_DF_VERIFY,
+    STEP_MODE_MB_DF_DRAFT, STEP_MODE_MB_DF_VERIFY, STEP_MODE_MB_STEP, STEP_MODE_PF_EXEC,
+    STEP_MODE_PF_STAGE, STEP_MODE_SET_MROPE, STEP_MODE_SLOT_CACHE_RESTORE, STEP_MODE_SLOT_PREFILL,
+    STEP_MODE_SLOT_RESET,
 };
+
+#[derive(Debug, Clone)]
+pub struct VisionSpan {
+    pub start_idx: usize,
+    pub num_tokens: usize,
+    pub embeds_bf16: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VisionPayload {
+    pub spans: Vec<VisionSpan>,
+    pub pos_thw: Vec<[u32; 3]>,
+    pub rope_delta: i32,
+}
 
 #[derive(Debug, Clone)]
 struct PrefixEntry {
@@ -248,6 +263,38 @@ impl MappedModel {
                 });
             }
         });
+    }
+
+    /// Fill `(embed_bf16, ple_bf16)` pairs starting at prompt index `base_idx`, overriding
+    /// the embedding half (`0..eb`) with pre-encoded BF16 vision embeddings for any token
+    /// falling inside `spans`.
+    pub fn fill_token_pairs_par_with_vision(
+        &self,
+        triples: &[(u32, u32, u32)],
+        base_idx: usize,
+        spans: &[VisionSpan],
+        out_bulk: &mut [u8],
+    ) {
+        self.fill_token_pairs_par(triples, out_bulk);
+        if spans.is_empty() {
+            return;
+        }
+        let hdr = self.header().expect("validated header");
+        let eb = hdr.embed_bytes();
+        let pb = hdr.pair_bytes();
+        for (k, _) in triples.iter().enumerate() {
+            let tok_idx = base_idx + k;
+            for sp in spans {
+                if tok_idx >= sp.start_idx && tok_idx < sp.start_idx + sp.num_tokens {
+                    let rel = tok_idx - sp.start_idx;
+                    let src_off = rel * eb;
+                    let dst_off = k * pb;
+                    out_bulk[dst_off..dst_off + eb]
+                        .copy_from_slice(&sp.embeds_bf16[src_off..src_off + eb]);
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -504,6 +551,187 @@ impl ShmClient {
         p[12..16].copy_from_slice(&loop_depth.to_le_bytes());
         let _ = self.rpc(MsgType::SessionReset, &p, Duration::from_secs(10))?;
         Ok(())
+    }
+
+    /// Upload 3D mRoPE positions (`pos_thw[i] = [t, h, w]`) for the next prefill batch on
+    /// `slot_id` and record `rope_delta` for subsequent 1D decode steps.
+    pub fn set_mrope(
+        &mut self,
+        slot_id: u32,
+        rope_delta: i32,
+        pos_thw: &[[u32; 3]],
+    ) -> Result<(), String> {
+        let count = pos_thw.len();
+        if count > 4096 {
+            return Err(format!("mRoPE batch {count} exceeds 4096"));
+        }
+        if count > 0 {
+            let bulk = self.bulk_mut(count * 12);
+            for (i, &[t, h, w]) in pos_thw.iter().enumerate() {
+                let o = i * 12;
+                bulk[o..o + 4].copy_from_slice(&t.to_le_bytes());
+                bulk[o + 4..o + 8].copy_from_slice(&h.to_le_bytes());
+                bulk[o + 8..o + 12].copy_from_slice(&w.to_le_bytes());
+            }
+        }
+        let mut p = [0u8; 16];
+        p[0..4].copy_from_slice(&(count as u32).to_le_bytes());
+        p[4..8].copy_from_slice(&STEP_MODE_SET_MROPE.to_le_bytes());
+        p[8..12].copy_from_slice(&rope_delta.to_le_bytes());
+        p[12..16].copy_from_slice(&slot_id.to_le_bytes());
+        let _ = self.rpc(MsgType::TokenStep, &p, Duration::from_secs(10))?;
+        Ok(())
+    }
+
+    /// Prefill a multimodal prompt on slot 0 with vision embedding injection and exact 3D mRoPE.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_multimodal(
+        &mut self,
+        model: &MappedModel,
+        tokens: &[u32],
+        vision: &VisionPayload,
+        eos_id: u32,
+        temperature: f32,
+        seed: u64,
+        loop_depth: u32,
+    ) -> Result<PrefillResult, String> {
+        if tokens.is_empty() {
+            return Err("empty prompt".into());
+        }
+        if vision.pos_thw.len() != tokens.len() {
+            return Err(format!(
+                "mRoPE pos_thw length {} != prompt length {}",
+                vision.pos_thw.len(),
+                tokens.len()
+            ));
+        }
+        self.reset_session(temperature, seed, loop_depth)?;
+
+        let pair_bytes = model.header().expect("validated header").pair_bytes();
+        let batch_max = (4 * 1024 * 1024) / pair_bytes;
+        let use_t1 = loop_depth == 1 || !model.has_loop_adapter();
+        let prefill_end = tokens.len().saturating_sub(1);
+        let mut prev2 = eos_id;
+        let mut prev1 = eos_id;
+        let mut total_gpu_ns = 0u64;
+        let mut i = 0usize;
+
+        // Large-batch TC prefill for T=1 chunks (`<= min(pf_cap, 4096)`) with full 3D mRoPE.
+        let pf_cap = self.pf_cap.min(4096);
+        while pf_cap >= 128 && use_t1 && (prefill_end - i) >= 128 {
+            let chunk = (prefill_end - i).min(pf_cap);
+            let mut staged = 0usize;
+            while staged < chunk {
+                let sub = (chunk - staged).min(batch_max);
+                let mut triples = Vec::with_capacity(sub);
+                for k in 0..sub {
+                    let cur = tokens[i + staged + k];
+                    triples.push((prev2, prev1, cur));
+                    if cur == eos_id {
+                        prev2 = eos_id;
+                        prev1 = eos_id;
+                    } else {
+                        prev2 = prev1;
+                        prev1 = cur;
+                    }
+                }
+                {
+                    let bulk = self.bulk_mut(sub * pair_bytes);
+                    model.fill_token_pairs_par_with_vision(
+                        &triples,
+                        i + staged,
+                        &vision.spans,
+                        bulk,
+                    );
+                }
+                let mut sp = [0u8; 12];
+                sp[0..4].copy_from_slice(&(sub as u32).to_le_bytes());
+                sp[4..8].copy_from_slice(&STEP_MODE_PF_STAGE.to_le_bytes());
+                sp[8..12].copy_from_slice(&(staged as u32).to_le_bytes());
+                let _ = self.rpc(MsgType::TokenStep, &sp, Duration::from_secs(30))?;
+                staged += sub;
+            }
+            self.set_mrope(0, vision.rope_delta, &vision.pos_thw[i..i + chunk])?;
+            let mut ep = [0u8; 8];
+            ep[0..4].copy_from_slice(&(chunk as u32).to_le_bytes());
+            ep[4..8].copy_from_slice(&STEP_MODE_PF_EXEC.to_le_bytes());
+            let resp = self.rpc(MsgType::TokenStep, &ep, Duration::from_secs(120))?;
+            let rp = resp.payload_slice();
+            if rp.len() >= 8 {
+                total_gpu_ns = total_gpu_ns
+                    .saturating_add(u64::from_le_bytes(rp[0..8].try_into().unwrap()));
+            }
+            i += chunk;
+        }
+
+        // Remaining prefill tokens in `<= PREFILL_MAX_BATCH` (32) chunks with exact 3D mRoPE.
+        while i < prefill_end {
+            let n = (prefill_end - i).min(PREFILL_MAX_BATCH);
+            let mut triples = Vec::with_capacity(n);
+            for k in 0..n {
+                let cur = tokens[i + k];
+                triples.push((prev2, prev1, cur));
+                if cur == eos_id {
+                    prev2 = eos_id;
+                    prev1 = eos_id;
+                } else {
+                    prev2 = prev1;
+                    prev1 = cur;
+                }
+            }
+            self.set_mrope(0, vision.rope_delta, &vision.pos_thw[i..i + n])?;
+            {
+                let bulk = self.bulk_mut(n * pair_bytes);
+                model.fill_token_pairs_par_with_vision(&triples, i, &vision.spans, bulk);
+            }
+            let mut p = [0u8; 8];
+            p[0..4].copy_from_slice(&(n as u32).to_le_bytes());
+            p[4..8].copy_from_slice(&0u32.to_le_bytes());
+            let resp = self.rpc(MsgType::TokenStep, &p, Duration::from_secs(120))?;
+            let rp = resp.payload_slice();
+            if rp.len() >= 12 {
+                total_gpu_ns = total_gpu_ns
+                    .saturating_add(u64::from_le_bytes(rp[4..12].try_into().unwrap()));
+            }
+            i += n;
+        }
+
+        // Final prompt token (`<think>` / `</think>`): text token with `t == h == w == pos + rope_delta`.
+        let last_idx = tokens.len() - 1;
+        let last_tok = tokens[last_idx];
+        let last_triple = [(prev2, prev1, last_tok)];
+        if last_tok == eos_id {
+            prev2 = eos_id;
+            prev1 = eos_id;
+        } else {
+            prev2 = prev1;
+            prev1 = last_tok;
+        }
+        self.set_mrope(0, vision.rope_delta, &[])?;
+        {
+            let bulk = self.bulk_mut(pair_bytes);
+            model.fill_token_pairs_par_with_vision(&last_triple, last_idx, &vision.spans, bulk);
+        }
+        let mut p = [0u8; 8];
+        p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        p[4..8].copy_from_slice(&1u32.to_le_bytes());
+        let resp = self.rpc(MsgType::TokenStep, &p, Duration::from_secs(120))?;
+        let rp = resp.payload_slice();
+        let mut first_tok = 0u32;
+        if rp.len() >= 12 {
+            first_tok = u32::from_le_bytes(rp[0..4].try_into().unwrap());
+            total_gpu_ns = total_gpu_ns
+                .saturating_add(u64::from_le_bytes(rp[4..12].try_into().unwrap()));
+        }
+
+        Ok(PrefillResult {
+            first_tok,
+            prefill_gpu_ns: total_gpu_ns,
+            restore_ns: 0,
+            cached_tokens: 0,
+            prev2,
+            prev1,
+        })
     }
 
     /// Save the guest's active slot 0 session state into an LRU GDDR7 prefix-cache slot.

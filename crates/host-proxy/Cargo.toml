@@ -8,7 +8,10 @@ description = "Proxmox host shared-memory IPC client and proxy for chaOS-sn-mc-b
 [dependencies]
 chaos-drv-gb202.workspace = true
 chaos-ipc.workspace = true
+gemm = "0.19"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 inference = { path = "../inference" }
 libc.workspace = true
+rayon = "1.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

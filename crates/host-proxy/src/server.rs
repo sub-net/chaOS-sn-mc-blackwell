@@ -18,12 +18,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::MappedShm;
-use crate::model_store::{MappedModel, ShmClient};
+use crate::model_store::{MappedModel, ShmClient, VisionPayload, VisionSpan};
 use crate::suffix_drafter::{DraftSource, SuffixDrafter};
 use crate::tokenizer::{
-    Qwen4Tokenizer, StreamDecoder, TOK_ENDOFTEXT, TOK_IM_END, TOK_IM_START, TOK_THINK_END,
-    TOK_THINK_START,
+    ChatPart, Qwen4Tokenizer, StreamDecoder, TOK_ENDOFTEXT, TOK_IM_END, TOK_IM_START,
+    TOK_THINK_END, TOK_THINK_START,
 };
+use crate::vision::VisionEncoder;
 
 #[inline]
 fn is_stop_tok(tok: u32) -> bool {
@@ -51,6 +52,7 @@ pub enum JobEvent {
 
 pub struct ChatJob {
     pub prompt_tokens: Vec<u32>,
+    pub vision: Option<VisionPayload>,
     pub split_points: Vec<usize>,
     pub max_tokens: u32,
     pub temperature: f32,
@@ -150,6 +152,11 @@ pub fn spawn_gpu_scheduler(
                 let Some(job) = waiting.pop_front() else {
                     break;
                 };
+                let is_vision = job.vision.is_some();
+                if is_vision && (!active.is_empty() || !free_slots[0]) {
+                    waiting.push_back(job);
+                    continue;
+                }
                 let need_long = job.prompt_tokens.len() + (job.max_tokens as usize) > extra_slot_max_seq;
                 let chosen_slot = if free_slots[0] {
                     Some(0u32)
@@ -177,17 +184,30 @@ pub fn spawn_gpu_scheduler(
                 }
                 free_slots[slot_id as usize] = false;
 
-                // Solo `c=1` fast path: slot 0 is the only job -> run fast B=16 `prefill_cached` immediately!
-                if active.is_empty() && waiting.is_empty() && slot_id == 0 {
-                    match client.prefill_cached(
-                        &model,
-                        &job.prompt_tokens,
-                        job.eos_id,
-                        job.temperature,
-                        job.seed,
-                        job.loop_depth,
-                        &job.split_points,
-                    ) {
+                // Solo `c=1` fast path (and all multimodal jobs): run directly on slot 0!
+                if active.is_empty() && slot_id == 0 && (waiting.is_empty() || is_vision) {
+                    let pf_res = if let Some(ref vis) = job.vision {
+                        client.prefill_multimodal(
+                            &model,
+                            &job.prompt_tokens,
+                            vis,
+                            job.eos_id,
+                            job.temperature,
+                            job.seed,
+                            job.loop_depth,
+                        )
+                    } else {
+                        client.prefill_cached(
+                            &model,
+                            &job.prompt_tokens,
+                            job.eos_id,
+                            job.temperature,
+                            job.seed,
+                            job.loop_depth,
+                            &job.split_points,
+                        )
+                    };
+                    match pf_res {
                         Ok(pf) => {
                             let ttft_ms = job.created_at.elapsed().as_secs_f64() * 1e3;
                             let _ = job.tx.send(JobEvent::PrefillDone {
@@ -225,7 +245,7 @@ pub fn spawn_gpu_scheduler(
                                 &job.prompt_tokens,
                                 job.max_tokens,
                                 digit0,
-                                host_draft_enabled,
+                                host_draft_enabled && !is_vision,
                             );
                             active.push(ActiveJob {
                                 slot_id: 0,
@@ -238,7 +258,7 @@ pub fn spawn_gpu_scheduler(
                                 cached_tokens: pf.cached_tokens,
                                 restore_ns: pf.restore_ns,
                                 prefill_gpu_ns: pf.prefill_gpu_ns,
-                                df_dirty: false,
+                                df_dirty: is_vision,
                                 df_ema_acc: 8.0,
                                 committed_tokens: committed,
                                 drafter,
@@ -478,6 +498,7 @@ pub fn spawn_gpu_scheduler(
 
                 if let Some(reason) = finished {
                     if clean_save
+                        && aj.job.vision.is_none()
                         && aj.committed_tokens.len() > aj.job.prompt_tokens.len()
                         && aj.committed_tokens.len() >= 64
                     {
@@ -666,6 +687,7 @@ pub fn spawn_gpu_scheduler(
                             i += 1;
                             if rm {
                                 if sv
+                                    && aj.job.vision.is_none()
                                     && aj.committed_tokens.len() > aj.job.prompt_tokens.len()
                                     && aj.committed_tokens.len() >= 64
                                 {
@@ -862,6 +884,7 @@ pub struct ServerState {
     pub max_seq_len: u32,
     pub batch_slots: usize,
     pub model: Arc<MappedModel>,
+    pub vision: Option<Arc<VisionEncoder>>,
     pub tokenizer: Qwen4Tokenizer,
     pub job_tx: mpsc::Sender<ChatJob>,
     pub shm: Arc<MappedShm>,
@@ -906,6 +929,40 @@ struct ChatMessage {
     content: Value,
 }
 
+enum RawPart {
+    Text(String),
+    ImageUrl(String),
+}
+
+fn extract_content_parts(v: &Value) -> Vec<RawPart> {
+    match v {
+        Value::String(s) => vec![RawPart::Text(s.clone())],
+        Value::Array(arr) => {
+            let mut parts = Vec::with_capacity(arr.len());
+            for item in arr {
+                let kind = item.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                if kind == "image_url" || kind == "input_image" || kind == "image" {
+                    let url_opt = item
+                        .get("image_url")
+                        .and_then(|u| {
+                            u.as_str()
+                                .or_else(|| u.get("url").and_then(|s| s.as_str()))
+                        })
+                        .or_else(|| item.get("url").and_then(|s| s.as_str()))
+                        .or_else(|| item.get("image").and_then(|s| s.as_str()));
+                    if let Some(u) = url_opt {
+                        parts.push(RawPart::ImageUrl(u.to_string()));
+                    }
+                } else if let Some(t) = item.get("text").and_then(|x| x.as_str()) {
+                    parts.push(RawPart::Text(t.to_string()));
+                }
+            }
+            parts
+        }
+        _ => Vec::new(),
+    }
+}
+
 fn extract_content_text(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
@@ -923,6 +980,41 @@ fn extract_content_text(v: &Value) -> String {
         }
         _ => String::new(),
     }
+}
+
+/// Build Qwen3-VL/Qwen4 exact 3D mRoPE positions `[pos_t, pos_h, pos_w]` and `rope_delta`.
+fn build_mrope_positions(
+    prompt_len: usize,
+    image_grids: &[(usize, u32, u32)], // (start_idx, llm_h, llm_w)
+) -> (Vec<[u32; 3]>, i32) {
+    let mut pos_thw = vec![[0u32; 3]; prompt_len];
+    let mut cur_pos: u32 = 0;
+    let mut i = 0usize;
+    let mut img_i = 0usize;
+    while i < prompt_len {
+        if img_i < image_grids.len() && image_grids[img_i].0 == i {
+            let (_, llm_h, llm_w) = image_grids[img_i];
+            let n = (llm_h as usize) * (llm_w as usize);
+            let mut k = 0usize;
+            for r in 0..llm_h {
+                for c in 0..llm_w {
+                    if i + k < prompt_len {
+                        pos_thw[i + k] = [cur_pos, cur_pos + r, cur_pos + c];
+                    }
+                    k += 1;
+                }
+            }
+            cur_pos += llm_h.max(llm_w);
+            i += n;
+            img_i += 1;
+        } else {
+            pos_thw[i] = [cur_pos, cur_pos, cur_pos];
+            cur_pos += 1;
+            i += 1;
+        }
+    }
+    let rope_delta = (cur_pos as i32) - (prompt_len as i32);
+    (pos_thw, rope_delta)
 }
 
 fn unix_ts() -> u64 {
@@ -1100,7 +1192,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
         }
     }
 
-    let mut body = vec![0u8; content_length.min(4 * 1024 * 1024)];
+    let mut body = vec![0u8; content_length.min(32 * 1024 * 1024)];
     if !body.is_empty() && reader.read_exact(&mut body).is_err() {
         return;
     }
@@ -1145,6 +1237,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     "prefix_slots": state.prefix_slots,
                     "batch_slots": state.batch_slots,
                     "max_seq_len": state.max_seq_len,
+                    "vision": state.vision.is_some(),
                 }),
             );
         }
@@ -1214,12 +1307,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
         }
     };
 
-    let msgs: Vec<(String, String)> = req
-        .messages
-        .iter()
-        .map(|m| (m.role.clone(), extract_content_text(&m.content)))
-        .collect();
-    if msgs.is_empty() {
+    if req.messages.is_empty() {
         write_json_response(
             stream,
             "400 Bad Request",
@@ -1246,10 +1334,86 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
         .map(|ts| ts.iter().map(|t| t.to_string()).collect())
         .unwrap_or_default();
 
-    let prompt = state
-        .tokenizer
-        .format_chat_prompt(&msgs, enable_thinking, &tools_json);
-    let prompt_tokens = state.tokenizer.encode(&prompt);
+    let raw_msgs: Vec<(String, Vec<RawPart>)> = req
+        .messages
+        .iter()
+        .map(|m| (m.role.clone(), extract_content_parts(&m.content)))
+        .collect();
+    let has_images = raw_msgs
+        .iter()
+        .any(|(_, parts)| parts.iter().any(|p| matches!(p, RawPart::ImageUrl(_))));
+
+    let (prompt_tokens, vision_payload) = if has_images {
+        let Some(vis_enc) = state.vision.as_ref() else {
+            write_json_response(
+                stream,
+                "400 Bad Request",
+                &json!({"error": {"message": "vision encoder is not enabled on this endpoint"}}),
+            );
+            return;
+        };
+        let mut encoded_imgs = Vec::new();
+        let mut chat_msgs: Vec<(String, Vec<ChatPart>)> = Vec::with_capacity(raw_msgs.len());
+        for (role, parts) in raw_msgs {
+            let mut out_parts = Vec::with_capacity(parts.len());
+            for part in parts {
+                match part {
+                    RawPart::Text(t) => out_parts.push(ChatPart::Text(t)),
+                    RawPart::ImageUrl(url) => match vis_enc.encode_image_url(&url) {
+                        Ok(enc) => {
+                            let n_tok = enc.num_tokens;
+                            encoded_imgs.push(enc);
+                            out_parts.push(ChatPart::ImageTokens(n_tok));
+                        }
+                        Err(e) => {
+                            write_json_response(
+                                stream,
+                                "400 Bad Request",
+                                &json!({"error": {"message": format!("image encode failed: {e}")}}),
+                            );
+                            return;
+                        }
+                    },
+                }
+            }
+            chat_msgs.push((role, out_parts));
+        }
+        let (toks, starts) =
+            state
+                .tokenizer
+                .encode_multimodal_chat(&chat_msgs, enable_thinking, &tools_json);
+        let mut spans = Vec::with_capacity(encoded_imgs.len());
+        let mut grids = Vec::with_capacity(encoded_imgs.len());
+        for (enc, start_idx) in encoded_imgs.into_iter().zip(starts.into_iter()) {
+            let llm_h = enc.grid_h / 2;
+            let llm_w = enc.grid_w / 2;
+            grids.push((start_idx, llm_h, llm_w));
+            spans.push(VisionSpan {
+                start_idx,
+                num_tokens: enc.num_tokens,
+                embeds_bf16: enc.embeds_bf16,
+            });
+        }
+        let (pos_thw, rope_delta) = build_mrope_positions(toks.len(), &grids);
+        (
+            toks,
+            Some(VisionPayload {
+                spans,
+                pos_thw,
+                rope_delta,
+            }),
+        )
+    } else {
+        let msgs: Vec<(String, String)> = req
+            .messages
+            .iter()
+            .map(|m| (m.role.clone(), extract_content_text(&m.content)))
+            .collect();
+        let prompt = state
+            .tokenizer
+            .format_chat_prompt(&msgs, enable_thinking, &tools_json);
+        (state.tokenizer.encode(&prompt), None)
+    };
     let prompt_len = prompt_tokens.len();
     let max_tokens = req
         .max_completion_tokens
@@ -1298,6 +1462,7 @@ fn handle_chat_completions(stream: &mut TcpStream, state: &ServerState, body: &[
     let (ev_tx, ev_rx) = mpsc::channel::<JobEvent>();
     let job = ChatJob {
         prompt_tokens,
+        vision: vision_payload,
         split_points,
         max_tokens,
         temperature,

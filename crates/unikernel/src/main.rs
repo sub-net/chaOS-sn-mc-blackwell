@@ -1168,6 +1168,50 @@ fn ipc_poll_loop(
                                     }
                                 }
                             }
+                            inference::kernels::STEP_MODE_SET_MROPE => {
+                                let count = arg0 as usize;
+                                let rope_delta = if p.len() >= 12 {
+                                    i32::from_le_bytes(p[8..12].try_into().unwrap())
+                                } else {
+                                    0
+                                };
+                                let slot_id = if p.len() >= 16 {
+                                    u32::from_le_bytes(p[12..16].try_into().unwrap())
+                                } else {
+                                    0
+                                };
+                                let byte_len = count.saturating_mul(12);
+                                let slice_opt = if byte_len == 0 {
+                                    Some(&[][..])
+                                } else {
+                                    shm_bulk_slice(shm, byte_len)
+                                };
+                                if let Some(bulk) = slice_opt {
+                                    match eng.set_mrope(
+                                        bar0,
+                                        bar1.as_ref(),
+                                        slot_id,
+                                        rope_delta,
+                                        bulk,
+                                    ) {
+                                        Ok(()) => {
+                                            push_reply(
+                                                shm,
+                                                Message::new(MsgType::ModelAck, msg.seq, &[]),
+                                            );
+                                        }
+                                        Err(err) => {
+                                            kprintln!(
+                                                "[q4]   SetMrope slot={} n={} delta={} failed: {:?}",
+                                                slot_id, count, rope_delta, err
+                                            );
+                                            send_error(shm, msg.seq, 37);
+                                        }
+                                    }
+                                } else {
+                                    send_error(shm, msg.seq, 38);
+                                }
+                            }
                             _ => {
                                 let tok_count = arg0;
                                 let want_sample = mode != 0;

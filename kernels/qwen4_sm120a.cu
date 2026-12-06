@@ -1105,7 +1105,8 @@ extern "C" __global__ void k_qsa_qk_rope_cache(
     const uint16_t *__restrict__ k_norm_w,
     const uint32_t *__restrict__ pos_ptr,
     uint32_t max_seq_len,
-    uint32_t q_heads
+    uint32_t q_heads,
+    const int32_t *__restrict__ rope_delta_ptr
 ) {
     __shared__ float s_x[256];
     __shared__ float s_red[8];
@@ -1114,6 +1115,7 @@ extern "C" __global__ void k_qsa_qk_rope_cache(
     uint32_t b = blockIdx.x;
     uint32_t d = threadIdx.x;
     uint32_t pos = *pos_ptr;
+    uint32_t rope_pos = static_cast<uint32_t>(static_cast<int32_t>(pos) + *rope_delta_ptr);
 
     if (b < q_heads) {
         uint32_t h = b;
@@ -1138,7 +1140,7 @@ extern "C" __global__ void k_qsa_qk_rope_cache(
         if (d < 64u) {
             uint32_t pair = d & 31u;
             float inv_freq = __expf(-static_cast<float>(pair * 2u) * 0.25184524454622375f);
-            float ang = static_cast<float>(pos) * inv_freq;
+            float ang = static_cast<float>(rope_pos) * inv_freq;
             float c, s;
             __sincosf(ang, &s, &c);
             float x0 = s_x[pair];
@@ -1168,7 +1170,7 @@ extern "C" __global__ void k_qsa_qk_rope_cache(
         if (d < 64u) {
             uint32_t pair = d & 31u;
             float inv_freq = __expf(-static_cast<float>(pair * 2u) * 0.25184524454622375f);
-            float ang = static_cast<float>(pos) * inv_freq;
+            float ang = static_cast<float>(rope_pos) * inv_freq;
             float c, s;
             __sincosf(ang, &s, &c);
             float x0 = s_x[pair];
@@ -2868,7 +2870,10 @@ extern "C" __global__ void k_b_qsa_qk_rope_cache(
     const uint32_t *__restrict__ pos_ptr,
     uint32_t max_seq_len,
     uint32_t q_heads,
-    const uint32_t *__restrict__ batch_ptr
+    const uint32_t *__restrict__ batch_ptr,
+    const int32_t *__restrict__ rope_delta_ptr,
+    const uint32_t *__restrict__ mrope_pos,
+    const uint32_t *__restrict__ mrope_mode_ptr
 ) {
     uint32_t bi = blockIdx.y;
     if (bi >= *batch_ptr) return;
@@ -2881,6 +2886,8 @@ extern "C" __global__ void k_b_qsa_qk_rope_cache(
     uint32_t b = blockIdx.x;
     uint32_t d = threadIdx.x;
     uint32_t pos = (*pos_ptr) + bi;
+    uint32_t mrope_mode = *mrope_mode_ptr;
+    int32_t rope_delta = *rope_delta_ptr;
     uint32_t q_dim = q_heads * 256u;
 
     if (b < q_heads) {
@@ -2906,8 +2913,11 @@ extern "C" __global__ void k_b_qsa_qk_rope_cache(
         float res = s_x[d];
         if (d < 64u) {
             uint32_t pair = d & 31u;
+            uint32_t rope_pos = (mrope_mode != 0u)
+                ? mrope_pos[bi * 3u + (pair % 3u)]
+                : static_cast<uint32_t>(static_cast<int32_t>(pos) + rope_delta);
             float inv_freq = __expf(-static_cast<float>(pair * 2u) * 0.25184524454622375f);
-            float ang = static_cast<float>(pos) * inv_freq;
+            float ang = static_cast<float>(rope_pos) * inv_freq;
             float c, s;
             __sincosf(ang, &s, &c);
             float x0 = s_x[pair];
@@ -2936,8 +2946,11 @@ extern "C" __global__ void k_b_qsa_qk_rope_cache(
         float res = s_x[d];
         if (d < 64u) {
             uint32_t pair = d & 31u;
+            uint32_t rope_pos = (mrope_mode != 0u)
+                ? mrope_pos[bi * 3u + (pair % 3u)]
+                : static_cast<uint32_t>(static_cast<int32_t>(pos) + rope_delta);
             float inv_freq = __expf(-static_cast<float>(pair * 2u) * 0.25184524454622375f);
-            float ang = static_cast<float>(pos) * inv_freq;
+            float ang = static_cast<float>(rope_pos) * inv_freq;
             float c, s;
             __sincosf(ang, &s, &c);
             float x0 = s_x[pair];
@@ -5311,8 +5324,9 @@ struct MbBatchDesc {
     uint64_t v_cache_base[8];
     uint64_t df_k_ring_base[8];
     uint64_t df_v_ring_base[8];
+    int32_t  rope_delta[8];
 };
-static_assert(sizeof(MbBatchDesc) == 688, "MbBatchDesc ABI mismatch");
+static_assert(sizeof(MbBatchDesc) == 720, "MbBatchDesc ABI mismatch");
 
 extern "C" __global__ void k_mb_ple_fused(
     float *__restrict__ res_hc,
@@ -5692,6 +5706,7 @@ extern "C" __global__ void k_mb_qsa_qk_rope_cache(
     uint32_t b = blockIdx.x;
     uint32_t d = threadIdx.x;
     uint32_t pos = desc->pos[l] + t;
+    uint32_t rope_pos = static_cast<uint32_t>(static_cast<int32_t>(pos) + desc->rope_delta[l]);
     uint32_t q_dim = q_heads * 256u;
 
     if (b < q_heads) {
@@ -5718,7 +5733,7 @@ extern "C" __global__ void k_mb_qsa_qk_rope_cache(
         if (d < 64u) {
             uint32_t pair = d & 31u;
             float inv_freq = __expf(-static_cast<float>(pair * 2u) * 0.25184524454622375f);
-            float ang = static_cast<float>(pos) * inv_freq;
+            float ang = static_cast<float>(rope_pos) * inv_freq;
             float c, s;
             __sincosf(ang, &s, &c);
             float x0 = s_x[pair];
@@ -5748,7 +5763,7 @@ extern "C" __global__ void k_mb_qsa_qk_rope_cache(
         if (d < 64u) {
             uint32_t pair = d & 31u;
             float inv_freq = __expf(-static_cast<float>(pair * 2u) * 0.25184524454622375f);
-            float ang = static_cast<float>(pos) * inv_freq;
+            float ang = static_cast<float>(rope_pos) * inv_freq;
             float c, s;
             __sincosf(ang, &s, &c);
             float x0 = s_x[pair];
