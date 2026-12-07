@@ -211,6 +211,11 @@ impl KernelId {
                 | Self::VitTcGemm
                 | Self::VitFlashAttn
                 | Self::VitF32ToBf16
+                | Self::LoopCopyHc
+                | Self::LoopEntryPrep
+                | Self::LoopEntryFinish
+                | Self::LoopMixerPrep
+                | Self::LoopMixerFinish
                 | Self::LoraDownR16
                 | Self::LoraUpAddR16
                 | Self::BInitResHc
@@ -1312,7 +1317,7 @@ pub struct PLoraDownR16 {
     pub w_a: u64,
     pub batch_ptr: u64,
     pub k: u32,
-    pub sc_group_shift: u32,
+    pub sc_group_size: u32,
 }
 
 #[repr(C)]

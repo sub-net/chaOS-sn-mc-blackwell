@@ -96,22 +96,24 @@ impl Qwen4Engine {
         )
     }
 
-    /// Dispatch a parallel group of rank-16 BF16 LoRA projections sharing `(x_ptr, x_sc, k, sc_group_shift)`.
+    /// Dispatch a parallel group of rank-16 BF16 LoRA projections sharing `(x_ptr, x_sc, k, sc_group_size)`
+    /// into an explicit `z_base` buffer with `z_slot_stride` bytes per slot.
     /// Each entry in `specs` is `(w_a_off, w_b_off, out_va, n, mode, hc_inj)`.
     /// No-op (0 QMDs) when no entries have non-zero `(w_a_off, w_b_off)`.
     #[allow(clippy::too_many_arguments)]
-    fn push_lora_group_r16(
+    pub(super) fn push_lora_group_r16_at(
         &mut self,
+        z_base: u64,
+        z_slot_stride: u64,
         x_ptr: u64,
         x_sc: u64,
         k: u32,
-        sc_group_shift: u32,
+        sc_group_size: u32,
         batch_ptr: u64,
         max_b: u32,
         specs: &[(u64, u64, u64, u32, u32, u64)],
     ) -> Result<(), ExecError> {
         let wb = self.weights_va;
-        let sb = self.scratch_va;
         let mut active = [(0u64, 0u64, 0u64, 0u32, 0u32, 0u64); 4];
         let mut cnt = 0usize;
         for &sp in specs {
@@ -124,7 +126,7 @@ impl Qwen4Engine {
             return Ok(());
         }
         for (i, &(wa, _, _, _, _, _)) in active[..cnt].iter().enumerate() {
-            let z_va = sb + scratch::LORA_Z + (i as u64) * 2048;
+            let z_va = z_base + (i as u64) * z_slot_stride;
             self.push_k(
                 KernelId::LoraDownR16,
                 [16, max_b, 1],
@@ -136,13 +138,13 @@ impl Qwen4Engine {
                     w_a: wb + wa,
                     batch_ptr,
                     k,
-                    sc_group_shift,
+                    sc_group_size,
                 },
                 i + 1 == cnt,
             )?;
         }
         for (i, &(_, wb_off, out_va, n, mode, hc_inj)) in active[..cnt].iter().enumerate() {
-            let z_va = sb + scratch::LORA_Z + (i as u64) * 2048;
+            let z_va = z_base + (i as u64) * z_slot_stride;
             self.push_k(
                 KernelId::LoraUpAddR16,
                 [n.div_ceil(256), max_b, 1],
@@ -160,6 +162,21 @@ impl Qwen4Engine {
             )?;
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_lora_group_r16(
+        &mut self,
+        x_ptr: u64,
+        x_sc: u64,
+        k: u32,
+        sc_group_size: u32,
+        batch_ptr: u64,
+        max_b: u32,
+        specs: &[(u64, u64, u64, u32, u32, u64)],
+    ) -> Result<(), ExecError> {
+        let z_base = self.scratch_va + scratch::LORA_Z;
+        self.push_lora_group_r16_at(z_base, 2048, x_ptr, x_sc, k, sc_group_size, batch_ptr, max_b, specs)
     }
 
     fn record_gdn_attn(
@@ -271,7 +288,7 @@ impl Qwen4Engine {
                 sb + scratch::ATTN_MID_I8,
                 sb + scratch::ATTN_MID_SC,
                 gdn_v_dim,
-                7,
+                128,
                 sb + scratch::SCALAR_ONE,
                 1,
                 &[(lo.a[4], lo.b[4], sb + scratch::RES_HC, h, 2, sb + scratch::HC_INJECT)],
@@ -408,7 +425,7 @@ impl Qwen4Engine {
                 sb + scratch::ATTN_MID_I8,
                 sb + scratch::ATTN_MID_SC,
                 q_dim,
-                8,
+                256,
                 sb + scratch::SCALAR_ONE,
                 1,
                 &[(lo.a[4], lo.b[4], sb + scratch::RES_HC, h, 2, sb + scratch::HC_INJECT)],
@@ -519,7 +536,7 @@ impl Qwen4Engine {
                 sb + scratch::SH_MID_I8,
                 sb + scratch::SH_MID_SC,
                 shared_inter,
-                4,
+                16,
                 sb + scratch::SCALAR_ONE,
                 1,
                 &[(lo.a[8], lo.b[8], sb + scratch::SH_OUT, h, 0, 0)],
@@ -770,7 +787,7 @@ impl Qwen4Engine {
                 sb + scratch::B_ATTN_MID_I8,
                 sb + scratch::B_ATTN_MID_SC,
                 k,
-                head_shift,
+                1u32 << head_shift,
                 sb + scratch::SCALAR_BATCH,
                 PREFILL_MAX_BATCH as u32,
                 &[(lo.a[4], lo.b[4], sb + scratch::B_RES_HC, h, 2, sb + scratch::B_HC_INJECT)],
@@ -1238,7 +1255,7 @@ impl Qwen4Engine {
         self.push_b_gemm_hc_combine(hdr, wb + l.attn[3], q_dim, 8, lora)
     }
 
-    fn record_loop_copy_hc(
+    pub(super) fn record_loop_copy_hc(
         &mut self,
         hdr: &ModelHeader,
         dst: u64,
@@ -1381,7 +1398,7 @@ impl Qwen4Engine {
     }
 
     #[inline]
-    fn lora_for_core(hdr: &ModelHeader, li: usize) -> Option<&LoopLayerLoraOffsets> {
+    pub(super) fn lora_for_core(hdr: &ModelHeader, li: usize) -> Option<&LoopLayerLoraOffsets> {
         let la = &hdr.loop_adapter;
         if la.lora_rank == 0 {
             return None;
@@ -1391,7 +1408,7 @@ impl Qwen4Engine {
     }
 
     #[inline]
-    fn lora_for_coda(hdr: &ModelHeader, li: usize) -> Option<&LoopLayerLoraOffsets> {
+    pub(super) fn lora_for_coda(hdr: &ModelHeader, li: usize) -> Option<&LoopLayerLoraOffsets> {
         let la = &hdr.loop_adapter;
         if la.lora_rank == 0 {
             return None;
@@ -1401,7 +1418,7 @@ impl Qwen4Engine {
     }
 
     #[inline]
-    fn mixer_slot_for_layer(hdr: &ModelHeader, li: usize) -> Option<usize> {
+    pub(super) fn mixer_slot_for_layer(hdr: &ModelHeader, li: usize) -> Option<usize> {
         let la = &hdr.loop_adapter;
         let cnt = (la.num_mixers as usize).min(la.mixer_layers.len());
         for m in 0..cnt {

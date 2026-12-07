@@ -1,13 +1,15 @@
 //! Large-batch Tensor Core prefill arena, graph recording, and execution for [`Qwen4Engine`].
 
 use chaos::gb202::exec::ExecError;
+use chaos::gb202::runtime::GraphSlice;
 use chaos::pci::MmioRegion;
-use inference::format::{DF2_NUM_LAYERS, ModelHeader};
+use inference::format::{DF2_NUM_LAYERS, LoopLayerLoraOffsets, ModelHeader};
 use inference::kernels::{
     KernelId, PBGdnConvSilu, PBHcNorm, PBInitResHc, PBMoeRouterTopk8, PBPleFused, PBQsaQkRopeCache,
-    PDfQkRopeRing, PDfRmsNormQuant, PDfSwigluQuant, PPGdnChunk64Out, PPGdnChunk64Prep,
-    PPGdnChunk64Recur, PPHcMixQuant, PPMoeAddHc, PPMoeGroupCsr, PPMoeNvfp4DownAcc,
-    PPMoeNvfp4GateUp, PPQsaGqaPrefill, PTcBf16Gemm, PTcI8Gemm, df, scratch,
+    PDfQkRopeRing, PDfRmsNormQuant, PDfSwigluQuant, PLoopEntryFinish, PLoopEntryPrep,
+    PLoopMixerFinish, PLoopMixerPrep, PPGdnChunk64Out, PPGdnChunk64Prep, PPGdnChunk64Recur,
+    PPHcMixQuant, PPMoeAddHc, PPMoeGroupCsr, PPMoeNvfp4DownAcc, PPMoeNvfp4GateUp, PPQsaGqaPrefill,
+    PTcBf16Gemm, PTcI8Gemm, df, scratch,
 };
 
 use super::dflash2::DfConfig;
@@ -51,6 +53,10 @@ pub(super) struct PfArena {
     pub(super) active_cnt: u64,
     pub(super) exp_pairs: u64,
     pub(super) df_taps: u64,
+    pub(super) loop_anchor: u64,
+    pub(super) loop_s_prev: u64,
+    pub(super) loop_cat: u64,
+    pub(super) lora_z: u64,
 }
 
 impl PfArena {
@@ -116,6 +122,20 @@ impl PfArena {
         } else {
             0
         };
+        let (loop_anchor, loop_s_prev, loop_cat) = if hdr.loop_adapter.present != 0 {
+            (
+                alloc(b * hc_dim * 4),
+                alloc(b * hc_dim * 4),
+                alloc(b * hc_dim * 2 * 4),
+            )
+        } else {
+            (0, 0, 0)
+        };
+        let lora_z = if hdr.loop_adapter.lora_rank != 0 {
+            alloc(4 * b * 16 * 4)
+        } else {
+            0
+        };
 
         Self {
             cap,
@@ -153,6 +173,10 @@ impl PfArena {
             active_cnt,
             exp_pairs,
             df_taps,
+            loop_anchor,
+            loop_s_prev,
+            loop_cat,
+            lora_z,
         }
     }
 }
@@ -288,10 +312,139 @@ impl Qwen4Engine {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn push_pf_lora_group_r16(
+        &mut self,
+        x_ptr: u64,
+        x_sc: u64,
+        k: u32,
+        sc_group_size: u32,
+        specs: &[(u64, u64, u64, u32, u32, u64)],
+    ) -> Result<(), ExecError> {
+        let pf = self.pf;
+        let bp = self.scratch_va + scratch::SCALAR_BATCH;
+        let z_slot_stride = (pf.cap as u64) * 16 * 4;
+        self.push_lora_group_r16_at(
+            pf.lora_z,
+            z_slot_stride,
+            x_ptr,
+            x_sc,
+            k,
+            sc_group_size,
+            bp,
+            pf.cap,
+            specs,
+        )
+    }
+
+    fn record_pf_large_workspace_entry(
+        &mut self,
+        hdr: &ModelHeader,
+        extra_pass: usize,
+    ) -> Result<(), ExecError> {
+        let wb = self.weights_va;
+        let bp = self.scratch_va + scratch::SCALAR_BATCH;
+        let pf = self.pf;
+        let cap = pf.cap;
+        let la = &hdr.loop_adapter;
+        let h = hdr.hidden_size;
+        let hc_dim = hdr.hc_dim();
+        let rank = la.rank;
+        // Reuse dead-between-layers arena slots: x_norm (s_hat), qkv (delta), a_buf (mid), b_buf (anchor_rms).
+        self.push_k(
+            KernelId::LoopEntryPrep,
+            [4, cap, 1],
+            [256, 1, 1],
+            &PLoopEntryPrep {
+                cat_out: pf.loop_cat,
+                s_hat_out: pf.x_norm,
+                anchor_rms_out: pf.b_buf,
+                anchor: pf.loop_anchor,
+                s_prev: pf.loop_s_prev,
+                norm_a_1p: wb + la.norm_a_1p,
+                norm_s_1p: wb + la.norm_s_1p,
+                batch_ptr: bp,
+                hidden_size: h,
+                flags: la.flags,
+            },
+            true,
+        )?;
+        self.push_tc_bf16(pf.a_buf, wb + la.entry_a, pf.loop_cat, rank, hc_dim * 2, 0, 1.0, cap, true)?;
+        self.push_tc_bf16(pf.qkv, wb + la.entry_b, pf.a_buf, hc_dim, rank, 0, 1.0, cap, true)?;
+        self.push_k(
+            KernelId::LoopEntryFinish,
+            [4, cap, 1],
+            [256, 1, 1],
+            &PLoopEntryFinish {
+                res_hc: pf.res_hc,
+                anchor: pf.loop_anchor,
+                s_hat: pf.x_norm,
+                delta: pf.qkv,
+                anchor_rms: pf.b_buf,
+                gs_tanh: wb + la.gs_tanh[extra_pass],
+                gm_tanh: wb + la.gm_tanh[extra_pass],
+                batch_ptr: bp,
+                hidden_size: h,
+                flags: la.flags,
+            },
+            true,
+        )
+    }
+
+    fn record_pf_large_mixer(
+        &mut self,
+        hdr: &ModelHeader,
+        extra_pass: usize,
+        m_idx: usize,
+    ) -> Result<(), ExecError> {
+        let wb = self.weights_va;
+        let bp = self.scratch_va + scratch::SCALAR_BATCH;
+        let pf = self.pf;
+        let cap = pf.cap;
+        let la = &hdr.loop_adapter;
+        let h = hdr.hidden_size;
+        let hc_dim = hdr.hc_dim();
+        let rank = la.rank;
+        // Reuse dead-between-layers arena slots: loop_cat (u_out), a_buf (mid), qkv (delta).
+        self.push_k(
+            KernelId::LoopMixerPrep,
+            [4, cap, 1],
+            [256, 1, 1],
+            &PLoopMixerPrep {
+                u_out: pf.loop_cat,
+                s_prev: pf.loop_s_prev,
+                mix_norm_1p: wb + la.mix_norm_1p[m_idx],
+                batch_ptr: bp,
+                hidden_size: h,
+            },
+            true,
+        )?;
+        self.push_tc_bf16(pf.a_buf, wb + la.mix_a[m_idx], pf.loop_cat, rank, hc_dim, 0, 1.0, cap, true)?;
+        self.push_tc_bf16(pf.qkv, wb + la.mix_b[m_idx], pf.a_buf, hc_dim, rank, 0, 1.0, cap, true)?;
+        self.push_k(
+            KernelId::LoopMixerFinish,
+            [4, cap, 1],
+            [256, 1, 1],
+            &PLoopMixerFinish {
+                res_hc: pf.res_hc,
+                delta: pf.qkv,
+                gamma_tanh: wb + la.gamma_tanh[extra_pass][m_idx],
+                one_plus_dkappa_tanh: wb + la.one_plus_dkappa_tanh[extra_pass][m_idx],
+                batch_ptr: bp,
+                hidden_size: h,
+                flags: la.flags,
+            },
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn record_pf_large_layer(
         &mut self,
         hdr: &ModelHeader,
         li: usize,
+        is_final_pass: bool,
+        lora: Option<&LoopLayerLoraOffsets>,
         gdn_idx: &mut u64,
         qsa_idx: &mut u64,
     ) -> Result<(), ExecError> {
@@ -341,7 +494,7 @@ impl Qwen4Engine {
             wb + l.attn_hc_inject,
             0,
         )?;
-        self.maybe_record_tap(hdr, li, true, false, pf.df_taps, pf.cur, bp, cap)?;
+        self.maybe_record_tap(hdr, li, is_final_pass, false, pf.df_taps, pf.cur, bp, cap)?;
 
         if !hdr.is_full_attn(li) {
             let gdn_qkv = hdr.gdn_qkv_dim();
@@ -354,6 +507,20 @@ impl Qwen4Engine {
             self.push_tc_i8(pf.z_buf, 0, 0, wb + l.attn[1], pf.cur_i8, pf.cur_sc, gdn_v_dim, h, h, 0, 0, 1.0, cap, false)?;
             self.push_tc_bf16(pf.a_buf, wb + l.attn[2], pf.cur, gdn_v_heads, h, 0, 1.0, cap, false)?;
             self.push_tc_bf16(pf.b_buf, wb + l.attn[3], pf.cur, gdn_v_heads, h, 0, 1.0, cap, true)?;
+            if let Some(lo) = lora {
+                self.push_pf_lora_group_r16(
+                    pf.cur,
+                    0,
+                    h,
+                    0,
+                    &[
+                        (lo.a[0], lo.b[0], pf.qkv, gdn_qkv, 0, 0),
+                        (lo.a[1], lo.b[1], pf.z_buf, gdn_v_dim, 0, 0),
+                        (lo.a[2], lo.b[2], pf.a_buf, gdn_v_heads, 0, 0),
+                        (lo.a[3], lo.b[3], pf.b_buf, gdn_v_heads, 0, 0),
+                    ],
+                )?;
+            }
             // Fast 2-pass parallel conv1d across all 64-token tiles (pf.cap is always >= 256).
             // `pf.qsa_gate` is unused until `PGdnChunk64Prep` below and easily holds the <= 7.5 MiB halo.
             let conv_p = PBGdnConvSilu {
@@ -430,6 +597,15 @@ impl Qwen4Engine {
                 true,
             )?;
             self.push_tc_i8(0, pf.res_hc, pf.hc_inject, wb + l.attn[8], pf.attn_mid_i8, pf.attn_mid_sc, h, gdn_v_dim, 128, 0, 1, 1.0, cap, true)?;
+            if let Some(lo) = lora {
+                self.push_pf_lora_group_r16(
+                    pf.attn_mid_i8,
+                    pf.attn_mid_sc,
+                    gdn_v_dim,
+                    128,
+                    &[(lo.a[4], lo.b[4], pf.res_hc, h, 2, pf.hc_inject)],
+                )?;
+            }
         } else {
             let q_heads = hdr.num_attn_heads;
             let kv_heads = hdr.num_kv_heads;
@@ -442,6 +618,19 @@ impl Qwen4Engine {
             self.push_tc_i8(pf.qkv, 0, 0, wb + l.attn[0], pf.cur_i8, pf.cur_sc, q_rows, h, h, 0, 0, 1.0, cap, false)?;
             self.push_tc_i8(pf.a_buf, 0, 0, wb + l.attn[1], pf.cur_i8, pf.cur_sc, kv_rows, h, h, 0, 0, 1.0, cap, false)?;
             self.push_tc_i8(pf.b_buf, 0, 0, wb + l.attn[2], pf.cur_i8, pf.cur_sc, kv_rows, h, h, 0, 0, 1.0, cap, true)?;
+            if let Some(lo) = lora {
+                self.push_pf_lora_group_r16(
+                    pf.cur,
+                    0,
+                    h,
+                    0,
+                    &[
+                        (lo.a[0], lo.b[0], pf.qkv, q_rows, 0, 0),
+                        (lo.a[1], lo.b[1], pf.a_buf, kv_rows, 0, 0),
+                        (lo.a[2], lo.b[2], pf.b_buf, kv_rows, 0, 0),
+                    ],
+                )?;
+            }
             self.push_k(
                 KernelId::BQsaQkRopeCache,
                 [q_heads + kv_heads, cap, 1],
@@ -487,6 +676,15 @@ impl Qwen4Engine {
                 true,
             )?;
             self.push_tc_i8(0, pf.res_hc, pf.hc_inject, wb + l.attn[3], pf.attn_mid_i8, pf.attn_mid_sc, h, q_dim, 256, 0, 1, 1.0, cap, true)?;
+            if let Some(lo) = lora {
+                self.push_pf_lora_group_r16(
+                    pf.attn_mid_i8,
+                    pf.attn_mid_sc,
+                    q_dim,
+                    256,
+                    &[(lo.a[4], lo.b[4], pf.res_hc, h, 2, pf.hc_inject)],
+                )?;
+            }
         }
 
         // MLP HC + MoE + Shared Expert
@@ -506,6 +704,19 @@ impl Qwen4Engine {
         self.push_tc_i8(pf.z_buf, 0, 0, wb + l.shared_gate_proj, pf.cur_i8, pf.cur_sc, shared_inter, h, h, 0, 0, 1.0, cap, false)?;
         self.push_tc_i8(pf.qsa_gate, 0, 0, wb + l.shared_up_proj, pf.cur_i8, pf.cur_sc, shared_inter, h, h, 0, 0, 1.0, cap, false)?;
         self.push_tc_bf16(pf.attn_mid_sc, wb + l.shared_expert_gate, pf.cur, 1, h, 3, 1.0, cap, true)?;
+        if let Some(lo) = lora {
+            self.push_pf_lora_group_r16(
+                pf.cur,
+                0,
+                h,
+                0,
+                &[
+                    (lo.a[5], lo.b[5], pf.router_logits, num_experts, 0, 0),
+                    (lo.a[6], lo.b[6], pf.z_buf, shared_inter, 0, 0),
+                    (lo.a[7], lo.b[7], pf.qsa_gate, shared_inter, 0, 0),
+                ],
+            )?;
+        }
         self.push_k(
             KernelId::BMoeRouterTopk8,
             [cap, 1, 1],
@@ -552,6 +763,15 @@ impl Qwen4Engine {
             false,
         )?;
         self.push_tc_i8(pf.sh_out, 0, 0, wb + l.shared_down_proj, pf.attn_mid_i8, pf.a_buf, h, shared_inter, shared_inter, 0, 0, 1.0, cap, true)?;
+        if let Some(lo) = lora {
+            self.push_pf_lora_group_r16(
+                pf.attn_mid_i8,
+                pf.a_buf,
+                shared_inter,
+                shared_inter,
+                &[(lo.a[8], lo.b[8], pf.sh_out, h, 0, 0)],
+            )?;
+        }
         self.push_k(
             KernelId::PMoeNvfp4GateUp,
             [moe_inter / 64, 256, 1],
@@ -608,18 +828,21 @@ impl Qwen4Engine {
             true,
         )?;
 
-        self.maybe_record_tap(hdr, li, true, true, pf.df_taps, pf.res_hc, bp, cap)
+        self.maybe_record_tap(hdr, li, is_final_pass, true, pf.df_taps, pf.res_hc, bp, cap)
     }
 
-    /// Record `pf_large_body` (PDL ON) and optional `pf_large_df_commit` (PDL OFF).
-    pub(super) fn record_pf_large_graphs(&mut self, hdr: &ModelHeader, df: DfConfig) -> Result<(), ExecError> {
-        let wb = self.weights_va;
-        let sb = self.scratch_va;
-        let bp = sb + scratch::SCALAR_BATCH;
+    fn record_pf_large_body(&mut self, hdr: &ModelHeader, depth: usize) -> Result<GraphSlice, ExecError> {
+        let bp = self.scratch_va + scratch::SCALAR_BATCH;
         let h = hdr.hidden_size;
         let num_layers = hdr.num_layers as usize;
         let pf = self.pf;
         let cap = pf.cap;
+        let core_start = if depth > 1 { hdr.loop_adapter.core_start as usize } else { 0 };
+        let core_end = if depth > 1 {
+            (hdr.loop_adapter.core_end as usize).min(num_layers)
+        } else {
+            num_layers
+        };
 
         let pf_start = self.begin_pdl_slice();
         self.push_k(
@@ -637,10 +860,56 @@ impl Qwen4Engine {
         )?;
         let mut pg = 0u64;
         let mut pq = 0u64;
-        for li in 0..num_layers {
-            self.record_pf_large_layer(hdr, li, &mut pg, &mut pq)?;
+        for li in 0..core_start {
+            self.record_pf_large_layer(hdr, li, true, None, &mut pg, &mut pq)?;
         }
-        self.pf_large_body = self.end_pdl_slice(pf_start)?;
+        if depth > 1 {
+            self.record_loop_copy_hc(hdr, pf.loop_anchor, pf.res_hc, bp, cap)?;
+        }
+        for pass in 0..depth {
+            if pass > 0 {
+                self.record_pf_large_workspace_entry(hdr, pass - 1)?;
+            }
+            let is_final = pass + 1 == depth;
+            for li in core_start..core_end {
+                if pass > 0
+                    && let Some(m_idx) = Self::mixer_slot_for_layer(hdr, li)
+                {
+                    self.record_pf_large_mixer(hdr, pass - 1, m_idx)?;
+                }
+                let lora = if pass > 0 { Self::lora_for_core(hdr, li) } else { None };
+                self.record_pf_large_layer(hdr, li, is_final, lora, &mut pg, &mut pq)?;
+            }
+            if pass + 1 < depth {
+                self.record_loop_copy_hc(hdr, pf.loop_s_prev, pf.res_hc, bp, cap)?;
+            }
+        }
+        for li in core_end..num_layers {
+            let lora = if depth > 1 { Self::lora_for_coda(hdr, li) } else { None };
+            self.record_pf_large_layer(hdr, li, true, lora, &mut pg, &mut pq)?;
+        }
+        self.end_pdl_slice(pf_start)
+    }
+
+    /// Record `pf_large_body` (looped or T=1, PDL ON), optional `pf_large_body_t1` (dual T=1, PDL ON),
+    /// and optional `pf_large_df_commit` (PDL OFF).
+    pub(super) fn record_pf_large_graphs(
+        &mut self,
+        hdr: &ModelHeader,
+        df: DfConfig,
+        loop_depth: usize,
+        dual_t1: bool,
+    ) -> Result<(), ExecError> {
+        let wb = self.weights_va;
+        let sb = self.scratch_va;
+        let bp = sb + scratch::SCALAR_BATCH;
+        let pf = self.pf;
+        let cap = pf.cap;
+
+        self.pf_large_body = self.record_pf_large_body(hdr, loop_depth)?;
+        if dual_t1 {
+            self.pf_large_body_t1 = self.record_pf_large_body(hdr, 1)?;
+        }
 
         if self.df_enabled {
             let dfh = &hdr.dflash2;
@@ -721,7 +990,7 @@ impl Qwen4Engine {
         self.rt.upload_vram_dma(bar0, bar1, dst, &pairs_bytes[..byte_len])
     }
 
-    /// Execute one large-batch (`<= pf.cap`) Tensor Core prefill pass + optional DFlash2 ring commit on slot 0 (`T=1`).
+    /// Execute one large-batch (`<= pf.cap`) Tensor Core prefill pass + optional DFlash2 ring commit on slot 0.
     pub fn exec_pf_large(
         &mut self,
         bar0: &MmioRegion,
@@ -734,7 +1003,6 @@ impl Qwen4Engine {
             || self.pf.cap == 0
             || tok_count == 0
             || tok_count > self.pf.cap
-            || (self.loop_depth > 1 && !self.active_use_t1)
         {
             return Err(ExecError::MissingStaticInfo);
         }
@@ -755,15 +1023,20 @@ impl Qwen4Engine {
             mrope_mode,
         );
         self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
+        let body = if self.has_dual_t1 && self.active_use_t1 {
+            self.pf_large_body_t1
+        } else {
+            self.pf_large_body
+        };
         let dt = if self.df_enabled && !skip_df_commit {
             self.rt.submit_slices_and_wait(
                 bar0,
                 bar1,
-                &[self.pf_large_body, self.pf_large_df_commit],
+                &[body, self.pf_large_df_commit],
                 4_000_000_000,
             )?
         } else {
-            self.rt.submit_slices_and_wait(bar0, bar1, &[self.pf_large_body], 4_000_000_000)?
+            self.rt.submit_slices_and_wait(bar0, bar1, &[body], 4_000_000_000)?
         };
         self.pos += tok_count;
         self.active_slots[0].pos = self.pos;

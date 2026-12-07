@@ -876,9 +876,10 @@ impl ShmClient {
         let prefill_end = tokens.len().saturating_sub(1);
         let mut total_gpu_ns = 0u64;
 
-        // Large-batch TC prefill for T=1 chunks (`<= min(pf_cap, 4096)`) with full 3D mRoPE.
+        // Large-batch TC prefill for chunks (`<= min(pf_cap, 4096)`) with full 3D mRoPE (T=1 and Looped T=2/T=3).
+        let _ = use_t1;
         let pf_cap = self.pf_cap.min(4096);
-        while pf_cap >= 48 && use_t1 && (prefill_end - i) >= 48 {
+        while pf_cap >= 48 && (prefill_end - i) >= 48 {
             if cancel.load(Ordering::Relaxed) {
                 return Err("client disconnected".into());
             }
@@ -1074,13 +1075,15 @@ impl ShmClient {
         let mut sampled = 0u32;
         let mut i = 0usize;
 
-        // Stage C: High-throughput Tensor Core chunked prefill (B <= pf_cap) for non-sampled T=1 prefix chunks >= 48 tok.
+        // Stage C: High-throughput Tensor Core chunked prefill (B <= pf_cap) for non-sampled prefix chunks >= 48 tok
+        // (supports both T=1 and Looped T=2/T=3 via dedicated pf_large_body / pf_large_body_t1 slices!).
+        let _ = use_t1;
         let prefill_end = if want_sample_last {
             tokens.len().saturating_sub(1)
         } else {
             tokens.len()
         };
-        while self.pf_cap >= 48 && use_t1 && (prefill_end - i) >= 48 {
+        while self.pf_cap >= 48 && (prefill_end - i) >= 48 {
             if cancel.load(Ordering::Relaxed) {
                 return Err("client disconnected".into());
             }

@@ -241,6 +241,7 @@ pub struct Qwen4Engine {
     mb_df_draft_b8: GraphSlice,
     pf: PfArena,
     pf_large_body: GraphSlice,
+    pf_large_body_t1: GraphSlice,
     pf_large_df_commit: GraphSlice,
     vis_enabled: bool,
     vis_out_hidden: usize,
@@ -364,6 +365,7 @@ impl Qwen4Engine {
             mb_df_draft_b8: GraphSlice::default(),
             pf: PfArena::default(),
             pf_large_body: GraphSlice::default(),
+            pf_large_body_t1: GraphSlice::default(),
             pf_large_df_commit: GraphSlice::default(),
             vis_enabled: false,
             vis_out_hidden: 0,
@@ -827,7 +829,7 @@ impl Qwen4Engine {
                 self.pdl_next_latch = self.pdl_next_latch.wrapping_add(1).max(1);
                 self.rt.set_pdl_edge(prev, slot, latch_id, true);
             }
-            self.pdl_prev_slot = if wait_after { Some(slot) } else { None };
+            self.pdl_prev_slot = Some(slot);
         }
         self.recorded_qmds += 1;
         Ok(())
@@ -1360,9 +1362,9 @@ impl Qwen4Engine {
             self.mb_df_draft_b8 = self.record_df_draft(hdr, df, DfDraftMode::MultiBatch { k_blk: 8 })?;
         }
 
-        // --- High-Throughput Tensor Core Large-Batch Prefill Graph (`T=1`, B <= pf.cap) ---
+        // --- High-Throughput Tensor Core Large-Batch Prefill Graphs (B <= pf.cap, T=loop_depth + optional dual T=1) ---
         if self.pf.cap > 0 {
-            self.record_pf_large_graphs(hdr, df)?;
+            self.record_pf_large_graphs(hdr, df, loop_depth, dual_t1)?;
         }
 
         // --- Ring-0 27-layer Qwen4-VL Vision Encoder (`vit_body`, 196 SKED-chained QMDs) ---

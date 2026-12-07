@@ -5235,6 +5235,7 @@ extern "C" __global__ void k_loop_copy_hc(
     const uint32_t *__restrict__ batch_ptr,
     uint32_t H
 ) {
+    pdl_wait();
     uint32_t bi = blockIdx.y;
     if (bi >= *batch_ptr) return;
     uint32_t idx = blockIdx.x * 256u + threadIdx.x;
@@ -5257,6 +5258,7 @@ extern "C" __global__ void k_loop_entry_prep(
     uint32_t H,
     uint32_t flags
 ) {
+    pdl_wait();
     uint32_t bi = blockIdx.y;
     if (bi >= *batch_ptr) return;
     uint32_t h = blockIdx.x;
@@ -5277,20 +5279,23 @@ extern "C" __global__ void k_loop_entry_prep(
     const float *a_ptr = anchor + hc_off;
     const float *s_ptr = s_prev + hc_off;
 
-    float a_reg[8];
-    float s_reg[8];
+    float a_reg[10];
+    float s_reg[10];
     float sq_a = 0.0f;
     float sq_s = 0.0f;
-    if (H == 2048u) {
+    uint32_t k_iters = H >> 8;
+    if ((H & 255u) == 0u && k_iters <= 10u) {
         #pragma unroll
-        for (uint32_t k = 0u; k < 8u; ++k) {
-            uint32_t d = tid + k * 256u;
-            float av = a_ptr[d];
-            float sv = s_ptr[d];
-            a_reg[k] = av;
-            s_reg[k] = sv;
-            sq_a = fmaf(av, av, sq_a);
-            sq_s = fmaf(sv, sv, sq_s);
+        for (uint32_t k = 0u; k < 10u; ++k) {
+            if (k < k_iters) {
+                uint32_t d = tid + k * 256u;
+                float av = a_ptr[d];
+                float sv = s_ptr[d];
+                a_reg[k] = av;
+                s_reg[k] = sv;
+                sq_a = fmaf(av, av, sq_a);
+                sq_s = fmaf(sv, sv, sq_s);
+            }
         }
     } else {
         for (uint32_t d = tid; d < H; d += 256u) {
@@ -5331,18 +5336,20 @@ extern "C" __global__ void k_loop_entry_prep(
     const float *wa = norm_a_1p + w_off;
     const float *ws = norm_s_1p + w_off;
 
-    float ns_reg[8];
+    float ns_reg[10];
     float sq_ns = 0.0f;
-    if (H == 2048u) {
+    if ((H & 255u) == 0u && k_iters <= 10u) {
         #pragma unroll
-        for (uint32_t k = 0u; k < 8u; ++k) {
-            uint32_t d = tid + k * 256u;
-            float nsv = s_reg[k] * inv_s * ws[d];
-            float nav = a_reg[k] * inv_a * wa[d];
-            ns_reg[k] = nsv;
-            cat_ns[d] = nsv;
-            cat_na[d] = nav;
-            sq_ns = fmaf(nsv, nsv, sq_ns);
+        for (uint32_t k = 0u; k < 10u; ++k) {
+            if (k < k_iters) {
+                uint32_t d = tid + k * 256u;
+                float nsv = s_reg[k] * inv_s * ws[d];
+                float nav = a_reg[k] * inv_a * wa[d];
+                ns_reg[k] = nsv;
+                cat_ns[d] = nsv;
+                cat_na[d] = nav;
+                sq_ns = fmaf(nsv, nsv, sq_ns);
+            }
         }
     } else {
         for (uint32_t d = tid; d < H; d += 256u) {
@@ -5372,11 +5379,13 @@ extern "C" __global__ void k_loop_entry_prep(
 
     float shat_sc = s_shat_sc;
     float *sh_out = s_hat_out + hc_off;
-    if (H == 2048u) {
+    if ((H & 255u) == 0u && k_iters <= 10u) {
         #pragma unroll
-        for (uint32_t k = 0u; k < 8u; ++k) {
-            uint32_t d = tid + k * 256u;
-            sh_out[d] = ns_reg[k] * shat_sc;
+        for (uint32_t k = 0u; k < 10u; ++k) {
+            if (k < k_iters) {
+                uint32_t d = tid + k * 256u;
+                sh_out[d] = ns_reg[k] * shat_sc;
+            }
         }
     } else {
         for (uint32_t d = tid; d < H; d += 256u) {
@@ -5397,6 +5406,7 @@ extern "C" __global__ void k_loop_entry_finish(
     uint32_t H,
     uint32_t flags
 ) {
+    pdl_wait();
     uint32_t bi = blockIdx.y;
     if (bi >= *batch_ptr) return;
     uint32_t h = blockIdx.x;
@@ -5413,15 +5423,18 @@ extern "C" __global__ void k_loop_entry_finish(
     uint64_t w_off = static_cast<uint64_t>(h) * H;
     const float *d_ptr = delta + hc_off;
 
-    float d_reg[8];
+    float d_reg[10];
     float sq_d = 0.0f;
-    if (H == 2048u) {
+    uint32_t k_iters = H >> 8;
+    if ((H & 255u) == 0u && k_iters <= 10u) {
         #pragma unroll
-        for (uint32_t k = 0u; k < 8u; ++k) {
-            uint32_t d = tid + k * 256u;
-            float dv = d_ptr[d];
-            d_reg[k] = dv;
-            sq_d = fmaf(dv, dv, sq_d);
+        for (uint32_t k = 0u; k < 10u; ++k) {
+            if (k < k_iters) {
+                uint32_t d = tid + k * 256u;
+                float dv = d_ptr[d];
+                d_reg[k] = dv;
+                sq_d = fmaf(dv, dv, sq_d);
+            }
         }
     } else {
         for (uint32_t d = tid; d < H; d += 256u) {
@@ -5453,14 +5466,16 @@ extern "C" __global__ void k_loop_entry_finish(
     const float *gm_ptr = gm_tanh + w_off;
     float *out_ptr = res_hc + hc_off;
 
-    if (H == 2048u) {
+    if ((H & 255u) == 0u && k_iters <= 10u) {
         #pragma unroll
-        for (uint32_t k = 0u; k < 8u; ++k) {
-            uint32_t d = tid + k * 256u;
-            float a = a_ptr[d];
-            float sh = sh_ptr[d];
-            float v = fmaf(gs_ptr[d], sh - a, a);
-            out_ptr[d] = fmaf(gm_ptr[d], d_reg[k] * dsc, v);
+        for (uint32_t k = 0u; k < 10u; ++k) {
+            if (k < k_iters) {
+                uint32_t d = tid + k * 256u;
+                float a = a_ptr[d];
+                float sh = sh_ptr[d];
+                float v = fmaf(gs_ptr[d], sh - a, a);
+                out_ptr[d] = fmaf(gm_ptr[d], d_reg[k] * dsc, v);
+            }
         }
     } else {
         for (uint32_t d = tid; d < H; d += 256u) {
@@ -5479,6 +5494,7 @@ extern "C" __global__ void k_loop_mixer_prep(
     const uint32_t *__restrict__ batch_ptr,
     uint32_t H
 ) {
+    pdl_wait();
     uint32_t bi = blockIdx.y;
     if (bi >= *batch_ptr) return;
     uint32_t h = blockIdx.x;
@@ -5495,15 +5511,18 @@ extern "C" __global__ void k_loop_mixer_prep(
     uint64_t w_off = static_cast<uint64_t>(h) * H;
     const float *s_ptr = s_prev + hc_off;
 
-    float s_reg[8];
+    float s_reg[10];
     float sq = 0.0f;
-    if (H == 2048u) {
+    uint32_t k_iters = H >> 8;
+    if ((H & 255u) == 0u && k_iters <= 10u) {
         #pragma unroll
-        for (uint32_t k = 0u; k < 8u; ++k) {
-            uint32_t d = tid + k * 256u;
-            float sv = s_ptr[d];
-            s_reg[k] = sv;
-            sq = fmaf(sv, sv, sq);
+        for (uint32_t k = 0u; k < 10u; ++k) {
+            if (k < k_iters) {
+                uint32_t d = tid + k * 256u;
+                float sv = s_ptr[d];
+                s_reg[k] = sv;
+                sq = fmaf(sv, sv, sq);
+            }
         }
     } else {
         for (uint32_t d = tid; d < H; d += 256u) {
@@ -5526,11 +5545,13 @@ extern "C" __global__ void k_loop_mixer_prep(
     float inv = s_inv;
     const float *w_ptr = mix_norm_1p + w_off;
     float *out_ptr = u_out + hc_off;
-    if (H == 2048u) {
+    if ((H & 255u) == 0u && k_iters <= 10u) {
         #pragma unroll
-        for (uint32_t k = 0u; k < 8u; ++k) {
-            uint32_t d = tid + k * 256u;
-            out_ptr[d] = s_reg[k] * inv * w_ptr[d];
+        for (uint32_t k = 0u; k < 10u; ++k) {
+            if (k < k_iters) {
+                uint32_t d = tid + k * 256u;
+                out_ptr[d] = s_reg[k] * inv * w_ptr[d];
+            }
         }
     } else {
         for (uint32_t d = tid; d < H; d += 256u) {
@@ -5548,6 +5569,7 @@ extern "C" __global__ void k_loop_mixer_finish(
     uint32_t H,
     uint32_t flags
 ) {
+    pdl_wait();
     uint32_t bi = blockIdx.y;
     if (bi >= *batch_ptr) return;
     uint32_t h = blockIdx.x;
@@ -5566,20 +5588,23 @@ extern "C" __global__ void k_loop_mixer_finish(
     float *x_ptr = res_hc + hc_off;
     const float *d_ptr = delta + hc_off;
 
-    float x_reg[8];
-    float d_reg[8];
+    float x_reg[10];
+    float d_reg[10];
     float sq_x = 0.0f;
     float sq_d = 0.0f;
-    if (H == 2048u) {
+    uint32_t k_iters = H >> 8;
+    if ((H & 255u) == 0u && k_iters <= 10u) {
         #pragma unroll
-        for (uint32_t k = 0u; k < 8u; ++k) {
-            uint32_t d = tid + k * 256u;
-            float xv = x_ptr[d];
-            float dv = d_ptr[d];
-            x_reg[k] = xv;
-            d_reg[k] = dv;
-            sq_x = fmaf(xv, xv, sq_x);
-            sq_d = fmaf(dv, dv, sq_d);
+        for (uint32_t k = 0u; k < 10u; ++k) {
+            if (k < k_iters) {
+                uint32_t d = tid + k * 256u;
+                float xv = x_ptr[d];
+                float dv = d_ptr[d];
+                x_reg[k] = xv;
+                d_reg[k] = dv;
+                sq_x = fmaf(xv, xv, sq_x);
+                sq_d = fmaf(dv, dv, sq_d);
+            }
         }
     } else {
         for (uint32_t d = tid; d < H; d += 256u) {
@@ -5616,11 +5641,13 @@ extern "C" __global__ void k_loop_mixer_finish(
     float dsc = s_dsc;
     const float *g_ptr = gamma_tanh + w_off;
     const float *k_ptr = one_plus_dkappa_tanh + w_off;
-    if (H == 2048u) {
+    if ((H & 255u) == 0u && k_iters <= 10u) {
         #pragma unroll
-        for (uint32_t k = 0u; k < 8u; ++k) {
-            uint32_t d = tid + k * 256u;
-            x_ptr[d] = fmaf(g_ptr[d], d_reg[k] * dsc, k_ptr[d] * x_reg[k]);
+        for (uint32_t k = 0u; k < 10u; ++k) {
+            if (k < k_iters) {
+                uint32_t d = tid + k * 256u;
+                x_ptr[d] = fmaf(g_ptr[d], d_reg[k] * dsc, k_ptr[d] * x_reg[k]);
+            }
         }
     } else {
         for (uint32_t d = tid; d < H; d += 256u) {
@@ -9967,7 +9994,7 @@ extern "C" __global__ void k_lora_down_r16(
     const uint16_t *__restrict__ w_a,
     const uint32_t *__restrict__ batch_ptr,
     uint32_t K,
-    uint32_t sc_group_shift
+    uint32_t sc_group_size
 ) {
     pdl_wait();
     uint32_t bi = blockIdx.y;
@@ -9981,17 +10008,28 @@ extern "C" __global__ void k_lora_down_r16(
     uint32_t n_vec8 = K >> 3;
     float acc = 0.0f;
 
-    if (sc_group_shift == 0u) {
+    if (sc_group_size == 0u) {
         const float4 *x_vec = reinterpret_cast<const float4 *>(
             reinterpret_cast<const float *>(x_ptr) + static_cast<uint64_t>(bi) * K
         );
         for (uint32_t i = tid; i < n_vec8; i += 256u) {
             acc = dot8_bf16(__ldg(w_vec + i), x_vec[i * 2u], x_vec[i * 2u + 1u], acc);
         }
-    } else {
+    } else if (sc_group_size == K) {
         const int8_t *xb = reinterpret_cast<const int8_t *>(x_ptr) + static_cast<uint64_t>(bi) * K;
-        const float *xsc_b = x_sc + static_cast<uint64_t>(bi) * (K >> sc_group_shift);
-        uint32_t vec8_shift = sc_group_shift - 3u;
+        float sc = x_sc[bi];
+        for (uint32_t i = tid; i < n_vec8; i += 256u) {
+            uint4 wv = __ldg(w_vec + i);
+            const int8_t *xp = xb + i * 8u;
+            float4 x0 = make_float4(xp[0] * sc, xp[1] * sc, xp[2] * sc, xp[3] * sc);
+            float4 x1 = make_float4(xp[4] * sc, xp[5] * sc, xp[6] * sc, xp[7] * sc);
+            acc = dot8_bf16(wv, x0, x1, acc);
+        }
+    } else {
+        uint32_t shift = static_cast<uint32_t>(__ffs(sc_group_size) - 1);
+        const int8_t *xb = reinterpret_cast<const int8_t *>(x_ptr) + static_cast<uint64_t>(bi) * K;
+        const float *xsc_b = x_sc + static_cast<uint64_t>(bi) * (K >> shift);
+        uint32_t vec8_shift = shift - 3u;
         for (uint32_t i = tid; i < n_vec8; i += 256u) {
             uint4 wv = __ldg(w_vec + i);
             float sc = xsc_b[i >> vec8_shift];
