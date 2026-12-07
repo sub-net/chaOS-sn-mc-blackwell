@@ -5,15 +5,15 @@ use chaos::gb202::runtime::GraphSlice;
 use chaos::pci::MmioRegion;
 use inference::format::{DF2_NUM_LAYERS, LoopLayerLoraOffsets, ModelHeader};
 use inference::kernels::{
-    KernelId, PBGdnConvSilu, PBHcNorm, PBInitResHc, PBMoeRouterTopk8, PBPleFused, PBQsaQkRopeCache,
+    KernelId, MbBatchDesc, PBGdnConvSilu, PBHcNorm, PBInitResHc, PBMoeRouterTopk8, PBQsaQkRopeCache,
     PDfQkRopeRing, PDfRmsNormQuant, PDfSwigluQuant, PLoopEntryFinish, PLoopEntryPrep,
-    PLoopMixerFinish, PLoopMixerPrep, PPGdnChunk64Out, PPGdnChunk64Prep, PPGdnChunk64Recur,
-    PPHcMixQuant, PPMoeAddHc, PPMoeGroupCsr, PPMoeNvfp4DownAcc, PPMoeNvfp4GateUp, PPQsaGqaPrefill,
-    PTcBf16Gemm, PTcI8Gemm, df, scratch,
+    PLoopMixerFinish, PLoopMixerPrep, PMbPleFused, PPGdnChunk64Out, PPGdnChunk64Prep,
+    PPGdnChunk64Recur, PPHcMixQuant, PPMoeAddHc, PPMoeGroupCsr, PPMoeNvfp4DownAcc,
+    PPMoeNvfp4GateUp, PPQsaGqaPrefill, PTcBf16Gemm, PTcI8Gemm, scratch,
 };
 
 use super::dflash2::DfConfig;
-use super::{Qwen4Engine, inv_sqrt_f32};
+use super::{Qwen4Engine, inv_sqrt_f32, param_bytes};
 
 /// Dynamically sized GDDR7 Tensor Core prefill arena (`cap` up to 4096 on 96 GiB, 512 on 32 GiB).
 #[derive(Debug, Clone, Copy, Default)]
@@ -476,10 +476,10 @@ impl Qwen4Engine {
             self.push_tc_bf16(pf.qkv, wb + hdr.ple_key_proj, pf.ple_emb, hc_dim, h, 0, 1.0, cap, false)?;
             self.push_tc_bf16(pf.cur, wb + hdr.ple_value_proj, pf.ple_emb, h, h, 0, 1.0, cap, true)?;
             self.push_k(
-                KernelId::BPleFused,
+                KernelId::MbPleFused,
                 [4, 1, 1],
                 [256, 1, 1],
-                &PBPleFused {
+                &PMbPleFused {
                     res_hc: pf.res_hc,
                     ple_k_raw: pf.qkv,
                     ple_v: pf.cur,
@@ -487,12 +487,9 @@ impl Qwen4Engine {
                     norm_query: wb + hdr.ple_norm_query,
                     norm_conv: wb + hdr.ple_norm_conv,
                     conv_w: wb + hdr.ple_conv1d,
-                    conv_state: self.ple_conv_va,
-                    pos_ptr: sb + scratch::SCALAR_POS,
-                    batch_ptr: bp,
-                    verify_mode_ptr: sb + scratch::SCALAR_VERIFY_MODE,
-                    conv_backup: self.df_va + df::PLE_BACKUP,
-                    ple_gvn_save: self.df_va + df::PLE_GVN_SAVE,
+                    desc: sb + scratch::MB_DESC,
+                    conv_backup: 0,
+                    ple_gvn_save: 0,
                     hidden_size: h,
                     inv_sqrt_h,
                 },
@@ -543,6 +540,8 @@ impl Qwen4Engine {
                 save_conv_in: pf.qsa_gate,
                 save_qkv: 0,
                 gdn_qkv,
+                gdn_idx: gi as u32,
+                desc: sb + scratch::MB_DESC,
             };
             self.push_k(KernelId::BGdnConvSilu, [gdn_qkv.div_ceil(256), 2, 1], [256, 1, 1], &conv_p, true)?;
             self.push_k(KernelId::BGdnConvSilu, [gdn_qkv.div_ceil(256), cap.div_ceil(64), 1], [256, 1, 1], &conv_p, true)?;
@@ -571,7 +570,7 @@ impl Qwen4Engine {
             )?;
             self.push_k(
                 KernelId::PGdnChunk64Recur,
-                [gdn_v_heads, 4, 1],
+                [gdn_v_heads, 8, 1],
                 [128, 1, 1],
                 &PPGdnChunk64Recur {
                     state_s: self.gdn_s_va + gi * self.gdn_layer_s_bytes,
@@ -584,6 +583,8 @@ impl Qwen4Engine {
                     gdn_qkv,
                     gdn_k_heads,
                     gdn_v_heads,
+                    gdn_idx: gi as u32,
+                    desc: sb + scratch::MB_DESC,
                 },
                 true,
             )?;
@@ -657,6 +658,9 @@ impl Qwen4Engine {
                     rope_delta_ptr: sb + scratch::SCALAR_ROPE_DELTA,
                     mrope_pos: sb + scratch::MROPE_POS,
                     mrope_mode_ptr: sb + scratch::SCALAR_MROPE_MODE,
+                    desc: sb + scratch::MB_DESC,
+                    qsa_idx: qi as u32,
+                    kv_token_bytes: self.kv_token_bytes,
                 },
                 true,
             )?;
@@ -677,6 +681,10 @@ impl Qwen4Engine {
                     max_seq_len: self.max_seq_len,
                     q_heads,
                     q_per_kv: hdr.qsa_q_per_kv(),
+                    qsa_idx: qi as u32,
+                    desc: sb + scratch::MB_DESC,
+                    kv_token_bytes: self.kv_token_bytes,
+                    _pad: 0,
                 },
                 true,
             )?;
@@ -955,6 +963,9 @@ impl Qwen4Engine {
                         df_q_heads: df.q_heads,
                         df_kv_heads: df.kv_heads,
                         rope_inv_step: df.rope_inv_step,
+                        desc: sb + scratch::MB_DESC,
+                        df_layer_idx: dl as u32,
+                        df_ring_layer_stride: self.df_ring_layer_stride as u32,
                     },
                     true,
                 )?;
@@ -986,40 +997,72 @@ impl Qwen4Engine {
         self.rt.upload_vram_dma(bar0, bar1, dst, &pairs_bytes[..byte_len])
     }
 
-    /// Execute one large-batch (`<= pf.cap`) Tensor Core prefill pass + optional DFlash2 ring commit on slot 0.
+    /// Execute one large-batch (`<= pf.cap`) Tensor Core prefill pass + optional DFlash2 ring commit
+    /// on any active batch slot `slot_id` (`0..num_active_slots`).
     pub fn exec_pf_large(
         &mut self,
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
         tok_count: u32,
         skip_df_commit: bool,
+        slot_id: u32,
     ) -> Result<u64, ExecError> {
-        let mrope_active = core::mem::take(&mut self.mrope_active);
+        let sid = slot_id as usize;
+        let mrope_active = if sid == 0 {
+            core::mem::take(&mut self.mrope_active)
+        } else {
+            false
+        };
         if !self.graph_ready
             || self.pf.cap == 0
             || tok_count == 0
             || tok_count > self.pf.cap
+            || sid >= self.num_active_slots
+            || !self.active_slots[sid].allocated
         {
             return Err(ExecError::MissingStaticInfo);
         }
-        if self.pos.saturating_add(tok_count) > self.max_seq_len {
+        let sl = self.active_slots[sid];
+        let sl_pos = if sid == 0 { self.pos } else { sl.pos };
+        let sl_rope_delta = if sid == 0 { self.rope_delta } else { sl.rope_delta };
+        let sl_inv_temp = if sid == 0 { self.inv_temp } else { sl.inv_temp };
+        let sl_use_t1 = if sid == 0 { self.active_use_t1 } else { sl.use_t1 };
+        if sl_pos.saturating_add(tok_count) > sl.max_seq {
             return Err(ExecError::DmaOutOfMemory);
         }
+        let mut desc = MbBatchDesc {
+            batch_size: 1,
+            tokens_per_lane: tok_count,
+            verify_mode: 0,
+            ..Default::default()
+        };
+        let mut sl_desc = sl;
+        sl_desc.pos = sl_pos;
+        sl_desc.rope_delta = sl_rope_delta;
+        sl_desc.fill_mb_lane(&mut desc, 0, tok_count);
+
         let mrope_mode = if mrope_active { 1u32 } else { 0u32 };
         let pkt = Self::make_scalar_pkt_rope(
-            self.pos,
-            self.inv_temp,
+            sl_pos,
+            sl_inv_temp,
             0,
             tok_count,
             0,
             0,
             tok_count,
             0,
-            self.rope_delta,
+            sl_rope_delta,
             mrope_mode,
         );
-        self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
-        let body = if self.has_dual_t1 && self.active_use_t1 {
+        self.rt.upload_vram_dma_batch(
+            bar0,
+            bar1,
+            &[
+                (self.scratch_va + scratch::SCALARS, &pkt),
+                (self.scratch_va + scratch::MB_DESC, param_bytes(&desc)),
+            ],
+        )?;
+        let body = if self.has_dual_t1 && sl_use_t1 {
             self.pf_large_body_t1
         } else {
             self.pf_large_body
@@ -1034,8 +1077,10 @@ impl Qwen4Engine {
         } else {
             self.rt.submit_slices_and_wait(bar0, bar1, &[body], 4_000_000_000)?
         };
-        self.pos += tok_count;
-        self.active_slots[0].pos = self.pos;
+        self.active_slots[sid].pos = sl_pos + tok_count;
+        if sid == 0 {
+            self.pos = sl_pos + tok_count;
+        }
         Ok(dt)
     }
 }

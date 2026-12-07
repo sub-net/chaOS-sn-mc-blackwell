@@ -420,6 +420,7 @@ pub fn build_ple_lut(weight_scale: f32) -> [u16; 256] {
 }
 
 /// Fast LUT-accelerated Layer 1 PLE lookup directly into a `hidden_size * 2` little-endian BF16 buffer.
+/// Prefetches all 16 random shard rows ahead of conversion so DRAM misses overlap via MLP.
 pub fn ple_lookup_bf16_bytes(
     hdr: &ModelHeader,
     pmem: &[u8],
@@ -434,14 +435,38 @@ pub fn ple_lookup_bf16_bytes(
     let table_base = hdr.ple_table_file_off as usize;
     let hdim = hdr.ple_head_dim();
     let dst_head_bytes = hdim * 2;
-    for (h, &row) in rows.iter().enumerate() {
-        let src_off = table_base + (row as usize) * hdim;
+    let mut src_offs = [0usize; 16];
+    for h in 0..16 {
+        src_offs[h] = table_base + (rows[h] as usize) * hdim;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        let base_ptr = pmem.as_ptr();
+        for &off in &src_offs {
+            if off + hdim <= pmem.len() {
+                unsafe {
+                    _mm_prefetch(base_ptr.add(off).cast::<i8>(), _MM_HINT_T0);
+                    if hdim > 64 {
+                        _mm_prefetch(base_ptr.add(off + 64).cast::<i8>(), _MM_HINT_T0);
+                    }
+                    if hdim > 128 {
+                        _mm_prefetch(base_ptr.add(off + 128).cast::<i8>(), _MM_HINT_T0);
+                    }
+                }
+            }
+        }
+    }
+    for (h, &src_off) in src_offs.iter().enumerate() {
         let src = &pmem[src_off..src_off + hdim];
-        let dst = &mut out_bf16_bytes[h * dst_head_bytes..(h + 1) * dst_head_bytes];
-        for i in 0..hdim {
-            let v = lut[src[i] as usize].to_le_bytes();
-            dst[i * 2] = v[0];
-            dst[i * 2 + 1] = v[1];
+        let dst_ptr = out_bf16_bytes[h * dst_head_bytes..(h + 1) * dst_head_bytes].as_mut_ptr();
+        // SAFETY: `dst` has length `hdim * 2`, so writing `hdim` unaligned `u16`s stays in bounds.
+        unsafe {
+            let mut p = dst_ptr.cast::<u16>();
+            for &b in src {
+                core::ptr::write_unaligned(p, lut[b as usize].to_le());
+                p = p.add(1);
+            }
         }
     }
 }

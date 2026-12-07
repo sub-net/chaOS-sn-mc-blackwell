@@ -148,28 +148,23 @@ impl Qwen4Engine {
         Ok(())
     }
 
-    /// Add any high-ID token (`>= 40,960` and outside the 64 reserved special tokens) into the
-    /// 1,024-entry dynamic DFlash2 draft context ring in VRAM so rare/domain tokens can be drafted.
-    pub(super) fn note_df_ctx_token(
-        &mut self,
-        bar0: &MmioRegion,
-        bar1: Option<&MmioRegion>,
-        tok: u32,
-    ) -> Result<(), ExecError> {
+    /// Queue a dynamic context-ring token update in RAM; flushed inside the next coalesced CE batch
+    /// (`step_draft` / `step_verify`) so post-verify acceptance does 0 extra CE DMA round-trips.
+    pub(super) fn queue_df_ctx_token(&mut self, tok: u32) {
         let Some(hdr) = self.header else {
-            return Ok(());
+            return;
         };
         if !self.df_enabled || tok < (DF2_BASE_VOCAB_N as u32) || tok >= hdr.vocab_size {
-            return Ok(());
+            return;
         }
         if tok >= DF2_SPEC_VOCAB_START && tok < DF2_SPEC_VOCAB_START + (DF2_SPEC_VOCAB_N as u32) {
-            return Ok(());
+            return;
         }
         let slot = unsafe {
             let ptr = (&raw mut DF_ROW_IDS_BUF).cast::<u32>();
             let ring = core::slice::from_raw_parts_mut(ptr.add(DF2_CTX_RING_OFFSET), DF2_CTX_RING_N);
             if ring.contains(&tok) {
-                return Ok(());
+                return;
             }
             let s = self.df_ctx_ring_head;
             ring[s] = tok;
@@ -177,7 +172,10 @@ impl Qwen4Engine {
             s
         };
         let va = self.df_va + df::DRAFT_ROW_IDS + ((DF2_CTX_RING_OFFSET + slot) * 4) as u64;
-        self.rt.upload_vram_dma(bar0, bar1, va, &tok.to_le_bytes())
+        if self.df_ctx_pending_len < self.df_ctx_pending.len() {
+            self.df_ctx_pending[self.df_ctx_pending_len] = (va, tok.to_le_bytes());
+            self.df_ctx_pending_len += 1;
+        }
     }
 
     /// Record `verify_head` (batched final HC + `lm_head || fc` + `BArgmaxS1 || DfRmsNormQuant` + `BArgmaxS2`, PDL ON).
@@ -198,6 +196,7 @@ impl Qwen4Engine {
             wb + hdr.final_hc_down,
             wb + hdr.final_hc_up,
             None,
+            0,
         )?;
         self.push_b_quant_i8_bp(sb + scratch::B_CUR_I8, sb + scratch::B_CUR_SC, sb + scratch::B_CUR, h, bp, 16, false)?;
         self.push_b_quant_i8_bp(db + df::TAPS_I8, db + df::TAPS_SC, db + df::TAPS, df.taps_dim, bp, 16, true)?;
@@ -367,6 +366,9 @@ impl Qwen4Engine {
                         df_q_heads: df.q_heads,
                         df_kv_heads: df.kv_heads,
                         rope_inv_step: df.rope_inv_step,
+                        desc: 0,
+                        df_layer_idx: 0,
+                        df_ring_layer_stride: 0,
                     },
                     wait,
                 )?;
@@ -745,6 +747,9 @@ impl Qwen4Engine {
                         df_q_heads: df.q_heads,
                         df_kv_heads: df.kv_heads,
                         rope_inv_step: df.rope_inv_step,
+                        desc: 0,
+                        df_layer_idx: 0,
+                        df_ring_layer_stride: 0,
                     },
                     true,
                 )?;
@@ -950,10 +955,20 @@ impl Qwen4Engine {
         if !self.graph_ready || !self.df_enabled || anchor_bf16.len() < emb_bytes {
             return Err(ExecError::MissingStaticInfo);
         }
-        self.note_df_ctx_token(bar0, bar1, anchor_id)?;
-        self.rt.upload_vram_dma(bar0, bar1, self.df_va + df::ANCHOR_BF16, &anchor_bf16[..emb_bytes])?;
+        self.queue_df_ctx_token(anchor_id);
         let pkt = Self::make_scalar_pkt(self.pos, self.inv_temp, self.rng_seed, 8, 0, 0, 8, anchor_id);
-        self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
+        let mut ops: [(u64, &[u8]); 34] = [(0, &[]); 34];
+        let mut n_ops = 0usize;
+        for i in 0..self.df_ctx_pending_len {
+            ops[n_ops] = (self.df_ctx_pending[i].0, &self.df_ctx_pending[i].1);
+            n_ops += 1;
+        }
+        ops[n_ops] = (self.df_va + df::ANCHOR_BF16, &anchor_bf16[..emb_bytes]);
+        n_ops += 1;
+        ops[n_ops] = (self.scratch_va + scratch::SCALARS, &pkt);
+        n_ops += 1;
+        self.rt.upload_vram_dma_batch(bar0, bar1, &ops[..n_ops])?;
+        self.df_ctx_pending_len = 0;
 
         let dt = self.rt.submit_slices_and_wait(bar0, bar1, &[self.df_draft], 500_000_000)?;
         let mut raw = [0u8; 28];
@@ -989,12 +1004,11 @@ impl Qwen4Engine {
         }
 
         // Fused single-submit Verify + On-GPU CheckAccept + Commit + DF2 Ring Update!
-        self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::B_PAIRS_BF16, &pairs_bytes[..byte_len])?;
+        // Coalesce all pending ctx-ring tokens + B_PAIRS_BF16 + DRAFT_IDS + SCALARS into 1 CE DMA.
         let mut draft_bytes = [0u8; 60];
         for (i, &id) in draft_ids.iter().enumerate() {
             draft_bytes[i * 4..i * 4 + 4].copy_from_slice(&id.to_le_bytes());
         }
-        self.rt.upload_vram_dma(bar0, bar1, self.df_va + df::DRAFT_IDS, &draft_bytes)?;
         let pkt = Self::make_scalar_pkt_rope(
             self.pos,
             self.inv_temp,
@@ -1007,7 +1021,20 @@ impl Qwen4Engine {
             self.rope_delta,
             0,
         );
-        self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
+        let mut ops: [(u64, &[u8]); 35] = [(0, &[]); 35];
+        let mut n_ops = 0usize;
+        for i in 0..self.df_ctx_pending_len {
+            ops[n_ops] = (self.df_ctx_pending[i].0, &self.df_ctx_pending[i].1);
+            n_ops += 1;
+        }
+        ops[n_ops] = (self.scratch_va + scratch::B_PAIRS_BF16, &pairs_bytes[..byte_len]);
+        n_ops += 1;
+        ops[n_ops] = (self.df_va + df::DRAFT_IDS, &draft_bytes);
+        n_ops += 1;
+        ops[n_ops] = (self.scratch_va + scratch::SCALARS, &pkt);
+        n_ops += 1;
+        self.rt.upload_vram_dma_batch(bar0, bar1, &ops[..n_ops])?;
+        self.df_ctx_pending_len = 0;
         let prefill_s = self.active_prefill_batch();
         let vc_s = self.active_verify_commit();
         let dt_total = self.rt.submit_slices_and_wait(
@@ -1036,7 +1063,7 @@ impl Qwen4Engine {
         self.pos += accept_len;
         self.active_slots[0].pos = self.pos;
         for &tok in &target_toks[..(accept_len as usize).min(16)] {
-            self.note_df_ctx_token(bar0, bar1, tok)?;
+            self.queue_df_ctx_token(tok);
         }
         Ok((accept_len, target_toks, dt_total))
     }

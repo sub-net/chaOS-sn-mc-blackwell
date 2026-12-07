@@ -576,12 +576,17 @@ impl ShmClient {
     }
 
     #[inline]
-    pub fn bulk_mut(&mut self, len: usize) -> &mut [u8] {
-        assert!(BULK_OFFSET + len <= self.len);
-        unsafe { std::slice::from_raw_parts_mut(self.base_ptr.add(BULK_OFFSET), len) }
+    pub fn bulk_mut_at(&mut self, off: usize, len: usize) -> &mut [u8] {
+        assert!(BULK_OFFSET + off + len <= self.len);
+        unsafe { std::slice::from_raw_parts_mut(self.base_ptr.add(BULK_OFFSET + off), len) }
     }
 
-    pub fn rpc(&self, kind: MsgType, payload: &[u8], timeout: Duration) -> Result<Message, String> {
+    #[inline]
+    pub fn bulk_mut(&mut self, len: usize) -> &mut [u8] {
+        self.bulk_mut_at(0, len)
+    }
+
+    fn push_req(&self, kind: MsgType, payload: &[u8], timeout: Duration) -> Result<u64, String> {
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let req = Message::new(kind, seq, payload);
         let shm = self.shm();
@@ -592,6 +597,12 @@ impl ShmClient {
             }
             std::hint::spin_loop();
         }
+        Ok(seq)
+    }
+
+    fn wait_reply(&self, kind: MsgType, seq: u64, timeout: Duration) -> Result<Message, String> {
+        let shm = self.shm();
+        let start = Instant::now();
         let mut spins = 0u32;
         loop {
             if let Some(reply) = shm.g2h.try_pop() {
@@ -608,14 +619,19 @@ impl ShmClient {
                 return Err(format!("timeout waiting for {:?} reply seq={seq}", kind));
             }
             spins = spins.wrapping_add(1);
-            if spins < 4096 {
+            if spins < 8192 {
                 std::hint::spin_loop();
-            } else if (spins & 0x3F) == 0 && start.elapsed() > Duration::from_millis(5) {
+            } else if (spins & 0x3F) == 0 && start.elapsed() > Duration::from_millis(25) {
                 std::thread::sleep(Duration::from_micros(50));
             } else {
                 std::thread::yield_now();
             }
         }
+    }
+
+    pub fn rpc(&self, kind: MsgType, payload: &[u8], timeout: Duration) -> Result<Message, String> {
+        let seq = self.push_req(kind, payload, timeout)?;
+        self.wait_reply(kind, seq, timeout)
     }
 
     /// Stream the GDDR7 weight backbone (and optional Ring-0 ViT weights) into the GPU
@@ -644,20 +660,40 @@ impl ShmClient {
             .u32(want_vision);
         let _ = self.rpc(MsgType::ModelInit, init_p.as_slice(), Duration::from_secs(30))?;
 
-        // 2. Stream Region A in 8 MiB chunks via Copy Engine DMA (unless reusing VRAM weights)
+        // 2. Stream Region A via 2-slot ping-pong async ivshmem + CE DMA (2 x 7 MiB inside 16 MiB shm)
         if !weights_already_loaded {
+            const ASYNC_CHUNK: usize = 7 * 1024 * 1024;
+            let use_async = self.len >= BULK_OFFSET + 2 * ASYNC_CHUNK;
+            let chunk_cap = if use_async { ASYNC_CHUNK } else { BULK_CHUNK_MAX };
             let vram_off_file = hdr.vram_file_off;
             let total = hdr.vram_total_bytes as usize;
             model.advise_region_a_sequential(vram_off_file, total as u64);
             let mut off = 0usize;
+            let mut chunk_idx = 0usize;
+            let mut in_flight: [Option<u64>; 2] = [None, None];
             let mut last_log = Instant::now();
             while off < total {
-                let chunk = (total - off).min(BULK_CHUNK_MAX);
-                model.read_region_a_chunk(vram_off_file + (off as u64), self.bulk_mut(chunk))?;
+                let slot = chunk_idx & 1;
+                if let Some(prev_seq) = in_flight[slot].take() {
+                    let _ = self.wait_reply(MsgType::ModelChunk, prev_seq, Duration::from_secs(30))?;
+                }
+                let chunk = (total - off).min(chunk_cap);
+                let bulk_off = if use_async { slot * ASYNC_CHUNK } else { 0 };
+                model.read_region_a_chunk(
+                    vram_off_file + (off as u64),
+                    self.bulk_mut_at(bulk_off, chunk),
+                )?;
                 let mut p = PayloadWriter::new();
                 p.u64(off as u64).u32(chunk as u32);
-                let _ = self.rpc(MsgType::ModelChunk, p.as_slice(), Duration::from_secs(30))?;
+                if use_async {
+                    p.u32(bulk_off as u32).u32(slot as u32);
+                    let seq = self.push_req(MsgType::ModelChunk, p.as_slice(), Duration::from_secs(30))?;
+                    in_flight[slot] = Some(seq);
+                } else {
+                    let _ = self.rpc(MsgType::ModelChunk, p.as_slice(), Duration::from_secs(30))?;
+                }
                 off += chunk;
+                chunk_idx += 1;
                 if last_log.elapsed() >= Duration::from_secs(1) || off == total {
                     let dt = t0.elapsed().as_secs_f64().max(1e-6);
                     let gbps = (off as f64) / (1024.0 * 1024.0 * 1024.0) / dt;
@@ -668,6 +704,13 @@ impl ShmClient {
                         gbps
                     );
                     last_log = Instant::now();
+                }
+            }
+            // Drain any remaining in-flight async chunk acks in submission order.
+            let first_drain = chunk_idx & 1;
+            for s in [first_drain, first_drain ^ 1] {
+                if let Some(seq) = in_flight[s].take() {
+                    let _ = self.wait_reply(MsgType::ModelChunk, seq, Duration::from_secs(30))?;
                 }
             }
 
@@ -1553,6 +1596,56 @@ impl ShmClient {
     fn bulk_slice(&self, len: usize) -> &[u8] {
         assert!(BULK_OFFSET + len <= self.len);
         unsafe { std::slice::from_raw_parts(self.base_ptr.add(BULK_OFFSET), len) }
+    }
+
+    #[inline]
+    pub fn pf_cap(&self) -> usize {
+        self.pf_cap
+    }
+
+    /// Execute one Tensor Core `pf_large` chunk (`<= pf_cap` tokens) directly on active slot `slot_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_slot_pf_large(
+        &mut self,
+        model: &MappedModel,
+        slot_id: u32,
+        tokens: &[u32],
+        eos_id: u32,
+        mut prev2: u32,
+        mut prev1: u32,
+        skip_df: bool,
+    ) -> Result<(u64, u32, u32), String> {
+        let pair_bytes = model.header().expect("validated header").pair_bytes();
+        let batch_max = BULK_CHUNK_MAX / pair_bytes;
+        let chunk = tokens.len();
+        let mut staged = 0usize;
+        while staged < chunk {
+            let sub = (chunk - staged).min(batch_max);
+            let triples = collect_ple_triples(
+                &tokens[staged..staged + sub],
+                eos_id,
+                &mut prev2,
+                &mut prev1,
+            );
+            {
+                let bulk = self.bulk_mut(sub * pair_bytes);
+                model.fill_token_pairs_par(&triples, bulk);
+            }
+            let mut sp = PayloadWriter::new();
+            sp.u32(sub as u32)
+                .u32(STEP_MODE_PF_STAGE)
+                .u32(staged as u32);
+            let _ = self.rpc(MsgType::TokenStep, sp.as_slice(), Duration::from_secs(30))?;
+            staged += sub;
+        }
+        let mut ep = PayloadWriter::new();
+        ep.u32(chunk as u32)
+            .u32(STEP_MODE_PF_EXEC)
+            .u32(u32::from(skip_df))
+            .u32(slot_id);
+        let resp = self.rpc(MsgType::TokenStep, ep.as_slice(), Duration::from_secs(120))?;
+        let gpu_ns = ReplySlice(resp.payload_slice()).u64_or(0, 0);
+        Ok((gpu_ns, prev2, prev1))
     }
 
     /// Batched prefill directly on active slot `slot_id` (updates GDN, PLE, QSA KV, and DF2 rings).

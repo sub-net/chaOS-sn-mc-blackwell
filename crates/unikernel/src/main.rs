@@ -482,13 +482,19 @@ fn send_error(shm: &ShmLayout, seq: u64, code: u32) {
     push_reply(shm, reply);
 }
 
-fn shm_bulk_slice(shm: &ShmLayout, len: usize) -> Option<&'static [u8]> {
-    if len > BULK_CHUNK_MAX + 4 * 1024 * 1024 {
+const BULK_MAX_BYTES: usize = 15 * 1024 * 1024;
+
+fn shm_bulk_slice_at(shm: &ShmLayout, off: usize, len: usize) -> Option<&'static [u8]> {
+    if off.checked_add(len).is_none_or(|end| end > BULK_MAX_BYTES) {
         return None;
     }
-    let base = (shm as *const ShmLayout as *const u8).wrapping_add(BULK_OFFSET);
+    let base = (shm as *const ShmLayout as *const u8).wrapping_add(BULK_OFFSET + off);
     // SAFETY: `ivshmem-plain` BAR2 is 16 MiB and identity-mapped at boot; `BULK_OFFSET` = 1 MiB.
     Some(unsafe { core::slice::from_raw_parts(base, len) })
+}
+
+fn shm_bulk_slice(shm: &ShmLayout, len: usize) -> Option<&'static [u8]> {
+    shm_bulk_slice_at(shm, 0, len)
 }
 
 fn shm_bulk_slice_mut(shm: &ShmLayout, len: usize) -> Option<&'static mut [u8]> {
@@ -609,9 +615,27 @@ fn ipc_poll_loop(
                     {
                         let vram_off = u64::from_le_bytes(p[0..8].try_into().unwrap());
                         let len = u32::from_le_bytes(p[8..12].try_into().unwrap()) as usize;
-                        if let Some(bulk) = shm_bulk_slice(shm, len) {
-                            match eng.upload_weight_chunk(bar0, bar1.as_ref(), vram_off, bulk) {
+                        let bulk_off = if p.len() >= 16 {
+                            u32::from_le_bytes(p[12..16].try_into().unwrap()) as usize
+                        } else {
+                            0
+                        };
+                        let async_slot = if p.len() >= 20 {
+                            Some(u32::from_le_bytes(p[16..20].try_into().unwrap()) as usize)
+                        } else {
+                            None
+                        };
+                        if let Some(bulk) = shm_bulk_slice_at(shm, bulk_off, len) {
+                            let res = if let Some(slot) = async_slot {
+                                eng.upload_weight_chunk_async(bar0, bar1.as_ref(), slot, vram_off, bulk)
+                            } else {
+                                eng.upload_weight_chunk(bar0, bar1.as_ref(), vram_off, bulk)
+                            };
+                            match res {
                                 Ok(()) => {
+                                    // In async mode `ce.bounce[slot]` already owns the chunk and CE DMA
+                                    // is in flight, so releasing `ivshmem[slot]` immediately overlaps
+                                    // host pread(chunk+1) with GPU CE DMA(chunk).
                                     push_reply(shm, Message::new(MsgType::ModelAck, msg.seq, &[]));
                                 }
                                 Err(err) => {
@@ -1177,7 +1201,12 @@ fn ipc_poll_loop(
                                 let tok_count = arg0;
                                 let skip_df = p.len() >= 12
                                     && (u32::from_le_bytes(p[8..12].try_into().unwrap()) & 1) != 0;
-                                match eng.exec_pf_large(bar0, bar1.as_ref(), tok_count, skip_df) {
+                                let slot_id = if p.len() >= 16 {
+                                    u32::from_le_bytes(p[12..16].try_into().unwrap())
+                                } else {
+                                    0
+                                };
+                                match eng.exec_pf_large(bar0, bar1.as_ref(), tok_count, skip_df, slot_id) {
                                     Ok(gpu_ns) => {
                                         push_reply(
                                             shm,
@@ -1408,10 +1437,14 @@ fn ipc_poll_loop(
                 }
             }
         } else {
-            let now_ns = chaos::time::now_ns();
-            if now_ns.saturating_sub(last_telem_ns) >= TELEM_INTERVAL_NS {
+            // Avoid interrupting active draft<->verify cycles with synchronous GSP-RM telemetry RPCs:
+            // poll every 2 s when idle (`idle_spins >= 50_000`), or fallback every 10 s under continuous load.
+            let elapsed_ns = chaos::time::now_ns().saturating_sub(last_telem_ns);
+            if (idle_spins >= 50_000 && elapsed_ns >= TELEM_INTERVAL_NS)
+                || elapsed_ns >= 10_000_000_000
+            {
                 refresh_gpu_telemetry(shm, &mut active_gsp, qwen4_engine.as_ref(), false);
-                last_telem_ns = now_ns;
+                last_telem_ns = chaos::time::now_ns();
             }
             if idle_spins < 2_000_000 {
                 idle_spins += 1;

@@ -131,6 +131,8 @@ KERNEL_NAMES = [
     "k_vit_f32_to_bf16",
     "k_lora_down_r16",
     "k_lora_up_add_r16",
+    "k_tc_lora_down_r16",
+    "k_tc_lora_up_add_r16",
 ]
 
 

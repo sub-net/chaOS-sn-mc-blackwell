@@ -271,7 +271,7 @@ impl Scheduler {
         let slot0_max_seq = client.max_seq_len() as usize;
         let extra_slot_max_seq = slot0_max_seq.min(client.aux_slot_max_seq());
         let use_dflash2 = model.has_dflash2();
-        let adaptive_df2 = model.header().is_some_and(|h| h.num_experts >= 512);
+        let adaptive_df2 = use_dflash2;
         let host_draft_enabled = std::env::var("CHAOS_HOST_DRAFT")
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
             .unwrap_or(true);
@@ -360,30 +360,20 @@ impl Scheduler {
     /// Admit waiting jobs into free GPU active slots (prefer slot 0 for 128K + DFlash2).
     /// Preserves FIFO order when the head job requires slot 0.
     fn admit_waiting(&mut self) {
-        const TC_PREFILL_THRESHOLD: usize = 256;
         while let Some(job) = self.waiting.pop_front() {
             if job.cancelled.load(Ordering::Relaxed) {
                 continue;
             }
             let is_vision = job.vision.is_some();
-            // Auxiliary slots use slow B=16 non-TC prefill (~400 tok/s) and stall active
-            // decodes. Hold prompts with >256 uncached tokens (and all vision jobs) for
-            // slot 0's Tensor Core B=4096 prefill (~4,500-6,500 tok/s) + prefix caching.
-            let cached_hit = if is_vision {
-                0
-            } else {
-                self.client
-                    .find_prefix_match(&job.prompt_tokens, job.loop_depth, self.slot0_max_seq)
-                    .map(|(_, hlen, _, _)| hlen)
-                    .unwrap_or(0)
-            };
-            let uncached_tokens = job.prompt_tokens.len().saturating_sub(cached_hit);
-            let want_tc_solo = is_vision || uncached_tokens > TC_PREFILL_THRESHOLD;
+            // Auxiliary slots now run slot-agnostic `pf_large` Tensor Core chunked prefill
+            // interleaved between active Case B decode rounds, so only vision jobs (mRoPE) or
+            // prompts exceeding `extra_slot_max_seq` require exclusive slot 0 admission.
+            let need_long = job.prompt_tokens.len() + (job.max_tokens as usize) > self.extra_slot_max_seq;
+            let want_tc_solo = is_vision;
             if want_tc_solo && (!self.active.is_empty() || !self.free_slots[0]) {
                 self.waiting.push_front(job);
                 break;
             }
-            let need_long = job.prompt_tokens.len() + (job.max_tokens as usize) > self.extra_slot_max_seq;
             let chosen_slot = if self.free_slots[0] {
                 Some(0u32)
             } else if !need_long {
@@ -409,7 +399,6 @@ impl Scheduler {
             let next_blocks_concurrent = self.waiting.front().is_some_and(|nj| {
                 nj.vision.is_some()
                     || nj.prompt_tokens.len() + (nj.max_tokens as usize) > self.extra_slot_max_seq
-                    || nj.prompt_tokens.len() > TC_PREFILL_THRESHOLD
             });
             if self.active.is_empty()
                 && slot_id == 0
@@ -640,6 +629,8 @@ impl Scheduler {
     }
 
     fn step_b0_prefill(&mut self, pidx: usize) {
+        let has_active_decoders = self.active.iter().any(|a| matches!(a.phase, SlotPhase::Decode { .. }));
+        let pf_cap = self.client.pf_cap();
         let mut remove_it = false;
         {
             let aj = &mut self.active[pidx];
@@ -647,27 +638,28 @@ impl Scheduler {
                 unreachable!()
             };
             let plen = aj.job.prompt_tokens.len();
-            let end = (next_idx + 64).min(plen);
-            let is_last = end == plen;
-            match self.client.step_slot_prefill(
-                &self.model, aj.slot_id, &aj.job.prompt_tokens[next_idx..end],
-                aj.job.eos_id, aj.prev2, aj.prev1, is_last,
-            ) {
-                Ok((sampled, dt_ns, np2, np1)) => {
-                    aj.prev2 = np2;
-                    aj.prev1 = np1;
-                    aj.committed_tokens.extend_from_slice(&aj.job.prompt_tokens[next_idx..end]);
-                    prefill_gpu_ns = prefill_gpu_ns.saturating_add(dt_ns);
-                    if is_last {
-                        if emit_prefill_first_token(
-                            &aj.job, aj.slot_max_seq, sampled, prefill_gpu_ns, cached_tokens, restore_ns,
-                        ) {
-                            aj.comp_tokens = 1;
-                            aj.phase = SlotPhase::Decode { last_tok: sampled };
-                        } else {
-                            remove_it = true;
-                        }
-                    } else {
+            let tc_avail = plen.saturating_sub(1).saturating_sub(next_idx);
+            // Interleaved Tensor Core `pf_large` chunked prefill on ANY active slot!
+            // Cap to 512 tokens while decoders are streaming to bound inter-token latency (~70-100 ms),
+            // or full `pf_cap` when only prefillers are active.
+            if pf_cap >= 96 && tc_avail >= 96 {
+                let tc_chunk = if has_active_decoders { pf_cap.min(512) } else { pf_cap };
+                let end = next_idx + tc_avail.min(tc_chunk);
+                let skip_df = (plen - end) > inference::format::DF2_WINDOW as usize;
+                match self.client.step_slot_pf_large(
+                    &self.model,
+                    aj.slot_id,
+                    &aj.job.prompt_tokens[next_idx..end],
+                    aj.job.eos_id,
+                    aj.prev2,
+                    aj.prev1,
+                    skip_df,
+                ) {
+                    Ok((dt_ns, np2, np1)) => {
+                        aj.prev2 = np2;
+                        aj.prev1 = np1;
+                        aj.committed_tokens.extend_from_slice(&aj.job.prompt_tokens[next_idx..end]);
+                        prefill_gpu_ns = prefill_gpu_ns.saturating_add(dt_ns);
                         aj.phase = SlotPhase::Prefill {
                             next_idx: end,
                             cached_tokens,
@@ -675,10 +667,45 @@ impl Scheduler {
                             prefill_gpu_ns,
                         };
                     }
+                    Err(e) => {
+                        let _ = aj.job.tx.send(JobEvent::Error(e));
+                        remove_it = true;
+                    }
                 }
-                Err(e) => {
-                    let _ = aj.job.tx.send(JobEvent::Error(e));
-                    remove_it = true;
+            } else {
+                let end = (next_idx + 64).min(plen);
+                let is_last = end == plen;
+                match self.client.step_slot_prefill(
+                    &self.model, aj.slot_id, &aj.job.prompt_tokens[next_idx..end],
+                    aj.job.eos_id, aj.prev2, aj.prev1, is_last,
+                ) {
+                    Ok((sampled, dt_ns, np2, np1)) => {
+                        aj.prev2 = np2;
+                        aj.prev1 = np1;
+                        aj.committed_tokens.extend_from_slice(&aj.job.prompt_tokens[next_idx..end]);
+                        prefill_gpu_ns = prefill_gpu_ns.saturating_add(dt_ns);
+                        if is_last {
+                            if emit_prefill_first_token(
+                                &aj.job, aj.slot_max_seq, sampled, prefill_gpu_ns, cached_tokens, restore_ns,
+                            ) {
+                                aj.comp_tokens = 1;
+                                aj.phase = SlotPhase::Decode { last_tok: sampled };
+                            } else {
+                                remove_it = true;
+                            }
+                        } else {
+                            aj.phase = SlotPhase::Prefill {
+                                next_idx: end,
+                                cached_tokens,
+                                restore_ns,
+                                prefill_gpu_ns,
+                            };
+                        }
+                    }
+                    Err(e) => {
+                        let _ = aj.job.tx.send(JobEvent::Error(e));
+                        remove_it = true;
+                    }
                 }
             }
         }

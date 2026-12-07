@@ -212,6 +212,8 @@ pub struct Qwen4Engine {
     df_enabled: bool,
     df_nvfp4_converted: bool,
     df_ctx_ring_head: usize,
+    df_ctx_pending: [(u64, [u8; 4]); 32],
+    df_ctx_pending_len: usize,
     loop_depth: u32,
     n_gdn_active: u32,
 
@@ -339,6 +341,8 @@ impl Qwen4Engine {
             df_enabled: false,
             df_nvfp4_converted: false,
             df_ctx_ring_head: 0,
+            df_ctx_pending: [(0, [0; 4]); 32],
+            df_ctx_pending_len: 0,
             loop_depth: 1,
             n_gdn_active: 0,
             prefix_slots: [PrefixSlot::default(); MAX_PREFIX_SLOTS],
@@ -783,6 +787,23 @@ impl Qwen4Engine {
             return Err(ExecError::DmaOutOfMemory);
         }
         self.rt.upload_vram_dma(bar0, bar1, self.weights_va + vram_off, bytes)
+    }
+
+    pub fn upload_weight_chunk_async(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot: usize,
+        vram_off: u64,
+        bytes: &[u8],
+    ) -> Result<(), ExecError> {
+        if self.weights_va == 0 || vram_off.saturating_add(bytes.len() as u64) > self.weights_bytes {
+            return Err(ExecError::DmaOutOfMemory);
+        }
+        let _ = self
+            .rt
+            .submit_upload_vram_dma_async(bar0, bar1, slot, self.weights_va + vram_off, bytes)?;
+        Ok(())
     }
 
     #[inline]
@@ -1301,6 +1322,8 @@ impl Qwen4Engine {
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
     ) -> Result<usize, ExecError> {
+        self.rt.flush_ce()?;
+        self.df_ctx_pending_len = 0;
         let hdr = self.header.ok_or(ExecError::MissingStaticInfo)?;
         self.pdl_active = false;
         self.pdl_prev_slot = None;
@@ -1411,8 +1434,22 @@ impl Qwen4Engine {
         }
         let mut dt_pf_large = 0u64;
         if self.pf.cap > 0 {
+            let mut desc = MbBatchDesc {
+                batch_size: 1,
+                tokens_per_lane: self.pf.cap,
+                verify_mode: 0,
+                ..Default::default()
+            };
+            self.active_slots[0].fill_mb_lane(&mut desc, 0, self.pf.cap);
             let pkt_pf = Self::make_scalar_pkt(0, 0.0, 1, self.pf.cap, 0, 0, self.pf.cap, 0);
-            self.rt.upload_vram_dma(bar0, bar1, sb + scratch::SCALARS, &pkt_pf)?;
+            self.rt.upload_vram_dma_batch(
+                bar0,
+                bar1,
+                &[
+                    (sb + scratch::SCALARS, &pkt_pf),
+                    (sb + scratch::MB_DESC, param_bytes(&desc)),
+                ],
+            )?;
             dt_pf_large = self.rt.submit_slices_and_wait(bar0, bar1, &[self.pf_large_body], 4_000_000_000)?;
         }
         self.rt.memset_vram_dma(bar0, bar1, self.gdn_s_va, self.gdn_s_bytes, 0)?;

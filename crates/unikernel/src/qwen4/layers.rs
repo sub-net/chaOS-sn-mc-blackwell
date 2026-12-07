@@ -6,7 +6,7 @@ use inference::format::{LOOP_MAX_LORA_SLOTS, LayerOffsets, LoopLayerLoraOffsets,
 use inference::kernels::{
     KernelId, MAX_BATCH_SLOTS, PREFILL_MAX_BATCH, PBArgmaxS2, PBBf16GemmHcCombine, PBGdnConvSilu,
     PBGdnDeltaRule, PBGdnInProj, PBHcDownInject, PBHcNorm, PBHcUpMix, PBInitResHc,
-    PBMoeGroupExperts, PBMoeNvfp4DownHc, PBMoeNvfp4GateUp, PBMoeReduceHc, PBMoeRouterTopk8,
+    PBMoeNvfp4DownHc, PBMoeNvfp4GateUp, PBMoeRouterTopk8, PPMoeAddHc, PPMoeGroupCsr,
     PBPleFused, PBQsaGqaPrefill, PBQsaQkRopeCache, PBQsaQkvProj, PBSharedGateUpSilu, PBTapCopy,
     PBf16MatvecHcCombine, PBf16ToF32, PGdnConvSilu, PGdnDeltaRule, PGdnInProj, PHcDownInject,
     PHcNorm, PHcUpMix, PInitResHc, PLoopCopyHc, PLoopEntryFinish, PLoopEntryPrep,
@@ -129,9 +129,14 @@ impl Qwen4Engine {
         if cnt == 0 {
             return Ok(false);
         }
+        let (kid, grid) = if max_b >= 64 {
+            (KernelId::TcLoraDownR16, [1, max_b.div_ceil(64), 1])
+        } else {
+            (KernelId::LoraDownR16, [16, max_b, 1])
+        };
         self.push_k(
-            KernelId::LoraDownR16,
-            [16, max_b, 1],
+            kid,
+            grid,
             [256, 1, 1],
             &PLoraDownR16 {
                 z_base,
@@ -170,6 +175,7 @@ impl Qwen4Engine {
         let mut hc_inj = 0u64;
         let mut total_tiles = 0u32;
         let mut cnt = 0usize;
+        let use_tc = max_b >= 64;
         for &(wa, wb_off, out_va, rows, m, inj) in specs {
             if wa != 0 && wb_off != 0 {
                 out[cnt] = out_va;
@@ -177,16 +183,21 @@ impl Qwen4Engine {
                 n[cnt] = rows;
                 mode = m;
                 hc_inj = inj;
-                total_tiles += rows.div_ceil(256);
+                total_tiles += if use_tc { rows.div_ceil(64) } else { rows.div_ceil(256) };
                 cnt += 1;
             }
         }
         if cnt == 0 {
             return Ok(false);
         }
+        let (kid, grid) = if use_tc {
+            (KernelId::TcLoraUpAddR16, [total_tiles, max_b.div_ceil(64), 1])
+        } else {
+            (KernelId::LoraUpAddR16, [total_tiles, max_b, 1])
+        };
         self.push_k(
-            KernelId::LoraUpAddR16,
-            [total_tiles, max_b, 1],
+            kid,
+            grid,
             [256, 1, 1],
             &PLoraUpAddR16 {
                 out,
@@ -610,6 +621,7 @@ impl Qwen4Engine {
         w_down: u64,
         w_up: u64,
         w_inject: Option<u64>,
+        moe_x_fp4: u64,
     ) -> Result<(), ExecError> {
         let sb = self.scratch_va;
         let bp = sb + scratch::SCALAR_BATCH;
@@ -666,6 +678,7 @@ impl Qwen4Engine {
                 batch_ptr: bp,
                 hidden_size: h,
                 hc_lowrank: hc_lo,
+                moe_x_fp4,
             },
             true,
         )
@@ -838,6 +851,8 @@ impl Qwen4Engine {
                 save_conv_in,
                 save_qkv,
                 gdn_qkv,
+                gdn_idx: 0,
+                desc: 0,
             },
             true,
         )?;
@@ -908,6 +923,9 @@ impl Qwen4Engine {
                 rope_delta_ptr: sb + scratch::SCALAR_ROPE_DELTA,
                 mrope_pos: sb + scratch::MROPE_POS,
                 mrope_mode_ptr: sb + scratch::SCALAR_MROPE_MODE,
+                desc: 0,
+                qsa_idx: 0,
+                kv_token_bytes: 0,
             },
             true,
         )?;
@@ -1048,19 +1066,16 @@ impl Qwen4Engine {
             false,
         )?;
         self.push_k(
-            KernelId::BMoeGroupExperts,
+            KernelId::PMoeGroupCsr,
             [1, 1, 1],
-            [256, 1, 1],
-            &PBMoeGroupExperts {
-                exp_ids: sb + scratch::B_MOE_EXP_IDS,
-                exp_counts: sb + scratch::B_MOE_EXP_COUNTS,
-                exp_pairs: sb + scratch::B_MOE_EXP_PAIRS,
+            [512, 1, 1],
+            &PPMoeGroupCsr {
+                exp_offsets: sb + scratch::B_MOE_EXP_IDS,
+                active_ids: sb + scratch::B_MOE_EXP_COUNTS,
                 active_cnt: sb + scratch::B_MOE_ACTIVE_CNT,
-                x_h16: sb + scratch::B_MOE_X_H16,
-                x_f32: sb + scratch::B_CUR,
+                exp_pairs: sb + scratch::B_MOE_EXP_PAIRS,
                 top_ids: sb + scratch::B_TOP_IDS,
                 batch_ptr: bp,
-                hidden_size: h,
                 num_experts,
                 top_k,
             },
@@ -1072,7 +1087,7 @@ impl Qwen4Engine {
         }
         self.push_k(
             KernelId::BMoeNvfp4GateUp,
-            [moe_inter / 32, 64, 1],
+            [moe_inter / 32, 256, 1],
             [64, 1, 1],
             &PBMoeNvfp4GateUp {
                 act_out_h16: sb + scratch::B_MOE_ACT,
@@ -1092,7 +1107,7 @@ impl Qwen4Engine {
         )?;
         self.push_k(
             KernelId::BMoeNvfp4DownHc,
-            [h / 64, 64, 1],
+            [h / 64, 256, 1],
             [128, 1, 1],
             &PBMoeNvfp4DownHc {
                 partial_out: sb + scratch::B_MOE_PARTIAL,
@@ -1102,6 +1117,7 @@ impl Qwen4Engine {
                 exp_counts: sb + scratch::B_MOE_EXP_COUNTS,
                 exp_pairs: sb + scratch::B_MOE_EXP_PAIRS,
                 active_cnt: sb + scratch::B_MOE_ACTIVE_CNT,
+                top_weights: sb + scratch::B_TOP_WEIGHTS,
                 hidden_size: h,
                 moe_inter,
                 num_experts,
@@ -1110,19 +1126,17 @@ impl Qwen4Engine {
             true,
         )?;
         self.push_k(
-            KernelId::BMoeReduceHc,
+            KernelId::PMoeAddHc,
             [h.div_ceil(256), PREFILL_MAX_BATCH as u32, 1],
             [256, 1, 1],
-            &PBMoeReduceHc {
+            &PPMoeAddHc {
                 res_hc: sb + scratch::B_RES_HC,
-                partial_in: sb + scratch::B_MOE_PARTIAL,
-                top_weights: sb + scratch::B_TOP_WEIGHTS,
+                moe_acc: sb + scratch::B_MOE_PARTIAL,
                 sh_out: sb + scratch::B_SH_OUT,
                 sh_scalar: sb + scratch::B_SH_SCALAR,
                 inject: sb + scratch::B_HC_INJECT,
                 batch_ptr: bp,
                 hidden_size: h,
-                top_k,
             },
             true,
         )
@@ -1653,6 +1667,7 @@ impl Qwen4Engine {
             wb + l.attn_hc_down,
             wb + l.attn_hc_up,
             Some(wb + l.attn_hc_inject),
+            0,
         )?;
         self.maybe_record_tap(
             hdr,
@@ -1684,6 +1699,7 @@ impl Qwen4Engine {
             wb + l.mlp_hc_down,
             wb + l.mlp_hc_up,
             Some(wb + l.mlp_hc_inject),
+            sb + scratch::B_MOE_X_H16,
         )?;
         self.record_b_moe_block(hdr, l, lora)?;
         self.maybe_record_tap(
@@ -1882,6 +1898,7 @@ impl Qwen4Engine {
             wb + hdr.final_hc_down,
             wb + hdr.final_hc_up,
             None,
+            0,
         )?;
         self.push_b_quant_i8_bp(
             sb + scratch::B_CUR_I8,

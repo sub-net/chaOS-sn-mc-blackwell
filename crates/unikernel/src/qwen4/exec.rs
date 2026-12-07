@@ -254,10 +254,16 @@ impl Qwen4Engine {
         };
         self.validate_and_fill_mb_lanes(&mut desc, lane_slots, use_t1, 1, 1)?;
 
-        self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::B_PAIRS_BF16, &pairs_bytes[..b * pair_sz])?;
         let pkt = Self::make_scalar_pkt(0, 0.0, 1, b as u32, 0, 0, b as u32, 0);
-        self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
-        self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::MB_DESC, param_bytes(&desc))?;
+        self.rt.upload_vram_dma_batch(
+            bar0,
+            bar1,
+            &[
+                (self.scratch_va + scratch::B_PAIRS_BF16, &pairs_bytes[..b * pair_sz]),
+                (self.scratch_va + scratch::SCALARS, &pkt),
+                (self.scratch_va + scratch::MB_DESC, param_bytes(&desc)),
+            ],
+        )?;
 
         let body = self.active_mb_decode(use_t1);
         let dt_ns = if self.df_enabled {
@@ -400,12 +406,23 @@ impl Qwen4Engine {
         }
         let total_b = (l_cnt as u32) * k_blk;
         for &aid in &anchor_ids[..l_cnt] {
-            self.note_df_ctx_token(bar0, bar1, aid)?;
+            self.queue_df_ctx_token(aid);
         }
-        self.rt.upload_vram_dma(bar0, bar1, self.df_va + df::ANCHOR_BF16, &anchors_bf16[..l_cnt * emb_bytes])?;
         let pkt = Self::make_scalar_pkt(0, 0.0, 1, total_b, 0, 0, total_b, 0);
-        self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
-        self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::MB_DESC, param_bytes(&desc))?;
+        let mut ops: [(u64, &[u8]); 35] = [(0, &[]); 35];
+        let mut n_ops = 0usize;
+        for i in 0..self.df_ctx_pending_len {
+            ops[n_ops] = (self.df_ctx_pending[i].0, &self.df_ctx_pending[i].1);
+            n_ops += 1;
+        }
+        ops[n_ops] = (self.df_va + df::ANCHOR_BF16, &anchors_bf16[..l_cnt * emb_bytes]);
+        n_ops += 1;
+        ops[n_ops] = (self.scratch_va + scratch::SCALARS, &pkt);
+        n_ops += 1;
+        ops[n_ops] = (self.scratch_va + scratch::MB_DESC, param_bytes(&desc));
+        n_ops += 1;
+        self.rt.upload_vram_dma_batch(bar0, bar1, &ops[..n_ops])?;
+        self.df_ctx_pending_len = 0;
 
         let draft_s = if k_blk == 4 { self.mb_df_draft_b4 } else { self.mb_df_draft_b8 };
         let dt_ns = self.rt.submit_slices_and_wait(bar0, bar1, &[draft_s], 1_000_000_000)?;
@@ -465,21 +482,20 @@ impl Qwen4Engine {
         }
 
         // Fused single-submit Verify + On-GPU CheckAccept + Commit + DF2 Ring Update!
-        self.rt.upload_vram_dma(
-            bar0,
-            bar1,
-            self.scratch_va + scratch::B_PAIRS_BF16,
-            &pairs_bytes[..(total_b as usize) * pair_sz],
-        )?;
-        self.rt.upload_vram_dma(
-            bar0,
-            bar1,
-            self.df_va + df::DRAFT_IDS,
-            param_bytes(&dids_gpu),
-        )?;
         let pkt = Self::make_scalar_pkt(0, 0.0, 1, total_b, 1, 0, total_b, 0);
-        self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
-        self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::MB_DESC, param_bytes(&desc))?;
+        self.rt.upload_vram_dma_batch(
+            bar0,
+            bar1,
+            &[
+                (
+                    self.scratch_va + scratch::B_PAIRS_BF16,
+                    &pairs_bytes[..(total_b as usize) * pair_sz],
+                ),
+                (self.df_va + df::DRAFT_IDS, param_bytes(&dids_gpu)),
+                (self.scratch_va + scratch::SCALARS, &pkt),
+                (self.scratch_va + scratch::MB_DESC, param_bytes(&desc)),
+            ],
+        )?;
         let body = self.active_mb_decode(use_t1);
         let vc_s = if use_t1 && self.has_dual_t1 {
             self.mb_verify_commit_t1

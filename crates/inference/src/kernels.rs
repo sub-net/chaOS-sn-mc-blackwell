@@ -5,7 +5,7 @@ use core::mem::size_of;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHQ4KERN";
 pub const KERNEL_VERSION: u32 = 1;
-pub const NUM_KERNELS: usize = 106;
+pub const NUM_KERNELS: usize = 108;
 pub const PREFILL_MAX_BATCH: usize = 32;
 pub const MAX_BATCH_SLOTS: usize = 8;
 
@@ -149,6 +149,8 @@ pub enum KernelId {
     VitF32ToBf16 = 103,
     LoraDownR16 = 104,
     LoraUpAddR16 = 105,
+    TcLoraDownR16 = 106,
+    TcLoraUpAddR16 = 107,
 }
 
 impl KernelId {
@@ -218,6 +220,8 @@ impl KernelId {
                 | Self::LoopMixerFinish
                 | Self::LoraDownR16
                 | Self::LoraUpAddR16
+                | Self::TcLoraDownR16
+                | Self::TcLoraUpAddR16
                 | Self::BInitResHc
                 | Self::BQuantI8
                 | Self::BTapCopy
@@ -803,6 +807,7 @@ pub struct PBHcUpMix {
     pub batch_ptr: u64,
     pub hidden_size: u32,
     pub hc_lowrank: u32,
+    pub moe_x_fp4: u64,
 }
 
 #[repr(C)]
@@ -871,6 +876,8 @@ pub struct PBGdnConvSilu {
     pub save_conv_in: u64,
     pub save_qkv: u64,
     pub gdn_qkv: u32,
+    pub gdn_idx: u32,
+    pub desc: u64,
 }
 
 #[repr(C)]
@@ -930,6 +937,9 @@ pub struct PBQsaQkRopeCache {
     pub rope_delta_ptr: u64,
     pub mrope_pos: u64,
     pub mrope_mode_ptr: u64,
+    pub desc: u64,
+    pub qsa_idx: u32,
+    pub kv_token_bytes: u32,
 }
 
 #[repr(C)]
@@ -1000,6 +1010,7 @@ pub struct PBMoeNvfp4DownHc {
     pub exp_counts: u64,
     pub exp_pairs: u64,
     pub active_cnt: u64,
+    pub top_weights: u64,
     pub hidden_size: u32,
     pub moe_inter: u32,
     pub num_experts: u32,
@@ -1186,6 +1197,9 @@ pub struct PDfQkRopeRing {
     pub df_q_heads: u32,
     pub df_kv_heads: u32,
     pub rope_inv_step: f32,
+    pub desc: u64,
+    pub df_layer_idx: u32,
+    pub df_ring_layer_stride: u32,
 }
 
 #[repr(C)]
@@ -1653,6 +1667,10 @@ pub struct PPQsaGqaPrefill {
     pub max_seq_len: u32,
     pub q_heads: u32,
     pub q_per_kv: u32,
+    pub qsa_idx: u32,
+    pub desc: u64,
+    pub kv_token_bytes: u32,
+    pub _pad: u32,
 }
 
 #[repr(C)]
@@ -1685,6 +1703,8 @@ pub struct PPGdnChunk64Recur {
     pub gdn_qkv: u32,
     pub gdn_k_heads: u32,
     pub gdn_v_heads: u32,
+    pub gdn_idx: u32,
+    pub desc: u64,
 }
 
 #[repr(C)]
