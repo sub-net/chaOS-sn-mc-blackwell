@@ -125,20 +125,32 @@ def i8_matrix_packed_bytes(shape: list[int]) -> int:
     return align_up(m * k, 64) + 4 * m
 
 
-def bf16_matrix_to_rowwise_i8(
+def mxfp8_matrix_to_rowwise_i8(
     raw: bytes,
     shape: list[int],
+    sc_raw: bytes,
+    sc_shape: list[int],
     lora_delta: tuple[bytes, list[int], str, bytes, list[int], str, float] | None = None,
 ) -> bytes:
-    """Quantize a 2D BF16 matrix [M, K] into row-wise INT8 (S8) + trailing FP32 scales.
-
-    Optionally folds a low-rank PEFT LoRA `(lora_A, lora_B, scale)` directly in FP32
-    (`W' = W + scale * (B @ A)`) prior to symmetric row-wise INT8 quantization.
-
-    Layout (all from single base VA `W`):
-      [0 .. M*K)                : int8[M, K] symmetric [-127, 127] (7-bit mantissa)
-      [align_up(M*K, 64) .. +4M): float32[M] per-row dequant scale = max(amax, 1e-12) / 127.0
+    """Dequantize a ModelOpt MXFP8 matrix (`F8_E4M3` `[M, K]` + `U8` UE8M0 `[M, K/32]` scales)
+    into FP32, optionally fold a LoRA delta, and quantize to row-wise INT8 + FP32 scales.
     """
+    import torch
+
+    assert len(shape) == 2, f"expected 2D matrix, got {shape}"
+    m, k = int(shape[0]), int(shape[1])
+    assert sc_shape == [m, k // 32], f"unexpected MXFP8 scale shape {sc_shape} for {shape}"
+    w_f8 = torch.frombuffer(bytearray(raw), dtype=torch.float8_e4m3fn).reshape(m, k).to(torch.float32)
+    sc_u8 = torch.frombuffer(bytearray(sc_raw), dtype=torch.uint8).reshape(m, k // 32)
+    sc_f32 = torch.pow(2.0, sc_u8.to(torch.float32) - 127.0)
+    w = (w_f8.reshape(m, k // 32, 32) * sc_f32.unsqueeze(-1)).reshape(m, k)
+    return _f32_matrix_to_rowwise_i8(w, lora_delta=lora_delta)
+
+
+def _f32_matrix_to_rowwise_i8(
+    w: "torch.Tensor",
+    lora_delta: tuple[bytes, list[int], str, bytes, list[int], str, float] | None = None,
+) -> bytes:
     import torch
 
     def _to_f32(buf: bytes, shp: list[int], dt: str) -> "torch.Tensor":
@@ -147,9 +159,6 @@ def bf16_matrix_to_rowwise_i8(
             raise ValueError(f"unsupported LoRA tensor dtype: {dt}")
         return torch.frombuffer(bytearray(buf), dtype=tmap[dt]).reshape(*shp).to(torch.float32)
 
-    assert len(shape) == 2, f"expected 2D matrix, got {shape}"
-    m, k = int(shape[0]), int(shape[1])
-    w = torch.frombuffer(bytearray(raw), dtype=torch.bfloat16).reshape(m, k).to(torch.float32)
     if lora_delta is not None:
         a_raw, a_shp, a_dt, b_raw, b_shp, b_dt, scale = lora_delta
         a = _to_f32(a_raw, a_shp, a_dt)
@@ -170,6 +179,28 @@ def bf16_matrix_to_rowwise_i8(
     pad = align_up(len(q_bytes), 64) - len(q_bytes)
     s_bytes = scales.contiguous().numpy().tobytes()
     return q_bytes + (b"\x00" * pad) + s_bytes
+
+
+def bf16_matrix_to_rowwise_i8(
+    raw: bytes,
+    shape: list[int],
+    lora_delta: tuple[bytes, list[int], str, bytes, list[int], str, float] | None = None,
+) -> bytes:
+    """Quantize a 2D BF16 matrix [M, K] into row-wise INT8 (S8) + trailing FP32 scales.
+
+    Optionally folds a low-rank PEFT LoRA `(lora_A, lora_B, scale)` directly in FP32
+    (`W' = W + scale * (B @ A)`) prior to symmetric row-wise INT8 quantization.
+
+    Layout (all from single base VA `W`):
+      [0 .. M*K)                : int8[M, K] symmetric [-127, 127] (7-bit mantissa)
+      [align_up(M*K, 64) .. +4M): float32[M] per-row dequant scale = max(amax, 1e-12) / 127.0
+    """
+    import torch
+
+    assert len(shape) == 2, f"expected 2D matrix, got {shape}"
+    m, k = int(shape[0]), int(shape[1])
+    w = torch.frombuffer(bytearray(raw), dtype=torch.bfloat16).reshape(m, k).to(torch.float32)
+    return _f32_matrix_to_rowwise_i8(w, lora_delta=lora_delta)
 
 
 def load_lm_head_lora(
@@ -504,6 +535,19 @@ def pack_model(
             meta = reader.meta(name)
             if dry_run:
                 return account_vram_size(i8_matrix_packed_bytes(meta["shape"]))
+            if meta["dtype"] == "F8_E4M3":
+                sc_name = name + "_scale"
+                sc_meta = reader.meta(sc_name)
+                assert sc_meta["dtype"] == "U8", f"unsupported FP8 scale dtype {sc_meta['dtype']} for {sc_name}"
+                return write_vram_bytes(
+                    mxfp8_matrix_to_rowwise_i8(
+                        reader.read_raw(name),
+                        meta["shape"],
+                        reader.read_raw(sc_name),
+                        sc_meta["shape"],
+                        lora_delta=lora_delta,
+                    )
+                )
             return write_vram_bytes(
                 bf16_matrix_to_rowwise_i8(reader.read_raw(name), meta["shape"], lora_delta=lora_delta)
             )
