@@ -110,8 +110,15 @@ def i8_matrix_packed_bytes(shape: list[int]) -> int:
     return align_up(m * k, 64) + 4 * m
 
 
-def bf16_matrix_to_rowwise_i8(raw: bytes, shape: list[int]) -> bytes:
+def bf16_matrix_to_rowwise_i8(
+    raw: bytes,
+    shape: list[int],
+    lora_delta: tuple[bytes, list[int], str, bytes, list[int], str, float] | None = None,
+) -> bytes:
     """Quantize a 2D BF16 matrix [M, K] into row-wise INT8 (S8) + trailing FP32 scales.
+
+    Optionally folds a low-rank PEFT LoRA `(lora_A, lora_B, scale)` directly in FP32
+    (`W' = W + scale * (B @ A)`) prior to symmetric row-wise INT8 quantization.
 
     Layout (all from single base VA `W`):
       [0 .. M*K)                : int8[M, K] symmetric [-127, 127] (7-bit mantissa)
@@ -119,9 +126,28 @@ def bf16_matrix_to_rowwise_i8(raw: bytes, shape: list[int]) -> bytes:
     """
     import torch
 
+    def _to_f32(buf: bytes, shp: list[int], dt: str) -> "torch.Tensor":
+        tmap = {"BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32}
+        if dt not in tmap:
+            raise ValueError(f"unsupported LoRA tensor dtype: {dt}")
+        return torch.frombuffer(bytearray(buf), dtype=tmap[dt]).reshape(*shp).to(torch.float32)
+
     assert len(shape) == 2, f"expected 2D matrix, got {shape}"
     m, k = int(shape[0]), int(shape[1])
     w = torch.frombuffer(bytearray(raw), dtype=torch.bfloat16).reshape(m, k).to(torch.float32)
+    if lora_delta is not None:
+        a_raw, a_shp, a_dt, b_raw, b_shp, b_dt, scale = lora_delta
+        a = _to_f32(a_raw, a_shp, a_dt)
+        b = _to_f32(b_raw, b_shp, b_dt)
+        delta = (b @ a) * scale
+        rms = float(delta.square().mean().sqrt().item())
+        max_abs = float(delta.abs().max().item())
+        w.add_(delta)
+        print(
+            f"[pack]   folded lm_head LoRA (r={a_shp[0]}, scale={scale:.4f}): "
+            f"rms_delta={rms:.6f}, max_abs_delta={max_abs:.6f}",
+            flush=True,
+        )
     amax = w.abs().amax(dim=1).clamp(min=1e-12)
     scales = (amax / 127.0).to(torch.float32)
     w_q = torch.round(w / scales.unsqueeze(1)).clamp(-127.0, 127.0).to(torch.int8)
@@ -129,6 +155,41 @@ def bf16_matrix_to_rowwise_i8(raw: bytes, shape: list[int]) -> bytes:
     pad = align_up(len(q_bytes), 64) - len(q_bytes)
     s_bytes = scales.contiguous().numpy().tobytes()
     return q_bytes + (b"\x00" * pad) + s_bytes
+
+
+def load_lm_head_lora(
+    lora_dir: Path, expected_shape: list[int], dry_run: bool
+) -> tuple[bytes, list[int], str, bytes, list[int], str, float] | None:
+    """Load and validate a PEFT `lm_head` LoRA (`adapter_config.json` + `adapter_model.safetensors`)."""
+    base = lora_dir / "peft" if (lora_dir / "peft" / "adapter_config.json").exists() else lora_dir
+    cfg = json.loads((base / "adapter_config.json").read_text())
+    r = int(cfg["r"])
+    alpha = float(cfg["lora_alpha"])
+    scale = alpha / float(r)
+    st_path = base / "adapter_model.safetensors"
+    with open(st_path, "rb") as fp:
+        hlen = struct.unpack("<Q", fp.read(8))[0]
+        hdr = json.loads(fp.read(hlen))
+        data_base = 8 + hlen
+        a_key = next(k for k in hdr if k.endswith("lm_head.lora_A.weight"))
+        b_key = next(k for k in hdr if k.endswith("lm_head.lora_B.weight"))
+        a_meta, b_meta = hdr[a_key], hdr[b_key]
+        m, k_dim = int(expected_shape[0]), int(expected_shape[1])
+        assert a_meta["shape"] == [r, k_dim], f"bad lora_A shape {a_meta['shape']}, want {[r, k_dim]}"
+        assert b_meta["shape"] == [m, r], f"bad lora_B shape {b_meta['shape']}, want {[m, r]}"
+        if dry_run:
+            print(
+                f"[pack] DRY-RUN validated lm_head LoRA from {base} (r={r}, alpha={alpha}, scale={scale:.4f})",
+                flush=True,
+            )
+            return None
+        s, e = a_meta["data_offsets"]
+        fp.seek(data_base + s)
+        a_raw = fp.read(e - s)
+        s, e = b_meta["data_offsets"]
+        fp.seek(data_base + s)
+        b_raw = fp.read(e - s)
+    return (a_raw, a_meta["shape"], a_meta["dtype"], b_raw, b_meta["shape"], b_meta["dtype"], scale)
 
 
 class SafetensorsReader:
@@ -328,6 +389,7 @@ def pack_model(
     out_path: Path | None,
     dflash2_dir: Path | None = None,
     loop_adapter_dir: Path | None = None,
+    lm_head_lora_dir: Path | None = None,
     dry_run: bool = False,
 ) -> None:
     t0 = time.monotonic()
@@ -421,13 +483,15 @@ def pack_model(
             vram_cur = off + total
             return off
 
-        def write_vram_i8(name: str) -> int:
+        def write_vram_i8(name: str, lora_delta=None) -> int:
             nonlocal tensors_checked
             tensors_checked += 1
             meta = reader.meta(name)
             if dry_run:
                 return account_vram_size(i8_matrix_packed_bytes(meta["shape"]))
-            return write_vram_bytes(bf16_matrix_to_rowwise_i8(reader.read_raw(name), meta["shape"]))
+            return write_vram_bytes(
+                bf16_matrix_to_rowwise_i8(reader.read_raw(name), meta["shape"], lora_delta=lora_delta)
+            )
 
         mode_str = "DRY-RUN validating" if dry_run else "packing"
         print(
@@ -440,7 +504,12 @@ def pack_model(
         )
         final_hc_down = write_vram_i8("model.language_model.hyper_connection_mixer.input_mix_weight_down.weight")
         final_hc_up = write_vram_i8("model.language_model.hyper_connection_mixer.input_mix_weight_up.weight")
-        lm_head = write_vram_i8("lm_head.weight")
+        lm_head_lora = (
+            load_lm_head_lora(lm_head_lora_dir, reader.meta("lm_head.weight")["shape"], dry_run)
+            if lm_head_lora_dir is not None
+            else None
+        )
+        lm_head = write_vram_i8("lm_head.weight", lora_delta=lm_head_lora)
 
         ple_key_proj = write_vram_tensor(ple_pref + "key_proj.weight")
         ple_value_proj = write_vram_tensor(ple_pref + "value_proj.weight")
@@ -928,6 +997,12 @@ def main() -> int:
     ap.add_argument("--dflash2", type=Path, default=None, help="Optional DFlash2 drafter directory")
     ap.add_argument("--loop-adapter", type=Path, default=None, help="Optional Looped-Qwen4 MLX sidecar directory")
     ap.add_argument(
+        "--lm-head-lora",
+        type=Path,
+        default=None,
+        help="Optional PEFT lm_head-only LoRA directory (e.g. LPFchan Multilingual-Fix v3.1) folded in FP32 before INT8 quant",
+    )
+    ap.add_argument(
         "--dry-run",
         action="store_true",
         help="Validate all safetensors keys/shapes and print exact VRAM budgets without writing output",
@@ -952,7 +1027,14 @@ def main() -> int:
         ap.error("--src is required (or use --upgrade-v5-to-v6)")
     if not args.dry_run and args.out is None:
         ap.error("--out is required unless --dry-run is set")
-    pack_model(args.src, args.out, args.dflash2, args.loop_adapter, dry_run=args.dry_run)
+    pack_model(
+        args.src,
+        args.out,
+        args.dflash2,
+        args.loop_adapter,
+        lm_head_lora_dir=args.lm_head_lora,
+        dry_run=args.dry_run,
+    )
     return 0
 
 
