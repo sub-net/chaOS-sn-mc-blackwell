@@ -13,19 +13,41 @@ mod vit;
 use core::mem::size_of;
 
 use chaos::gb202::exec::ExecError;
-use chaos::gb202::runtime::{BlackwellRuntime, GraphSlice};
+use chaos::gb202::runtime::{BlackwellRuntime, GraphSlice, MAX_BATCH_QMDS};
 use chaos::kprintln;
 use chaos::pci::MmioRegion;
 use inference::format::{DF2_NUM_LAYERS, LOOP_MAX_PASSES, ModelHeader};
 use inference::kernels::{
     DF2_DRAFT_VOCAB_N, KernelBundle, KernelId, KernelMeta, MAX_BATCH_SLOTS, MbBatchDesc,
-    NUM_KERNELS, PREFILL_MAX_BATCH, PBBf16Gemm, PBI8Gemm, PBNvfp4Gemm1W, PBNvfp4Swiglu1W,
-    PBQuantI8, PBf16Matvec, PHcNorm, PI8Matvec, PInitResHc, df, param_bytes, scratch, vis,
+    NUM_KERNELS, PREFILL_MAX_BATCH, PBBf16Gemm, PBI8Gemm, PBInitResHc, PBNvfp4Gemm1W,
+    PBNvfp4Swiglu1W, PBQuantI8, PBf16Matvec, PHcNorm, PI8Matvec, PInitResHc, df, param_bytes,
+    scratch, vis,
 };
 
 use self::dflash2::{DfConfig, DfDraftMode};
-use self::layers::BodyKind;
+use self::layers::{BatchLayerKind, BodyKind};
 use self::prefill_large::PfArena;
+
+struct StageProbes {
+    init_res: GraphSlice,
+    hc: GraphSlice,
+    gdn_base: GraphSlice,
+    gdn_lora: Option<GraphSlice>,
+    qsa: GraphSlice,
+    moe_base: GraphSlice,
+    moe_lora: Option<GraphSlice>,
+    mixer: Option<GraphSlice>,
+}
+
+#[derive(Default, Clone, Copy)]
+struct StageTimings {
+    hc_ns: u64,
+    gdn_ns: u64,
+    qsa_ns: u64,
+    moe_ns: u64,
+    lora_ns: u64,
+    mixer_ns: u64,
+}
 
 /// NVFP4 QSA KV cache row stride per `(kv_head, token)` for `head_dim=256`:
 /// 128 B packed `e2m1x2` + 32 B FP16 block scales (16 blocks of 16 elements) = 160 B (3.2x smaller than BF16).
@@ -1316,6 +1338,277 @@ impl Qwen4Engine {
         Ok(gi as u32)
     }
 
+    fn seed_probe_pairs_bf16(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        dst_va: u64,
+        n_toks: u32,
+        hidden_size: u32,
+    ) -> Result<(), ExecError> {
+        let tok_bytes = (hidden_size as usize) * 4; // 2 * H BF16s (embed + ple)
+        let seed_toks = (n_toks as usize).min(32);
+        let mut buf = [0u8; 16_384];
+        let mut rng = 0x9E37_79B9u32;
+        let total_seed_bytes = seed_toks * tok_bytes;
+        let mut off = 0usize;
+        while off < total_seed_bytes {
+            let chunk = (total_seed_bytes - off).min(buf.len());
+            let mut i = 0usize;
+            while i + 1 < chunk {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                // Deterministic uniform [-0.5, +0.5] encoded as BF16
+                let frac = ((rng >> 8) as f32) * (1.0 / 16_777_216.0) - 0.5;
+                let bf16 = (frac.to_bits() >> 16) as u16;
+                let le = bf16.to_le_bytes();
+                buf[i] = le[0];
+                buf[i + 1] = le[1];
+                i += 2;
+            }
+            self.rt.upload_vram_dma(bar0, bar1, dst_va + off as u64, &buf[..chunk])?;
+            off += chunk;
+        }
+        let mut filled = total_seed_bytes as u64;
+        let total_bytes = (n_toks as u64) * (tok_bytes as u64);
+        while filled < total_bytes {
+            let copy_len = filled.min(total_bytes - filled);
+            self.rt.copy_vram_dma_batch(bar0, bar1, &[(dst_va + filled, dst_va, copy_len)])?;
+            filled += copy_len;
+        }
+        Ok(())
+    }
+
+    fn time_stage_probes(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        p: &StageProbes,
+    ) -> Result<StageTimings, ExecError> {
+        let run4 = |rt: &mut BlackwellRuntime, s: GraphSlice| -> Result<u64, ExecError> {
+            let _ = rt.submit_slices_and_wait(bar0, bar1, &[s], 1_000_000_000)?;
+            let dt = rt.submit_slices_and_wait(bar0, bar1, &[s, s, s, s], 4_000_000_000)?;
+            Ok(dt / 4)
+        };
+        let _ = self.rt.submit_slices_and_wait(bar0, bar1, &[p.init_res, p.hc], 1_000_000_000)?;
+        let hc_ns = run4(&mut self.rt, p.hc)?;
+        let gdn_ns = run4(&mut self.rt, p.gdn_base)?;
+        let gdn_lora_ns = match p.gdn_lora {
+            Some(s) => run4(&mut self.rt, s)?.saturating_sub(gdn_ns),
+            None => 0,
+        };
+        let qsa_ns = run4(&mut self.rt, p.qsa)?;
+        // Refresh HC output right before MoE so the router sees realistic non-zero activations.
+        let _ = self.rt.submit_slices_and_wait(bar0, bar1, &[p.init_res, p.hc], 1_000_000_000)?;
+        let moe_ns = run4(&mut self.rt, p.moe_base)?;
+        let moe_lora_ns = match p.moe_lora {
+            Some(s) => run4(&mut self.rt, s)?.saturating_sub(moe_ns),
+            None => 0,
+        };
+        let mixer_ns = match p.mixer {
+            Some(s) => run4(&mut self.rt, s)?,
+            None => 0,
+        };
+        Ok(StageTimings {
+            hc_ns,
+            gdn_ns,
+            qsa_ns,
+            moe_ns,
+            lora_ns: gdn_lora_ns.saturating_add(moe_lora_ns),
+            mixer_ns,
+        })
+    }
+
+    fn record_ver8_stage_probes(
+        &mut self,
+        hdr: &ModelHeader,
+        gdn_li: usize,
+        qsa_li: usize,
+        loop_depth: usize,
+    ) -> Result<Option<StageProbes>, ExecError> {
+        if self.recorded_qmds + 200 > MAX_BATCH_QMDS {
+            return Ok(None);
+        }
+        let wb = self.weights_va;
+        let sb = self.scratch_va;
+        let bp = sb + scratch::SCALAR_BATCH;
+        let h = hdr.hidden_size;
+        let l_gdn = &hdr.layers[gdn_li];
+        let l_qsa = &hdr.layers[qsa_li];
+        let lora = if loop_depth > 1 { Self::lora_for_core(hdr, gdn_li) } else { None };
+        let has_mixer = loop_depth > 1 && hdr.loop_adapter.num_mixers > 0;
+
+        let s = self.begin_pdl_slice();
+        self.push_k(
+            KernelId::BInitResHc,
+            [h.div_ceil(256), PREFILL_MAX_BATCH as u32, 1],
+            [256, 1, 1],
+            &PBInitResHc {
+                res_hc: sb + scratch::B_RES_HC,
+                ple_emb: sb + scratch::B_PLE_EMB,
+                pairs_bf16: sb + scratch::B_PAIRS_BF16,
+                batch_ptr: bp,
+                hidden_size: h,
+            },
+            true,
+        )?;
+        let init_res = self.end_pdl_slice(s)?;
+
+        let s = self.begin_pdl_slice();
+        self.record_b_hc_block(
+            hdr,
+            wb + l_gdn.mlp_hc_norm,
+            wb + l_gdn.mlp_hc_down,
+            wb + l_gdn.mlp_hc_up,
+            Some(wb + l_gdn.mlp_hc_inject),
+            sb + scratch::B_MOE_X_H16,
+        )?;
+        let hc = self.end_pdl_slice(s)?;
+
+        let s = self.begin_pdl_slice();
+        self.record_b_gdn_attn(hdr, l_gdn, 0, None)?;
+        let gdn_base = self.end_pdl_slice(s)?;
+
+        let gdn_lora = if lora.is_some() {
+            let s = self.begin_pdl_slice();
+            self.record_b_gdn_attn(hdr, l_gdn, 0, lora)?;
+            Some(self.end_pdl_slice(s)?)
+        } else {
+            None
+        };
+
+        let s = self.begin_pdl_slice();
+        self.record_b_qsa_attn(hdr, l_qsa, 0, None)?;
+        let qsa = self.end_pdl_slice(s)?;
+
+        let s = self.begin_pdl_slice();
+        self.record_b_moe_block(hdr, BatchLayerKind::Prefill, l_gdn, None)?;
+        let moe_base = self.end_pdl_slice(s)?;
+
+        let moe_lora = if lora.is_some() {
+            let s = self.begin_pdl_slice();
+            self.record_b_moe_block(hdr, BatchLayerKind::Prefill, l_gdn, lora)?;
+            Some(self.end_pdl_slice(s)?)
+        } else {
+            None
+        };
+
+        let mixer = if has_mixer {
+            let s = self.begin_pdl_slice();
+            self.record_loop_mixer(hdr, 0, 0, sb + scratch::B_RES_HC, true)?;
+            Some(self.end_pdl_slice(s)?)
+        } else {
+            None
+        };
+
+        Ok(Some(StageProbes {
+            init_res,
+            hc,
+            gdn_base,
+            gdn_lora,
+            qsa,
+            moe_base,
+            moe_lora,
+            mixer,
+        }))
+    }
+
+    fn record_pf_stage_probes(
+        &mut self,
+        hdr: &ModelHeader,
+        gdn_li: usize,
+        qsa_li: usize,
+        loop_depth: usize,
+    ) -> Result<Option<StageProbes>, ExecError> {
+        if self.pf.cap == 0 || self.recorded_qmds + 200 > MAX_BATCH_QMDS {
+            return Ok(None);
+        }
+        let wb = self.weights_va;
+        let bp = self.scratch_va + scratch::SCALAR_BATCH;
+        let pf = self.pf;
+        let cap = pf.cap;
+        let h = hdr.hidden_size;
+        let l_gdn = &hdr.layers[gdn_li];
+        let l_qsa = &hdr.layers[qsa_li];
+        let lora = if loop_depth > 1 { Self::lora_for_core(hdr, gdn_li) } else { None };
+        let has_mixer = loop_depth > 1 && hdr.loop_adapter.num_mixers > 0;
+
+        let s = self.begin_pdl_slice();
+        self.push_k(
+            KernelId::BInitResHc,
+            [h.div_ceil(256), cap, 1],
+            [256, 1, 1],
+            &PBInitResHc {
+                res_hc: pf.res_hc,
+                ple_emb: pf.ple_emb,
+                pairs_bf16: pf.pairs_bf16,
+                batch_ptr: bp,
+                hidden_size: h,
+            },
+            true,
+        )?;
+        let init_res = self.end_pdl_slice(s)?;
+
+        let s = self.begin_pdl_slice();
+        self.record_pf_large_hc(
+            hdr,
+            wb + l_gdn.mlp_hc_norm,
+            wb + l_gdn.mlp_hc_down,
+            wb + l_gdn.mlp_hc_up,
+            wb + l_gdn.mlp_hc_inject,
+            pf.moe_x_h16,
+        )?;
+        let hc = self.end_pdl_slice(s)?;
+
+        let s = self.begin_pdl_slice();
+        self.record_pf_large_gdn(hdr, l_gdn, 0, None)?;
+        let gdn_base = self.end_pdl_slice(s)?;
+
+        let gdn_lora = if lora.is_some() {
+            let s = self.begin_pdl_slice();
+            self.record_pf_large_gdn(hdr, l_gdn, 0, lora)?;
+            Some(self.end_pdl_slice(s)?)
+        } else {
+            None
+        };
+
+        let s = self.begin_pdl_slice();
+        self.record_pf_large_qsa(hdr, l_qsa, 0, None)?;
+        let qsa = self.end_pdl_slice(s)?;
+
+        let s = self.begin_pdl_slice();
+        self.record_pf_large_moe(hdr, l_gdn, None)?;
+        let moe_base = self.end_pdl_slice(s)?;
+
+        let moe_lora = if lora.is_some() {
+            let s = self.begin_pdl_slice();
+            self.record_pf_large_moe(hdr, l_gdn, lora)?;
+            Some(self.end_pdl_slice(s)?)
+        } else {
+            None
+        };
+
+        let mixer = if has_mixer {
+            let s = self.begin_pdl_slice();
+            self.record_pf_large_mixer(hdr, 0, 0)?;
+            Some(self.end_pdl_slice(s)?)
+        } else {
+            None
+        };
+
+        Ok(Some(StageProbes {
+            init_res,
+            hc,
+            gdn_base,
+            gdn_lora,
+            qsa,
+            moe_base,
+            moe_lora,
+            mixer,
+        }))
+    }
+
     /// Handle `MsgType::ModelFinalize`: pre-record all hardware-chained `sm_120a` graphs into GDDR7.
     pub fn finalize_graph(
         &mut self,
@@ -1400,6 +1693,25 @@ impl Qwen4Engine {
             self.vit_body = self.record_vit_body()?;
         }
 
+        // --- Zero-overhead boot-only per-stage GPU micro-profiler probes (not stored on self) ---
+        let num_layers = hdr.num_layers as usize;
+        let core_start = if loop_depth > 1 { hdr.loop_adapter.core_start as usize } else { 0 };
+        let core_end = if loop_depth > 1 {
+            (hdr.loop_adapter.core_end as usize).min(num_layers)
+        } else {
+            num_layers
+        };
+        let probe_gdn_li = (core_start..core_end)
+            .find(|&li| !hdr.is_full_attn(li) && Self::lora_for_core(&hdr, li).is_some())
+            .or_else(|| (0..num_layers).find(|&li| !hdr.is_full_attn(li)))
+            .unwrap_or(0);
+        let probe_qsa_li = (core_start..core_end)
+            .find(|&li| hdr.is_full_attn(li))
+            .or_else(|| (0..num_layers).find(|&li| hdr.is_full_attn(li)))
+            .unwrap_or(0);
+        let ver8_probes = self.record_ver8_stage_probes(&hdr, probe_gdn_li, probe_qsa_li, loop_depth)?;
+        let pf_probes = self.record_pf_stage_probes(&hdr, probe_gdn_li, probe_qsa_li, loop_depth)?;
+
         let qmd_count = self.recorded_qmds;
 
         // Sync all QMD + CB0 descriptors ONCE into GDDR7 VRAM!
@@ -1432,7 +1744,16 @@ impl Qwen4Engine {
             dt_t1_dec = self.rt.submit_slices_and_wait(bar0, bar1, &[self.decode_body_t1, self.decode_head], 500_000_000)?;
             dt_t1_vb = self.rt.submit_slices_and_wait(bar0, bar1, &[self.prefill_batch_t1], 2_000_000_000)?;
         }
+        let ver8_breakdown = if let Some(ref probes) = ver8_probes {
+            self.seed_probe_pairs_bf16(bar0, bar1, sb + scratch::B_PAIRS_BF16, 8, hdr.hidden_size)?;
+            let pkt8 = Self::make_scalar_pkt(0, 0.0, 1, 8, u32::from(self.df_enabled), 4, 4, 0);
+            self.rt.upload_vram_dma(bar0, bar1, sb + scratch::SCALARS, &pkt8)?;
+            Some(self.time_stage_probes(bar0, bar1, probes)?)
+        } else {
+            None
+        };
         let mut dt_pf_large = 0u64;
+        let mut pf_breakdown = None;
         if self.pf.cap > 0 {
             let mut desc = MbBatchDesc {
                 batch_size: 1,
@@ -1451,6 +1772,10 @@ impl Qwen4Engine {
                 ],
             )?;
             dt_pf_large = self.rt.submit_slices_and_wait(bar0, bar1, &[self.pf_large_body], 4_000_000_000)?;
+            if let Some(ref probes) = pf_probes {
+                self.seed_probe_pairs_bf16(bar0, bar1, self.pf.pairs_bf16, self.pf.cap, hdr.hidden_size)?;
+                pf_breakdown = Some(self.time_stage_probes(bar0, bar1, probes)?);
+            }
         }
         self.rt.memset_vram_dma(bar0, bar1, self.gdn_s_va, self.gdn_s_bytes, 0)?;
         self.rt.memset_vram_dma(bar0, bar1, self.gdn_conv_va, self.gdn_conv_bytes, 0)?;
@@ -1461,6 +1786,28 @@ impl Qwen4Engine {
                 self.pf.cap,
                 dt_pf_large / 1000,
                 if dt_pf_large > 0 { (self.pf.cap as u64) * 1_000_000_000 / dt_pf_large } else { 0 },
+            );
+        }
+        if let Some(b) = ver8_breakdown {
+            kprintln!(
+                "[q4]   GPU breakdown (ver8 1L):     hc={}us gdn={}us qsa={}us moe={}us lora={}us mixer={}us",
+                b.hc_ns / 1000,
+                b.gdn_ns / 1000,
+                b.qsa_ns / 1000,
+                b.moe_ns / 1000,
+                b.lora_ns / 1000,
+                b.mixer_ns / 1000,
+            );
+        }
+        if let Some(b) = pf_breakdown {
+            kprintln!(
+                "[q4]   GPU breakdown (pf_large 1L): hc={}us gdn={}us qsa={}us moe={}us lora={}us mixer={}us",
+                b.hc_ns / 1000,
+                b.gdn_ns / 1000,
+                b.qsa_ns / 1000,
+                b.moe_ns / 1000,
+                b.lora_ns / 1000,
+                b.mixer_ns / 1000,
             );
         }
 

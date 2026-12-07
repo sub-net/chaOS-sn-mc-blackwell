@@ -5,7 +5,7 @@ use core::mem::size_of;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHQ4KERN";
 pub const KERNEL_VERSION: u32 = 1;
-pub const NUM_KERNELS: usize = 108;
+pub const NUM_KERNELS: usize = 112;
 pub const PREFILL_MAX_BATCH: usize = 32;
 pub const MAX_BATCH_SLOTS: usize = 8;
 
@@ -151,6 +151,10 @@ pub enum KernelId {
     LoraUpAddR16 = 105,
     TcLoraDownR16 = 106,
     TcLoraUpAddR16 = 107,
+    B8MoeNvfp4GateUp = 108,
+    B8MoeNvfp4DownHc = 109,
+    LoopCopyNormHc = 110,
+    TcBf16SplitKReduce = 111,
 }
 
 impl KernelId {
@@ -176,6 +180,8 @@ impl KernelId {
                 | Self::BMoeRouterTopk8
                 | Self::BMoeNvfp4GateUp
                 | Self::BMoeNvfp4DownHc
+                | Self::B8MoeNvfp4GateUp
+                | Self::B8MoeNvfp4DownHc
                 | Self::BSharedGateUpSilu
                 | Self::BMoeGroupExperts
                 | Self::BMoeReduceHc
@@ -214,6 +220,7 @@ impl KernelId {
                 | Self::VitFlashAttn
                 | Self::VitF32ToBf16
                 | Self::LoopCopyHc
+                | Self::LoopCopyNormHc
                 | Self::LoopEntryPrep
                 | Self::LoopEntryFinish
                 | Self::LoopMixerPrep
@@ -230,6 +237,7 @@ impl KernelId {
                 | Self::DfSwigluQuant
                 | Self::TcI8Gemm
                 | Self::TcBf16Gemm
+                | Self::TcBf16SplitKReduce
                 | Self::PHcMixQuant
                 | Self::PMoeGroupCsr
                 | Self::PMoeNvfp4GateUp
@@ -1578,7 +1586,23 @@ pub struct PTcBf16Gemm {
     pub k: u32,
     pub act_mode: u32,
     pub scale: f32,
+    pub x_scale_vec: u64,
 }
+const _: () = assert!(size_of::<PTcBf16Gemm>() <= 128);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PTcBf16SplitKReduce {
+    pub out: u64,
+    pub partials: u64,
+    pub batch_ptr: u64,
+    pub m: u32,
+    pub split_k: u32,
+    pub act_mode: u32,
+    pub scale: f32,
+    pub dst_bf16: u32,
+}
+const _: () = assert!(size_of::<PTcBf16SplitKReduce>() <= 128);
 
 #[repr(C)]
 #[derive(Clone, Copy)]

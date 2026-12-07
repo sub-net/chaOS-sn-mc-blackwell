@@ -133,6 +133,10 @@ KERNEL_NAMES = [
     "k_lora_up_add_r16",
     "k_tc_lora_down_r16",
     "k_tc_lora_up_add_r16",
+    "k_b8_moe_nvfp4_gate_up",
+    "k_b8_moe_nvfp4_down_hc",
+    "k_loop_copy_norm_hc",
+    "k_tc_bf16_splitk_reduce",
 ]
 
 

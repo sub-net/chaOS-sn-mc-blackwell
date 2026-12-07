@@ -26,7 +26,7 @@ pub(super) enum BodyKind {
 }
 
 #[derive(Clone, Copy)]
-enum BatchLayerKind {
+pub(super) enum BatchLayerKind {
     Prefill,
     MultiBatch,
 }
@@ -813,7 +813,7 @@ impl Qwen4Engine {
         Ok(())
     }
 
-    fn record_b_gdn_attn(
+    pub(super) fn record_b_gdn_attn(
         &mut self,
         hdr: &ModelHeader,
         l: &LayerOffsets,
@@ -883,7 +883,7 @@ impl Qwen4Engine {
         self.push_b_gemm_hc_combine(hdr, wb + l.attn[8], gdn_v_dim, 7, lora)
     }
 
-    fn record_b_qsa_attn(
+    pub(super) fn record_b_qsa_attn(
         &mut self,
         hdr: &ModelHeader,
         l: &LayerOffsets,
@@ -964,9 +964,10 @@ impl Qwen4Engine {
         self.push_b_gemm_hc_combine(hdr, wb + l.attn[3], q_dim, 8, lora)
     }
 
-    fn record_b_moe_block(
+    pub(super) fn record_b_moe_block(
         &mut self,
         hdr: &ModelHeader,
+        kind: BatchLayerKind,
         l: &LayerOffsets,
         lora: Option<&LoopLayerLoraOffsets>,
     ) -> Result<(), ExecError> {
@@ -1083,8 +1084,12 @@ impl Qwen4Engine {
             self.push_lora_down_multi_r16_at(sb + scratch::LORA_Z, 2048, sb + scratch::B_SH_MID, 0, shared_inter, 0, bp, PREFILL_MAX_BATCH as u32, specs, true)?;
             self.push_lora_up_multi_r16_at(sb + scratch::LORA_Z, 2048, bp, PREFILL_MAX_BATCH as u32, specs, true)?;
         }
+        let (gate_up_k, down_hc_k) = match kind {
+            BatchLayerKind::Prefill => (KernelId::B8MoeNvfp4GateUp, KernelId::B8MoeNvfp4DownHc),
+            BatchLayerKind::MultiBatch => (KernelId::BMoeNvfp4GateUp, KernelId::BMoeNvfp4DownHc),
+        };
         self.push_k(
-            KernelId::BMoeNvfp4GateUp,
+            gate_up_k,
             [moe_inter / 32, 256, 1],
             [64, 1, 1],
             &PBMoeNvfp4GateUp {
@@ -1104,7 +1109,7 @@ impl Qwen4Engine {
             true,
         )?;
         self.push_k(
-            KernelId::BMoeNvfp4DownHc,
+            down_hc_k,
             [h / 64, 256, 1],
             [128, 1, 1],
             &PBMoeNvfp4DownHc {
@@ -1289,6 +1294,29 @@ impl Qwen4Engine {
         )
     }
 
+    pub(super) fn record_loop_copy_norm_hc(
+        &mut self,
+        hdr: &ModelHeader,
+        dst: u64,
+        src: u64,
+        batch_ptr: u64,
+        max_b: u32,
+    ) -> Result<(), ExecError> {
+        let h = hdr.hidden_size;
+        self.push_k(
+            KernelId::LoopCopyNormHc,
+            [4, max_b, 1],
+            [128, 1, 1],
+            &PLoopCopyHc {
+                dst,
+                src,
+                batch_ptr,
+                hidden_size: h,
+            },
+            true,
+        )
+    }
+
     fn record_loop_workspace_entry(
         &mut self,
         hdr: &ModelHeader,
@@ -1310,7 +1338,7 @@ impl Qwen4Engine {
         self.push_k(
             KernelId::LoopEntryPrep,
             [4, max_b, 1],
-            [256, 1, 1],
+            [128, 1, 1],
             &PLoopEntryPrep {
                 cat_out: sb + scratch::LOOP_CAT,
                 s_hat_out: sb + scratch::LOOP_S_HAT,
@@ -1335,7 +1363,7 @@ impl Qwen4Engine {
         self.push_k(
             KernelId::LoopEntryFinish,
             [4, max_b, 1],
-            [256, 1, 1],
+            [128, 1, 1],
             &PLoopEntryFinish {
                 res_hc,
                 anchor: sb + scratch::LOOP_ANCHOR,
@@ -1352,7 +1380,7 @@ impl Qwen4Engine {
         )
     }
 
-    fn record_loop_mixer(
+    pub(super) fn record_loop_mixer(
         &mut self,
         hdr: &ModelHeader,
         extra_pass: usize,
@@ -1374,7 +1402,7 @@ impl Qwen4Engine {
         self.push_k(
             KernelId::LoopMixerPrep,
             [4, max_b, 1],
-            [256, 1, 1],
+            [128, 1, 1],
             &PLoopMixerPrep {
                 u_out: sb + scratch::LOOP_CAT,
                 s_prev: sb + scratch::LOOP_S_PREV,
@@ -1394,7 +1422,7 @@ impl Qwen4Engine {
         self.push_k(
             KernelId::LoopMixerFinish,
             [4, max_b, 1],
-            [256, 1, 1],
+            [128, 1, 1],
             &PLoopMixerFinish {
                 res_hc,
                 delta: sb + scratch::LOOP_DELTA,
@@ -1699,7 +1727,7 @@ impl Qwen4Engine {
             Some(wb + l.mlp_hc_inject),
             sb + scratch::B_MOE_X_H16,
         )?;
-        self.record_b_moe_block(hdr, l, lora)?;
+        self.record_b_moe_block(hdr, kind, l, lora)?;
         self.maybe_record_tap(
             hdr,
             li,
@@ -1813,7 +1841,7 @@ impl Qwen4Engine {
                 self.record_body_layer(hdr, kind, li, is_final, lora, &mut gdn_idx, &mut qsa_idx)?;
             }
             if pass + 1 < depth {
-                self.record_loop_copy_hc(hdr, sb + scratch::LOOP_S_PREV, res_hc, loop_bp, loop_max_b)?;
+                self.record_loop_copy_norm_hc(hdr, sb + scratch::LOOP_S_PREV, res_hc, loop_bp, loop_max_b)?;
             }
         }
         for li in core_end..num_layers {

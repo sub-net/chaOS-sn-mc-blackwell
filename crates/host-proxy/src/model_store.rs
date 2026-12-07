@@ -1224,6 +1224,43 @@ impl ShmClient {
         Ok((sampled, total_gpu_ns, prev2, prev1))
     }
 
+    /// Plan sorted semantic checkpoint boundaries strictly inside `(cur_pos .. n_tok)` within `prefix_max_seq`.
+    /// Avoids fixed 2K/4K stride checkpoints so one long prompt doesn't thrash all LRU prefix slots.
+    pub fn plan_prefix_checkpoints(
+        &self,
+        cur_pos: usize,
+        n_tok: usize,
+        split_points: &[usize],
+        min_prompt_len: usize,
+    ) -> Vec<usize> {
+        if self.prefix_slots.is_empty() || n_tok < min_prompt_len {
+            return Vec::new();
+        }
+        let cp_cap = n_tok.saturating_sub(1).min(self.prefix_max_seq);
+        if cp_cap <= cur_pos {
+            return Vec::new();
+        }
+        let mut cps: Vec<usize> = Vec::new();
+        for &sp in split_points {
+            // Only split at intermediate checkpoints when both halves are substantial,
+            // EXCEPT always checkpoint large system/agent prefixes (`sp >= 2048`) even
+            // when the trailing user turn is short so follow-up requests get instant
+            // 2.5 ms prefix-cache hits instead of full re-prefill.
+            if sp >= 64
+                && sp >= cur_pos.saturating_add(512)
+                && (cp_cap >= sp.saturating_add(256) || (sp >= 2048 && cp_cap > sp))
+            {
+                cps.push(sp);
+            }
+        }
+        if cp_cap >= min_prompt_len && cp_cap > cur_pos {
+            cps.push(cp_cap);
+        }
+        cps.sort_unstable();
+        cps.dedup();
+        cps
+    }
+
     /// Prefill `tokens` with GDDR7 prefix-cache lookup, restore, and semantic boundary checkpointing.
     #[allow(clippy::too_many_arguments)]
     pub fn prefill_cached(
@@ -1248,28 +1285,7 @@ impl ShmClient {
             self.restore_or_reset_slot0(best, eos_id, temperature, seed, loop_depth)?;
 
         // 2. Build sorted semantic checkpoint boundaries strictly inside `(cur_pos .. n_tok)` within `prefix_max_seq`.
-        // Avoid fixed 2K/4K stride checkpoints so one long prompt doesn't thrash all LRU prefix slots.
-        let mut cps: Vec<usize> = Vec::new();
-        let cp_cap = (n_tok - 1).min(self.prefix_max_seq);
-        if !self.prefix_slots.is_empty() && n_tok >= 32 && cp_cap > cur_pos {
-            for &sp in split_points {
-                // Only split at intermediate checkpoints when both halves are substantial,
-                // EXCEPT always checkpoint large system/agent prefixes (`sp >= 2048`) even
-                // when the trailing user turn is short so follow-up requests get instant
-                // 2.5 ms prefix-cache hits instead of full re-prefill.
-                if sp >= 64
-                    && sp >= cur_pos.saturating_add(512)
-                    && (cp_cap >= sp.saturating_add(256) || (sp >= 2048 && cp_cap > sp))
-                {
-                    cps.push(sp);
-                }
-            }
-            if cp_cap >= 32 && cp_cap > cur_pos {
-                cps.push(cp_cap);
-            }
-            cps.sort_unstable();
-            cps.dedup();
-        }
+        let cps = self.plan_prefix_checkpoints(cur_pos, n_tok, split_points, 32);
 
         // 3. Prefill up to each semantic checkpoint and save snapshot in GDDR7.
         let use_t1 = loop_depth == 1 || !model.has_loop_adapter();

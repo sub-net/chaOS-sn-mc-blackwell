@@ -67,6 +67,8 @@ enum SlotPhase {
         cached_tokens: usize,
         restore_ns: u64,
         prefill_gpu_ns: u64,
+        checkpoints: Vec<usize>,
+        cp_idx: usize,
     },
     Decode {
         last_tok: u32,
@@ -514,6 +516,16 @@ impl Scheduler {
                 (0, job.eos_id, job.eos_id, 0, 0)
             }
         };
+        let checkpoints = if job.vision.is_none() {
+            self.client.plan_prefix_checkpoints(
+                start_idx,
+                job.prompt_tokens.len(),
+                &job.split_points,
+                256,
+            )
+        } else {
+            Vec::new()
+        };
         let committed = job.prompt_tokens[..start_idx].to_vec();
         let drafter = make_job_drafter(
             &job.prompt_tokens, job.max_tokens, self.digit0, self.host_draft_enabled,
@@ -527,6 +539,8 @@ impl Scheduler {
                 cached_tokens: cached,
                 restore_ns: r_ns,
                 prefill_gpu_ns: 0,
+                checkpoints,
+                cp_idx: 0,
             },
             prev2: p2,
             prev1: p1,
@@ -634,18 +648,28 @@ impl Scheduler {
         let mut remove_it = false;
         {
             let aj = &mut self.active[pidx];
-            let SlotPhase::Prefill { next_idx, cached_tokens, restore_ns, mut prefill_gpu_ns } = aj.phase else {
-                unreachable!()
+            let (next_idx, cached_tokens, restore_ns, next_cp) = match &aj.phase {
+                SlotPhase::Prefill {
+                    next_idx,
+                    cached_tokens,
+                    restore_ns,
+                    checkpoints,
+                    cp_idx,
+                    ..
+                } => (*next_idx, *cached_tokens, *restore_ns, checkpoints.get(*cp_idx).copied()),
+                SlotPhase::Decode { .. } => unreachable!(),
             };
             let plen = aj.job.prompt_tokens.len();
-            let tc_avail = plen.saturating_sub(1).saturating_sub(next_idx);
+            let target_end = next_cp.unwrap_or(plen);
+            let tc_target = next_cp.unwrap_or_else(|| plen.saturating_sub(1));
+            let tc_avail = tc_target.saturating_sub(next_idx);
             // Interleaved Tensor Core `pf_large` chunked prefill on ANY active slot!
             // Cap to 512 tokens while decoders are streaming to bound inter-token latency (~70-100 ms),
             // or full `pf_cap` when only prefillers are active.
             if pf_cap >= 96 && tc_avail >= 96 {
                 let tc_chunk = if has_active_decoders { pf_cap.min(512) } else { pf_cap };
                 let end = next_idx + tc_avail.min(tc_chunk);
-                let skip_df = (plen - end) > inference::format::DF2_WINDOW as usize;
+                let skip_df = target_end.saturating_sub(end) > inference::format::DF2_WINDOW as usize;
                 match self.client.step_slot_pf_large(
                     &self.model,
                     aj.slot_id,
@@ -659,13 +683,27 @@ impl Scheduler {
                         aj.prev2 = np2;
                         aj.prev1 = np1;
                         aj.committed_tokens.extend_from_slice(&aj.job.prompt_tokens[next_idx..end]);
-                        prefill_gpu_ns = prefill_gpu_ns.saturating_add(dt_ns);
-                        aj.phase = SlotPhase::Prefill {
-                            next_idx: end,
-                            cached_tokens,
-                            restore_ns,
+                        let SlotPhase::Prefill {
+                            next_idx: p_next_idx,
                             prefill_gpu_ns,
+                            cp_idx,
+                            ..
+                        } = &mut aj.phase
+                        else {
+                            unreachable!()
                         };
+                        *prefill_gpu_ns = prefill_gpu_ns.saturating_add(dt_ns);
+                        *p_next_idx = end;
+                        if next_cp == Some(end) {
+                            let _ = self.client.save_prefix_checkpoint_from_slot(
+                                aj.slot_id,
+                                &aj.committed_tokens,
+                                aj.job.loop_depth,
+                                aj.prev2,
+                                aj.prev1,
+                            );
+                            *cp_idx += 1;
+                        }
                     }
                     Err(e) => {
                         let _ = aj.job.tx.send(JobEvent::Error(e));
@@ -673,7 +711,7 @@ impl Scheduler {
                     }
                 }
             } else {
-                let end = (next_idx + 64).min(plen);
+                let end = (next_idx + 64).min(target_end);
                 let is_last = end == plen;
                 match self.client.step_slot_prefill(
                     &self.model, aj.slot_id, &aj.job.prompt_tokens[next_idx..end],
@@ -683,10 +721,16 @@ impl Scheduler {
                         aj.prev2 = np2;
                         aj.prev1 = np1;
                         aj.committed_tokens.extend_from_slice(&aj.job.prompt_tokens[next_idx..end]);
-                        prefill_gpu_ns = prefill_gpu_ns.saturating_add(dt_ns);
+                        let total_gpu_ns = match &mut aj.phase {
+                            SlotPhase::Prefill { prefill_gpu_ns, .. } => {
+                                *prefill_gpu_ns = prefill_gpu_ns.saturating_add(dt_ns);
+                                *prefill_gpu_ns
+                            }
+                            SlotPhase::Decode { .. } => unreachable!(),
+                        };
                         if is_last {
                             if emit_prefill_first_token(
-                                &aj.job, aj.slot_max_seq, sampled, prefill_gpu_ns, cached_tokens, restore_ns,
+                                &aj.job, aj.slot_max_seq, sampled, total_gpu_ns, cached_tokens, restore_ns,
                             ) {
                                 aj.comp_tokens = 1;
                                 aj.phase = SlotPhase::Decode { last_tok: sampled };
@@ -694,12 +738,25 @@ impl Scheduler {
                                 remove_it = true;
                             }
                         } else {
-                            aj.phase = SlotPhase::Prefill {
-                                next_idx: end,
-                                cached_tokens,
-                                restore_ns,
-                                prefill_gpu_ns,
+                            let SlotPhase::Prefill {
+                                next_idx: p_next_idx,
+                                cp_idx,
+                                ..
+                            } = &mut aj.phase
+                            else {
+                                unreachable!()
                             };
+                            *p_next_idx = end;
+                            if next_cp == Some(end) {
+                                let _ = self.client.save_prefix_checkpoint_from_slot(
+                                    aj.slot_id,
+                                    &aj.committed_tokens,
+                                    aj.job.loop_depth,
+                                    aj.prev2,
+                                    aj.prev1,
+                                );
+                                *cp_idx += 1;
+                            }
                         }
                     }
                     Err(e) => {
