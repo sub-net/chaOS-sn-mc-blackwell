@@ -8526,12 +8526,12 @@ extern "C" __global__ __launch_bounds__(256, 2) void k_p_qsa_gqa_prefill(
     uint32_t h0 = h_base + (qi0 - bi0 * q_per_kv);
     uint32_t h1 = h_base + (qi1 - bi1 * q_per_kv);
     uint32_t d_off = dh * 128u;
+    float am0 = 0.0f;
     if (qr0 < q_len_ep) {
         uint64_t g_off0 = (gate_interleaved != 0u)
             ? (static_cast<uint64_t>(bi0) * (q_dim * 2u) + static_cast<uint64_t>(h0) * 512u + 256u + d_off)
             : (static_cast<uint64_t>(bi0) * q_dim + static_cast<uint64_t>(h0) * 256u + d_off);
         float inv_l0 = 1.0f / fmaxf(l0, 1e-12f);
-        float am0 = 0.0f;
         #pragma unroll
         for (uint32_t ni = 0u; ni < 16u; ++ni) {
             uint32_t d0 = ni * 8u + t4 * 2u;
@@ -8542,16 +8542,17 @@ extern "C" __global__ __launch_bounds__(256, 2) void k_p_qsa_gqa_prefill(
             o_acc[ni][1] = y1;
             am0 = fmaxf(am0, fmaxf(fabsf(y0), fabsf(y1)));
         }
-        am0 = fmaxf(am0, __shfl_xor_sync(0xFFFFFFFFu, am0, 1));
-        am0 = fmaxf(am0, __shfl_xor_sync(0xFFFFFFFFu, am0, 2));
-        if (t4 == 0u) s_u.S[dh][qr0][0] = am0;
     }
+    am0 = fmaxf(am0, __shfl_xor_sync(0xFFFFFFFFu, am0, 1));
+    am0 = fmaxf(am0, __shfl_xor_sync(0xFFFFFFFFu, am0, 2));
+    if (qr0 < q_len_ep && t4 == 0u) s_u.S[dh][qr0][0] = am0;
+
+    float am1 = 0.0f;
     if (qr1 < q_len_ep) {
         uint64_t g_off1 = (gate_interleaved != 0u)
             ? (static_cast<uint64_t>(bi1) * (q_dim * 2u) + static_cast<uint64_t>(h1) * 512u + 256u + d_off)
             : (static_cast<uint64_t>(bi1) * q_dim + static_cast<uint64_t>(h1) * 256u + d_off);
         float inv_l1 = 1.0f / fmaxf(l1, 1e-12f);
-        float am1 = 0.0f;
         #pragma unroll
         for (uint32_t ni = 0u; ni < 16u; ++ni) {
             uint32_t d0 = ni * 8u + t4 * 2u;
@@ -8562,10 +8563,10 @@ extern "C" __global__ __launch_bounds__(256, 2) void k_p_qsa_gqa_prefill(
             o_acc[ni][3] = y1;
             am1 = fmaxf(am1, fmaxf(fabsf(y0), fabsf(y1)));
         }
-        am1 = fmaxf(am1, __shfl_xor_sync(0xFFFFFFFFu, am1, 1));
-        am1 = fmaxf(am1, __shfl_xor_sync(0xFFFFFFFFu, am1, 2));
-        if (t4 == 0u) s_u.S[dh][qr1][0] = am1;
     }
+    am1 = fmaxf(am1, __shfl_xor_sync(0xFFFFFFFFu, am1, 1));
+    am1 = fmaxf(am1, __shfl_xor_sync(0xFFFFFFFFu, am1, 2));
+    if (qr1 < q_len_ep && t4 == 0u) s_u.S[dh][qr1][0] = am1;
     __syncthreads();
 
     if (qr0 < q_len_ep) {
