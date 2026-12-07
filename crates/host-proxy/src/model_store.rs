@@ -1379,27 +1379,31 @@ impl ShmClient {
                 (p2, p1) = advance_ple(p1, tok, eos_id);
                 hist_after[k] = (p2, p1);
             }
-            let bulk = self.bulk_mut(batch * pair_bytes);
-            model.fill_token_pairs_par(&triples[..batch], bulk);
+            let pairs_len = batch * pair_bytes;
+            let bulk = self.bulk_mut(pairs_len + 60);
+            model.fill_token_pairs_par(&triples[..batch], &mut bulk[..pairs_len]);
+            for (i, &did) in draft_ids.iter().enumerate() {
+                let o = pairs_len + i * 4;
+                bulk[o..o + 4].copy_from_slice(&did.to_le_bytes());
+            }
         }
 
-        // Target verify + commit
+        // Target verify + commit (draft IDs staged in shm.bulk[pairs_len..pairs_len+60];
+        // accepted tokens returned in shm.bulk[0..64] so IPC stays within 48 B Message::payload).
         let mut vp = PayloadWriter::new();
         vp.u32(batch as u32).u32(STEP_MODE_DF_VERIFY);
-        for &did in draft_ids {
-            vp.u32(did);
-        }
         let vresp = self.rpc(MsgType::TokenStep, vp.as_slice(), Duration::from_secs(30))?;
         let vrp = ReplySlice(vresp.payload_slice());
-        if vrp.len() < 76 {
+        if vrp.len() < 12 {
             return Err("truncated DfVerify reply".into());
         }
         let accept_len = (vrp.u32_at(0) as usize).clamp(1, batch);
+        let dt_verify = vrp.u64_at(4);
+        let out_bulk = self.bulk_slice(64);
         let mut out_toks = Vec::with_capacity(accept_len);
         for i in 0..accept_len {
-            out_toks.push(vrp.u32_at(4 + i * 4));
+            out_toks.push(u32::from_le_bytes(out_bulk[i * 4..i * 4 + 4].try_into().unwrap()));
         }
-        let dt_verify = vrp.u64_at(68);
         let (np2, np1) = hist_after[accept_len - 1];
         Ok((out_toks, dt_verify, np2, np1))
     }
