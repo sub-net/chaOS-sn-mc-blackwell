@@ -5,7 +5,7 @@ use core::mem::size_of;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHQ4KERN";
 pub const KERNEL_VERSION: u32 = 1;
-pub const NUM_KERNELS: usize = 112;
+pub const NUM_KERNELS: usize = 113;
 pub const PREFILL_MAX_BATCH: usize = 32;
 pub const MAX_BATCH_SLOTS: usize = 8;
 
@@ -103,7 +103,7 @@ pub enum KernelId {
     LoopCopyHc = 57,
     LoopEntryPrep = 58,
     LoopEntryFinish = 59,
-    LoopMixerPrep = 60,
+    LoopMixerStage1 = 60,
     LoopMixerFinish = 61,
     MbPleFused = 62,
     MbGdnConvSilu = 63,
@@ -155,6 +155,7 @@ pub enum KernelId {
     B8MoeNvfp4DownHc = 109,
     LoopCopyNormHc = 110,
     TcBf16SplitKReduce = 111,
+    LoopMixerStage2 = 112,
 }
 
 impl KernelId {
@@ -223,7 +224,8 @@ impl KernelId {
                 | Self::LoopCopyNormHc
                 | Self::LoopEntryPrep
                 | Self::LoopEntryFinish
-                | Self::LoopMixerPrep
+                | Self::LoopMixerStage1
+                | Self::LoopMixerStage2
                 | Self::LoopMixerFinish
                 | Self::LoraDownR16
                 | Self::LoraUpAddR16
@@ -886,7 +888,10 @@ pub struct PBGdnConvSilu {
     pub gdn_qkv: u32,
     pub gdn_idx: u32,
     pub desc: u64,
+    pub gdn_k_heads: u32,
+    pub _pad: u32,
 }
+const _: () = assert!(size_of::<PBGdnConvSilu>() <= 128);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1309,13 +1314,32 @@ pub struct PLoopEntryFinish {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct PLoopMixerPrep {
-    pub u_out: u64,
-    pub s_prev: u64,
-    pub mix_norm_1p: u64,
+pub struct PLoopMixerStage1 {
+    pub partials: u64,
+    pub w_a: u64,
+    pub x: u64,
+    pub x_scale_vec: u64,
     pub batch_ptr: u64,
-    pub hidden_size: u32,
+    pub rank: u32,
+    pub k: u32,
 }
+const _: () = assert!(size_of::<PLoopMixerStage1>() == 48);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PLoopMixerStage2 {
+    pub dst: u64,
+    pub w_b: u64,
+    pub partials: u64,
+    pub gamma_tanh: u64,
+    pub one_plus_dkappa_tanh: u64,
+    pub batch_ptr: u64,
+    pub hc_dim: u32,
+    pub rank: u32,
+    pub split_k: u32,
+    pub fuse_finish: u32,
+}
+const _: () = assert!(size_of::<PLoopMixerStage2>() == 64);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1693,8 +1717,9 @@ pub struct PPQsaGqaPrefill {
     pub qsa_idx: u32,
     pub desc: u64,
     pub kv_token_bytes: u32,
-    pub _pad: u32,
+    pub gate_interleaved: u32,
 }
+const _: () = assert!(size_of::<PPQsaGqaPrefill>() <= 128);
 
 #[repr(C)]
 #[derive(Clone, Copy)]

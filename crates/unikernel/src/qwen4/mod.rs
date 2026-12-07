@@ -28,6 +28,33 @@ use self::dflash2::{DfConfig, DfDraftMode};
 use self::layers::{BatchLayerKind, BodyKind};
 use self::prefill_large::PfArena;
 
+struct PfSubProbes {
+    gdn_in_proj: GraphSlice,
+    gdn_conv: GraphSlice,
+    gdn_prep: GraphSlice,
+    gdn_recur: GraphSlice,
+    gdn_out: GraphSlice,
+    gdn_out_proj: GraphSlice,
+    qsa_qkv: GraphSlice,
+    qsa_rope_kv: GraphSlice,
+    qsa_flash: GraphSlice,
+    qsa_o: GraphSlice,
+}
+
+#[derive(Default, Clone, Copy)]
+struct PfSubTimings {
+    gdn_in_proj_ns: u64,
+    gdn_conv_ns: u64,
+    gdn_prep_ns: u64,
+    gdn_recur_ns: u64,
+    gdn_out_ns: u64,
+    gdn_out_proj_ns: u64,
+    qsa_qkv_ns: u64,
+    qsa_rope_kv_ns: u64,
+    qsa_flash_ns: u64,
+    qsa_o_ns: u64,
+}
+
 struct StageProbes {
     init_res: GraphSlice,
     hc: GraphSlice,
@@ -37,6 +64,7 @@ struct StageProbes {
     moe_base: GraphSlice,
     moe_lora: Option<GraphSlice>,
     mixer: Option<GraphSlice>,
+    pf_sub: Option<PfSubProbes>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -47,6 +75,7 @@ struct StageTimings {
     moe_ns: u64,
     lora_ns: u64,
     mixer_ns: u64,
+    pf_sub: Option<PfSubTimings>,
 }
 
 /// NVFP4 QSA KV cache row stride per `(kv_head, token)` for `head_dim=256`:
@@ -1410,6 +1439,45 @@ impl Qwen4Engine {
             Some(s) => run4(&mut self.rt, s)?,
             None => 0,
         };
+        let pf_sub = if let Some(ref sub) = p.pf_sub {
+            let _ = self.rt.submit_slices_and_wait(bar0, bar1, &[p.init_res, p.hc], 1_000_000_000)?;
+            let gdn_in_proj_ns = run4(&mut self.rt, sub.gdn_in_proj)?;
+            let gdn_conv_ns = run4(&mut self.rt, sub.gdn_conv)?;
+            let gdn_prep_ns = run4(&mut self.rt, sub.gdn_prep)?;
+            let _ = self.rt.submit_slices_and_wait(bar0, bar1, &[sub.gdn_prep, sub.gdn_recur], 1_000_000_000)?;
+            let prep_recur_ns = self.rt.submit_slices_and_wait(
+                bar0,
+                bar1,
+                &[
+                    sub.gdn_prep, sub.gdn_recur,
+                    sub.gdn_prep, sub.gdn_recur,
+                    sub.gdn_prep, sub.gdn_recur,
+                    sub.gdn_prep, sub.gdn_recur,
+                ],
+                4_000_000_000,
+            )? / 4;
+            let gdn_recur_ns = prep_recur_ns.saturating_sub(gdn_prep_ns);
+            let gdn_out_ns = run4(&mut self.rt, sub.gdn_out)?;
+            let gdn_out_proj_ns = run4(&mut self.rt, sub.gdn_out_proj)?;
+            let qsa_qkv_ns = run4(&mut self.rt, sub.qsa_qkv)?;
+            let qsa_rope_kv_ns = run4(&mut self.rt, sub.qsa_rope_kv)?;
+            let qsa_flash_ns = run4(&mut self.rt, sub.qsa_flash)?;
+            let qsa_o_ns = run4(&mut self.rt, sub.qsa_o)?;
+            Some(PfSubTimings {
+                gdn_in_proj_ns,
+                gdn_conv_ns,
+                gdn_prep_ns,
+                gdn_recur_ns,
+                gdn_out_ns,
+                gdn_out_proj_ns,
+                qsa_qkv_ns,
+                qsa_rope_kv_ns,
+                qsa_flash_ns,
+                qsa_o_ns,
+            })
+        } else {
+            None
+        };
         Ok(StageTimings {
             hc_ns,
             gdn_ns,
@@ -1417,6 +1485,7 @@ impl Qwen4Engine {
             moe_ns,
             lora_ns: gdn_lora_ns.saturating_add(moe_lora_ns),
             mixer_ns,
+            pf_sub,
         })
     }
 
@@ -1511,6 +1580,7 @@ impl Qwen4Engine {
             moe_base,
             moe_lora,
             mixer,
+            pf_sub: None,
         }))
     }
 
@@ -1521,7 +1591,7 @@ impl Qwen4Engine {
         qsa_li: usize,
         loop_depth: usize,
     ) -> Result<Option<StageProbes>, ExecError> {
-        if self.pf.cap == 0 || self.recorded_qmds + 200 > MAX_BATCH_QMDS {
+        if self.pf.cap == 0 || self.recorded_qmds + 250 > MAX_BATCH_QMDS {
             return Ok(None);
         }
         let wb = self.weights_va;
@@ -1597,6 +1667,38 @@ impl Qwen4Engine {
             None
         };
 
+        let s = self.begin_pdl_slice();
+        self.record_pf_large_gdn_in_proj(hdr, l_gdn, None)?;
+        let gdn_in_proj = self.end_pdl_slice(s)?;
+        let s = self.begin_pdl_slice();
+        self.record_pf_large_gdn_conv(hdr, l_gdn, 0)?;
+        let gdn_conv = self.end_pdl_slice(s)?;
+        let s = self.begin_pdl_slice();
+        self.record_pf_large_gdn_prep(hdr, l_gdn)?;
+        let gdn_prep = self.end_pdl_slice(s)?;
+        let s = self.begin_pdl_slice();
+        self.record_pf_large_gdn_recur(hdr, 0)?;
+        let gdn_recur = self.end_pdl_slice(s)?;
+        let s = self.begin_pdl_slice();
+        self.record_pf_large_gdn_out(hdr, l_gdn)?;
+        let gdn_out = self.end_pdl_slice(s)?;
+        let s = self.begin_pdl_slice();
+        self.record_pf_large_gdn_out_proj(hdr, l_gdn, None)?;
+        let gdn_out_proj = self.end_pdl_slice(s)?;
+
+        let s = self.begin_pdl_slice();
+        self.record_pf_large_qsa_qkv(hdr, l_qsa, None)?;
+        let qsa_qkv = self.end_pdl_slice(s)?;
+        let s = self.begin_pdl_slice();
+        self.record_pf_large_qsa_rope_kv(hdr, l_qsa, 0)?;
+        let qsa_rope_kv = self.end_pdl_slice(s)?;
+        let s = self.begin_pdl_slice();
+        self.record_pf_large_qsa_flash(hdr, 0)?;
+        let qsa_flash = self.end_pdl_slice(s)?;
+        let s = self.begin_pdl_slice();
+        self.record_pf_large_qsa_o(hdr, l_qsa, None)?;
+        let qsa_o = self.end_pdl_slice(s)?;
+
         Ok(Some(StageProbes {
             init_res,
             hc,
@@ -1606,6 +1708,18 @@ impl Qwen4Engine {
             moe_base,
             moe_lora,
             mixer,
+            pf_sub: Some(PfSubProbes {
+                gdn_in_proj,
+                gdn_conv,
+                gdn_prep,
+                gdn_recur,
+                gdn_out,
+                gdn_out_proj,
+                qsa_qkv,
+                qsa_rope_kv,
+                qsa_flash,
+                qsa_o,
+            }),
         }))
     }
 
@@ -1809,6 +1923,25 @@ impl Qwen4Engine {
                 b.lora_ns / 1000,
                 b.mixer_ns / 1000,
             );
+            if let Some(sub) = b.pf_sub {
+                kprintln!(
+                    "[q4]   GPU breakdown (pf_large GDN): in_proj={}us conv={}us prep={}us recur={}us out={}us out_proj={}us",
+                    sub.gdn_in_proj_ns / 1000,
+                    sub.gdn_conv_ns / 1000,
+                    sub.gdn_prep_ns / 1000,
+                    sub.gdn_recur_ns / 1000,
+                    sub.gdn_out_ns / 1000,
+                    sub.gdn_out_proj_ns / 1000,
+                );
+                kprintln!(
+                    "[q4]   GPU breakdown (pf_large QSA): proj={}us (qkv={}us o={}us) rope_kv={}us flash={}us",
+                    (sub.qsa_qkv_ns + sub.qsa_o_ns) / 1000,
+                    sub.qsa_qkv_ns / 1000,
+                    sub.qsa_o_ns / 1000,
+                    sub.qsa_rope_kv_ns / 1000,
+                    sub.qsa_flash_ns / 1000,
+                );
+            }
         }
 
         if self.vis_enabled {

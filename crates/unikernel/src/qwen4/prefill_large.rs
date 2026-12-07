@@ -23,6 +23,7 @@ pub(super) struct PfArena {
     pub(super) pairs_bf16: u64,
     pub(super) res_hc: u64,
     pub(super) x_norm: u64,
+    pub(super) x_norm_bytes: u64,
     pub(super) x_norm_i8: u64,
     pub(super) x_norm_sc: u64,
     pub(super) hc_lo: u64,
@@ -37,15 +38,18 @@ pub(super) struct PfArena {
     pub(super) qkv_bytes: u64,
     pub(super) z_buf: u64,
     pub(super) qsa_gate: u64,
+    pub(super) qsa_gate_bytes: u64,
     pub(super) a_buf: u64,
     pub(super) b_buf: u64,
     pub(super) attn_mid_i8: u64,
     pub(super) attn_mid_sc: u64,
     pub(super) router_logits: u64,
+    pub(super) router_logits_bytes: u64,
     pub(super) top_ids: u64,
     pub(super) top_weights: u64,
     pub(super) moe_x_h16: u64,
     pub(super) moe_act: u64,
+    pub(super) moe_act_bytes: u64,
     pub(super) moe_acc: u64,
     pub(super) moe_acc_bytes: u64,
     pub(super) sh_out: u64,
@@ -88,7 +92,8 @@ impl PfArena {
 
         let pairs_bf16 = alloc(b * h * 4);
         let res_hc = alloc(b * hc_dim * 4);
-        let x_norm = alloc(b * hc_dim * 4);
+        let x_norm_bytes = a4k(b * (hc_dim * 4).max((hdr.gdn_qkv_dim() as u64) * 2));
+        let x_norm = alloc(x_norm_bytes);
         let x_norm_i8 = alloc(b * hc_dim);
         let x_norm_sc = alloc(b * 4 * 4);
         let hc_lo_va = alloc(b * hc_lo * 4);
@@ -102,16 +107,19 @@ impl PfArena {
         let qkv_bytes = a4k(b * qkv_max * 4);
         let qkv = alloc(qkv_bytes);
         let z_buf = alloc(b * mid_max * 4);
-        let qsa_gate = alloc(b * mid_max * 4);
+        let qsa_gate_bytes = a4k(b * mid_max * 4);
+        let qsa_gate = alloc(qsa_gate_bytes);
         let a_buf = alloc(b * 1024 * 4);
         let b_buf = alloc(b * 1024 * 4);
         let attn_mid_i8 = alloc(b * mid_max);
         let attn_mid_sc = alloc(b * 64 * 4);
-        let router_logits = alloc(b * num_experts * 4);
+        let router_logits_bytes = a4k(b * num_experts * 4);
+        let router_logits = alloc(router_logits_bytes);
         let top_ids = alloc(b * 16 * 4);
         let top_weights = alloc(b * 16 * 4);
         let moe_x_h16 = alloc(b * h * 2);
-        let moe_act = alloc(b * (top_k * moe_inter).max(hdr.gdn_v_dim() as u64) * 2);
+        let moe_act_bytes = a4k(b * (top_k * moe_inter).max(hdr.gdn_v_dim() as u64) * 2);
+        let moe_act = alloc(moe_act_bytes);
         let moe_acc_bytes = a4k(b * h * 4);
         let moe_acc = alloc(moe_acc_bytes);
         let sh_out = alloc(b * h * 4);
@@ -145,6 +153,7 @@ impl PfArena {
             pairs_bf16,
             res_hc,
             x_norm,
+            x_norm_bytes,
             x_norm_i8,
             x_norm_sc,
             hc_lo: hc_lo_va,
@@ -159,15 +168,18 @@ impl PfArena {
             qkv_bytes,
             z_buf,
             qsa_gate,
+            qsa_gate_bytes,
             a_buf,
             b_buf,
             attn_mid_i8,
             attn_mid_sc,
             router_logits,
+            router_logits_bytes,
             top_ids,
             top_weights,
             moe_x_h16,
             moe_act,
+            moe_act_bytes,
             moe_acc,
             moe_acc_bytes,
             sh_out,
@@ -521,22 +533,18 @@ impl Qwen4Engine {
         )
     }
 
-    pub(super) fn record_pf_large_gdn(
+    pub(super) fn record_pf_large_gdn_in_proj(
         &mut self,
         hdr: &ModelHeader,
         l: &LayerOffsets,
-        gi: u64,
         lora: Option<&LoopLayerLoraOffsets>,
     ) -> Result<(), ExecError> {
         let wb = self.weights_va;
-        let sb = self.scratch_va;
-        let bp = sb + scratch::SCALAR_BATCH;
         let pf = self.pf;
         let cap = pf.cap;
         let h = hdr.hidden_size;
         let gdn_qkv = hdr.gdn_qkv_dim();
         let gdn_v_dim = hdr.gdn_v_dim();
-        let gdn_k_heads = hdr.linear_num_k_heads;
         let gdn_v_heads = hdr.linear_num_v_heads;
         let in_specs = lora.map(|lo| [
             (lo.a[0], lo.b[0], pf.qkv, gdn_qkv, 0u32, 0u64),
@@ -545,16 +553,35 @@ impl Qwen4Engine {
             (lo.a[3], lo.b[3], pf.b_buf, gdn_v_heads, 0, 0),
         ]);
         let has_in_lora = in_specs.as_ref().is_some_and(|s| Self::has_any_lora(s));
-        self.push_tc_i8(pf.qkv, 0, 0, wb + l.attn[0], pf.cur_i8, pf.cur_sc, gdn_qkv, h, h, 0, 0, 1.0, cap, false)?;
-        self.push_tc_i8(pf.z_buf, 0, 0, wb + l.attn[1], pf.cur_i8, pf.cur_sc, gdn_v_dim, h, h, 0, 0, 1.0, cap, false)?;
+        // Launch tiny a/b projections first so they fill SMs alongside the big qkv/z GEMMs.
         self.push_tc_bf16(pf.a_buf, wb + l.attn[2], pf.cur, gdn_v_heads, h, 0, 1.0, cap, false)?;
-        self.push_tc_bf16(pf.b_buf, wb + l.attn[3], pf.cur, gdn_v_heads, h, 0, 1.0, cap, !has_in_lora)?;
+        self.push_tc_bf16(pf.b_buf, wb + l.attn[3], pf.cur, gdn_v_heads, h, 0, 1.0, cap, false)?;
+        self.push_tc_i8(pf.qkv, 0, 0, wb + l.attn[0], pf.cur_i8, pf.cur_sc, gdn_qkv, h, h, 0, 0, 1.0, cap, false)?;
+        self.push_tc_i8(pf.z_buf, 0, 0, wb + l.attn[1], pf.cur_i8, pf.cur_sc, gdn_v_dim, h, h, 0, 0, 1.0, cap, !has_in_lora)?;
         if let Some(ref specs) = in_specs && has_in_lora {
             self.push_pf_lora_down_r16(pf.cur, 0, h, 0, specs, true)?;
             self.push_pf_lora_up_r16(specs, true)?;
         }
+        Ok(())
+    }
+
+    pub(super) fn record_pf_large_gdn_conv(
+        &mut self,
+        hdr: &ModelHeader,
+        l: &LayerOffsets,
+        gi: u64,
+    ) -> Result<(), ExecError> {
+        let wb = self.weights_va;
+        let sb = self.scratch_va;
+        let bp = sb + scratch::SCALAR_BATCH;
+        let pf = self.pf;
+        let cap = pf.cap;
+        let gdn_qkv = hdr.gdn_qkv_dim();
+        let gdn_k_heads = hdr.linear_num_k_heads;
+        let qkv_hm_need = (cap as u64) * (gdn_qkv as u64) * 2;
+        assert!(pf.x_norm_bytes >= qkv_hm_need, "pf.x_norm too small for head-major BF16 qkv_hm");
         // Fast 2-pass parallel conv1d across all 64-token tiles (pf.cap is always >= 256).
-        // `pf.qsa_gate` is unused until `PGdnChunk64Prep` below and easily holds the <= 7.5 MiB halo.
+        // Pass B fuses Q/K L2-norm + head-major BF16 pack directly into dead `pf.x_norm`!
         let conv_p = PBGdnConvSilu {
             qkv: pf.qkv,
             conv_w: wb + l.attn[4],
@@ -562,16 +589,36 @@ impl Qwen4Engine {
             batch_ptr: bp,
             verify_mode_ptr: sb + scratch::SCALAR_VERIFY_MODE,
             save_conv_in: pf.qsa_gate,
-            save_qkv: 0,
+            save_qkv: pf.x_norm,
             gdn_qkv,
             gdn_idx: gi as u32,
             desc: sb + scratch::MB_DESC,
+            gdn_k_heads,
+            _pad: 0,
         };
         self.push_k(KernelId::BGdnConvSilu, [gdn_qkv.div_ceil(256), 2, 1], [256, 1, 1], &conv_p, true)?;
-        self.push_k(KernelId::BGdnConvSilu, [gdn_qkv.div_ceil(256), cap.div_ceil(64), 1], [256, 1, 1], &conv_p, true)?;
+        self.push_k(KernelId::BGdnConvSilu, [gdn_qkv.div_ceil(256), cap.div_ceil(64), 1], [256, 1, 1], &conv_p, true)
+    }
 
+    pub(super) fn record_pf_large_gdn_prep(
+        &mut self,
+        hdr: &ModelHeader,
+        l: &LayerOffsets,
+    ) -> Result<(), ExecError> {
+        let wb = self.weights_va;
+        let sb = self.scratch_va;
+        let bp = sb + scratch::SCALAR_BATCH;
+        let pf = self.pf;
+        let cap = pf.cap;
+        let gdn_qkv = hdr.gdn_qkv_dim();
+        let gdn_k_heads = hdr.linear_num_k_heads;
+        let gdn_v_heads = hdr.linear_num_v_heads;
+        let wu_half = (cap as u64) * (gdn_v_heads as u64) * 256;
+        let g_cum_need = (cap as u64) * (gdn_v_heads as u64) * 4;
+        assert!(pf.qsa_gate_bytes >= wu_half * 2, "pf.qsa_gate too small for head-major BF16 W+U");
+        assert!(pf.router_logits_bytes >= g_cum_need, "pf.router_logits too small for head-major g_cum");
         let w_out = pf.qsa_gate;
-        let u_out = pf.qsa_gate + (cap as u64) * (gdn_v_heads as u64) * 256;
+        let u_out = pf.qsa_gate + wu_half;
         self.push_k(
             KernelId::PGdnChunk64Prep,
             [gdn_v_heads, cap.div_ceil(64), 1],
@@ -580,7 +627,7 @@ impl Qwen4Engine {
                 w_out,
                 u_out,
                 g_cum: pf.router_logits,
-                qkv: pf.qkv,
+                qkv: pf.x_norm,
                 a_in: pf.a_buf,
                 b_in: pf.b_buf,
                 a_log: wb + l.attn[5],
@@ -591,17 +638,35 @@ impl Qwen4Engine {
                 gdn_v_heads,
             },
             true,
-        )?;
+        )
+    }
+
+    pub(super) fn record_pf_large_gdn_recur(
+        &mut self,
+        hdr: &ModelHeader,
+        gi: u64,
+    ) -> Result<(), ExecError> {
+        let sb = self.scratch_va;
+        let bp = sb + scratch::SCALAR_BATCH;
+        let pf = self.pf;
+        let cap = pf.cap;
+        let gdn_qkv = hdr.gdn_qkv_dim();
+        let gdn_k_heads = hdr.linear_num_k_heads;
+        let gdn_v_heads = hdr.linear_num_v_heads;
+        let wu_half = (cap as u64) * (gdn_v_heads as u64) * 256;
+        assert!(pf.moe_act_bytes >= wu_half, "pf.moe_act too small for head-major BF16 O_inter");
+        let w_out = pf.qsa_gate;
+        let u_out = pf.qsa_gate + wu_half;
         self.push_k(
             KernelId::PGdnChunk64Recur,
-            [gdn_v_heads, 8, 1],
-            [128, 1, 1],
+            [gdn_v_heads, 2, 1],
+            [256, 1, 1],
             &PPGdnChunk64Recur {
                 state_s: self.gdn_s_va + gi * self.gdn_layer_s_bytes,
                 u_vnew: u_out,
                 o_inter: pf.moe_act,
                 w_in: w_out,
-                qkv: pf.qkv,
+                qkv: pf.x_norm,
                 g_cum: pf.router_logits,
                 batch_ptr: bp,
                 gdn_qkv,
@@ -611,7 +676,23 @@ impl Qwen4Engine {
                 desc: sb + scratch::MB_DESC,
             },
             true,
-        )?;
+        )
+    }
+
+    pub(super) fn record_pf_large_gdn_out(
+        &mut self,
+        hdr: &ModelHeader,
+        l: &LayerOffsets,
+    ) -> Result<(), ExecError> {
+        let wb = self.weights_va;
+        let sb = self.scratch_va;
+        let bp = sb + scratch::SCALAR_BATCH;
+        let pf = self.pf;
+        let cap = pf.cap;
+        let gdn_qkv = hdr.gdn_qkv_dim();
+        let gdn_k_heads = hdr.linear_num_k_heads;
+        let gdn_v_heads = hdr.linear_num_v_heads;
+        let u_out = pf.qsa_gate + (cap as u64) * (gdn_v_heads as u64) * 256;
         self.push_k(
             KernelId::PGdnChunk64Out,
             [gdn_v_heads, cap.div_ceil(64), 1],
@@ -619,7 +700,7 @@ impl Qwen4Engine {
             &PPGdnChunk64Out {
                 out_i8: pf.attn_mid_i8,
                 out_sc: pf.attn_mid_sc,
-                qkv: pf.qkv,
+                qkv: pf.x_norm,
                 z: pf.z_buf,
                 v_new: u_out,
                 o_inter: pf.moe_act,
@@ -631,7 +712,20 @@ impl Qwen4Engine {
                 gdn_v_heads,
             },
             true,
-        )?;
+        )
+    }
+
+    pub(super) fn record_pf_large_gdn_out_proj(
+        &mut self,
+        hdr: &ModelHeader,
+        l: &LayerOffsets,
+        lora: Option<&LoopLayerLoraOffsets>,
+    ) -> Result<(), ExecError> {
+        let wb = self.weights_va;
+        let pf = self.pf;
+        let cap = pf.cap;
+        let h = hdr.hidden_size;
+        let gdn_v_dim = hdr.gdn_v_dim();
         let out_specs = lora.map(|lo| [(lo.a[4], lo.b[4], pf.res_hc, h, 2u32, pf.hc_inject)]);
         let has_out_lora = out_specs.as_ref().is_some_and(|s| Self::has_any_lora(s));
         self.push_tc_i8(0, pf.res_hc, pf.hc_inject, wb + l.attn[8], pf.attn_mid_i8, pf.attn_mid_sc, h, gdn_v_dim, 128, 0, 1, 1.0, cap, !has_out_lora)?;
@@ -642,25 +736,34 @@ impl Qwen4Engine {
         Ok(())
     }
 
-    pub(super) fn record_pf_large_qsa(
+    pub(super) fn record_pf_large_gdn(
         &mut self,
         hdr: &ModelHeader,
         l: &LayerOffsets,
-        qi: u64,
+        gi: u64,
+        lora: Option<&LoopLayerLoraOffsets>,
+    ) -> Result<(), ExecError> {
+        self.record_pf_large_gdn_in_proj(hdr, l, lora)?;
+        self.record_pf_large_gdn_conv(hdr, l, gi)?;
+        self.record_pf_large_gdn_prep(hdr, l)?;
+        self.record_pf_large_gdn_recur(hdr, gi)?;
+        self.record_pf_large_gdn_out(hdr, l)?;
+        self.record_pf_large_gdn_out_proj(hdr, l, lora)
+    }
+
+    pub(super) fn record_pf_large_qsa_qkv(
+        &mut self,
+        hdr: &ModelHeader,
+        l: &LayerOffsets,
         lora: Option<&LoopLayerLoraOffsets>,
     ) -> Result<(), ExecError> {
         let wb = self.weights_va;
-        let sb = self.scratch_va;
-        let bp = sb + scratch::SCALAR_BATCH;
         let pf = self.pf;
         let cap = pf.cap;
         let h = hdr.hidden_size;
-        let q_heads = hdr.num_attn_heads;
-        let kv_heads = hdr.num_kv_heads;
         let q_dim = hdr.qsa_q_dim();
         let q_rows = q_dim * 2;
         let kv_rows = hdr.qsa_kv_dim();
-        let kv_layer_stride = (kv_heads as u64) * (self.max_seq_len as u64) * (self.kv_token_bytes as u64);
         let qkv_specs = lora.map(|lo| [
             (lo.a[0], lo.b[0], pf.qkv, q_rows, 0u32, 0u64),
             (lo.a[1], lo.b[1], pf.a_buf, kv_rows, 0, 0),
@@ -674,13 +777,31 @@ impl Qwen4Engine {
             self.push_pf_lora_down_r16(pf.cur, 0, h, 0, specs, true)?;
             self.push_pf_lora_up_r16(specs, true)?;
         }
+        Ok(())
+    }
+
+    pub(super) fn record_pf_large_qsa_rope_kv(
+        &mut self,
+        hdr: &ModelHeader,
+        l: &LayerOffsets,
+        qi: u64,
+    ) -> Result<(), ExecError> {
+        let wb = self.weights_va;
+        let sb = self.scratch_va;
+        let bp = sb + scratch::SCALAR_BATCH;
+        let pf = self.pf;
+        let cap = pf.cap;
+        let q_heads = hdr.num_attn_heads;
+        let kv_heads = hdr.num_kv_heads;
+        let kv_layer_stride = (kv_heads as u64) * (self.max_seq_len as u64) * (self.kv_token_bytes as u64);
+        // Pass gate_out=0 to skip the 100.6 MB gate copy; PQsaGqaPrefill reads gate directly from pf.qkv!
         self.push_k(
             KernelId::BQsaQkRopeCache,
             [q_heads + kv_heads, cap, 1],
             [256, 1, 1],
             &PBQsaQkRopeCache {
                 q_out: pf.z_buf,
-                gate_out: pf.qsa_gate,
+                gate_out: 0,
                 q_gate_raw: pf.qkv,
                 k_raw: pf.a_buf,
                 v_raw: pf.b_buf,
@@ -698,31 +819,59 @@ impl Qwen4Engine {
                 desc: sb + scratch::MB_DESC,
             },
             true,
-        )?;
-        let q_toks_per_blk = (64u32 / hdr.qsa_q_per_kv()).max(1);
+        )
+    }
+
+    pub(super) fn record_pf_large_qsa_flash(
+        &mut self,
+        hdr: &ModelHeader,
+        qi: u64,
+    ) -> Result<(), ExecError> {
+        let sb = self.scratch_va;
+        let bp = sb + scratch::SCALAR_BATCH;
+        let pf = self.pf;
+        let cap = pf.cap;
+        let q_heads = hdr.num_attn_heads;
+        let kv_heads = hdr.num_kv_heads;
+        let kv_layer_stride = (kv_heads as u64) * (self.max_seq_len as u64) * (self.kv_token_bytes as u64);
+        let q_per_kv = hdr.qsa_q_per_kv();
+        let q_total = cap * q_per_kv;
         self.push_k(
             KernelId::PQsaGqaPrefill,
-            [hdr.num_kv_heads, cap.div_ceil(q_toks_per_blk), 1],
-            [128, 1, 1],
+            [kv_heads, q_total.div_ceil(64), 1],
+            [256, 1, 1],
             &PPQsaGqaPrefill {
                 attn_out_i8: pf.attn_mid_i8,
                 attn_out_sc: pf.attn_mid_sc,
                 q: pf.z_buf,
-                gate: pf.qsa_gate,
+                gate: pf.qkv,
                 k_cache: self.k_cache_va + qi * kv_layer_stride,
                 v_cache: self.v_cache_va + qi * kv_layer_stride,
                 pos_ptr: sb + scratch::SCALAR_POS,
                 batch_ptr: bp,
                 max_seq_len: self.max_seq_len,
                 q_heads,
-                q_per_kv: hdr.qsa_q_per_kv(),
+                q_per_kv,
                 qsa_idx: qi as u32,
                 desc: sb + scratch::MB_DESC,
                 kv_token_bytes: self.kv_token_bytes,
-                _pad: 0,
+                gate_interleaved: 1,
             },
             true,
-        )?;
+        )
+    }
+
+    pub(super) fn record_pf_large_qsa_o(
+        &mut self,
+        hdr: &ModelHeader,
+        l: &LayerOffsets,
+        lora: Option<&LoopLayerLoraOffsets>,
+    ) -> Result<(), ExecError> {
+        let wb = self.weights_va;
+        let pf = self.pf;
+        let cap = pf.cap;
+        let h = hdr.hidden_size;
+        let q_dim = hdr.qsa_q_dim();
         let o_specs = lora.map(|lo| [(lo.a[4], lo.b[4], pf.res_hc, h, 2u32, pf.hc_inject)]);
         let has_o_lora = o_specs.as_ref().is_some_and(|s| Self::has_any_lora(s));
         self.push_tc_i8(0, pf.res_hc, pf.hc_inject, wb + l.attn[3], pf.attn_mid_i8, pf.attn_mid_sc, h, q_dim, 256, 0, 1, 1.0, cap, !has_o_lora)?;
@@ -731,6 +880,19 @@ impl Qwen4Engine {
             self.push_pf_lora_up_r16(specs, true)?;
         }
         Ok(())
+    }
+
+    pub(super) fn record_pf_large_qsa(
+        &mut self,
+        hdr: &ModelHeader,
+        l: &LayerOffsets,
+        qi: u64,
+        lora: Option<&LoopLayerLoraOffsets>,
+    ) -> Result<(), ExecError> {
+        self.record_pf_large_qsa_qkv(hdr, l, lora)?;
+        self.record_pf_large_qsa_rope_kv(hdr, l, qi)?;
+        self.record_pf_large_qsa_flash(hdr, qi)?;
+        self.record_pf_large_qsa_o(hdr, l, lora)
     }
 
     pub(super) fn record_pf_large_moe(

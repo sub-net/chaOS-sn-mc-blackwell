@@ -10,7 +10,7 @@ use inference::kernels::{
     PBPleFused, PBQsaGqaPrefill, PBQsaQkRopeCache, PBQsaQkvProj, PBSharedGateUpSilu, PBTapCopy,
     PBf16MatvecHcCombine, PBf16ToF32, PGdnConvSilu, PGdnDeltaRule, PGdnInProj, PHcDownInject,
     PHcNorm, PHcUpMix, PInitResHc, PLoopCopyHc, PLoopEntryFinish, PLoopEntryPrep,
-    PLoopMixerFinish, PLoopMixerPrep, PLoraDownR16, PLoraUpAddR16, PMbArgmaxS1, PMbGdnConvSilu,
+    PLoopMixerFinish, PLoopMixerStage1, PLoopMixerStage2, PLoraDownR16, PLoraUpAddR16, PMbArgmaxS1, PMbGdnConvSilu,
     PMbGdnDeltaRule, PMbPleFused, PMbQsaGqaDecode, PMbQsaQkRopeCache, PMoeNvfp4DownHc,
     PMoeNvfp4GateUp, PMoeRouterTopk8, PPleFused, PQsaGqaDecode, PQsaQkRopeCache, PQsaQkvProj,
     PSampleStage1, PSampleStage2, PSharedGateUpSilu, df, scratch,
@@ -853,6 +853,8 @@ impl Qwen4Engine {
                 gdn_qkv,
                 gdn_idx: 0,
                 desc: 0,
+                gdn_k_heads: 0,
+                _pad: 0,
             },
             true,
         )?;
@@ -1353,13 +1355,40 @@ impl Qwen4Engine {
             },
             true,
         )?;
-        if batched {
-            self.push_b_gemm(sb + scratch::LOOP_MID, wb + la.entry_a, sb + scratch::LOOP_CAT, rank, hc_dim * 2, 1.0, 0, true)?;
-            self.push_b_gemm(sb + scratch::LOOP_DELTA, wb + la.entry_b, sb + scratch::LOOP_MID, hc_dim, rank, 1.0, 0, true)?;
-        } else {
-            self.push_matvec(sb + scratch::LOOP_MID, wb + la.entry_a, sb + scratch::LOOP_CAT, rank, hc_dim * 2, 1.0, 0, true)?;
-            self.push_matvec(sb + scratch::LOOP_DELTA, wb + la.entry_b, sb + scratch::LOOP_MID, hc_dim, rank, 1.0, 0, true)?;
-        }
+        let split_k = (512u32 / rank).clamp(1, 8);
+        self.push_k(
+            KernelId::LoopMixerStage1,
+            [rank, split_k, 1],
+            [128, 1, 1],
+            &PLoopMixerStage1 {
+                partials: sb + scratch::LOOP_MID,
+                w_a: wb + la.entry_a,
+                x: sb + scratch::LOOP_CAT,
+                x_scale_vec: 0,
+                batch_ptr: bp,
+                rank,
+                k: hc_dim * 2,
+            },
+            true,
+        )?;
+        self.push_k(
+            KernelId::LoopMixerStage2,
+            [hc_dim.div_ceil(16), 1, 1],
+            [128, 1, 1],
+            &PLoopMixerStage2 {
+                dst: sb + scratch::LOOP_DELTA,
+                w_b: wb + la.entry_b,
+                partials: sb + scratch::LOOP_MID,
+                gamma_tanh: 0,
+                one_plus_dkappa_tanh: 0,
+                batch_ptr: bp,
+                hc_dim,
+                rank,
+                split_k,
+                fuse_finish: 0,
+            },
+            true,
+        )?;
         self.push_k(
             KernelId::LoopEntryFinish,
             [4, max_b, 1],
@@ -1399,41 +1428,64 @@ impl Qwen4Engine {
             (sb + scratch::SCALAR_ONE, 1u32)
         };
         let rank = la.rank;
+        let split_k = (512u32 / rank).clamp(1, 8);
+        let fuse_finish = u32::from((la.flags & 2) == 0);
+        // `LOOP_S_PREV` is pre-normalized to unit RMS by `k_loop_copy_norm_hc`.
         self.push_k(
-            KernelId::LoopMixerPrep,
-            [4, max_b, 1],
+            KernelId::LoopMixerStage1,
+            [rank, split_k, 1],
             [128, 1, 1],
-            &PLoopMixerPrep {
-                u_out: sb + scratch::LOOP_CAT,
-                s_prev: sb + scratch::LOOP_S_PREV,
-                mix_norm_1p: wb + la.mix_norm_1p[m_idx],
+            &PLoopMixerStage1 {
+                partials: sb + scratch::LOOP_MID,
+                w_a: wb + la.mix_a[m_idx],
+                x: sb + scratch::LOOP_S_PREV,
+                x_scale_vec: wb + la.mix_norm_1p[m_idx],
                 batch_ptr: bp,
-                hidden_size: h,
+                rank,
+                k: hc_dim,
             },
             true,
         )?;
-        if batched {
-            self.push_b_gemm(sb + scratch::LOOP_MID, wb + la.mix_a[m_idx], sb + scratch::LOOP_CAT, rank, hc_dim, 1.0, 0, true)?;
-            self.push_b_gemm(sb + scratch::LOOP_DELTA, wb + la.mix_b[m_idx], sb + scratch::LOOP_MID, hc_dim, rank, 1.0, 0, true)?;
-        } else {
-            self.push_matvec(sb + scratch::LOOP_MID, wb + la.mix_a[m_idx], sb + scratch::LOOP_CAT, rank, hc_dim, 1.0, 0, true)?;
-            self.push_matvec(sb + scratch::LOOP_DELTA, wb + la.mix_b[m_idx], sb + scratch::LOOP_MID, hc_dim, rank, 1.0, 0, true)?;
-        }
         self.push_k(
-            KernelId::LoopMixerFinish,
-            [4, max_b, 1],
+            KernelId::LoopMixerStage2,
+            [hc_dim.div_ceil(16), 1, 1],
             [128, 1, 1],
-            &PLoopMixerFinish {
-                res_hc,
-                delta: sb + scratch::LOOP_DELTA,
-                gamma_tanh: wb + la.gamma_tanh[extra_pass][m_idx],
-                one_plus_dkappa_tanh: wb + la.one_plus_dkappa_tanh[extra_pass][m_idx],
+            &PLoopMixerStage2 {
+                dst: if fuse_finish != 0 { res_hc } else { sb + scratch::LOOP_DELTA },
+                w_b: wb + la.mix_b[m_idx],
+                partials: sb + scratch::LOOP_MID,
+                gamma_tanh: if fuse_finish != 0 { wb + la.gamma_tanh[extra_pass][m_idx] } else { 0 },
+                one_plus_dkappa_tanh: if fuse_finish != 0 {
+                    wb + la.one_plus_dkappa_tanh[extra_pass][m_idx]
+                } else {
+                    0
+                },
                 batch_ptr: bp,
-                hidden_size: h,
-                flags: la.flags,
+                hc_dim,
+                rank,
+                split_k,
+                fuse_finish,
             },
             true,
-        )
+        )?;
+        if fuse_finish == 0 {
+            self.push_k(
+                KernelId::LoopMixerFinish,
+                [4, max_b, 1],
+                [128, 1, 1],
+                &PLoopMixerFinish {
+                    res_hc,
+                    delta: sb + scratch::LOOP_DELTA,
+                    gamma_tanh: wb + la.gamma_tanh[extra_pass][m_idx],
+                    one_plus_dkappa_tanh: wb + la.one_plus_dkappa_tanh[extra_pass][m_idx],
+                    batch_ptr: bp,
+                    hidden_size: h,
+                    flags: la.flags,
+                },
+                true,
+            )?;
+        }
+        Ok(())
     }
 
     #[inline]

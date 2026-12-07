@@ -85,7 +85,7 @@ KERNEL_NAMES = [
     "k_loop_copy_hc",
     "k_loop_entry_prep",
     "k_loop_entry_finish",
-    "k_loop_mixer_prep",
+    "k_loop_mixer_stage1",
     "k_loop_mixer_finish",
     "k_mb_ple_fused",
     "k_mb_gdn_conv_silu",
@@ -137,6 +137,7 @@ KERNEL_NAMES = [
     "k_b8_moe_nvfp4_down_hc",
     "k_loop_copy_norm_hc",
     "k_tc_bf16_splitk_reduce",
+    "k_loop_mixer_stage2",
 ]
 
 
