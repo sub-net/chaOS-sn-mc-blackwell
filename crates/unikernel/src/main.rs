@@ -733,21 +733,21 @@ fn ipc_poll_loop(
                             }
                             inference::kernels::STEP_MODE_DF_VERIFY => {
                                 let byte_len = (arg0 as usize).saturating_mul(eng.pair_bytes());
-                                if p.len() >= 36
+                                if p.len() >= 68
                                     && let Some(bulk) = shm_bulk_slice(shm, byte_len)
                                 {
-                                    let mut draft_ids = [0u32; 7];
-                                    for i in 0..7 {
+                                    let mut draft_ids = [0u32; 15];
+                                    for i in 0..15 {
                                         draft_ids[i] = u32::from_le_bytes(p[8 + i * 4..12 + i * 4].try_into().unwrap());
                                     }
                                     match eng.step_verify(bar0, bar1.as_ref(), bulk, arg0, &draft_ids) {
                                         Ok((accept_len, toks, gpu_ns)) => {
-                                            let mut out = [0u8; 44];
+                                            let mut out = [0u8; 76];
                                             out[0..4].copy_from_slice(&accept_len.to_le_bytes());
-                                            for i in 0..8 {
+                                            for i in 0..16 {
                                                 out[4 + i * 4..8 + i * 4].copy_from_slice(&toks[i].to_le_bytes());
                                             }
-                                            out[36..44].copy_from_slice(&gpu_ns.to_le_bytes());
+                                            out[68..76].copy_from_slice(&gpu_ns.to_le_bytes());
                                             push_reply(shm, Message::new(MsgType::OutputToken, msg.seq, &out));
                                         }
                                         Err(err) => {

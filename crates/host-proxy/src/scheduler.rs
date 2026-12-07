@@ -556,14 +556,16 @@ impl Scheduler {
             let eos_id = aj.job.eos_id;
 
             if self.use_dflash2 && rem >= 2 && (aj.committed_tokens.len() + 8) < aj.slot_max_seq {
-                let max_emit = if self.adaptive_df2 {
+                let seq_headroom = aj.slot_max_seq.saturating_sub(aj.committed_tokens.len() + 1);
+                let max_emit_df = if self.adaptive_df2 {
                     let cap = if aj.df_ema_acc < 3.6 { 5 } else if aj.df_ema_acc < 5.2 { 6 } else { 8 };
-                    rem.min(cap)
+                    rem.min(cap).min(seq_headroom)
                 } else {
-                    rem
+                    rem.min(8).min(seq_headroom)
                 };
-                let mut host_buf = [0u32; 7];
-                let max_host_k = (max_emit - 1).min(7);
+                let max_emit_16 = rem.min(16).min(seq_headroom);
+                let mut host_buf = [0u32; 15];
+                let max_host_k = max_emit_16.saturating_sub(1).min(15);
                 let (host_k, host_src) = if self.host_draft_enabled && max_host_k >= 2 {
                     aj.drafter.propose_after(&[last_tok], max_host_k, &mut host_buf)
                 } else {
@@ -571,15 +573,37 @@ impl Scheduler {
                 };
                 let use_host = host_k >= 4
                     || (host_src == DraftSource::Numeric && host_k >= 2)
-                    || (host_k == max_emit - 1 && host_k >= 2);
+                    || (host_k == max_emit_16.saturating_sub(1) && host_k >= 2);
                 let step_res = if use_host {
                     self.client.verify_draft_tokens(
                         &self.model, aj.prev2, aj.prev1, last_tok, &host_buf, host_k + 1, eos_id,
                     )
                 } else {
-                    self.client.decode_dflash2(
-                        &self.model, aj.prev2, aj.prev1, last_tok, eos_id, max_emit,
-                    )
+                    match self.client.draft_dflash2(&self.model, last_tok) {
+                        Ok((df_ids, dt_draft)) => {
+                            let mut draft_15 = [0u32; 15];
+                            draft_15[..7].copy_from_slice(&df_ids);
+                            let mut batch = max_emit_df.clamp(2, 8);
+                            // Zero-cost suffix extension: if SuffixDrafter finds >=2 exact tokens
+                            // continuing after DFlash2's 7th draft token, verify up to 16 tokens in one pass!
+                            if self.host_draft_enabled && batch == 8 && max_emit_16 > 8 {
+                                let mut ctx8 = [0u32; 8];
+                                ctx8[0] = last_tok;
+                                ctx8[1..8].copy_from_slice(&df_ids);
+                                let ext_cap = (max_emit_16 - 8).min(8);
+                                let (ext_k, _) = aj.drafter.propose_after(&ctx8, ext_cap, &mut draft_15[7..7 + ext_cap]);
+                                if ext_k >= 2 {
+                                    batch = 8 + ext_k;
+                                }
+                            }
+                            self.client
+                                .verify_draft_tokens(
+                                    &self.model, aj.prev2, aj.prev1, last_tok, &draft_15, batch, eos_id,
+                                )
+                                .map(|(toks, dt_ver, np2, np1)| (toks, dt_draft.saturating_add(dt_ver), np2, np1))
+                        }
+                        Err(e) => Err(e),
+                    }
                 };
                 match step_res {
                     Ok((toks, dt_ns, np2, np1)) => {

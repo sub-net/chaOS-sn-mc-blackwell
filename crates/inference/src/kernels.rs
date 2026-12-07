@@ -1311,25 +1311,30 @@ pub struct PLoopMixerFinish {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct PLoraDownR16 {
-    pub z_out: u64,
+    pub z_base: u64,
     pub x_ptr: u64,
     pub x_sc: u64,
-    pub w_a: u64,
+    pub w_a: [u64; 4],
     pub batch_ptr: u64,
+    pub z_slot_stride: u64,
     pub k: u32,
     pub sc_group_size: u32,
+    pub count: u32,
+    pub _pad: u32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct PLoraUpAddR16 {
-    pub out: u64,
-    pub z_in: u64,
-    pub w_b: u64,
+    pub out: [u64; 4],
+    pub w_b: [u64; 4],
+    pub z_base: u64,
     pub hc_inj: u64,
     pub batch_ptr: u64,
-    pub n: u32,
+    pub z_slot_stride: u64,
+    pub n: [u32; 4],
     pub mode: u32,
+    pub count: u32,
 }
 
 /// Multi-slot continuous batch + DFlash2 descriptor placed at `scratch::MB_DESC` (688 B).

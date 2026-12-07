@@ -3898,7 +3898,7 @@ extern "C" __global__ void k_gdn_commit_conv_all(
     if (n == 0u) return;
 
     float *st = gdn_conv_base + static_cast<uint64_t>(layer) * (static_cast<uint64_t>(gdn_qkv) * 3ULL) + ch * 3u;
-    const float *src = save_conv_in_base + static_cast<uint64_t>(layer) * (8ULL * static_cast<uint64_t>(gdn_qkv));
+    const float *src = save_conv_in_base + static_cast<uint64_t>(layer) * (16ULL * static_cast<uint64_t>(gdn_qkv));
     float s0 = st[0];
     float s1 = st[1];
     float s2 = st[2];
@@ -4023,8 +4023,8 @@ extern "C" __global__ void k_gdn_commit_s_all(
     float *S = gdn_s_base
         + static_cast<uint64_t>(layer) * (static_cast<uint64_t>(gdn_v_heads) * 16384ULL)
         + static_cast<uint64_t>(h) * 16384ULL;
-    const float *qkv_layer = save_qkv_base + static_cast<uint64_t>(layer) * (8ULL * static_cast<uint64_t>(gdn_qkv));
-    const float *ab_layer  = save_ab_base  + static_cast<uint64_t>(layer) * (8ULL * static_cast<uint64_t>(ab_stride));
+    const float *qkv_layer = save_qkv_base + static_cast<uint64_t>(layer) * (16ULL * static_cast<uint64_t>(gdn_qkv));
+    const float *ab_layer  = save_ab_base  + static_cast<uint64_t>(layer) * (16ULL * static_cast<uint64_t>(ab_stride));
     const float *a_log     = reinterpret_cast<const float *>(gdn_param_ptrs[layer * 2u + 0u]);
     const float *dt_bias   = reinterpret_cast<const float *>(gdn_param_ptrs[layer * 2u + 1u]);
 
@@ -9988,13 +9988,18 @@ extern "C" __global__ void k_vit_f32_to_bf16(
 // 104-105. Looped-Qwen3.8 Rank-16 BF16 LoRA Down + Up/Add/HC-Inject Kernels
 // ---------------------------------------------------------------------------
 extern "C" __global__ void k_lora_down_r16(
-    float *__restrict__ z_out,
+    float *__restrict__ z_base,
     const void *__restrict__ x_ptr,
     const float *__restrict__ x_sc,
-    const uint16_t *__restrict__ w_a,
+    uint64_t w_a0,
+    uint64_t w_a1,
+    uint64_t w_a2,
+    uint64_t w_a3,
     const uint32_t *__restrict__ batch_ptr,
+    uint64_t z_slot_stride,
     uint32_t K,
-    uint32_t sc_group_size
+    uint32_t sc_group_size,
+    uint32_t count
 ) {
     pdl_wait();
     uint32_t bi = blockIdx.y;
@@ -10004,26 +10009,38 @@ extern "C" __global__ void k_lora_down_r16(
     uint32_t lane = tid & 31u;
     uint32_t warp_id = tid >> 5;
 
-    const uint4 *w_vec = reinterpret_cast<const uint4 *>(w_a + static_cast<uint64_t>(r) * K);
+    uint64_t row_off = static_cast<uint64_t>(r) * K;
+    const uint4 *w0 = reinterpret_cast<const uint4 *>(reinterpret_cast<const uint16_t *>(w_a0) + row_off);
+    const uint4 *w1 = (count > 1u) ? reinterpret_cast<const uint4 *>(reinterpret_cast<const uint16_t *>(w_a1) + row_off) : w0;
+    const uint4 *w2 = (count > 2u) ? reinterpret_cast<const uint4 *>(reinterpret_cast<const uint16_t *>(w_a2) + row_off) : w0;
+    const uint4 *w3 = (count > 3u) ? reinterpret_cast<const uint4 *>(reinterpret_cast<const uint16_t *>(w_a3) + row_off) : w0;
+
     uint32_t n_vec8 = K >> 3;
-    float acc = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
 
     if (sc_group_size == 0u) {
         const float4 *x_vec = reinterpret_cast<const float4 *>(
             reinterpret_cast<const float *>(x_ptr) + static_cast<uint64_t>(bi) * K
         );
         for (uint32_t i = tid; i < n_vec8; i += 256u) {
-            acc = dot8_bf16(__ldg(w_vec + i), x_vec[i * 2u], x_vec[i * 2u + 1u], acc);
+            float4 x0 = x_vec[i * 2u];
+            float4 x1 = x_vec[i * 2u + 1u];
+            acc0 = dot8_bf16(__ldg(w0 + i), x0, x1, acc0);
+            if (count > 1u) acc1 = dot8_bf16(__ldg(w1 + i), x0, x1, acc1);
+            if (count > 2u) acc2 = dot8_bf16(__ldg(w2 + i), x0, x1, acc2);
+            if (count > 3u) acc3 = dot8_bf16(__ldg(w3 + i), x0, x1, acc3);
         }
     } else if (sc_group_size == K) {
         const int8_t *xb = reinterpret_cast<const int8_t *>(x_ptr) + static_cast<uint64_t>(bi) * K;
         float sc = x_sc[bi];
         for (uint32_t i = tid; i < n_vec8; i += 256u) {
-            uint4 wv = __ldg(w_vec + i);
             const int8_t *xp = xb + i * 8u;
             float4 x0 = make_float4(xp[0] * sc, xp[1] * sc, xp[2] * sc, xp[3] * sc);
             float4 x1 = make_float4(xp[4] * sc, xp[5] * sc, xp[6] * sc, xp[7] * sc);
-            acc = dot8_bf16(wv, x0, x1, acc);
+            acc0 = dot8_bf16(__ldg(w0 + i), x0, x1, acc0);
+            if (count > 1u) acc1 = dot8_bf16(__ldg(w1 + i), x0, x1, acc1);
+            if (count > 2u) acc2 = dot8_bf16(__ldg(w2 + i), x0, x1, acc2);
+            if (count > 3u) acc3 = dot8_bf16(__ldg(w3 + i), x0, x1, acc3);
         }
     } else {
         uint32_t shift = static_cast<uint32_t>(__ffs(sc_group_size) - 1);
@@ -10031,54 +10048,117 @@ extern "C" __global__ void k_lora_down_r16(
         const float *xsc_b = x_sc + static_cast<uint64_t>(bi) * (K >> shift);
         uint32_t vec8_shift = shift - 3u;
         for (uint32_t i = tid; i < n_vec8; i += 256u) {
-            uint4 wv = __ldg(w_vec + i);
             float sc = xsc_b[i >> vec8_shift];
             const int8_t *xp = xb + i * 8u;
             float4 x0 = make_float4(xp[0] * sc, xp[1] * sc, xp[2] * sc, xp[3] * sc);
             float4 x1 = make_float4(xp[4] * sc, xp[5] * sc, xp[6] * sc, xp[7] * sc);
-            acc = dot8_bf16(wv, x0, x1, acc);
+            acc0 = dot8_bf16(__ldg(w0 + i), x0, x1, acc0);
+            if (count > 1u) acc1 = dot8_bf16(__ldg(w1 + i), x0, x1, acc1);
+            if (count > 2u) acc2 = dot8_bf16(__ldg(w2 + i), x0, x1, acc2);
+            if (count > 3u) acc3 = dot8_bf16(__ldg(w3 + i), x0, x1, acc3);
         }
     }
 
-    acc = warp_sum(acc);
-    __shared__ float s_red[8];
-    if (lane == 0u) s_red[warp_id] = acc;
+    acc0 = warp_sum(acc0);
+    if (count > 1u) acc1 = warp_sum(acc1);
+    if (count > 2u) acc2 = warp_sum(acc2);
+    if (count > 3u) acc3 = warp_sum(acc3);
+
+    __shared__ float s_red[4][8];
+    if (lane == 0u) {
+        s_red[0][warp_id] = acc0;
+        if (count > 1u) s_red[1][warp_id] = acc1;
+        if (count > 2u) s_red[2][warp_id] = acc2;
+        if (count > 3u) s_red[3][warp_id] = acc3;
+    }
     __syncthreads();
-    if (tid == 0u) {
+    if (tid < count) {
         float tot = 0.0f;
         #pragma unroll
-        for (int w = 0; w < 8; ++w) tot += s_red[w];
-        z_out[static_cast<uint64_t>(bi) * 16u + r] = tot;
+        for (int w = 0; w < 8; ++w) tot += s_red[tid][w];
+        float *z_slot = reinterpret_cast<float *>(
+            reinterpret_cast<uint8_t *>(z_base) + static_cast<uint64_t>(tid) * z_slot_stride
+        );
+        z_slot[static_cast<uint64_t>(bi) * 16u + r] = tot;
     }
 }
 
 extern "C" __global__ void k_lora_up_add_r16(
-    float *__restrict__ out,
-    const float *__restrict__ z_in,
-    const uint16_t *__restrict__ w_b,
+    uint64_t out0,
+    uint64_t out1,
+    uint64_t out2,
+    uint64_t out3,
+    uint64_t w_b0,
+    uint64_t w_b1,
+    uint64_t w_b2,
+    uint64_t w_b3,
+    const float *__restrict__ z_base,
     const float *__restrict__ hc_inj,
     const uint32_t *__restrict__ batch_ptr,
-    uint32_t N,
-    uint32_t mode
+    uint64_t z_slot_stride,
+    uint32_t n0,
+    uint32_t n1,
+    uint32_t n2,
+    uint32_t n3,
+    uint32_t mode,
+    uint32_t count
 ) {
     pdl_wait();
     uint32_t bi = blockIdx.y;
     if (bi >= *batch_ptr) return;
 
+    uint32_t bx = blockIdx.x;
+    uint32_t t0 = (n0 + 255u) >> 8;
+    uint32_t t1 = (count > 1u) ? ((n1 + 255u) >> 8) : 0u;
+    uint32_t t2 = (count > 2u) ? ((n2 + 255u) >> 8) : 0u;
+    uint32_t slot = 0u;
+    uint64_t out_addr = out0;
+    uint64_t wb_addr = w_b0;
+    uint32_t N = n0;
+    if (bx >= t0) {
+        bx -= t0;
+        if (bx < t1) {
+            slot = 1u;
+            out_addr = out1;
+            wb_addr = w_b1;
+            N = n1;
+        } else {
+            bx -= t1;
+            if (bx < t2) {
+                slot = 2u;
+                out_addr = out2;
+                wb_addr = w_b2;
+                N = n2;
+            } else {
+                bx -= t2;
+                slot = 3u;
+                out_addr = out3;
+                wb_addr = w_b3;
+                N = n3;
+            }
+        }
+    }
+
     __shared__ __align__(16) float sz[16];
     if (threadIdx.x < 16u) {
-        sz[threadIdx.x] = z_in[static_cast<uint64_t>(bi) * 16u + threadIdx.x];
+        const float *z_slot = reinterpret_cast<const float *>(
+            reinterpret_cast<const uint8_t *>(z_base) + static_cast<uint64_t>(slot) * z_slot_stride
+        );
+        sz[threadIdx.x] = z_slot[static_cast<uint64_t>(bi) * 16u + threadIdx.x];
     }
     __syncthreads();
 
-    uint32_t row = blockIdx.x * 256u + threadIdx.x;
+    uint32_t row = bx * 256u + threadIdx.x;
     if (row >= N) return;
 
-    const uint4 *wb = reinterpret_cast<const uint4 *>(w_b + static_cast<uint64_t>(row) * 16u);
+    const uint4 *wb = reinterpret_cast<const uint4 *>(
+        reinterpret_cast<const uint16_t *>(wb_addr) + static_cast<uint64_t>(row) * 16u
+    );
     float acc = 0.0f;
     acc = dot8_bf16(__ldg(wb + 0), *reinterpret_cast<const float4 *>(sz + 0), *reinterpret_cast<const float4 *>(sz + 4), acc);
     acc = dot8_bf16(__ldg(wb + 1), *reinterpret_cast<const float4 *>(sz + 8), *reinterpret_cast<const float4 *>(sz + 12), acc);
 
+    float *out = reinterpret_cast<float *>(out_addr);
     if (mode == 0u) {
         out[static_cast<uint64_t>(bi) * N + row] += acc;
     } else if (mode == 1u) {

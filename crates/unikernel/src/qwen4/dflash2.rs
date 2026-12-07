@@ -199,8 +199,8 @@ impl Qwen4Engine {
             wb + hdr.final_hc_up,
             None,
         )?;
-        self.push_b_quant_i8_bp(sb + scratch::B_CUR_I8, sb + scratch::B_CUR_SC, sb + scratch::B_CUR, h, bp, 8, false)?;
-        self.push_b_quant_i8_bp(db + df::TAPS_I8, db + df::TAPS_SC, db + df::TAPS, df.taps_dim, bp, 8, true)?;
+        self.push_b_quant_i8_bp(sb + scratch::B_CUR_I8, sb + scratch::B_CUR_SC, sb + scratch::B_CUR, h, bp, 16, false)?;
+        self.push_b_quant_i8_bp(db + df::TAPS_I8, db + df::TAPS_SC, db + df::TAPS, df.taps_dim, bp, 16, true)?;
         // Launch lm_head alongside DFlash2 `fc` (hides ~60us `fc` completely inside `lm_head`!).
         self.push_tc_i8(
             db + df::LOGITS_B8,
@@ -222,7 +222,7 @@ impl Qwen4Engine {
         // Launch BArgmaxS1 alongside DFlash2 `DfRmsNormQuant`.
         self.push_k(
             KernelId::BArgmaxS1,
-            [64, 8, 1],
+            [64, 16, 1],
             [256, 1, 1],
             &PBArgmaxS1 {
                 part_vals: db + df::PART_VALS,
@@ -237,7 +237,7 @@ impl Qwen4Engine {
         )?;
         self.push_k(
             KernelId::DfRmsNormQuant,
-            [8, 1, 1],
+            [16, 1, 1],
             [256, 1, 1],
             &PDfRmsNormQuant {
                 y_f32: 0,
@@ -253,7 +253,7 @@ impl Qwen4Engine {
         )?;
         self.push_k(
             KernelId::BArgmaxS2,
-            [8, 1, 1],
+            [16, 1, 1],
             [64, 1, 1],
             &PBArgmaxS2 {
                 out_argmax: db + df::OUT_ARGMAX,
@@ -450,7 +450,7 @@ impl Qwen4Engine {
             },
             false,
         )?;
-        self.record_df_kv_commit_parallel(hdr, df, df_bp, 8, None)?;
+        self.record_df_kv_commit_parallel(hdr, df, df_bp, 16, None)?;
         self.rt.end_chained_graph_slice(vc_start)
     }
 
@@ -965,19 +965,19 @@ impl Qwen4Engine {
         Ok((ids, dt))
     }
 
-    /// Verify a block of `batch` tokens (`[anchor, draft_0..draft_{batch-2}]`, `2 <= batch <= 8`),
+    /// Verify a block of `batch` tokens (`[anchor, draft_0..draft_{batch-2}]`, `2 <= batch <= 16`),
     /// accept matching prefix + 1 bonus token, commit exact target + DFlash2 states, and return
-    /// `(accept_len, out_tokens[0..8], total_gpu_ns)`.
+    /// `(accept_len, out_tokens[0..16], total_gpu_ns)`.
     pub fn step_verify(
         &mut self,
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
         pairs_bytes: &[u8],
         batch: u32,
-        draft_ids: &[u32; 7],
-    ) -> Result<(u32, [u32; 8], u64), ExecError> {
+        draft_ids: &[u32; 15],
+    ) -> Result<(u32, [u32; 16], u64), ExecError> {
         let hdr = self.header.ok_or(ExecError::MissingStaticInfo)?;
-        if !self.graph_ready || !self.df_enabled || batch < 2 || batch > 8 {
+        if !self.graph_ready || !self.df_enabled || batch < 2 || batch > 16 {
             return Err(ExecError::MissingStaticInfo);
         }
         let byte_len = (batch as usize) * hdr.pair_bytes();
@@ -990,7 +990,7 @@ impl Qwen4Engine {
 
         // Fused single-submit Verify + On-GPU CheckAccept + Commit + DF2 Ring Update!
         self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::B_PAIRS_BF16, &pairs_bytes[..byte_len])?;
-        let mut draft_bytes = [0u8; 28];
+        let mut draft_bytes = [0u8; 60];
         for (i, &id) in draft_ids.iter().enumerate() {
             draft_bytes[i * 4..i * 4 + 4].copy_from_slice(&id.to_le_bytes());
         }
@@ -1017,10 +1017,10 @@ impl Qwen4Engine {
             2_000_000_000,
         )?;
 
-        let mut raw = [0u8; 32];
+        let mut raw = [0u8; 64];
         self.rt.download_vram_dma(bar0, bar1, self.df_va + df::OUT_ARGMAX, &mut raw)?;
-        let mut target_toks = [0u32; 8];
-        for i in 0..8 {
+        let mut target_toks = [0u32; 16];
+        for i in 0..16 {
             target_toks[i] = u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
         }
 
@@ -1035,7 +1035,7 @@ impl Qwen4Engine {
         }
         self.pos += accept_len;
         self.active_slots[0].pos = self.pos;
-        for &tok in &target_toks[..(accept_len as usize).min(8)] {
+        for &tok in &target_toks[..(accept_len as usize).min(16)] {
             self.note_df_ctx_token(bar0, bar1, tok)?;
         }
         Ok((accept_len, target_toks, dt_total))

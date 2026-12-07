@@ -96,12 +96,15 @@ impl Qwen4Engine {
         )
     }
 
-    /// Dispatch a parallel group of rank-16 BF16 LoRA projections sharing `(x_ptr, x_sc, k, sc_group_size)`
-    /// into an explicit `z_base` buffer with `z_slot_stride` bytes per slot.
-    /// Each entry in `specs` is `(w_a_off, w_b_off, out_va, n, mode, hc_inj)`.
-    /// No-op (0 QMDs) when no entries have non-zero `(w_a_off, w_b_off)`.
+    #[inline]
+    pub(super) fn has_any_lora(specs: &[(u64, u64, u64, u32, u32, u64)]) -> bool {
+        specs.iter().any(|&(wa, wb_off, _, _, _, _)| wa != 0 && wb_off != 0)
+    }
+
+    /// Dispatch a single fused multi-target rank-16 BF16 LoRA down-projection QMD for up to 4
+    /// adapters sharing `(x_ptr, x_sc, k, sc_group_size)`. Returns `true` if a QMD was emitted.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn push_lora_group_r16_at(
+    pub(super) fn push_lora_down_multi_r16_at(
         &mut self,
         z_base: u64,
         z_slot_stride: u64,
@@ -112,58 +115,96 @@ impl Qwen4Engine {
         batch_ptr: u64,
         max_b: u32,
         specs: &[(u64, u64, u64, u32, u32, u64)],
-    ) -> Result<(), ExecError> {
+        wait_after: bool,
+    ) -> Result<bool, ExecError> {
         let wb = self.weights_va;
-        let mut active = [(0u64, 0u64, 0u64, 0u32, 0u32, 0u64); 4];
+        let mut w_a = [0u64; 4];
         let mut cnt = 0usize;
-        for &sp in specs {
-            if sp.0 != 0 && sp.1 != 0 {
-                active[cnt] = sp;
+        for &(wa, wb_off, _, _, _, _) in specs {
+            if wa != 0 && wb_off != 0 {
+                w_a[cnt] = wb + wa;
                 cnt += 1;
             }
         }
         if cnt == 0 {
-            return Ok(());
+            return Ok(false);
         }
-        for (i, &(wa, _, _, _, _, _)) in active[..cnt].iter().enumerate() {
-            let z_va = z_base + (i as u64) * z_slot_stride;
-            self.push_k(
-                KernelId::LoraDownR16,
-                [16, max_b, 1],
-                [256, 1, 1],
-                &PLoraDownR16 {
-                    z_out: z_va,
-                    x_ptr,
-                    x_sc,
-                    w_a: wb + wa,
-                    batch_ptr,
-                    k,
-                    sc_group_size,
-                },
-                i + 1 == cnt,
-            )?;
-        }
-        for (i, &(_, wb_off, out_va, n, mode, hc_inj)) in active[..cnt].iter().enumerate() {
-            let z_va = z_base + (i as u64) * z_slot_stride;
-            self.push_k(
-                KernelId::LoraUpAddR16,
-                [n.div_ceil(256), max_b, 1],
-                [256, 1, 1],
-                &PLoraUpAddR16 {
-                    out: out_va,
-                    z_in: z_va,
-                    w_b: wb + wb_off,
-                    hc_inj,
-                    batch_ptr,
-                    n,
-                    mode,
-                },
-                i + 1 == cnt,
-            )?;
-        }
-        Ok(())
+        self.push_k(
+            KernelId::LoraDownR16,
+            [16, max_b, 1],
+            [256, 1, 1],
+            &PLoraDownR16 {
+                z_base,
+                x_ptr,
+                x_sc,
+                w_a,
+                batch_ptr,
+                z_slot_stride,
+                k,
+                sc_group_size,
+                count: cnt as u32,
+                _pad: 0,
+            },
+            wait_after,
+        )?;
+        Ok(true)
     }
 
+    /// Dispatch a single fused multi-target rank-16 BF16 LoRA up-projection QMD for up to 4
+    /// adapters sharing `mode` and `hc_inj`. Returns `true` if a QMD was emitted.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn push_lora_up_multi_r16_at(
+        &mut self,
+        z_base: u64,
+        z_slot_stride: u64,
+        batch_ptr: u64,
+        max_b: u32,
+        specs: &[(u64, u64, u64, u32, u32, u64)],
+        wait_after: bool,
+    ) -> Result<bool, ExecError> {
+        let wb = self.weights_va;
+        let mut out = [0u64; 4];
+        let mut w_b = [0u64; 4];
+        let mut n = [0u32; 4];
+        let mut mode = 0u32;
+        let mut hc_inj = 0u64;
+        let mut total_tiles = 0u32;
+        let mut cnt = 0usize;
+        for &(wa, wb_off, out_va, rows, m, inj) in specs {
+            if wa != 0 && wb_off != 0 {
+                out[cnt] = out_va;
+                w_b[cnt] = wb + wb_off;
+                n[cnt] = rows;
+                mode = m;
+                hc_inj = inj;
+                total_tiles += rows.div_ceil(256);
+                cnt += 1;
+            }
+        }
+        if cnt == 0 {
+            return Ok(false);
+        }
+        self.push_k(
+            KernelId::LoraUpAddR16,
+            [total_tiles, max_b, 1],
+            [256, 1, 1],
+            &PLoraUpAddR16 {
+                out,
+                w_b,
+                z_base,
+                hc_inj,
+                batch_ptr,
+                z_slot_stride,
+                n,
+                mode,
+                count: cnt as u32,
+            },
+            wait_after,
+        )?;
+        Ok(true)
+    }
+
+    /// Dispatch a fused multi-target rank-16 BF16 LoRA down + up pair (2 QMDs total for up to 4 adapters).
     #[allow(clippy::too_many_arguments)]
     fn push_lora_group_r16(
         &mut self,
@@ -176,7 +217,10 @@ impl Qwen4Engine {
         specs: &[(u64, u64, u64, u32, u32, u64)],
     ) -> Result<(), ExecError> {
         let z_base = self.scratch_va + scratch::LORA_Z;
-        self.push_lora_group_r16_at(z_base, 2048, x_ptr, x_sc, k, sc_group_size, batch_ptr, max_b, specs)
+        if self.push_lora_down_multi_r16_at(z_base, 2048, x_ptr, x_sc, k, sc_group_size, batch_ptr, max_b, specs, true)? {
+            self.push_lora_up_multi_r16_at(z_base, 2048, batch_ptr, max_b, specs, true)?;
+        }
+        Ok(())
     }
 
     fn record_gdn_attn(
@@ -194,6 +238,13 @@ impl Qwen4Engine {
         let gdn_k_heads = hdr.linear_num_k_heads;
         let gdn_v_heads = hdr.linear_num_v_heads;
         let total_in_rows = gdn_qkv + gdn_v_dim + 2 * gdn_v_heads;
+        let in_specs = lora.map(|lo| [
+            (lo.a[0], lo.b[0], sb + scratch::QKV, gdn_qkv, 0u32, 0u64),
+            (lo.a[1], lo.b[1], sb + scratch::Z_BUF, gdn_v_dim, 0, 0),
+            (lo.a[2], lo.b[2], sb + scratch::A_BUF, gdn_v_heads, 0, 0),
+            (lo.a[3], lo.b[3], sb + scratch::B_BUF, gdn_v_heads, 0, 0),
+        ]);
+        let has_in_lora = in_specs.as_ref().is_some_and(|s| Self::has_any_lora(s));
         self.push_k(
             KernelId::GdnInProj,
             [total_in_rows.div_ceil(4), 1, 1],
@@ -215,23 +266,11 @@ impl Qwen4Engine {
                 gdn_v_dim,
                 gdn_v_heads,
             },
-            true,
+            !has_in_lora,
         )?;
-        if let Some(lo) = lora {
-            self.push_lora_group_r16(
-                sb + scratch::CUR,
-                0,
-                h,
-                0,
-                sb + scratch::SCALAR_ONE,
-                1,
-                &[
-                    (lo.a[0], lo.b[0], sb + scratch::QKV, gdn_qkv, 0, 0),
-                    (lo.a[1], lo.b[1], sb + scratch::Z_BUF, gdn_v_dim, 0, 0),
-                    (lo.a[2], lo.b[2], sb + scratch::A_BUF, gdn_v_heads, 0, 0),
-                    (lo.a[3], lo.b[3], sb + scratch::B_BUF, gdn_v_heads, 0, 0),
-                ],
-            )?;
+        if let Some(ref specs) = in_specs && has_in_lora {
+            self.push_lora_down_multi_r16_at(sb + scratch::LORA_Z, 2048, sb + scratch::CUR, 0, h, 0, sb + scratch::SCALAR_ONE, 1, specs, true)?;
+            self.push_lora_up_multi_r16_at(sb + scratch::LORA_Z, 2048, sb + scratch::SCALAR_ONE, 1, specs, true)?;
         }
         let layer_conv_va = self.gdn_conv_va + gdn_idx * self.gdn_layer_conv_bytes;
         let layer_s_va = self.gdn_s_va + gdn_idx * self.gdn_layer_s_bytes;
@@ -267,6 +306,8 @@ impl Qwen4Engine {
             },
             true,
         )?;
+        let out_specs = lora.map(|lo| [(lo.a[4], lo.b[4], sb + scratch::RES_HC, h, 2u32, sb + scratch::HC_INJECT)]);
+        let has_out_lora = out_specs.as_ref().is_some_and(|s| Self::has_any_lora(s));
         self.push_k(
             KernelId::Bf16MatvecHcCombine,
             [h / 4, 1, 1],
@@ -281,18 +322,11 @@ impl Qwen4Engine {
                 head_shift: 7,
                 hidden_size: h,
             },
-            true,
+            !has_out_lora,
         )?;
-        if let Some(lo) = lora {
-            self.push_lora_group_r16(
-                sb + scratch::ATTN_MID_I8,
-                sb + scratch::ATTN_MID_SC,
-                gdn_v_dim,
-                128,
-                sb + scratch::SCALAR_ONE,
-                1,
-                &[(lo.a[4], lo.b[4], sb + scratch::RES_HC, h, 2, sb + scratch::HC_INJECT)],
-            )?;
+        if let Some(ref specs) = out_specs && has_out_lora {
+            self.push_lora_down_multi_r16_at(sb + scratch::LORA_Z, 2048, sb + scratch::ATTN_MID_I8, sb + scratch::ATTN_MID_SC, gdn_v_dim, 128, sb + scratch::SCALAR_ONE, 1, specs, true)?;
+            self.push_lora_up_multi_r16_at(sb + scratch::LORA_Z, 2048, sb + scratch::SCALAR_ONE, 1, specs, true)?;
         }
         Ok(())
     }
@@ -317,6 +351,12 @@ impl Qwen4Engine {
         let layer_k_va = self.k_cache_va + qsa_idx * kv_layer_stride;
         let layer_v_va = self.v_cache_va + qsa_idx * kv_layer_stride;
 
+        let qkv_specs = lora.map(|lo| [
+            (lo.a[0], lo.b[0], sb + scratch::QKV, q_rows, 0u32, 0u64),
+            (lo.a[1], lo.b[1], sb + scratch::QSA_K_RAW, kv_rows, 0, 0),
+            (lo.a[2], lo.b[2], sb + scratch::QSA_V_RAW, kv_rows, 0, 0),
+        ]);
+        let has_qkv_lora = qkv_specs.as_ref().is_some_and(|s| Self::has_any_lora(s));
         self.push_k(
             KernelId::QsaQkvProj,
             [(q_rows + 2 * kv_rows).div_ceil(4), 1, 1],
@@ -334,22 +374,11 @@ impl Qwen4Engine {
                 q_rows,
                 kv_rows,
             },
-            true,
+            !has_qkv_lora,
         )?;
-        if let Some(lo) = lora {
-            self.push_lora_group_r16(
-                sb + scratch::CUR,
-                0,
-                h,
-                0,
-                sb + scratch::SCALAR_ONE,
-                1,
-                &[
-                    (lo.a[0], lo.b[0], sb + scratch::QKV, q_rows, 0, 0),
-                    (lo.a[1], lo.b[1], sb + scratch::QSA_K_RAW, kv_rows, 0, 0),
-                    (lo.a[2], lo.b[2], sb + scratch::QSA_V_RAW, kv_rows, 0, 0),
-                ],
-            )?;
+        if let Some(ref specs) = qkv_specs && has_qkv_lora {
+            self.push_lora_down_multi_r16_at(sb + scratch::LORA_Z, 2048, sb + scratch::CUR, 0, h, 0, sb + scratch::SCALAR_ONE, 1, specs, true)?;
+            self.push_lora_up_multi_r16_at(sb + scratch::LORA_Z, 2048, sb + scratch::SCALAR_ONE, 1, specs, true)?;
         }
         self.push_k(
             KernelId::QsaQkRopeCache,
@@ -404,6 +433,8 @@ impl Qwen4Engine {
             },
             true,
         )?;
+        let o_specs = lora.map(|lo| [(lo.a[4], lo.b[4], sb + scratch::RES_HC, h, 2u32, sb + scratch::HC_INJECT)]);
+        let has_o_lora = o_specs.as_ref().is_some_and(|s| Self::has_any_lora(s));
         self.push_k(
             KernelId::Bf16MatvecHcCombine,
             [h / 4, 1, 1],
@@ -418,18 +449,11 @@ impl Qwen4Engine {
                 head_shift: 8,
                 hidden_size: h,
             },
-            true,
+            !has_o_lora,
         )?;
-        if let Some(lo) = lora {
-            self.push_lora_group_r16(
-                sb + scratch::ATTN_MID_I8,
-                sb + scratch::ATTN_MID_SC,
-                q_dim,
-                256,
-                sb + scratch::SCALAR_ONE,
-                1,
-                &[(lo.a[4], lo.b[4], sb + scratch::RES_HC, h, 2, sb + scratch::HC_INJECT)],
-            )?;
+        if let Some(ref specs) = o_specs && has_o_lora {
+            self.push_lora_down_multi_r16_at(sb + scratch::LORA_Z, 2048, sb + scratch::ATTN_MID_I8, sb + scratch::ATTN_MID_SC, q_dim, 256, sb + scratch::SCALAR_ONE, 1, specs, true)?;
+            self.push_lora_up_multi_r16_at(sb + scratch::LORA_Z, 2048, sb + scratch::SCALAR_ONE, 1, specs, true)?;
         }
         Ok(())
     }
@@ -506,7 +530,9 @@ impl Qwen4Engine {
             )?;
         }
 
-        // 2. Top-K router selection & shared INT8 down projection run concurrently (1 WFI)!
+        // 2. Top-K router selection, shared INT8 down projection & sh_down LoRA down run concurrently!
+        let sh_down_specs = lora.map(|lo| [(lo.a[8], lo.b[8], sb + scratch::SH_OUT, h, 0u32, 0u64)]);
+        let has_sh_down_lora = sh_down_specs.as_ref().is_some_and(|s| Self::has_any_lora(s));
         self.push_k(
             KernelId::MoeRouterTopk8,
             [1, 1, 1],
@@ -529,18 +555,11 @@ impl Qwen4Engine {
             shared_inter,
             1.0,
             0,
-            true,
+            !has_sh_down_lora,
         )?;
-        if let Some(lo) = lora {
-            self.push_lora_group_r16(
-                sb + scratch::SH_MID_I8,
-                sb + scratch::SH_MID_SC,
-                shared_inter,
-                16,
-                sb + scratch::SCALAR_ONE,
-                1,
-                &[(lo.a[8], lo.b[8], sb + scratch::SH_OUT, h, 0, 0)],
-            )?;
+        if let Some(ref specs) = sh_down_specs && has_sh_down_lora {
+            self.push_lora_down_multi_r16_at(sb + scratch::LORA_Z, 2048, sb + scratch::SH_MID_I8, sb + scratch::SH_MID_SC, shared_inter, 16, sb + scratch::SCALAR_ONE, 1, specs, true)?;
+            self.push_lora_up_multi_r16_at(sb + scratch::LORA_Z, 2048, sb + scratch::SCALAR_ONE, 1, specs, true)?;
         }
 
         // 3. NVFP4 Gate+Up -> Fused NVFP4 Down + Shared Add + HC Combine!
@@ -664,6 +683,13 @@ impl Qwen4Engine {
         let gdn_v_dim = hdr.gdn_v_dim();
         let gdn_v_heads = hdr.linear_num_v_heads;
         let total_in_rows = gdn_qkv + gdn_v_dim + 2 * gdn_v_heads;
+        let in_specs = lora.map(|lo| [
+            (lo.a[0], lo.b[0], sb + scratch::B_QKV, gdn_qkv, 0u32, 0u64),
+            (lo.a[1], lo.b[1], sb + scratch::B_Z_BUF, gdn_v_dim, 0, 0),
+            (lo.a[2], lo.b[2], sb + scratch::B_A_BUF, gdn_v_heads, 0, 0),
+            (lo.a[3], lo.b[3], sb + scratch::B_B_BUF, gdn_v_heads, 0, 0),
+        ]);
+        let has_in_lora = in_specs.as_ref().is_some_and(|s| Self::has_any_lora(s));
         self.push_k(
             KernelId::BGdnInProj,
             [total_in_rows.div_ceil(4), 1, 1],
@@ -686,23 +712,11 @@ impl Qwen4Engine {
                 gdn_v_dim,
                 gdn_v_heads,
             },
-            true,
+            !has_in_lora,
         )?;
-        if let Some(lo) = lora {
-            self.push_lora_group_r16(
-                sb + scratch::B_CUR,
-                0,
-                hdr.hidden_size,
-                0,
-                sb + scratch::SCALAR_BATCH,
-                PREFILL_MAX_BATCH as u32,
-                &[
-                    (lo.a[0], lo.b[0], sb + scratch::B_QKV, gdn_qkv, 0, 0),
-                    (lo.a[1], lo.b[1], sb + scratch::B_Z_BUF, gdn_v_dim, 0, 0),
-                    (lo.a[2], lo.b[2], sb + scratch::B_A_BUF, gdn_v_heads, 0, 0),
-                    (lo.a[3], lo.b[3], sb + scratch::B_B_BUF, gdn_v_heads, 0, 0),
-                ],
-            )?;
+        if let Some(ref specs) = in_specs && has_in_lora {
+            self.push_lora_down_multi_r16_at(sb + scratch::LORA_Z, 2048, sb + scratch::B_CUR, 0, hdr.hidden_size, 0, sb + scratch::SCALAR_BATCH, PREFILL_MAX_BATCH as u32, specs, true)?;
+            self.push_lora_up_multi_r16_at(sb + scratch::LORA_Z, 2048, sb + scratch::SCALAR_BATCH, PREFILL_MAX_BATCH as u32, specs, true)?;
         }
         Ok(())
     }
@@ -717,6 +731,12 @@ impl Qwen4Engine {
         let sb = self.scratch_va;
         let q_rows = hdr.qsa_q_dim() * 2;
         let kv_rows = hdr.qsa_kv_dim();
+        let qkv_specs = lora.map(|lo| [
+            (lo.a[0], lo.b[0], sb + scratch::B_QKV, q_rows, 0u32, 0u64),
+            (lo.a[1], lo.b[1], sb + scratch::B_QSA_K_RAW, kv_rows, 0, 0),
+            (lo.a[2], lo.b[2], sb + scratch::B_QSA_V_RAW, kv_rows, 0, 0),
+        ]);
+        let has_qkv_lora = qkv_specs.as_ref().is_some_and(|s| Self::has_any_lora(s));
         self.push_k(
             KernelId::BQsaQkvProj,
             [(q_rows + 2 * kv_rows).div_ceil(4), 1, 1],
@@ -735,22 +755,11 @@ impl Qwen4Engine {
                 q_rows,
                 kv_rows,
             },
-            true,
+            !has_qkv_lora,
         )?;
-        if let Some(lo) = lora {
-            self.push_lora_group_r16(
-                sb + scratch::B_CUR,
-                0,
-                hdr.hidden_size,
-                0,
-                sb + scratch::SCALAR_BATCH,
-                PREFILL_MAX_BATCH as u32,
-                &[
-                    (lo.a[0], lo.b[0], sb + scratch::B_QKV, q_rows, 0, 0),
-                    (lo.a[1], lo.b[1], sb + scratch::B_QSA_K_RAW, kv_rows, 0, 0),
-                    (lo.a[2], lo.b[2], sb + scratch::B_QSA_V_RAW, kv_rows, 0, 0),
-                ],
-            )?;
+        if let Some(ref specs) = qkv_specs && has_qkv_lora {
+            self.push_lora_down_multi_r16_at(sb + scratch::LORA_Z, 2048, sb + scratch::B_CUR, 0, hdr.hidden_size, 0, sb + scratch::SCALAR_BATCH, PREFILL_MAX_BATCH as u32, specs, true)?;
+            self.push_lora_up_multi_r16_at(sb + scratch::LORA_Z, 2048, sb + scratch::SCALAR_BATCH, PREFILL_MAX_BATCH as u32, specs, true)?;
         }
         Ok(())
     }
@@ -765,6 +774,8 @@ impl Qwen4Engine {
     ) -> Result<(), ExecError> {
         let sb = self.scratch_va;
         let h = hdr.hidden_size;
+        let out_specs = lora.map(|lo| [(lo.a[4], lo.b[4], sb + scratch::B_RES_HC, h, 2u32, sb + scratch::B_HC_INJECT)]);
+        let has_out_lora = out_specs.as_ref().is_some_and(|s| Self::has_any_lora(s));
         self.push_k(
             KernelId::BBf16GemmHcCombine,
             [h / 4, 1, 1],
@@ -780,18 +791,11 @@ impl Qwen4Engine {
                 batch_ptr: sb + scratch::SCALAR_BATCH,
                 hidden_size: h,
             },
-            true,
+            !has_out_lora,
         )?;
-        if let Some(lo) = lora {
-            self.push_lora_group_r16(
-                sb + scratch::B_ATTN_MID_I8,
-                sb + scratch::B_ATTN_MID_SC,
-                k,
-                1u32 << head_shift,
-                sb + scratch::SCALAR_BATCH,
-                PREFILL_MAX_BATCH as u32,
-                &[(lo.a[4], lo.b[4], sb + scratch::B_RES_HC, h, 2, sb + scratch::B_HC_INJECT)],
-            )?;
+        if let Some(ref specs) = out_specs && has_out_lora {
+            self.push_lora_down_multi_r16_at(sb + scratch::LORA_Z, 2048, sb + scratch::B_ATTN_MID_I8, sb + scratch::B_ATTN_MID_SC, k, 1u32 << head_shift, sb + scratch::SCALAR_BATCH, PREFILL_MAX_BATCH as u32, specs, true)?;
+            self.push_lora_up_multi_r16_at(sb + scratch::LORA_Z, 2048, sb + scratch::SCALAR_BATCH, PREFILL_MAX_BATCH as u32, specs, true)?;
         }
         Ok(())
     }
@@ -816,8 +820,8 @@ impl Qwen4Engine {
         self.push_b_gdn_in_proj(hdr, l, lora)?;
         let layer_conv_va = self.gdn_conv_va + gdn_idx * self.gdn_layer_conv_bytes;
         let layer_s_va = self.gdn_s_va + gdn_idx * self.gdn_layer_s_bytes;
-        let save_layer_qkv_bytes = 8u64 * (gdn_qkv as u64) * 4;
-        let save_layer_ab_bytes = 8u64 * (2 * gdn_v_heads as u64) * 4;
+        let save_layer_qkv_bytes = 16u64 * (gdn_qkv as u64) * 4;
+        let save_layer_ab_bytes = 16u64 * (2 * gdn_v_heads as u64) * 4;
         let save_conv_in = db + df::GDN_SAVE_CONV_IN + gdn_idx * save_layer_qkv_bytes;
         let save_qkv = db + df::GDN_SAVE_QKV + gdn_idx * save_layer_qkv_bytes;
         let save_ab = db + df::GDN_SAVE_AB + gdn_idx * save_layer_ab_bytes;
@@ -1030,6 +1034,8 @@ impl Qwen4Engine {
             false,
         )?;
         self.push_b_quant_i8(sb + scratch::B_SH_MID_I8, sb + scratch::B_SH_MID_SC, sb + scratch::B_SH_MID, shared_inter, true)?;
+        let sh_down_specs = lora.map(|lo| [(lo.a[8], lo.b[8], sb + scratch::B_SH_OUT, h, 0u32, 0u64)]);
+        let has_sh_down_lora = sh_down_specs.as_ref().is_some_and(|s| Self::has_any_lora(s));
         self.push_b_i8_gemm(
             sb + scratch::B_SH_OUT,
             wb + l.shared_down_proj,
@@ -1058,18 +1064,11 @@ impl Qwen4Engine {
                 num_experts,
                 top_k,
             },
-            true,
+            !has_sh_down_lora,
         )?;
-        if let Some(lo) = lora {
-            self.push_lora_group_r16(
-                sb + scratch::B_SH_MID,
-                0,
-                shared_inter,
-                0,
-                bp,
-                PREFILL_MAX_BATCH as u32,
-                &[(lo.a[8], lo.b[8], sb + scratch::B_SH_OUT, h, 0, 0)],
-            )?;
+        if let Some(ref specs) = sh_down_specs && has_sh_down_lora {
+            self.push_lora_down_multi_r16_at(sb + scratch::LORA_Z, 2048, sb + scratch::B_SH_MID, 0, shared_inter, 0, bp, PREFILL_MAX_BATCH as u32, specs, true)?;
+            self.push_lora_up_multi_r16_at(sb + scratch::LORA_Z, 2048, bp, PREFILL_MAX_BATCH as u32, specs, true)?;
         }
         self.push_k(
             KernelId::BMoeNvfp4GateUp,

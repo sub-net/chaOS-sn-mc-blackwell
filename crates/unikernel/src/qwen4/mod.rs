@@ -810,6 +810,7 @@ impl Qwen4Engine {
     ) -> Result<(), ExecError> {
         let idx = id as usize;
         let meta = self.kernels_meta[idx];
+        let wave_was_open = self.rt.is_wave_open();
         let slot = self.rt.push_kernel(
             self.kernel_vas[idx],
             grid,
@@ -822,14 +823,18 @@ impl Qwen4Engine {
         )?;
         self.rt.set_slot_program_prefetch(slot, self.kernel_vas[idx], meta.code_size);
         if self.pdl_active {
-            if let Some(prev) = self.pdl_prev_slot
-                && id.is_pdl_consumer()
-            {
-                let latch_id = self.pdl_next_latch;
-                self.pdl_next_latch = self.pdl_next_latch.wrapping_add(1).max(1);
-                self.rt.set_pdl_edge(prev, slot, latch_id, true);
+            if !wave_was_open && wait_after {
+                if let Some(prev) = self.pdl_prev_slot
+                    && id.is_pdl_consumer()
+                {
+                    let latch_id = self.pdl_next_latch;
+                    self.pdl_next_latch = self.pdl_next_latch.wrapping_add(1).max(1);
+                    self.rt.set_pdl_edge(prev, slot, latch_id, true);
+                }
+                self.pdl_prev_slot = Some(slot);
+            } else {
+                self.pdl_prev_slot = None;
             }
-            self.pdl_prev_slot = Some(slot);
         }
         self.recorded_qmds += 1;
         Ok(())

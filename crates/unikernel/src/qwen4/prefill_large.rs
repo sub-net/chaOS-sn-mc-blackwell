@@ -313,18 +313,19 @@ impl Qwen4Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn push_pf_lora_group_r16(
+    fn push_pf_lora_down_r16(
         &mut self,
         x_ptr: u64,
         x_sc: u64,
         k: u32,
         sc_group_size: u32,
         specs: &[(u64, u64, u64, u32, u32, u64)],
-    ) -> Result<(), ExecError> {
+        wait_after: bool,
+    ) -> Result<bool, ExecError> {
         let pf = self.pf;
         let bp = self.scratch_va + scratch::SCALAR_BATCH;
         let z_slot_stride = (pf.cap as u64) * 16 * 4;
-        self.push_lora_group_r16_at(
+        self.push_lora_down_multi_r16_at(
             pf.lora_z,
             z_slot_stride,
             x_ptr,
@@ -334,7 +335,20 @@ impl Qwen4Engine {
             bp,
             pf.cap,
             specs,
+            wait_after,
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_pf_lora_up_r16(
+        &mut self,
+        specs: &[(u64, u64, u64, u32, u32, u64)],
+        wait_after: bool,
+    ) -> Result<bool, ExecError> {
+        let pf = self.pf;
+        let bp = self.scratch_va + scratch::SCALAR_BATCH;
+        let z_slot_stride = (pf.cap as u64) * 16 * 4;
+        self.push_lora_up_multi_r16_at(pf.lora_z, z_slot_stride, bp, pf.cap, specs, wait_after)
     }
 
     fn record_pf_large_workspace_entry(
@@ -503,23 +517,20 @@ impl Qwen4Engine {
             let gdn_v_heads = hdr.linear_num_v_heads;
             let gi = *gdn_idx;
             *gdn_idx += 1;
+            let in_specs = lora.map(|lo| [
+                (lo.a[0], lo.b[0], pf.qkv, gdn_qkv, 0u32, 0u64),
+                (lo.a[1], lo.b[1], pf.z_buf, gdn_v_dim, 0, 0),
+                (lo.a[2], lo.b[2], pf.a_buf, gdn_v_heads, 0, 0),
+                (lo.a[3], lo.b[3], pf.b_buf, gdn_v_heads, 0, 0),
+            ]);
+            let has_in_lora = in_specs.as_ref().is_some_and(|s| Self::has_any_lora(s));
             self.push_tc_i8(pf.qkv, 0, 0, wb + l.attn[0], pf.cur_i8, pf.cur_sc, gdn_qkv, h, h, 0, 0, 1.0, cap, false)?;
             self.push_tc_i8(pf.z_buf, 0, 0, wb + l.attn[1], pf.cur_i8, pf.cur_sc, gdn_v_dim, h, h, 0, 0, 1.0, cap, false)?;
             self.push_tc_bf16(pf.a_buf, wb + l.attn[2], pf.cur, gdn_v_heads, h, 0, 1.0, cap, false)?;
-            self.push_tc_bf16(pf.b_buf, wb + l.attn[3], pf.cur, gdn_v_heads, h, 0, 1.0, cap, true)?;
-            if let Some(lo) = lora {
-                self.push_pf_lora_group_r16(
-                    pf.cur,
-                    0,
-                    h,
-                    0,
-                    &[
-                        (lo.a[0], lo.b[0], pf.qkv, gdn_qkv, 0, 0),
-                        (lo.a[1], lo.b[1], pf.z_buf, gdn_v_dim, 0, 0),
-                        (lo.a[2], lo.b[2], pf.a_buf, gdn_v_heads, 0, 0),
-                        (lo.a[3], lo.b[3], pf.b_buf, gdn_v_heads, 0, 0),
-                    ],
-                )?;
+            self.push_tc_bf16(pf.b_buf, wb + l.attn[3], pf.cur, gdn_v_heads, h, 0, 1.0, cap, !has_in_lora)?;
+            if let Some(ref specs) = in_specs && has_in_lora {
+                self.push_pf_lora_down_r16(pf.cur, 0, h, 0, specs, true)?;
+                self.push_pf_lora_up_r16(specs, true)?;
             }
             // Fast 2-pass parallel conv1d across all 64-token tiles (pf.cap is always >= 256).
             // `pf.qsa_gate` is unused until `PGdnChunk64Prep` below and easily holds the <= 7.5 MiB halo.
@@ -596,15 +607,12 @@ impl Qwen4Engine {
                 },
                 true,
             )?;
-            self.push_tc_i8(0, pf.res_hc, pf.hc_inject, wb + l.attn[8], pf.attn_mid_i8, pf.attn_mid_sc, h, gdn_v_dim, 128, 0, 1, 1.0, cap, true)?;
-            if let Some(lo) = lora {
-                self.push_pf_lora_group_r16(
-                    pf.attn_mid_i8,
-                    pf.attn_mid_sc,
-                    gdn_v_dim,
-                    128,
-                    &[(lo.a[4], lo.b[4], pf.res_hc, h, 2, pf.hc_inject)],
-                )?;
+            let out_specs = lora.map(|lo| [(lo.a[4], lo.b[4], pf.res_hc, h, 2u32, pf.hc_inject)]);
+            let has_out_lora = out_specs.as_ref().is_some_and(|s| Self::has_any_lora(s));
+            self.push_tc_i8(0, pf.res_hc, pf.hc_inject, wb + l.attn[8], pf.attn_mid_i8, pf.attn_mid_sc, h, gdn_v_dim, 128, 0, 1, 1.0, cap, !has_out_lora)?;
+            if let Some(ref specs) = out_specs && has_out_lora {
+                self.push_pf_lora_down_r16(pf.attn_mid_i8, pf.attn_mid_sc, gdn_v_dim, 128, specs, true)?;
+                self.push_pf_lora_up_r16(specs, true)?;
             }
         } else {
             let q_heads = hdr.num_attn_heads;
@@ -615,21 +623,18 @@ impl Qwen4Engine {
             let qi = *qsa_idx;
             *qsa_idx += 1;
             let kv_layer_stride = (kv_heads as u64) * (self.max_seq_len as u64) * (self.kv_token_bytes as u64);
+            let qkv_specs = lora.map(|lo| [
+                (lo.a[0], lo.b[0], pf.qkv, q_rows, 0u32, 0u64),
+                (lo.a[1], lo.b[1], pf.a_buf, kv_rows, 0, 0),
+                (lo.a[2], lo.b[2], pf.b_buf, kv_rows, 0, 0),
+            ]);
+            let has_qkv_lora = qkv_specs.as_ref().is_some_and(|s| Self::has_any_lora(s));
             self.push_tc_i8(pf.qkv, 0, 0, wb + l.attn[0], pf.cur_i8, pf.cur_sc, q_rows, h, h, 0, 0, 1.0, cap, false)?;
             self.push_tc_i8(pf.a_buf, 0, 0, wb + l.attn[1], pf.cur_i8, pf.cur_sc, kv_rows, h, h, 0, 0, 1.0, cap, false)?;
-            self.push_tc_i8(pf.b_buf, 0, 0, wb + l.attn[2], pf.cur_i8, pf.cur_sc, kv_rows, h, h, 0, 0, 1.0, cap, true)?;
-            if let Some(lo) = lora {
-                self.push_pf_lora_group_r16(
-                    pf.cur,
-                    0,
-                    h,
-                    0,
-                    &[
-                        (lo.a[0], lo.b[0], pf.qkv, q_rows, 0, 0),
-                        (lo.a[1], lo.b[1], pf.a_buf, kv_rows, 0, 0),
-                        (lo.a[2], lo.b[2], pf.b_buf, kv_rows, 0, 0),
-                    ],
-                )?;
+            self.push_tc_i8(pf.b_buf, 0, 0, wb + l.attn[2], pf.cur_i8, pf.cur_sc, kv_rows, h, h, 0, 0, 1.0, cap, !has_qkv_lora)?;
+            if let Some(ref specs) = qkv_specs && has_qkv_lora {
+                self.push_pf_lora_down_r16(pf.cur, 0, h, 0, specs, true)?;
+                self.push_pf_lora_up_r16(specs, true)?;
             }
             self.push_k(
                 KernelId::BQsaQkRopeCache,
@@ -675,15 +680,12 @@ impl Qwen4Engine {
                 },
                 true,
             )?;
-            self.push_tc_i8(0, pf.res_hc, pf.hc_inject, wb + l.attn[3], pf.attn_mid_i8, pf.attn_mid_sc, h, q_dim, 256, 0, 1, 1.0, cap, true)?;
-            if let Some(lo) = lora {
-                self.push_pf_lora_group_r16(
-                    pf.attn_mid_i8,
-                    pf.attn_mid_sc,
-                    q_dim,
-                    256,
-                    &[(lo.a[4], lo.b[4], pf.res_hc, h, 2, pf.hc_inject)],
-                )?;
+            let o_specs = lora.map(|lo| [(lo.a[4], lo.b[4], pf.res_hc, h, 2u32, pf.hc_inject)]);
+            let has_o_lora = o_specs.as_ref().is_some_and(|s| Self::has_any_lora(s));
+            self.push_tc_i8(0, pf.res_hc, pf.hc_inject, wb + l.attn[3], pf.attn_mid_i8, pf.attn_mid_sc, h, q_dim, 256, 0, 1, 1.0, cap, !has_o_lora)?;
+            if let Some(ref specs) = o_specs && has_o_lora {
+                self.push_pf_lora_down_r16(pf.attn_mid_i8, pf.attn_mid_sc, q_dim, 256, specs, true)?;
+                self.push_pf_lora_up_r16(specs, true)?;
             }
         }
 
@@ -700,22 +702,19 @@ impl Qwen4Engine {
         let top_k = hdr.num_experts_per_tok;
         let moe_inter = hdr.moe_intermediate_size;
         let shared_inter = hdr.shared_intermediate_size;
+        let moe_in_specs = lora.map(|lo| [
+            (lo.a[5], lo.b[5], pf.router_logits, num_experts, 0u32, 0u64),
+            (lo.a[6], lo.b[6], pf.z_buf, shared_inter, 0, 0),
+            (lo.a[7], lo.b[7], pf.qsa_gate, shared_inter, 0, 0),
+        ]);
+        let has_moe_in_lora = moe_in_specs.as_ref().is_some_and(|s| Self::has_any_lora(s));
         self.push_tc_bf16(pf.router_logits, wb + l.router, pf.cur, num_experts, h, 0, 1.0, cap, false)?;
         self.push_tc_i8(pf.z_buf, 0, 0, wb + l.shared_gate_proj, pf.cur_i8, pf.cur_sc, shared_inter, h, h, 0, 0, 1.0, cap, false)?;
         self.push_tc_i8(pf.qsa_gate, 0, 0, wb + l.shared_up_proj, pf.cur_i8, pf.cur_sc, shared_inter, h, h, 0, 0, 1.0, cap, false)?;
-        self.push_tc_bf16(pf.attn_mid_sc, wb + l.shared_expert_gate, pf.cur, 1, h, 3, 1.0, cap, true)?;
-        if let Some(lo) = lora {
-            self.push_pf_lora_group_r16(
-                pf.cur,
-                0,
-                h,
-                0,
-                &[
-                    (lo.a[5], lo.b[5], pf.router_logits, num_experts, 0, 0),
-                    (lo.a[6], lo.b[6], pf.z_buf, shared_inter, 0, 0),
-                    (lo.a[7], lo.b[7], pf.qsa_gate, shared_inter, 0, 0),
-                ],
-            )?;
+        self.push_tc_bf16(pf.attn_mid_sc, wb + l.shared_expert_gate, pf.cur, 1, h, 3, 1.0, cap, !has_moe_in_lora)?;
+        if let Some(ref specs) = moe_in_specs && has_moe_in_lora {
+            self.push_pf_lora_down_r16(pf.cur, 0, h, 0, specs, true)?;
+            self.push_pf_lora_up_r16(specs, true)?;
         }
         self.push_k(
             KernelId::BMoeRouterTopk8,
@@ -762,15 +761,12 @@ impl Qwen4Engine {
             },
             false,
         )?;
-        self.push_tc_i8(pf.sh_out, 0, 0, wb + l.shared_down_proj, pf.attn_mid_i8, pf.a_buf, h, shared_inter, shared_inter, 0, 0, 1.0, cap, true)?;
-        if let Some(lo) = lora {
-            self.push_pf_lora_group_r16(
-                pf.attn_mid_i8,
-                pf.a_buf,
-                shared_inter,
-                shared_inter,
-                &[(lo.a[8], lo.b[8], pf.sh_out, h, 0, 0)],
-            )?;
+        let sh_down_specs = lora.map(|lo| [(lo.a[8], lo.b[8], pf.sh_out, h, 0u32, 0u64)]);
+        let has_sh_down_lora = sh_down_specs.as_ref().is_some_and(|s| Self::has_any_lora(s));
+        self.push_tc_i8(pf.sh_out, 0, 0, wb + l.shared_down_proj, pf.attn_mid_i8, pf.a_buf, h, shared_inter, shared_inter, 0, 0, 1.0, cap, !has_sh_down_lora)?;
+        if let Some(ref specs) = sh_down_specs && has_sh_down_lora {
+            self.push_pf_lora_down_r16(pf.attn_mid_i8, pf.a_buf, shared_inter, shared_inter, specs, true)?;
+            self.push_pf_lora_up_r16(specs, true)?;
         }
         self.push_k(
             KernelId::PMoeNvfp4GateUp,
