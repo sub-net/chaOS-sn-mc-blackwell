@@ -2930,19 +2930,20 @@ extern "C" __global__ void k_b_qsa_qk_rope_cache(
     const uint16_t *__restrict__ k_norm_w,
     const uint32_t *__restrict__ pos_ptr,
     uint32_t max_seq_len,
-    uint32_t q_heads,
+    uint32_t q_heads_meta,
     const uint32_t *__restrict__ batch_ptr,
     const int32_t *__restrict__ rope_delta_ptr,
     const uint32_t *__restrict__ mrope_pos,
     const uint32_t *__restrict__ mrope_mode_ptr,
-    const MbBatchDesc *__restrict__ desc,
-    uint32_t qsa_idx,
-    uint32_t kv_token_bytes
+    const MbBatchDesc *__restrict__ desc
 ) {
     pdl_wait();
     uint32_t bi = blockIdx.y;
     if (bi >= *batch_ptr) return;
+    uint32_t q_heads = q_heads_meta & 0xFFu;
     if (desc != nullptr) {
+        uint32_t qsa_idx = (q_heads_meta >> 8) & 0xFFu;
+        uint32_t kv_token_bytes = q_heads_meta >> 16;
         max_seq_len = desc->kv_max_seq[0];
         uint32_t kv_heads = gridDim.x - q_heads;
         uint64_t layer_stride = static_cast<uint64_t>(kv_heads)

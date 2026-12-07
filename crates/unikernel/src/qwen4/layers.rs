@@ -924,8 +924,6 @@ impl Qwen4Engine {
                 mrope_pos: sb + scratch::MROPE_POS,
                 mrope_mode_ptr: sb + scratch::SCALAR_MROPE_MODE,
                 desc: 0,
-                qsa_idx: 0,
-                kv_token_bytes: 0,
             },
             true,
         )?;

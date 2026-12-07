@@ -938,9 +938,8 @@ pub struct PBQsaQkRopeCache {
     pub mrope_pos: u64,
     pub mrope_mode_ptr: u64,
     pub desc: u64,
-    pub qsa_idx: u32,
-    pub kv_token_bytes: u32,
 }
+const _: () = assert!(core::mem::size_of::<PBQsaQkRopeCache>() <= 128);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
