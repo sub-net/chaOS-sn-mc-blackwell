@@ -4,13 +4,21 @@
 use core::mem::{align_of, size_of};
 
 pub const MODEL_MAGIC: [u8; 8] = *b"CHQ4NVF4";
-pub const MODEL_VERSION: u32 = 6;
-/// Maximum decoder layers supported in a single 16 KiB `CHQ4NVF4` v6 header
+pub const MODEL_VERSION: u32 = 7;
+/// Maximum decoder layers supported in a single 32 KiB `CHQ4NVF4` v7 header
 /// (covers 40L `Qwen4-35B-A3B` and 48L `Qwen3.8-Flash-Next`, up to 64L).
 pub const MAX_LAYERS: usize = 64;
 pub const LOOP_MAX_PASSES: usize = 3;
 pub const LOOP_EXTRA_PASSES: usize = LOOP_MAX_PASSES - 1;
-pub const LOOP_NUM_MIXERS: usize = 4;
+pub const LOOP_NUM_MIXERS: usize = 16;
+pub const LOOP_MAX_LORA_SLOTS: usize = 32;
+pub const LOOP_LORA_PROJS: usize = 9;
+/// `LoopOffsets.flags` bit 0: workspace entry uses `s_hat = ns * rms(anchor)` (`mul_ref_rms`, alesha_v3).
+/// Otherwise `s_hat = rms_match(ns, anchor)` (Open-Channel v4).
+pub const LOOP_FLAG_SHAT_MUL_REF_RMS: u32 = 1 << 0;
+/// `LoopOffsets.flags` bit 1: workspace entry & mixers apply per-stream `rms_match(delta, ref)` (Open-Channel v4).
+/// Otherwise `delta` is added unscaled (`alesha_v3`).
+pub const LOOP_FLAG_DELTA_RMS_MATCH: u32 = 1 << 1;
 
 pub const DF2_NUM_LAYERS: usize = 5;
 pub const DF2_NUM_TAPS: usize = 5;
@@ -66,9 +74,25 @@ pub struct DFlash2Offsets {
     pub layers: [DFlash2LayerOffsets; DF2_NUM_LAYERS],
 }
 
-/// Optional embedded Looped-Qwen4 Open-Channel (`v4`) recurrence adapter inside VRAM backbone.
+/// Per-layer rank-16 BF16 LoRA projection offsets (relative to `vram_base_va`; `0` = absent).
+///
+/// Projection slot mapping (`0..9`):
+/// - GDN layers: `[0]=in_proj_qkv, [1]=in_proj_z, [2]=in_proj_a, [3]=in_proj_b, [4]=out_proj,
+///                [5]=mlp.gate, [6]=shared.gate_proj, [7]=shared.up_proj, [8]=shared.down_proj`
+/// - QSA layers: `[0]=q_proj, [1]=k_proj, [2]=v_proj, [3]=0, [4]=o_proj,
+///                [5]=mlp.gate, [6]=shared.gate_proj, [7]=shared.up_proj, [8]=shared.down_proj`
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
+pub struct LoopLayerLoraOffsets {
+    /// `[lora_rank, K]` BF16 row-major (`a_t` transposed).
+    pub a: [u64; LOOP_LORA_PROJS],
+    /// `[N, lora_rank]` BF16 row-major (`b_eff_t` transposed).
+    pub b: [u64; LOOP_LORA_PROJS],
+}
+
+/// Optional embedded Looped-Qwen4 / Looped-Qwen3.8 recurrence adapter inside VRAM backbone.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub struct LoopOffsets {
     pub present: u32,
     pub num_passes: u32,
@@ -76,29 +100,36 @@ pub struct LoopOffsets {
     pub core_end: u32,
     pub rank: u32,
     pub num_mixers: u32,
+    pub lora_rank: u32,
+    pub flags: u32,
     pub mixer_layers: [u32; LOOP_NUM_MIXERS],
-    /// `[128, 16384]` BF16 row-major (`workspace_entry.entry_a_t` transposed).
+    /// Core extra-pass (`pass >= 1`) LoRA slot index per decoder layer (`0xFF` = none).
+    pub lora_slot_core: [u8; MAX_LAYERS],
+    /// Coda (`depth > 1`) LoRA slot index per decoder layer (`0xFF` = none).
+    pub lora_slot_coda: [u8; MAX_LAYERS],
+    /// `[rank, 2*hc_dim]` BF16 row-major (`workspace_entry.entry_a_t` transposed).
     pub entry_a: u64,
-    /// `[8192, 128]` BF16 row-major (`workspace_entry.entry_b_t` transposed).
+    /// `[hc_dim, rank]` BF16 row-major (`workspace_entry.entry_b_t` transposed).
     pub entry_b: u64,
-    /// `[4, 2048]` F32 pre-folded `1.0 + norm_a.weight`.
+    /// `[4, H]` F32 pre-folded `1.0 + norm_a.weight`.
     pub norm_a_1p: u64,
-    /// `[4, 2048]` F32 pre-folded `1.0 + norm_s.weight`.
+    /// `[4, H]` F32 pre-folded `1.0 + norm_s.weight`.
     pub norm_s_1p: u64,
-    /// `[4, 2048]` F32 `tanh(gs)` per extra pass `p = 1..=2`.
+    /// `[4, H]` F32 `tanh(gs)` per extra pass `p = 1..=2`.
     pub gs_tanh: [u64; LOOP_EXTRA_PASSES],
-    /// `[4, 2048]` F32 `tanh(gm)` per extra pass `p = 1..=2`.
+    /// `[4, H]` F32 `gm` (`tanh(gm)` for v4, raw `gm` for alesha_v3) per extra pass.
     pub gm_tanh: [u64; LOOP_EXTRA_PASSES],
-    /// `[128, 8192]` BF16 row-major (`mixer.{lid}.mix_a_t` transposed).
+    /// `[rank, hc_dim]` BF16 row-major (`mixer.{lid}.mix_a_t` transposed).
     pub mix_a: [u64; LOOP_NUM_MIXERS],
-    /// `[8192, 128]` BF16 row-major (`mixer.{lid}.mix_b_t` transposed).
+    /// `[hc_dim, rank]` BF16 row-major (`mixer.{lid}.mix_b_t` transposed).
     pub mix_b: [u64; LOOP_NUM_MIXERS],
-    /// `[4, 2048]` F32 pre-folded `1.0 + mixer.{lid}.norm.weight`.
+    /// `[4, H]` F32 pre-folded `1.0 + mixer.{lid}.norm.weight`.
     pub mix_norm_1p: [u64; LOOP_NUM_MIXERS],
-    /// `[4, 2048]` F32 `tanh(gamma)` per extra pass `p = 1..=2`, per mixer `m = 0..4`.
+    /// `[4, H]` F32 `gamma` (`tanh(gamma)` for v4, raw `gamma` for alesha_v3) per extra pass/mixer.
     pub gamma_tanh: [[u64; LOOP_NUM_MIXERS]; LOOP_EXTRA_PASSES],
-    /// `[4, 2048]` F32 `1.0 + tanh(dkappa)` per extra pass `p = 1..=2`, per mixer `m = 0..4`.
+    /// `[4, H]` F32 `1 + dkappa` (`1 + tanh(dkappa)` for v4, raw for alesha_v3) per extra pass/mixer.
     pub one_plus_dkappa_tanh: [[u64; LOOP_NUM_MIXERS]; LOOP_EXTRA_PASSES],
+    pub lora_slots: [LoopLayerLoraOffsets; LOOP_MAX_LORA_SLOTS],
 }
 
 /// Offsets (relative to GPU `vram_base_va`) for one decoder layer's weights.
@@ -194,8 +225,9 @@ const _: () = {
     assert!(size_of::<LayerOffsets>() == 200);
     assert!(size_of::<DFlash2LayerOffsets>() == 120);
     assert!(size_of::<DFlash2Offsets>() == 704);
-    assert!(size_of::<LoopOffsets>() == 328);
-    assert!(size_of::<ModelHeader>() <= 16384);
+    assert!(size_of::<LoopLayerLoraOffsets>() == 144);
+    assert!(size_of::<LoopOffsets>() == 5792);
+    assert!(size_of::<ModelHeader>() <= 32768);
     assert!(align_of::<ModelHeader>() == 8);
 };
 

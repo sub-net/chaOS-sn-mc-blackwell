@@ -5,7 +5,7 @@ use core::mem::size_of;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHQ4KERN";
 pub const KERNEL_VERSION: u32 = 1;
-pub const NUM_KERNELS: usize = 104;
+pub const NUM_KERNELS: usize = 106;
 pub const PREFILL_MAX_BATCH: usize = 32;
 pub const MAX_BATCH_SLOTS: usize = 8;
 
@@ -147,6 +147,8 @@ pub enum KernelId {
     VitTcGemm = 101,
     VitFlashAttn = 102,
     VitF32ToBf16 = 103,
+    LoraDownR16 = 104,
+    LoraUpAddR16 = 105,
 }
 
 impl KernelId {
@@ -209,6 +211,8 @@ impl KernelId {
                 | Self::VitTcGemm
                 | Self::VitFlashAttn
                 | Self::VitF32ToBf16
+                | Self::LoraDownR16
+                | Self::LoraUpAddR16
                 | Self::BInitResHc
                 | Self::BQuantI8
                 | Self::BTapCopy
@@ -398,6 +402,10 @@ pub mod scratch {
     pub const LOOP_DELTA: u64 = 0x01FA_0000;      // 1.5 MiB [32, <=10240] F32
     pub const LOOP_A_RMS: u64 = 0x0212_0000;      // 4 KiB   [32, 4] F32
     pub const MROPE_POS: u64 = 0x0213_0000;       // 48 KiB  [4096, 3] U32 (pos_t, pos_h, pos_w)
+    // --- Looped-Qwen3.8 Rank-16 LoRA Scratch (0x0214_0000..0x0219_0000) ---
+    pub const LORA_Z: u64 = 0x0214_0000;          // 32 KiB  [<=16 slots, 32, 16] F32
+    pub const LORA_SH_GATE: u64 = 0x0215_0000;    // 128 KiB [32, <=1024] F32
+    pub const LORA_SH_UP: u64 = 0x0217_0000;      // 128 KiB [32, <=1024] F32
     // 14 MiB Split-K GQA FlashDecoding partials: [0..12 MiB] O[slot][256] F32, [12 MiB..] (m, l)[slot] F32
     pub const QSA_SPLIT_PARTIAL: u64 = 0x0220_0000;
 }
@@ -702,6 +710,8 @@ pub struct PSharedGateUpSilu {
     pub x_sc: u64,
     pub hidden_size: u32,
     pub shared_inter: u32,
+    pub lora_gate: u64,
+    pub lora_up: u64,
 }
 
 #[repr(C)]
@@ -1019,6 +1029,8 @@ pub struct PBSharedGateUpSilu {
     pub batch_ptr: u64,
     pub hidden_size: u32,
     pub shared_inter: u32,
+    pub lora_gate: u64,
+    pub lora_up: u64,
 }
 
 #[repr(C)]
@@ -1251,6 +1263,7 @@ pub struct PLoopEntryPrep {
     pub norm_s_1p: u64,
     pub batch_ptr: u64,
     pub hidden_size: u32,
+    pub flags: u32,
 }
 
 #[repr(C)]
@@ -1265,6 +1278,7 @@ pub struct PLoopEntryFinish {
     pub gm_tanh: u64,
     pub batch_ptr: u64,
     pub hidden_size: u32,
+    pub flags: u32,
 }
 
 #[repr(C)]
@@ -1286,6 +1300,31 @@ pub struct PLoopMixerFinish {
     pub one_plus_dkappa_tanh: u64,
     pub batch_ptr: u64,
     pub hidden_size: u32,
+    pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PLoraDownR16 {
+    pub z_out: u64,
+    pub x_ptr: u64,
+    pub x_sc: u64,
+    pub w_a: u64,
+    pub batch_ptr: u64,
+    pub k: u32,
+    pub sc_group_shift: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PLoraUpAddR16 {
+    pub out: u64,
+    pub z_in: u64,
+    pub w_b: u64,
+    pub hc_inj: u64,
+    pub batch_ptr: u64,
+    pub n: u32,
+    pub mode: u32,
 }
 
 /// Multi-slot continuous batch + DFlash2 descriptor placed at `scratch::MB_DESC` (688 B).

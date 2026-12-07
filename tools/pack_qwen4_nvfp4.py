@@ -27,8 +27,8 @@ import time
 from pathlib import Path
 
 MAGIC = b"CHQ4NVF4"
-VERSION = 6
-HEADER_BYTES = 16384
+VERSION = 7
+HEADER_BYTES = 32768
 VRAM_REGION_OFFSET = 65536
 TENSOR_ALIGN = 256
 PAGE_ALIGN = 4096
@@ -37,21 +37,36 @@ V5_NUM_LAYERS = 40
 DF2_NUM_LAYERS = 5
 DF2_NUM_TAPS = 5
 LOOP_EXTRA_PASSES = 2
-LOOP_NUM_MIXERS = 4
+LOOP_NUM_MIXERS = 16
+LOOP_V6_NUM_MIXERS = 4
+LOOP_MAX_LORA_SLOTS = 32
+LOOP_LORA_PROJS = 9
+LOOP_FLAG_SHAT_MUL_REF_RMS = 1 << 0
+LOOP_FLAG_DELTA_RMS_MATCH = 1 << 1
 
 # LayerOffsets: 25 x u64 = 200 bytes (64 * 200 = 12800 bytes)
 LAYER_OFFSETS_FMT = "<25Q"
 # DFlash2LayerOffsets: 15 x u64 = 120 bytes
 DF2_LAYER_FMT = "<15Q"
-# v6 DFlash2Offsets prefix:
+# v6/v7 DFlash2Offsets prefix:
 #   present u32, mask_token_id u32, hidden_size u32, intermediate_size u32,
 #   num_q_heads u32, num_kv_heads u32, head_dim u32, rope_theta f32,
 #   target_layers[5] u32, _pad u32,
 #   fc, hidden_norm, norm, sel_hidden_proj, sel_pred_codebook, sel_succ_codebook (6 x u64)
 DF2_PREFIX_FMT = "<7If6I6Q"
 DF2_PREFIX_V5_FMT = "<2I6Q"
-# LoopOffsets: 10 x u32 + 36 x u64 = 328 bytes
-LOOP_OFFSETS_FMT = "<10I36Q"
+# v6 LoopOffsets: 10 x u32 + 36 x u64 = 328 bytes
+LOOP_V6_OFFSETS_FMT = "<10I36Q"
+# v7 LoopOffsets (5792 B):
+#   8 x u32 (present, num_passes, core_start, core_end, rank, num_mixers, lora_rank, flags)
+#   16 x u32 (mixer_layers[16])
+#   64 x u8 (lora_slot_core[64]) + 64 x u8 (lora_slot_coda[64])
+#   4 x u64 (entry_a, entry_b, norm_a_1p, norm_s_1p)
+#   2 x u64 (gs_tanh[2]) + 2 x u64 (gm_tanh[2])
+#   16 x u64 (mix_a) + 16 x u64 (mix_b) + 16 x u64 (mix_norm_1p)
+#   32 x u64 (gamma_tanh[2][16]) + 32 x u64 (one_plus_dkappa_tanh[2][16])
+#   32 * 18 x u64 (lora_slots[32]: a[9], b[9])
+LOOP_OFFSETS_FMT = "<24I128B696Q"
 # Fixed header prefix before layers[MAX_LAYERS]:
 HEADER_PREFIX_FMT = "<8s24I3fIQ3q16q16q16Q"
 
@@ -693,18 +708,28 @@ def pack_model(
                     flush=True,
                 )
 
-        # Optional embedded Looped-Qwen4 Open-Channel (v4) recurrence adapter
-        loop_fields = [0] * (10 + 36)
+        # Optional embedded Looped-Qwen4 (v4) / Looped-Qwen3.8 (alesha_v3) recurrence adapter
+        loop_u32s = [0] * 24
+        loop_u8s = [0xFF] * (2 * MAX_LAYERS)
+        loop_u64s = [0] * 696
         if loop_adapter_dir is not None:
             meta_path = loop_adapter_dir / "loop_adapter_mlx.json"
             st_path = loop_adapter_dir / "loop_adapter_mlx.safetensors"
             lmeta = json.loads(meta_path.read_text())
-            assert int(lmeta["num_passes"]) == 3, f"expected num_passes=3, got {lmeta['num_passes']}"
+            num_passes = int(lmeta["num_passes"])
+            assert 2 <= num_passes <= 1 + LOOP_EXTRA_PASSES, f"unsupported num_passes={num_passes}"
             assert lmeta["mixer_source"] == "core_exit", f"unsupported mixer_source={lmeta['mixer_source']}"
-            assert lmeta["s_hat_mode"] == "rms_match", f"unsupported s_hat_mode={lmeta['s_hat_mode']}"
-            assert bool(lmeta["delta_rms_match"]), "expected delta_rms_match=true"
+            s_hat_mode = str(lmeta.get("s_hat_mode", "rms_match"))
+            assert s_hat_mode in ("rms_match", "mul_ref_rms"), f"unsupported s_hat_mode={s_hat_mode}"
+            delta_rms_match = bool(lmeta.get("delta_rms_match", False))
+            loop_flags = 0
+            if s_hat_mode == "mul_ref_rms":
+                loop_flags |= LOOP_FLAG_SHAT_MUL_REF_RMS
+            if delta_rms_match:
+                loop_flags |= LOOP_FLAG_DELTA_RMS_MATCH
             mixer_layers = [int(x) for x in lmeta["mixer_layers"]]
-            assert len(mixer_layers) == LOOP_NUM_MIXERS, f"expected 4 mixers, got {mixer_layers}"
+            assert 1 <= len(mixer_layers) <= LOOP_NUM_MIXERS, f"unsupported mixer count {len(mixer_layers)}"
+            extra_passes = num_passes - 1
 
             with st_path.open("rb") as lf:
                 hlen = struct.unpack("<Q", lf.read(8))[0]
@@ -739,35 +764,141 @@ def pack_model(
                     raw, _, _ = loop_read(name)
                     return write_vram_bytes(f32_bytes_add_one(raw) if add_one else raw)
 
-                print(f"[pack] {mode_str} Looped-Qwen4 adapter from {loop_adapter_dir} ...", flush=True)
+                def write_loop_f32_any(names: list[str], add_one: bool = False) -> int:
+                    for nm in names:
+                        if nm in lhdr:
+                            return write_loop_f32(nm, add_one=add_one)
+                    raise KeyError(f"none of {names} found in {st_path}")
+
+                print(
+                    f"[pack] {mode_str} Looped adapter from {loop_adapter_dir} "
+                    f"(T={num_passes}, mixers={len(mixer_layers)}, s_hat={s_hat_mode}, delta_rms={delta_rms_match}) ...",
+                    flush=True,
+                )
                 rank = int(lhdr["workspace_entry.entry_a_t"]["shape"][1])
                 entry_a = write_loop_bf16_t("workspace_entry.entry_a_t")
                 entry_b = write_loop_bf16_t("workspace_entry.entry_b_t")
                 norm_a_1p = write_loop_f32("workspace_entry.norm_a.weight", add_one=True)
                 norm_s_1p = write_loop_f32("workspace_entry.norm_s.weight", add_one=True)
-                gs_tanh = [write_loop_f32(f"pass.{p}.workspace_entry.gs_tanh") for p in range(1, 1 + LOOP_EXTRA_PASSES)]
-                gm_tanh = [write_loop_f32(f"pass.{p}.workspace_entry.gm_tanh") for p in range(1, 1 + LOOP_EXTRA_PASSES)]
-                mix_a = [write_loop_bf16_t(f"mixer.{lid}.mix_a_t") for lid in mixer_layers]
-                mix_b = [write_loop_bf16_t(f"mixer.{lid}.mix_b_t") for lid in mixer_layers]
-                mix_norm_1p = [write_loop_f32(f"mixer.{lid}.norm.weight", add_one=True) for lid in mixer_layers]
-                gamma_tanh = [
-                    write_loop_f32(f"pass.{p}.mixer.{lid}.gamma_tanh")
-                    for p in range(1, 1 + LOOP_EXTRA_PASSES)
-                    for lid in mixer_layers
-                ]
-                one_plus_dkappa_tanh = [
-                    write_loop_f32(f"pass.{p}.mixer.{lid}.one_plus_dkappa_tanh")
-                    for p in range(1, 1 + LOOP_EXTRA_PASSES)
-                    for lid in mixer_layers
-                ]
-                loop_fields = [
+
+                gs_tanh = [0] * LOOP_EXTRA_PASSES
+                gm_tanh = [0] * LOOP_EXTRA_PASSES
+                for ep in range(extra_passes):
+                    p = ep + 1
+                    gs_tanh[ep] = write_loop_f32(f"pass.{p}.workspace_entry.gs_tanh")
+                    gm_tanh[ep] = write_loop_f32_any([f"pass.{p}.workspace_entry.gm_tanh", f"pass.{p}.workspace_entry.gm"])
+
+                mix_a = [0] * LOOP_NUM_MIXERS
+                mix_b = [0] * LOOP_NUM_MIXERS
+                mix_norm_1p = [0] * LOOP_NUM_MIXERS
+                gamma_tanh = [0] * (LOOP_EXTRA_PASSES * LOOP_NUM_MIXERS)
+                one_plus_dkappa_tanh = [0] * (LOOP_EXTRA_PASSES * LOOP_NUM_MIXERS)
+                for mi, lid in enumerate(mixer_layers):
+                    mix_a[mi] = write_loop_bf16_t(f"mixer.{lid}.mix_a_t")
+                    mix_b[mi] = write_loop_bf16_t(f"mixer.{lid}.mix_b_t")
+                    mix_norm_1p[mi] = write_loop_f32(f"mixer.{lid}.norm.weight", add_one=True)
+                    for ep in range(extra_passes):
+                        p = ep + 1
+                        idx = ep * LOOP_NUM_MIXERS + mi
+                        gamma_tanh[idx] = write_loop_f32_any(
+                            [f"pass.{p}.mixer.{lid}.gamma_tanh", f"pass.{p}.mixer.{lid}.gamma"]
+                        )
+                        one_plus_dkappa_tanh[idx] = write_loop_f32_any(
+                            [
+                                f"pass.{p}.mixer.{lid}.one_plus_dkappa_tanh",
+                                f"pass.{p}.mixer.{lid}.one_plus_dkappa",
+                            ]
+                        )
+
+                # Optional per-layer rank-16 BF16 LoRA weights (core extra pass + coda)
+                lora_slot_core = [0xFF] * MAX_LAYERS
+                lora_slot_coda = [0xFF] * MAX_LAYERS
+                lora_slots_u64 = [0] * (LOOP_MAX_LORA_SLOTS * 2 * LOOP_LORA_PROJS)
+                next_lora_slot = 0
+                lora_rank = 0
+
+                def pack_layer_lora(prefix: str, li: int) -> int | None:
+                    nonlocal next_lora_slot, lora_rank
+                    is_full = bool((layer_is_full_attn >> li) & 1)
+                    proj_names = (
+                        [
+                            "self_attn.q_proj",
+                            "self_attn.k_proj",
+                            "self_attn.v_proj",
+                            None,
+                            "self_attn.o_proj",
+                            "mlp.gate.lora_proj",
+                            "mlp.shared_expert.gate_proj",
+                            "mlp.shared_expert.up_proj",
+                            "mlp.shared_expert.down_proj",
+                        ]
+                        if is_full
+                        else [
+                            "linear_attn.in_proj_qkv",
+                            "linear_attn.in_proj_z",
+                            "linear_attn.in_proj_a",
+                            "linear_attn.in_proj_b",
+                            "linear_attn.out_proj",
+                            "mlp.gate.lora_proj",
+                            "mlp.shared_expert.gate_proj",
+                            "mlp.shared_expert.up_proj",
+                            "mlp.shared_expert.down_proj",
+                        ]
+                    )
+                    a_offs = [0] * LOOP_LORA_PROJS
+                    b_offs = [0] * LOOP_LORA_PROJS
+                    found_any = False
+                    for pi, psub in enumerate(proj_names):
+                        if psub is None:
+                            continue
+                        ka = f"{prefix}.{psub}.a_t"
+                        kb = f"{prefix}.{psub}.b_eff_t"
+                        if ka in lhdr and kb in lhdr:
+                            r_here = int(lhdr[ka]["shape"][1])
+                            assert r_here == 16, f"only rank-16 loop LoRA supported, got {r_here} for {ka}"
+                            lora_rank = r_here
+                            a_offs[pi] = write_loop_bf16_t(ka)
+                            b_offs[pi] = write_loop_bf16_t(kb)
+                            found_any = True
+                    if not found_any:
+                        return None
+                    assert next_lora_slot < LOOP_MAX_LORA_SLOTS, f"exceeded LOOP_MAX_LORA_SLOTS={LOOP_MAX_LORA_SLOTS}"
+                    slot = next_lora_slot
+                    next_lora_slot += 1
+                    base = slot * 2 * LOOP_LORA_PROJS
+                    lora_slots_u64[base : base + LOOP_LORA_PROJS] = a_offs
+                    lora_slots_u64[base + LOOP_LORA_PROJS : base + 2 * LOOP_LORA_PROJS] = b_offs
+                    return slot
+
+                for li in range(num_layers):
+                    s_core = pack_layer_lora(f"pass.1.layers.{li}", li)
+                    if s_core is not None:
+                        lora_slot_core[li] = s_core
+                    s_coda = pack_layer_lora(f"coda.layers.{li}", li)
+                    if s_coda is not None:
+                        lora_slot_coda[li] = s_coda
+
+                if next_lora_slot > 0:
+                    print(
+                        f"[pack]   packed {next_lora_slot} rank-{lora_rank} LoRA layer slots "
+                        f"(vram={vram_cur / (1 << 30):.3f} GiB)",
+                        flush=True,
+                    )
+
+                mixer_layers_padded = mixer_layers + [0] * (LOOP_NUM_MIXERS - len(mixer_layers))
+                loop_u32s = [
                     1,
-                    int(lmeta["num_passes"]),
+                    num_passes,
                     int(lmeta["core_start"]),
                     int(lmeta["core_end"]),
                     rank,
-                    LOOP_NUM_MIXERS,
-                    *mixer_layers,
+                    len(mixer_layers),
+                    lora_rank,
+                    loop_flags,
+                    *mixer_layers_padded,
+                ]
+                loop_u8s = [*lora_slot_core, *lora_slot_coda]
+                loop_u64s = [
                     entry_a,
                     entry_b,
                     norm_a_1p,
@@ -779,6 +910,7 @@ def pack_model(
                     *mix_norm_1p,
                     *gamma_tanh,
                     *one_plus_dkappa_tanh,
+                    *lora_slots_u64,
                 ]
 
         # Pad Region A to 4 KiB boundary
@@ -892,7 +1024,7 @@ def pack_model(
             df2_flags,
             *df2_top,
         ) + b"".join(struct.pack(DF2_LAYER_FMT, *rec) for rec in df2_layers)
-        loop_blob = struct.pack(LOOP_OFFSETS_FMT, *loop_fields)
+        loop_blob = struct.pack(LOOP_OFFSETS_FMT, *loop_u32s, *loop_u8s, *loop_u64s)
         hdr_blob = prefix + layers_blob + df2_blob + loop_blob
         assert len(hdr_blob) <= HEADER_BYTES, f"header too big: {len(hdr_blob)} > {HEADER_BYTES}"
         if out is not None:
@@ -928,13 +1060,13 @@ def pack_model(
         )
 
 
-def upgrade_v5_to_v6(path: Path, backup_header: Path | None = None) -> None:
-    """In-place upgrade of a CHQ4NVF4 v5 16 KiB header to v6 (Region A/B untouched)."""
+def upgrade_v6_to_v7(path: Path, backup_header: Path | None = None) -> None:
+    """In-place upgrade of a CHQ4NVF4 v6 header to v7 (Region A/B untouched)."""
     p_sz = struct.calcsize(HEADER_PREFIX_FMT)
     l_sz = struct.calcsize(LAYER_OFFSETS_FMT)
-    df5_p_sz = struct.calcsize(DF2_PREFIX_V5_FMT)
+    df_p_sz = struct.calcsize(DF2_PREFIX_FMT)
     df_l_sz = struct.calcsize(DF2_LAYER_FMT)
-    loop_sz = struct.calcsize(LOOP_OFFSETS_FMT)
+    loop6_sz = struct.calcsize(LOOP_V6_OFFSETS_FMT)
 
     with open(path, "r+b") as fp:
         raw_hdr = fp.read(HEADER_BYTES)
@@ -947,36 +1079,63 @@ def upgrade_v5_to_v6(path: Path, backup_header: Path | None = None) -> None:
         if ver == VERSION:
             print(f"[upgrade] {path} is already CHQ4NVF4 v{VERSION}; no changes made.", flush=True)
             return
-        if ver != 5:
-            raise RuntimeError(f"expected CHQ4NVF4 v5, got v{ver}")
+        if ver != 6:
+            raise RuntimeError(f"expected CHQ4NVF4 v6, got v{ver}")
 
         if backup_header is not None:
             backup_header.parent.mkdir(parents=True, exist_ok=True)
-            backup_header.write_bytes(raw_hdr)
-            print(f"[upgrade] backed up v5 16 KiB header -> {backup_header}", flush=True)
+            backup_header.write_bytes(raw_hdr[:16384])
+            print(f"[upgrade] backed up v6 16 KiB header -> {backup_header}", flush=True)
 
         off = p_sz
-        v5_layers_blob = raw_hdr[off : off + V5_NUM_LAYERS * l_sz]
-        off += V5_NUM_LAYERS * l_sz
-        df5_prefix = struct.unpack_from(DF2_PREFIX_V5_FMT, raw_hdr, off)
-        off += df5_p_sz
-        df_layers_blob = raw_hdr[off : off + DF2_NUM_LAYERS * df_l_sz]
-        off += DF2_NUM_LAYERS * df_l_sz
-        loop_blob = raw_hdr[off : off + loop_sz]
+        layers_blob = raw_hdr[off : off + MAX_LAYERS * l_sz]
+        off += MAX_LAYERS * l_sz
+        df_blob = raw_hdr[off : off + df_p_sz + DF2_NUM_LAYERS * df_l_sz]
+        off += df_p_sz + DF2_NUM_LAYERS * df_l_sz
+        v6_loop = struct.unpack_from(LOOP_V6_OFFSETS_FMT, raw_hdr, off)
+
+        # Unpack v6 LoopOffsets: 6 u32 + 4 mixer_layers + 36 u64
+        present, num_passes, core_start, core_end, rank, num_mixers = v6_loop[0:6]
+        v6_mixers = list(v6_loop[6:10])
+        u64s = v6_loop[10:]
+        entry_a, entry_b, norm_a_1p, norm_s_1p = u64s[0:4]
+        gs_tanh = list(u64s[4:6])
+        gm_tanh = list(u64s[6:8])
+        mix_a = list(u64s[8:12]) + [0] * (LOOP_NUM_MIXERS - LOOP_V6_NUM_MIXERS)
+        mix_b = list(u64s[12:16]) + [0] * (LOOP_NUM_MIXERS - LOOP_V6_NUM_MIXERS)
+        mix_norm = list(u64s[16:20]) + [0] * (LOOP_NUM_MIXERS - LOOP_V6_NUM_MIXERS)
+        gamma_p0 = list(u64s[20:24]) + [0] * (LOOP_NUM_MIXERS - LOOP_V6_NUM_MIXERS)
+        gamma_p1 = list(u64s[24:28]) + [0] * (LOOP_NUM_MIXERS - LOOP_V6_NUM_MIXERS)
+        dk_p0 = list(u64s[28:32]) + [0] * (LOOP_NUM_MIXERS - LOOP_V6_NUM_MIXERS)
+        dk_p1 = list(u64s[32:36]) + [0] * (LOOP_NUM_MIXERS - LOOP_V6_NUM_MIXERS)
+
+        # v6 LoopOffsets was exclusively Open-Channel v4 (delta_rms_match=true, s_hat_mode=rms_match)
+        flags = LOOP_FLAG_DELTA_RMS_MATCH if present != 0 else 0
+        mixer_layers_padded = v6_mixers + [0] * (LOOP_NUM_MIXERS - LOOP_V6_NUM_MIXERS)
+        loop_u32s = [present, num_passes, core_start, core_end, rank, num_mixers, 0, flags, *mixer_layers_padded]
+        loop_u8s = [0xFF] * (2 * MAX_LAYERS)
+        loop_u64s = [
+            entry_a,
+            entry_b,
+            norm_a_1p,
+            norm_s_1p,
+            *gs_tanh,
+            *gm_tanh,
+            *mix_a,
+            *mix_b,
+            *mix_norm,
+            *gamma_p0,
+            *gamma_p1,
+            *dk_p0,
+            *dk_p1,
+            *([0] * (LOOP_MAX_LORA_SLOTS * 2 * LOOP_LORA_PROJS)),
+        ]
+        new_loop_blob = struct.pack(LOOP_OFFSETS_FMT, *loop_u32s, *loop_u8s, *loop_u64s)
 
         prefix[1] = VERSION
         new_prefix = struct.pack(HEADER_PREFIX_FMT, *prefix)
-        new_layers = v5_layers_blob + (b"\x00" * ((MAX_LAYERS - V5_NUM_LAYERS) * l_sz))
-
-        df_present, df_mask_id, *df_top = df5_prefix
-        if df_present:
-            # Qwen4-35B-A3B DFlash2 canonical dimensions
-            df_meta = (2048, 6144, 16, 2, 128, 10_000_000.0, 19, 23, 27, 31, 35, 0)
-        else:
-            df_meta = (0, 0, 0, 0, 0, 0.0, 0, 0, 0, 0, 0, 0)
-        new_df_prefix = struct.pack(DF2_PREFIX_FMT, df_present, df_mask_id, *df_meta, *df_top)
-        new_hdr = new_prefix + new_layers + new_df_prefix + df_layers_blob + loop_blob
-        assert len(new_hdr) <= HEADER_BYTES, f"v6 header overflow: {len(new_hdr)}"
+        new_hdr = new_prefix + layers_blob + df_blob + new_loop_blob
+        assert len(new_hdr) <= HEADER_BYTES, f"v7 header overflow: {len(new_hdr)}"
         padded = new_hdr + b"\x00" * (HEADER_BYTES - len(new_hdr))
 
         fp.seek(0)
@@ -984,18 +1143,18 @@ def upgrade_v5_to_v6(path: Path, backup_header: Path | None = None) -> None:
         fp.flush()
         os.fsync(fp.fileno())
         print(
-            f"[upgrade] upgraded {path} from CHQ4NVF4 v5 -> v6 "
-            f"(hdr={len(new_hdr)}/{HEADER_BYTES} B, dflash2={bool(df_present)})",
+            f"[upgrade] upgraded {path} from CHQ4NVF4 v6 -> v7 "
+            f"(hdr={len(new_hdr)}/{HEADER_BYTES} B, loop={bool(present)}, flags=0x{flags:x})",
             flush=True,
         )
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Pack Qwen4 / Qwen3.8-Flash-Next NVFP4 checkpoint into CHQ4NVF4 v6")
+    ap = argparse.ArgumentParser(description="Pack Qwen4 / Qwen3.8-Flash-Next NVFP4 checkpoint into CHQ4NVF4 v7")
     ap.add_argument("--src", type=Path, default=None, help="Source HuggingFace safetensors directory")
     ap.add_argument("--out", type=Path, default=None, help="Output .chaosbin path")
     ap.add_argument("--dflash2", type=Path, default=None, help="Optional DFlash2 drafter directory")
-    ap.add_argument("--loop-adapter", type=Path, default=None, help="Optional Looped-Qwen4 MLX sidecar directory")
+    ap.add_argument("--loop-adapter", type=Path, default=None, help="Optional Looped-Qwen4/3.8 MLX sidecar directory")
     ap.add_argument(
         "--lm-head-lora",
         type=Path,
@@ -1008,23 +1167,23 @@ def main() -> int:
         help="Validate all safetensors keys/shapes and print exact VRAM budgets without writing output",
     )
     ap.add_argument(
-        "--upgrade-v5-to-v6",
+        "--upgrade-v6-to-v7",
         type=Path,
         default=None,
-        help="Upgrade an existing CHQ4NVF4 v5 .chaosbin header in-place to v6",
+        help="Upgrade an existing CHQ4NVF4 v6 .chaosbin header in-place to v7",
     )
     ap.add_argument(
         "--backup-header",
         type=Path,
         default=None,
-        help="Optional backup path for the original 16 KiB v5 header when using --upgrade-v5-to-v6",
+        help="Optional backup path for the original 16 KiB v6 header when using --upgrade-v6-to-v7",
     )
     args = ap.parse_args()
-    if args.upgrade_v5_to_v6 is not None:
-        upgrade_v5_to_v6(args.upgrade_v5_to_v6, args.backup_header)
+    if args.upgrade_v6_to_v7 is not None:
+        upgrade_v6_to_v7(args.upgrade_v6_to_v7, args.backup_header)
         return 0
     if args.src is None:
-        ap.error("--src is required (or use --upgrade-v5-to-v6)")
+        ap.error("--src is required (or use --upgrade-v6-to-v7)")
     if not args.dry_run and args.out is None:
         ap.error("--out is required unless --dry-run is set")
     pack_model(
