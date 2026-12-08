@@ -1,5 +1,5 @@
-# chaOS-sn-mc-blackwell — Bare-Metal Ring-0 Blackwell GB202 Inference Architecture (v0.6.0)
-# Designed for crisp 1:1 readability inside GitHub's ~900px README column.
+# chaOS-sn-mc-blackwell — Bare-Metal Ring-0 Blackwell GB202 Inference Architecture (v0.9.6)
+# Designed for crisp 1:1 readability inside GitHub's ~900px README column and X/Twitter posts.
 # Regenerate via Sub-Net Kroki / D2:
 #   curl -fsS -X POST -H 'Content-Type: text/plain' --data-binary @docs/architecture.d2 \
 #     "https://d.sub-net.at/d2/svg?layout=elk" > docs/architecture.svg
@@ -103,18 +103,18 @@ classes: {
 }
 
 # ---------- TIER 1: CONCURRENT CLIENTS & DUAL-GPU ENDPOINTS ----------
-clients: "1. OpenAI Clients & Dual-GPU Production Endpoints  (v0.6.0 · MIT)" {
+clients: "1. OpenAI Clients & Dual-GPU Production Endpoints  (v0.9.6 · MIT)" {
   class: tier-host
   grid-columns: 2
   grid-gap: 18
 
-  gpu0: "GPU 0 · RTX PRO 6000 (96 GiB · 450 W)\nQwen3.8-Flash-Next (48L · 512E · K=10)\n512K Ctx · PfCap=4096 · 27s Cold Load" {
+  gpu0: "GPU 0 · RTX PRO 6000 (96 GiB · 450 W)\nQwen3.8-Flash-Next 80B (48L · 512E · Loop T=2)\n512K Paged COW KV · 8+16 Slots · 6.6K pp/s" {
     class: card-green
-    width: 490
+    width: 500
   }
-  gpu1: "GPU 1 · RTX 5090 (32 GiB · 450 W)\nQwen4-35B-A3B (T=1 787 / T=3 464 tok/s)\n128K Ctx · c=4 1,129 GPU · 3.5s Load" {
+  gpu1: "GPU 1 · RTX 5090 (32 GiB · 450 W)\nQwen4-35B-A3B (T=3 206-227 / T=1 337-367 tok/s)\n128K Paged COW KV · 8+16 Slots · 9.4K pp/s" {
     class: card-dark
-    width: 490
+    width: 500
   }
 }
 
@@ -124,17 +124,17 @@ host: "2. Pure Rust Host Proxy  (Zero Python · 93 GiB Host RAM Reclaimed)" {
   grid-columns: 3
   grid-gap: 16
 
-  proxy: "host-proxy (759 KiB)\n4x8 DFlash2 Batching\n<think> · Tools · SSE" {
+  proxy: "host-proxy (Pure Rust)\n8-Slot Continuous Batch\n<think> · Tools · Vision · C1 Draft" {
     class: card
-    width: 320
+    width: 328
   }
-  mmap: "CHQ4NVF4 v6 mmap\nMADV_HUGEPAGE PLE\n100% RAM-Hot Cache" {
+  mmap: "CHQ4NVF4 v6 mmap\nMADV_HUGEPAGE PLE\nPage-Cache Warmer · VL Prep" {
     class: card
-    width: 320
+    width: 328
   }
-  ivshm: "ivshmem-plain (/dev/shm)\nLock-Free SPSC Rings\n8 MiB Bulk Window" {
+  ivshm: "ivshmem-plain (/dev/shm)\nLock-Free SPSC Rings\n8 MiB Bulk · Prometheus /metrics" {
     class: card-dark
-    width: 320
+    width: 328
   }
 }
 
@@ -144,41 +144,41 @@ vm: "3. chaOS Ring-0 PVH Unikernels  (Zero Linux Guest · Zero nvidia.ko · Zero
   grid-columns: 3
   grid-gap: 16
 
-  boot: "BOOTX64 PVH (1.1 MiB)\n~60 ms Cold Boot\n1 GiB Identity Paging" {
+  boot: "BOOTX64 PVH (1.15 MiB)\n~60 ms Cold Boot\n1 GiB Identity Paging" {
     class: card-dark
-    width: 320
+    width: 328
   }
-  gsp: "chaos-drv-gb202 (MIT)\nVFIO BAR0/1 · FSP COT\nGSP-RM R620 + 450W Cap" {
+  gsp: "chaos-drv-gb202 (MIT)\nVFIO BAR0/1 · FSP COT\nGSP-RM R620 + 450W + Telemetry" {
     class: card-green
-    width: 320
+    width: 328
   }
-  sked: "CE 0xCAB5 · GR0 0xCEC0\n16K QMD v5.0 HW PDL\nTask Chasing + Prefetch" {
+  sked: "CE 0xCAB5 · GR0 0xCEC0\n16K QMD v5.0 HW PDL\nSingle-Submit Verify+Commit" {
     class: card-green
-    width: 320
+    width: 328
   }
 }
 
 # ---------- TIER 4: BLACKWELL GB202 SILICON ----------
-gpu: "4. NVIDIA Blackwell GB202 (sm_120a)  ·  97 Zero-Spill Kernels" {
+gpu: "4. NVIDIA Blackwell GB202 (sm_120a)  ·  113 Zero-Spill Kernels" {
   class: tier-gpu
   grid-columns: 3
   grid-gap: 16
 
-  moe: "Native mxf4nvf4 FP4 TC\nm16n8k64 MoE · 9,878 tok/s\nIMMA.16832 + GQA FA-2" {
+  moe: "Native mxf4nvf4 FP4 TC\nm16n8k64 MoE · 9.4K/6.6K pp/s\nSingle-Wave WY GDN + FA-2" {
     class: card-blue
-    width: 320
+    width: 328
   }
-  attn: "NVFP4 QSA KV + GDN\nChunk-64 WY · 160 B/tok\nACQBULK PDL · 0 Spills" {
+  attn: "Paged NVFP4 KV + Vision\n64-tok COW Pool · <1ms Hit\nRing-0 27L ViT (17.1 ms)" {
     class: card-blue
-    width: 320
+    width: 328
   }
-  spec: "DFlash2 Turbo + Loop T=3\n42K Vocab + 1K Ctx Ring\nNVFP4 SwiGLU · 14/14 Det" {
+  spec: "DFlash2 + Loop + L2 Hints\n42K Vocab · BF16x2 E2M1\nL2::evict_first · 14/14 Parity" {
     class: card-green
-    width: 320
+    width: 328
   }
 }
 
 # ---------- VERTICAL FLOW ----------
-clients <-> host: "  OpenAI HTTP / SSE  (c=1..4 Concurrent Streams)  " {class: edge-flow}
+clients <-> host: "  OpenAI HTTP / SSE  (c=1..8 Concurrent Streams + Vision)  " {class: edge-flow}
 host <-> vm: "  PCIe BAR2 ivshmem  (Zero-Copy SPSC per GPU)  " {class: edge-flow}
-vm <-> gpu: "  1 MMIO Doorbell  →  Hardware PDL QMD Chain  " {class: edge-flow}
+vm <-> gpu: "  1 MMIO Doorbell  ->  Strict-PDL QMD Chain  " {class: edge-flow}
