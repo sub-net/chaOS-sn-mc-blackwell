@@ -313,7 +313,7 @@ impl Module for BlackwellModule {
         shm.set_guest_state(GuestState::Ready);
         kprintln!("[ipc]  ShmLayout initialized (READY). Entering poll loop.");
 
-        ipc_poll_loop(shm, active_gsp, qwen4_engine)
+        ipc_poll_loop(shm, &mut ctx.dma, active_gsp, qwen4_engine)
     }
 }
 
@@ -548,6 +548,7 @@ fn refresh_gpu_telemetry(
 
 fn ipc_poll_loop(
     shm: &ShmLayout,
+    dma: &mut chaos::dma::DmaAllocator,
     mut active_gsp: Option<(GspSession, MmioRegion, Option<MmioRegion>)>,
     mut qwen4_engine: Option<qwen4::Qwen4Engine>,
 ) -> ! {
@@ -594,7 +595,7 @@ fn ipc_poll_loop(
                         active_gsp.as_ref(),
                         shm_bulk_slice(shm, hdr_len),
                     ) {
-                        match eng.init_model(bar0, bar1.as_ref(), bulk, max_seq, loop_depth, want_vision) {
+                        match eng.init_model(bar0, bar1.as_ref(), dma, bulk, max_seq, loop_depth, want_vision) {
                             Ok(()) => {
                                 push_reply(shm, Message::new(MsgType::ModelAck, msg.seq, &[]));
                             }

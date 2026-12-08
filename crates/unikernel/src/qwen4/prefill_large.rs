@@ -793,7 +793,9 @@ impl Qwen4Engine {
         let cap = pf.cap;
         let q_heads = hdr.num_attn_heads;
         let kv_heads = hdr.num_kv_heads;
-        let kv_layer_stride = (kv_heads as u64) * (self.max_seq_len as u64) * (self.kv_token_bytes as u64);
+        let max_blocks = self.kv_max_blocks;
+        let layer_bt_va = self.active_slots[0].block_table_va
+            + qi * (kv_heads as u64) * (max_blocks as u64) * 4;
         // Pass gate_out=0 to skip the 100.6 MB gate copy; PQsaGqaPrefill reads gate directly from pf.qkv!
         self.push_k(
             KernelId::BQsaQkRopeCache,
@@ -807,11 +809,11 @@ impl Qwen4Engine {
                 v_raw: pf.b_buf,
                 q_norm_w: wb + l.attn[4],
                 k_norm_w: wb + l.attn[5],
-                k_cache: self.k_cache_va + qi * kv_layer_stride,
-                v_cache: self.v_cache_va + qi * kv_layer_stride,
+                kv_pool: self.kv_pool_va,
+                block_table: layer_bt_va,
                 pos_ptr: sb + scratch::SCALAR_POS,
-                max_seq_len: self.max_seq_len,
-                q_heads: q_heads | ((qi as u32) << 8) | (self.kv_token_bytes << 16),
+                max_blocks,
+                q_heads: q_heads | ((qi as u32) << 8),
                 batch_ptr: bp,
                 rope_delta_ptr: sb + scratch::SCALAR_ROPE_DELTA,
                 mrope_pos: sb + scratch::MROPE_POS,
@@ -833,7 +835,9 @@ impl Qwen4Engine {
         let cap = pf.cap;
         let q_heads = hdr.num_attn_heads;
         let kv_heads = hdr.num_kv_heads;
-        let kv_layer_stride = (kv_heads as u64) * (self.max_seq_len as u64) * (self.kv_token_bytes as u64);
+        let max_blocks = self.kv_max_blocks;
+        let layer_bt_va = self.active_slots[0].block_table_va
+            + qi * (kv_heads as u64) * (max_blocks as u64) * 4;
         let q_per_kv = hdr.qsa_q_per_kv();
         let q_total = cap * q_per_kv;
         self.push_k(
@@ -845,11 +849,11 @@ impl Qwen4Engine {
                 attn_out_sc: pf.attn_mid_sc,
                 q: pf.z_buf,
                 gate: pf.qkv,
-                k_cache: self.k_cache_va + qi * kv_layer_stride,
-                v_cache: self.v_cache_va + qi * kv_layer_stride,
+                kv_pool: self.kv_pool_va,
+                block_table: layer_bt_va,
                 pos_ptr: sb + scratch::SCALAR_POS,
                 batch_ptr: bp,
-                max_seq_len: self.max_seq_len,
+                max_blocks,
                 q_heads,
                 q_per_kv,
                 qsa_idx: qi as u32,
@@ -1308,6 +1312,7 @@ impl Qwen4Engine {
         if sl_pos.saturating_add(tok_count) > sl.max_seq {
             return Err(ExecError::DmaOutOfMemory);
         }
+        self.ensure_slot_kv_writable(bar0, bar1, sid, sl_pos, tok_count, sl_use_t1)?;
         let mut desc = MbBatchDesc {
             batch_size: 1,
             tokens_per_lane: tok_count,
@@ -1317,7 +1322,7 @@ impl Qwen4Engine {
         let mut sl_desc = sl;
         sl_desc.pos = sl_pos;
         sl_desc.rope_delta = sl_rope_delta;
-        sl_desc.fill_mb_lane(&mut desc, 0, tok_count);
+        sl_desc.fill_mb_lane(&mut desc, 0, tok_count, self.kv_pool_va);
 
         let mrope_mode = if mrope_active { 1u32 } else { 0u32 };
         let pkt = Self::make_scalar_pkt_rope(

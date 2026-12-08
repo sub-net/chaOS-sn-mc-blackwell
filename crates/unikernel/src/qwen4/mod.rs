@@ -12,6 +12,7 @@ mod vit;
 
 use core::mem::size_of;
 
+use chaos::dma::{DmaAllocator, DmaBuf};
 use chaos::gb202::exec::ExecError;
 use chaos::gb202::runtime::{BlackwellRuntime, GraphSlice, MAX_BATCH_QMDS};
 use chaos::kprintln;
@@ -22,6 +23,10 @@ use inference::kernels::{
     NUM_KERNELS, PREFILL_MAX_BATCH, PBBf16Gemm, PBI8Gemm, PBInitResHc, PBNvfp4Gemm1W,
     PBNvfp4Swiglu1W, PBQuantI8, PBf16Matvec, PHcNorm, PI8Matvec, PInitResHc, df, param_bytes,
     scratch, vis,
+};
+use inference::kv_pool::{
+    KV_BLOCK_BYTES, KV_BLOCK_SHIFT, KV_BLOCK_TOKENS, KV_NVFP4_ROW_BYTES, KvBlockPool, KvPoolConfig,
+    KvPoolLayout,
 };
 
 use self::dflash2::{DfConfig, DfDraftMode};
@@ -78,17 +83,8 @@ struct StageTimings {
     pf_sub: Option<PfSubTimings>,
 }
 
-/// NVFP4 QSA KV cache row stride per `(kv_head, token)` for `head_dim=256`:
-/// 128 B packed `e2m1x2` + 32 B FP16 block scales (16 blocks of 16 elements) = 160 B (3.2x smaller than BF16).
-pub const KV_NVFP4_ROW_BYTES: u64 = 160;
-/// Default KV cache capacity in tokens (131,072 = 128K context -> 1,440 MiB NVFP4 across 18 QSA slots).
+/// Default KV cache capacity in tokens (131,072 = 128K virtual context per slot).
 pub const DEFAULT_MAX_SEQ_LEN: u32 = 131_072;
-/// Maximum prefix length stored per GDDR7 prefix-cache checkpoint slot (32K -> 360 MiB KV + 124 MiB GDN/DF2).
-pub const PREFIX_SLOT_MAX_SEQ: u32 = 32_768;
-/// Maximum KV capacity for extra concurrent batch slots `1..MAX_BATCH_SLOTS` on 32 GiB GPUs (32K).
-pub const BATCH_SLOT_MAX_SEQ: u32 = 32_768;
-/// Maximum KV capacity for extra concurrent batch slots `1..MAX_BATCH_SLOTS` on >= 48 GiB GPUs (64K).
-pub const BATCH_SLOT_MAX_SEQ_LARGE: u32 = 65_536;
 /// Maximum GDDR7 VRAM prefix-cache checkpoint slots allocated from spare VRAM.
 pub const MAX_PREFIX_SLOTS: usize = 16;
 
@@ -97,11 +93,11 @@ struct ActiveSlot {
     gdn_s_va: u64,
     gdn_conv_va: u64,
     ple_conv_va: u64,
-    k_cache_va: u64,
-    v_cache_va: u64,
+    block_table_va: u64,
     df_k_ring_va: u64,
     df_v_ring_va: u64,
     max_seq: u32,
+    max_blocks: u32,
     pos: u32,
     rope_delta: i32,
     inv_temp: f32,
@@ -113,17 +109,17 @@ struct ActiveSlot {
 impl ActiveSlot {
     /// Populate one lane of `MbBatchDesc` from this active slot's VRAM addresses and scalar state.
     #[inline]
-    fn fill_mb_lane(&self, desc: &mut MbBatchDesc, lane: usize, accept_len: u32) {
+    fn fill_mb_lane(&self, desc: &mut MbBatchDesc, lane: usize, accept_len: u32, kv_pool_va: u64) {
         desc.pos[lane] = self.pos;
-        desc.kv_max_seq[lane] = self.max_seq;
+        desc.kv_max_blocks[lane] = self.max_blocks;
         desc.accept_len[lane] = accept_len;
         desc.inv_temp[lane] = self.inv_temp;
         desc.seed[lane] = self.rng_seed;
         desc.gdn_s_base[lane] = self.gdn_s_va;
         desc.gdn_conv_base[lane] = self.gdn_conv_va;
         desc.ple_conv_base[lane] = self.ple_conv_va;
-        desc.k_cache_base[lane] = self.k_cache_va;
-        desc.v_cache_base[lane] = self.v_cache_va;
+        desc.kv_block_table[lane] = self.block_table_va;
+        desc.kv_pool_base[lane] = kv_pool_va;
         desc.df_k_ring_base[lane] = self.df_k_ring_va;
         desc.df_v_ring_base[lane] = self.df_v_ring_va;
         desc.rope_delta[lane] = self.rope_delta;
@@ -137,8 +133,6 @@ struct PrefixSlot {
     ple_conv_va: u64,
     df_k_ring_va: u64,
     df_v_ring_va: u64,
-    k_cache_va: u64,
-    v_cache_va: u64,
     saved_pos: u32,
     use_t1: bool,
     valid: bool,
@@ -151,8 +145,7 @@ struct SlotVramAddrs {
     ple_conv_va: u64,
     df_k_ring_va: u64,
     df_v_ring_va: u64,
-    k_cache_va: u64,
-    v_cache_va: u64,
+    block_table_va: u64,
 }
 
 fn alloc_slot_vram(
@@ -162,23 +155,26 @@ fn alloc_slot_vram(
     gdn_conv_bytes: u64,
     ple_conv_bytes: u64,
     df_ring_bytes: u64,
-    kv_bytes: u64,
+    block_table_bytes: u64,
 ) -> Result<SlotVramAddrs, ExecError> {
     let (_, gdn_s_va) = rt.alloc_vram_mapped_deferred(bar0, gdn_s_bytes, 2 * 1024 * 1024)?;
     let (_, gdn_conv_va) = rt.alloc_vram_mapped_deferred(bar0, gdn_conv_bytes, 2 * 1024 * 1024)?;
     let (_, ple_conv_va) = rt.alloc_vram_mapped_deferred(bar0, ple_conv_bytes, 0x1000)?;
     let (_, df_k_ring_va) = rt.alloc_vram_mapped_deferred(bar0, df_ring_bytes, 2 * 1024 * 1024)?;
     let (_, df_v_ring_va) = rt.alloc_vram_mapped_deferred(bar0, df_ring_bytes, 2 * 1024 * 1024)?;
-    let (_, k_cache_va) = rt.alloc_vram_mapped_deferred(bar0, kv_bytes, 2 * 1024 * 1024)?;
-    let (_, v_cache_va) = rt.alloc_vram_mapped_deferred(bar0, kv_bytes, 2 * 1024 * 1024)?;
+    let block_table_va = if block_table_bytes > 0 {
+        let (_, va) = rt.alloc_vram_mapped_deferred(bar0, block_table_bytes, 0x1000)?;
+        va
+    } else {
+        0
+    };
     Ok(SlotVramAddrs {
         gdn_s_va,
         gdn_conv_va,
         ple_conv_va,
         df_k_ring_va,
         df_v_ring_va,
-        k_cache_va,
-        v_cache_va,
+        block_table_va,
     })
 }
 
@@ -249,8 +245,12 @@ pub struct Qwen4Engine {
     gdn_layer_conv_bytes: u64,
     ple_conv_va: u64,
     ple_conv_bytes: u64,
-    k_cache_va: u64,
-    v_cache_va: u64,
+    kv_pool_va: u64,
+    kv_pool_bytes: u64,
+    kv_max_blocks: u32,
+    kv_heads: u32,
+    kv_pool: KvBlockPool,
+    _kv_pool_meta: Option<DmaBuf>,
     n_gdn_total: u32,
     n_qsa_total: u32,
     n_gdn_t1: u32,
@@ -378,8 +378,12 @@ impl Qwen4Engine {
             gdn_layer_conv_bytes: 0,
             ple_conv_va: 0,
             ple_conv_bytes: 0,
-            k_cache_va: 0,
-            v_cache_va: 0,
+            kv_pool_va: 0,
+            kv_pool_bytes: 0,
+            kv_max_blocks: DEFAULT_MAX_SEQ_LEN >> KV_BLOCK_SHIFT,
+            kv_heads: 2,
+            kv_pool: KvBlockPool::empty(),
+            _kv_pool_meta: None,
             n_gdn_total: 0,
             n_qsa_total: 0,
             n_gdn_t1: 0,
@@ -398,10 +402,10 @@ impl Qwen4Engine {
             n_gdn_active: 0,
             prefix_slots: [PrefixSlot::default(); MAX_PREFIX_SLOTS],
             num_prefix_slots: 0,
-            prefix_max_seq: PREFIX_SLOT_MAX_SEQ,
+            prefix_max_seq: DEFAULT_MAX_SEQ_LEN,
             active_slots: [ActiveSlot::default(); MAX_BATCH_SLOTS],
             num_active_slots: 0,
-            aux_slot_max_seq: BATCH_SLOT_MAX_SEQ,
+            aux_slot_max_seq: DEFAULT_MAX_SEQ_LEN,
             decode_body: GraphSlice::default(),
             decode_head: GraphSlice::default(),
             prefill_batch: GraphSlice::default(),
@@ -494,11 +498,13 @@ impl Qwen4Engine {
     }
 
     /// Handle `MsgType::ModelInit`: validate `ModelHeader` from bulk IPC, allocate VRAM backbone,
-    /// GDN recurrent/conv states, PLE conv state, and QSA KV caches in GDDR7.
+    /// GDN recurrent/conv states, PLE conv state, and the unified paged QSA KV pool in GDDR7.
+    #[allow(clippy::too_many_arguments)]
     pub fn init_model(
         &mut self,
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
+        dma: &mut DmaAllocator,
         hdr_bytes: &[u8],
         requested_max_seq: u32,
         requested_loop_depth: u32,
@@ -514,11 +520,13 @@ impl Qwen4Engine {
                 .ok_or(ExecError::MissingStaticInfo)?
         };
 
-        let max_seq = if (256..=524_288).contains(&requested_max_seq) {
+        let raw_max_seq = if (256..=524_288).contains(&requested_max_seq) {
             requested_max_seq
         } else {
             DEFAULT_MAX_SEQ_LEN
         };
+        let max_blocks = raw_max_seq.div_ceil(KV_BLOCK_TOKENS);
+        let max_seq = max_blocks * KV_BLOCK_TOKENS;
 
         let max_supported_passes = if hdr.loop_adapter.present != 0 {
             hdr.loop_adapter.num_passes.clamp(1, LOOP_MAX_PASSES as u32)
@@ -581,11 +589,10 @@ impl Qwen4Engine {
 
             let kv_tok_bytes = KV_NVFP4_ROW_BYTES;
             let kv_heads = hdr.num_kv_heads as u64;
-            let kv_bytes = n_qsa * kv_heads * (max_seq as u64) * kv_tok_bytes;
-            let (_, k_cache_va) =
-                self.rt.alloc_vram_mapped_deferred(bar0, kv_bytes, 2 * 1024 * 1024)?;
-            let (_, v_cache_va) =
-                self.rt.alloc_vram_mapped_deferred(bar0, kv_bytes, 2 * 1024 * 1024)?;
+            let total_streams = (n_qsa as usize) * (kv_heads as usize);
+            let bt_bytes = ((total_streams as u64) * (max_blocks as u64) * 4).max(0x1000);
+            let (_, slot0_bt_va) =
+                self.rt.alloc_vram_mapped_deferred(bar0, bt_bytes, 0x1000)?;
 
             let df_ring_layer_stride = hdr.df2_ring_layer_stride();
             let df_ring_bytes = (DF2_NUM_LAYERS as u64) * df_ring_layer_stride;
@@ -596,16 +603,16 @@ impl Qwen4Engine {
             let df_k_ring_va = df_va + df::RING_BASE;
             let df_v_ring_va = df_k_ring_va + df_ring_aligned;
 
-            // Active concurrent sequence slot 0 aliases the primary buffers (full max_seq).
+            // Active concurrent sequence slot 0 aliases the primary non-KV buffers (full max_seq).
             self.active_slots[0] = ActiveSlot {
                 gdn_s_va,
                 gdn_conv_va,
                 ple_conv_va,
-                k_cache_va,
-                v_cache_va,
+                block_table_va: slot0_bt_va,
                 df_k_ring_va,
                 df_v_ring_va,
                 max_seq,
+                max_blocks,
                 pos: 0,
                 rope_delta: 0,
                 inv_temp: 0.0,
@@ -613,69 +620,18 @@ impl Qwen4Engine {
                 use_t1: false,
                 allocated: true,
             };
-            let align2m = |x: u64| (x + (2 * 1024 * 1024 - 1)) & !(2 * 1024 * 1024 - 1);
-            // Allocate extra concurrent active batch slots 1..MAX_BATCH_SLOTS.
-            // On >= 48 GiB GPUs (>= 10 GiB free after primary KV), unlock all 8 slots at 64K NVFP4 KV each;
-            // on 32 GiB GPUs, keep 4 slots at 32K so GDDR7 prefix cache keeps full headroom.
-            let high_vram = self.rt.free_vram_bytes() >= 10 * 1024 * 1024 * 1024;
-            let batch_max_seq = max_seq.min(if high_vram {
-                BATCH_SLOT_MAX_SEQ_LARGE
-            } else {
-                BATCH_SLOT_MAX_SEQ
-            });
-            self.aux_slot_max_seq = batch_max_seq;
-            let batch_kv_bytes = n_qsa * kv_heads * (batch_max_seq as u64) * kv_tok_bytes;
-            let batch_slot_est = align2m(gdn_s_bytes)
-                + align2m(gdn_conv_bytes)
-                + align2m(ple_conv_bytes)
-                + align2m(df_ring_bytes) * 2
-                + align2m(batch_kv_bytes) * 2;
-            let batch_reserve: u64 = 1024 * 1024 * 1024;
-            let active_slot_cap = if high_vram {
-                MAX_BATCH_SLOTS
-            } else {
-                MAX_BATCH_SLOTS.min(4)
-            };
-            let mut n_active = 1usize;
-            while n_active < active_slot_cap
-                && self.rt.free_vram_bytes() >= batch_slot_est.saturating_add(batch_reserve)
-            {
-                let a = alloc_slot_vram(
-                    &mut self.rt,
-                    bar0,
-                    gdn_s_bytes,
-                    gdn_conv_bytes,
-                    ple_conv_bytes,
-                    df_ring_bytes,
-                    batch_kv_bytes,
-                )?;
-                self.active_slots[n_active] = ActiveSlot {
-                    gdn_s_va: a.gdn_s_va,
-                    gdn_conv_va: a.gdn_conv_va,
-                    ple_conv_va: a.ple_conv_va,
-                    k_cache_va: a.k_cache_va,
-                    v_cache_va: a.v_cache_va,
-                    df_k_ring_va: a.df_k_ring_va,
-                    df_v_ring_va: a.df_v_ring_va,
-                    max_seq: batch_max_seq,
-                    pos: 0,
-                    rope_delta: 0,
-                    inv_temp: 0.0,
-                    rng_seed: 1,
-                    use_t1: false,
-                    allocated: true,
-                };
-                n_active += 1;
-            }
-            self.num_active_slots = n_active;
 
-            // Optional Ring-0 Qwen4-VL Vision Encoder (`Qwen3VLVisionModel`, ~852-857 MiB BF16 weights + 144 MiB scratch).
-            // Allocated before prefix cache slots so spare VRAM automatically sizes prefix slots around ViT.
+            let align2m = |x: u64| (x + (2 * 1024 * 1024 - 1)) & !(2 * 1024 * 1024 - 1);
+            let align4k = |x: u64| (x + 0xFFF) & !0xFFF;
+
+            // 1. Optional Ring-0 Qwen4-VL Vision Encoder (~855 MiB BF16 weights + 144 MiB scratch).
             if want_vision && (hdr.hidden_size as usize) <= vis::MAX_OUT_HIDDEN {
                 let vis_out = hdr.hidden_size as usize;
                 let vw_bytes = align2m(vis::weights_total_bytes(vis_out));
                 let vs_bytes = align2m(vis::SCRATCH_TOTAL_BYTES);
-                if self.rt.free_vram_bytes() >= vw_bytes.saturating_add(vs_bytes).saturating_add(1024 * 1024 * 1024) {
+                if self.rt.free_vram_bytes()
+                    >= vw_bytes.saturating_add(vs_bytes).saturating_add(3 * 1024 * 1024 * 1024)
+                {
                     let (_, vw_va) =
                         self.rt.alloc_vram_mapped_deferred(bar0, vw_bytes, 2 * 1024 * 1024)?;
                     let (_, vs_va) =
@@ -687,33 +643,50 @@ impl Qwen4Engine {
                 }
             }
 
-            // Allocate GDDR7 prefix-cache checkpoint slots from remaining spare VRAM.
-            // Choose the longest prefix_max_seq (128K -> 64K -> 32K) that still fits >= 8 slots
-            // alongside the Tensor Core prefill arena (~1.5 GiB) + 1 GiB reserve.
-            let reserve_bytes: u64 = 1024 * 1024 * 1024;
-            let pf_reserve: u64 = 1536 * 1024 * 1024;
-            let base_slot_est = align2m(gdn_s_bytes)
-                + align2m(gdn_conv_bytes)
-                + align2m(ple_conv_bytes)
-                + align2m(df_ring_bytes) * 2;
-            let mut prefix_max_seq = max_seq.min(PREFIX_SLOT_MAX_SEQ);
-            for &cand_seq in &[131_072u32, 65_536u32, PREFIX_SLOT_MAX_SEQ] {
-                let cseq = max_seq.min(cand_seq);
-                let ckv = n_qsa * kv_heads * (cseq as u64) * kv_tok_bytes;
-                let cest = base_slot_est + align2m(ckv) * 2;
-                if self.rt.free_vram_bytes()
-                    >= cest.saturating_mul(8).saturating_add(reserve_bytes).saturating_add(pf_reserve)
-                {
-                    prefix_max_seq = cseq;
+            // 2. Dedicated Tensor Core Large-Batch Prefill Arena: cap at 2048 on 32 GiB GPUs
+            //    so the unified paged KV pool keeps maximum headroom, 4096 on >= 48 GiB GPUs.
+            let high_vram = self.rt.free_vram_bytes() >= 16 * 1024 * 1024 * 1024;
+            let pf_candidates: &[u32] = if high_vram {
+                &[4096, 2048, 1024, 512, 256]
+            } else {
+                &[2048, 1024, 512, 256]
+            };
+            let pf_kv_reserve: u64 = 4 * 1024 * 1024 * 1024;
+            let mut chosen_pf = PfArena::default();
+            for &cand_cap in pf_candidates {
+                let probe = PfArena::layout(hdr, cand_cap, 0);
+                let need = align2m(probe.total_bytes);
+                if self.rt.free_vram_bytes() >= need.saturating_add(pf_kv_reserve) {
+                    let (_, pf_va) =
+                        self.rt.alloc_vram_mapped_deferred(bar0, need, 2 * 1024 * 1024)?;
+                    chosen_pf = PfArena::layout(hdr, cand_cap, pf_va);
                     break;
                 }
             }
-            let slot_kv_bytes = n_qsa * kv_heads * (prefix_max_seq as u64) * kv_tok_bytes;
-            let slot_est = base_slot_est + align2m(slot_kv_bytes) * 2;
-            let mut allocated_slots = 0usize;
-            while allocated_slots < MAX_PREFIX_SLOTS
-                && self.rt.free_vram_bytes()
-                    >= slot_est.saturating_add(reserve_bytes).saturating_add(if prefix_max_seq > PREFIX_SLOT_MAX_SEQ { pf_reserve } else { 0 })
+            if chosen_pf.cap == 0 {
+                let probe = PfArena::layout(hdr, 256, 0);
+                let need = align2m(probe.total_bytes);
+                if self.rt.free_vram_bytes() >= need.saturating_add(256 * 1024 * 1024) {
+                    let (_, pf_va) =
+                        self.rt.alloc_vram_mapped_deferred(bar0, need, 2 * 1024 * 1024)?;
+                    chosen_pf = PfArena::layout(hdr, 256, pf_va);
+                }
+            }
+            self.pf = chosen_pf;
+
+            // 3. Extra concurrent active batch slots 1..MAX_BATCH_SLOTS (non-KV state + small
+            //    GPU block table only; every active slot shares the full `max_seq` virtual cap).
+            let kv_pool_floor: u64 = ((n_qsa * kv_heads * (max_seq as u64) * kv_tok_bytes * 2)
+                .clamp(2 * 1024 * 1024 * 1024, 4 * 1024 * 1024 * 1024))
+            .saturating_add(512 * 1024 * 1024);
+            let non_kv_slot_est = align2m(gdn_s_bytes)
+                + align2m(gdn_conv_bytes)
+                + align4k(ple_conv_bytes)
+                + align2m(df_ring_bytes) * 2;
+            let aux_slot_est = non_kv_slot_est + align4k(bt_bytes);
+            let mut n_active = 1usize;
+            while n_active < MAX_BATCH_SLOTS
+                && self.rt.free_vram_bytes() >= aux_slot_est.saturating_add(kv_pool_floor)
             {
                 let a = alloc_slot_vram(
                     &mut self.rt,
@@ -722,7 +695,43 @@ impl Qwen4Engine {
                     gdn_conv_bytes,
                     ple_conv_bytes,
                     df_ring_bytes,
-                    slot_kv_bytes,
+                    bt_bytes,
+                )?;
+                self.active_slots[n_active] = ActiveSlot {
+                    gdn_s_va: a.gdn_s_va,
+                    gdn_conv_va: a.gdn_conv_va,
+                    ple_conv_va: a.ple_conv_va,
+                    block_table_va: a.block_table_va,
+                    df_k_ring_va: a.df_k_ring_va,
+                    df_v_ring_va: a.df_v_ring_va,
+                    max_seq,
+                    max_blocks,
+                    pos: 0,
+                    rope_delta: 0,
+                    inv_temp: 0.0,
+                    rng_seed: 1,
+                    use_t1: false,
+                    allocated: true,
+                };
+                n_active += 1;
+            }
+            self.num_active_slots = n_active;
+            self.aux_slot_max_seq = max_seq;
+
+            // 4. GDDR7 prefix-cache checkpoint slots 0..MAX_PREFIX_SLOTS (GDN/PLE/DF2 only —
+            //    ZERO dedicated QSA KV VRAM; prefix KV blocks are zero-copy refcounted in the pool!).
+            let mut allocated_slots = 0usize;
+            while allocated_slots < MAX_PREFIX_SLOTS
+                && self.rt.free_vram_bytes() >= non_kv_slot_est.saturating_add(kv_pool_floor)
+            {
+                let a = alloc_slot_vram(
+                    &mut self.rt,
+                    bar0,
+                    gdn_s_bytes,
+                    gdn_conv_bytes,
+                    ple_conv_bytes,
+                    df_ring_bytes,
+                    0,
                 )?;
                 self.prefix_slots[allocated_slots] = PrefixSlot {
                     gdn_s_va: a.gdn_s_va,
@@ -730,8 +739,6 @@ impl Qwen4Engine {
                     ple_conv_va: a.ple_conv_va,
                     df_k_ring_va: a.df_k_ring_va,
                     df_v_ring_va: a.df_v_ring_va,
-                    k_cache_va: a.k_cache_va,
-                    v_cache_va: a.v_cache_va,
                     saved_pos: 0,
                     use_t1: false,
                     valid: false,
@@ -739,21 +746,38 @@ impl Qwen4Engine {
                 allocated_slots += 1;
             }
             self.num_prefix_slots = allocated_slots;
-            self.prefix_max_seq = prefix_max_seq;
+            self.prefix_max_seq = max_seq;
 
-            // Allocate dedicated Tensor Core Large-Batch Prefill Arena from spare VRAM (leaving >= 256 MiB headroom).
-            let mut chosen_pf = PfArena::default();
-            for &cand_cap in &[4096u32, 2048u32, 1024u32, 512u32, 256u32] {
-                let probe = PfArena::layout(hdr, cand_cap, 0);
-                let need = align2m(probe.total_bytes);
-                if self.rt.free_vram_bytes() >= need.saturating_add(256 * 1024 * 1024) {
-                    let (_, pf_va) =
-                        self.rt.alloc_vram_mapped_deferred(bar0, need, 2 * 1024 * 1024)?;
-                    chosen_pf = PfArena::layout(hdr, cand_cap, pf_va);
-                    break;
-                }
+            // 5. Unified physical paged KV pool from all remaining VRAM down to a 256 MiB reserve.
+            let pool_reserve: u64 = 256 * 1024 * 1024;
+            let pool_avail = self
+                .rt
+                .free_vram_bytes()
+                .saturating_sub(pool_reserve)
+                & !(2 * 1024 * 1024 - 1);
+            let total_phys_blocks = (pool_avail / KV_BLOCK_BYTES) as usize;
+            if total_phys_blocks < total_streams * 4 {
+                return Err(ExecError::DmaOutOfMemory);
             }
-            self.pf = chosen_pf;
+            let kv_pool_bytes = (total_phys_blocks as u64) * KV_BLOCK_BYTES;
+            let (_, kv_pool_va) =
+                self.rt.alloc_vram_mapped_deferred(bar0, kv_pool_bytes, 2 * 1024 * 1024)?;
+
+            let pool_cfg = KvPoolConfig {
+                total_phys_blocks,
+                num_active_slots: n_active,
+                num_prefix_slots: allocated_slots,
+                total_streams,
+                max_blocks: max_blocks as usize,
+            };
+            let pool_layout = KvPoolLayout::compute(pool_cfg).ok_or(ExecError::MissingStaticInfo)?;
+            let meta_dma = dma
+                .alloc_zeroed(pool_layout.total_bytes, 4096)
+                .map_err(|_| ExecError::DmaOutOfMemory)?;
+            let kv_pool = unsafe {
+                KvBlockPool::init_in_place(meta_dma.ptr(), meta_dma.len(), pool_cfg)
+                    .ok_or(ExecError::MissingStaticInfo)?
+            };
 
             self.rt.flush_mmu(bar0)?;
 
@@ -767,8 +791,12 @@ impl Qwen4Engine {
             self.gdn_layer_conv_bytes = gdn_layer_conv_bytes;
             self.ple_conv_va = ple_conv_va;
             self.ple_conv_bytes = ple_conv_bytes;
-            self.k_cache_va = k_cache_va;
-            self.v_cache_va = v_cache_va;
+            self.kv_pool_va = kv_pool_va;
+            self.kv_pool_bytes = kv_pool_bytes;
+            self.kv_max_blocks = max_blocks;
+            self.kv_heads = hdr.num_kv_heads;
+            self.kv_pool = kv_pool;
+            self._kv_pool_meta = Some(meta_dma);
             self.n_gdn_total = n_gdn as u32;
             self.n_qsa_total = n_qsa as u32;
             self.n_gdn_t1 = n_gdn_t1;
@@ -791,8 +819,13 @@ impl Qwen4Engine {
                 self.rt.memset_vram_dma(bar0, bar1, self.vis_scratch_va, vis::SCRATCH_TOTAL_BYTES, 0)?;
             }
 
+            let pooled_toks_full =
+                (total_phys_blocks as u64 / (total_streams as u64)) * (KV_BLOCK_TOKENS as u64);
+            let pooled_toks_t1 = (total_phys_blocks as u64
+                / ((n_qsa_t1 as u64) * kv_heads).max(1))
+                * (KV_BLOCK_TOKENS as u64);
             kprintln!(
-                "[q4]   VRAM mapped ({}L/H={}/{}E/K={}): weights={} MiB @ {:#x} | GDN({} slots)={} MiB | KV({} slots, {} tok)={} MiB | DF2={} MiB | PfCap={} ({} MiB) | BatchSlots={} | PrefixCache={} slots ({} MiB free) (df2={} loop_T={}/{} vis={})",
+                "[q4]   VRAM mapped ({}L/H={}/{}E/K={}): weights={} MiB @ {:#x} | GDN({} slots)={} MiB | PagedKV({} streams, blk=64)={} MiB ({} blks, ~{}K tok full / ~{}K T1, meta={} KiB) | DF2={} MiB | PfCap={} ({} MiB) | BatchSlots={} ({}K) | PrefixCache={} ({}K COW) ({} MiB free) (df2={} loop_T={}/{} vis={})",
                 hdr.num_layers,
                 hdr.hidden_size,
                 hdr.num_experts,
@@ -801,14 +834,19 @@ impl Qwen4Engine {
                 weights_va,
                 n_gdn,
                 (gdn_s_bytes + gdn_conv_bytes) / (1024 * 1024),
-                n_qsa,
-                max_seq,
-                (kv_bytes * 2) / (1024 * 1024),
+                total_streams,
+                kv_pool_bytes / (1024 * 1024),
+                total_phys_blocks,
+                pooled_toks_full / 1024,
+                pooled_toks_t1 / 1024,
+                pool_layout.total_bytes / 1024,
                 df_arena_bytes / (1024 * 1024),
                 self.pf.cap,
                 self.pf.total_bytes / (1024 * 1024),
                 n_active,
+                max_seq / 1024,
                 allocated_slots,
+                max_seq / 1024,
                 self.rt.free_vram_bytes() / (1024 * 1024),
                 hdr.dflash2.present != 0,
                 active_loop_depth,
@@ -1832,7 +1870,8 @@ impl Qwen4Engine {
         self.rt.sync_graphs_to_vram(bar0, bar1)?;
         self.graph_ready = true;
 
-        // Warmup + exact GPU timing summary
+        // Warmup + exact GPU timing summary (temporarily allocate slot-0 KV blocks for boot probes).
+        self.ensure_slot_kv_writable(bar0, bar1, 0, 0, self.pf.cap.max(32), false)?;
         let pkt = Self::make_scalar_pkt(0, 0.0, 1, 16, 0, 1, 1, 0);
         self.rt.upload_vram_dma(bar0, bar1, sb + scratch::SCALARS, &pkt)?;
         let _ = self.rt.submit_slices_and_wait(bar0, bar1, &[self.decode_body, self.decode_head], 500_000_000)?;
@@ -1875,7 +1914,7 @@ impl Qwen4Engine {
                 verify_mode: 0,
                 ..Default::default()
             };
-            self.active_slots[0].fill_mb_lane(&mut desc, 0, self.pf.cap);
+            self.active_slots[0].fill_mb_lane(&mut desc, 0, self.pf.cap, self.kv_pool_va);
             let pkt_pf = Self::make_scalar_pkt(0, 0.0, 1, self.pf.cap, 0, 0, self.pf.cap, 0);
             self.rt.upload_vram_dma_batch(
                 bar0,
@@ -1894,6 +1933,7 @@ impl Qwen4Engine {
         self.rt.memset_vram_dma(bar0, bar1, self.gdn_s_va, self.gdn_s_bytes, 0)?;
         self.rt.memset_vram_dma(bar0, bar1, self.gdn_conv_va, self.gdn_conv_bytes, 0)?;
         self.rt.memset_vram_dma(bar0, bar1, self.ple_conv_va, self.ple_conv_bytes, 0)?;
+        self.kv_pool.release_active_slot(0);
         if self.pf.cap > 0 {
             kprintln!(
                 "[q4]   GPU profile (TC prefill B={}): {}us ({} tok/s)",

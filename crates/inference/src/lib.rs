@@ -5,3 +5,4 @@
 
 pub mod format;
 pub mod kernels;
+pub mod kv_pool;

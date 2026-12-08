@@ -17,7 +17,7 @@ struct MbBatchDesc {
     uint32_t verify_mode;
     uint32_t _pad0;
     uint32_t pos[8];
-    uint32_t kv_max_seq[8];
+    uint32_t kv_max_blocks[8];
     uint32_t accept_len[8];
     uint32_t anchor_id[8];
     float    inv_temp[8];
@@ -25,8 +25,8 @@ struct MbBatchDesc {
     uint64_t gdn_s_base[8];
     uint64_t gdn_conv_base[8];
     uint64_t ple_conv_base[8];
-    uint64_t k_cache_base[8];
-    uint64_t v_cache_base[8];
+    uint64_t kv_block_table[8];
+    uint64_t kv_pool_base[8];
     uint64_t df_k_ring_base[8];
     uint64_t df_v_ring_base[8];
     int32_t  rope_delta[8];
@@ -195,10 +195,15 @@ __device__ __forceinline__ float block16_max(float v) {
     return v;
 }
 
-// NVFP4 KV cache row stride per (kv_head, token) for head_dim=256:
-//   [0..128)   128 B packed e2m1x2 (32 x u32, 8 nibbles per warp lane)
-//   [128..160)  32 B FP16 block scales (16 x __half, 1 per 16 elements)
-static constexpr uint64_t KV_NVFP4_ROW_BYTES = 160u;
+// NVFP4 paged KV cache layout per (qsa_idx, kv_head) stream (head_dim=256):
+//   row:   [0..128) packed e2m1x2, [128..160) FP16 block scales = 160 B/row
+//   block: 64 tokens of K [0..10240) + 64 tokens of V [10240..20480) = 20 KiB/block
+static constexpr uint64_t KV_NVFP4_ROW_BYTES  = 160u;
+static constexpr uint32_t KV_BLOCK_TOKENS     = 64u;
+static constexpr uint32_t KV_BLOCK_SHIFT      = 6u;
+static constexpr uint32_t KV_BLOCK_MASK       = 63u;
+static constexpr uint64_t KV_BLOCK_HALF_BYTES = KV_BLOCK_TOKENS * KV_NVFP4_ROW_BYTES;
+static constexpr uint64_t KV_BLOCK_BYTES      = 2u * KV_BLOCK_HALF_BYTES;
 
 __device__ __forceinline__ void store_kv_nvfp4_row(
     uint8_t *__restrict__ row,
@@ -1099,15 +1104,15 @@ extern "C" __global__ void k_qsa_qkv_proj(
 extern "C" __global__ void k_qsa_qk_rope_cache(
     float *__restrict__ q_out,
     float *__restrict__ gate_out,
-    uint8_t *__restrict__ k_cache,
-    uint8_t *__restrict__ v_cache,
+    uint8_t *__restrict__ kv_pool,
+    const uint32_t *block_table,
     const float *__restrict__ q_gate_raw,
     const float *__restrict__ k_raw,
     const float *__restrict__ v_raw,
     const uint16_t *__restrict__ q_norm_w,
     const uint16_t *__restrict__ k_norm_w,
     const uint32_t *__restrict__ pos_ptr,
-    uint32_t max_seq_len,
+    uint32_t max_blocks,
     uint32_t q_heads,
     const int32_t *__restrict__ rope_delta_ptr
 ) {
@@ -1180,9 +1185,11 @@ extern "C" __global__ void k_qsa_qk_rope_cache(
             float x1 = s_x[pair + 32u];
             res = (d < 32u) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
         }
-        uint64_t row_off = (static_cast<uint64_t>(kh) * max_seq_len + pos) * KV_NVFP4_ROW_BYTES;
-        store_kv_nvfp4_row(k_cache + row_off, d, res);
-        store_kv_nvfp4_row(v_cache + row_off, d, vv);
+        uint32_t phys_blk = block_table[static_cast<uint64_t>(kh) * max_blocks + (pos >> KV_BLOCK_SHIFT)];
+        uint64_t blk_base = static_cast<uint64_t>(phys_blk) * KV_BLOCK_BYTES;
+        uint64_t row_off = static_cast<uint64_t>(pos & KV_BLOCK_MASK) * KV_NVFP4_ROW_BYTES;
+        store_kv_nvfp4_row(kv_pool + blk_base + row_off, d, res);
+        store_kv_nvfp4_row(kv_pool + blk_base + KV_BLOCK_HALF_BYTES + row_off, d, vv);
     }
 }
 
@@ -1215,7 +1222,7 @@ extern "C" __global__ void k_qsa_gqa_decode(
 
     uint32_t max_splits = (B <= 8u) ? 64u : 16u;
     uint32_t total_max_seq = (*pos_ptr) + B;
-    uint32_t split_len = (((total_max_seq + max_splits - 1u) / max_splits) + 31u) & ~31u;
+    uint32_t split_len = (((total_max_seq + max_splits - 1u) / max_splits) + 63u) & ~63u;
     if (split_len < 64u) split_len = 64u;
     uint32_t eff_splits = (total_max_seq + split_len - 1u) / split_len;
 
@@ -3005,15 +3012,15 @@ extern "C" __global__ void k_b_qsa_qkv_proj(
 extern "C" __global__ void k_b_qsa_qk_rope_cache(
     float *__restrict__ q_out,
     float *__restrict__ gate_out,
-    uint8_t *__restrict__ k_cache,
-    uint8_t *__restrict__ v_cache,
+    uint8_t *__restrict__ kv_pool,
+    const uint32_t *block_table,
     const float *__restrict__ q_gate_raw,
     const float *__restrict__ k_raw,
     const float *__restrict__ v_raw,
     const uint16_t *__restrict__ q_norm_w,
     const uint16_t *__restrict__ k_norm_w,
     const uint32_t *__restrict__ pos_ptr,
-    uint32_t max_seq_len,
+    uint32_t max_blocks,
     uint32_t q_heads_meta,
     const uint32_t *__restrict__ batch_ptr,
     const int32_t *__restrict__ rope_delta_ptr,
@@ -3027,14 +3034,11 @@ extern "C" __global__ void k_b_qsa_qk_rope_cache(
     uint32_t q_heads = q_heads_meta & 0xFFu;
     if (desc != nullptr) {
         uint32_t qsa_idx = (q_heads_meta >> 8) & 0xFFu;
-        uint32_t kv_token_bytes = q_heads_meta >> 16;
-        max_seq_len = desc->kv_max_seq[0];
+        max_blocks = desc->kv_max_blocks[0];
         uint32_t kv_heads = gridDim.x - q_heads;
-        uint64_t layer_stride = static_cast<uint64_t>(kv_heads)
-            * static_cast<uint64_t>(max_seq_len)
-            * static_cast<uint64_t>(kv_token_bytes);
-        k_cache = reinterpret_cast<uint8_t *>(desc->k_cache_base[0] + static_cast<uint64_t>(qsa_idx) * layer_stride);
-        v_cache = reinterpret_cast<uint8_t *>(desc->v_cache_base[0] + static_cast<uint64_t>(qsa_idx) * layer_stride);
+        kv_pool = reinterpret_cast<uint8_t *>(desc->kv_pool_base[0]);
+        block_table = reinterpret_cast<const uint32_t *>(desc->kv_block_table[0])
+            + static_cast<uint64_t>(qsa_idx * kv_heads) * max_blocks;
     }
 
     __shared__ float s_x[256];
@@ -3117,9 +3121,11 @@ extern "C" __global__ void k_b_qsa_qk_rope_cache(
             float x1 = s_x[pair + 32u];
             res = (d < 32u) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
         }
-        uint64_t row_off = (static_cast<uint64_t>(kh) * max_seq_len + pos) * KV_NVFP4_ROW_BYTES;
-        store_kv_nvfp4_row(k_cache + row_off, d, res);
-        store_kv_nvfp4_row(v_cache + row_off, d, vv);
+        uint32_t phys_blk = block_table[static_cast<uint64_t>(kh) * max_blocks + (pos >> KV_BLOCK_SHIFT)];
+        uint64_t blk_base = static_cast<uint64_t>(phys_blk) * KV_BLOCK_BYTES;
+        uint64_t row_off = static_cast<uint64_t>(pos & KV_BLOCK_MASK) * KV_NVFP4_ROW_BYTES;
+        store_kv_nvfp4_row(kv_pool + blk_base + row_off, d, res);
+        store_kv_nvfp4_row(kv_pool + blk_base + KV_BLOCK_HALF_BYTES + row_off, d, vv);
     }
 }
 
@@ -3131,8 +3137,8 @@ extern "C" __global__ void k_b_qsa_qk_rope_cache(
 __device__ __forceinline__ void qsa_gqa_nvfp4_stage1(
     float *__restrict__ partial_buf,
     const float *__restrict__ q,
-    const uint8_t *__restrict__ k_head,
-    const uint8_t *__restrict__ v_head,
+    const uint8_t *kv_pool,
+    const uint32_t *head_bt,
     __half (&s_Q)[64][256],
     __half (&s_k)[32][256],
     __half (&s_vt)[256][32],
@@ -3203,6 +3209,11 @@ __device__ __forceinline__ void qsa_gqa_nvfp4_stage1(
 
     #pragma unroll 1
     for (uint32_t t0 = t_start; t0 < t_end; t0 += 32u) {
+        uint32_t phys_blk = __ldg(head_bt + (t0 >> KV_BLOCK_SHIFT));
+        const uint8_t *k_tile = kv_pool
+            + static_cast<uint64_t>(phys_blk) * KV_BLOCK_BYTES
+            + static_cast<uint64_t>(t0 & KV_BLOCK_MASK) * KV_NVFP4_ROW_BYTES;
+        const uint8_t *v_tile = k_tile + KV_BLOCK_HALF_BYTES;
         #pragma unroll
         for (uint32_t u = 0u; u < 4u; ++u) {
             uint32_t idx = u * 128u + tid_lin;
@@ -3214,7 +3225,7 @@ __device__ __forceinline__ void qsa_gqa_nvfp4_stage1(
             __half2 *dst0 = reinterpret_cast<__half2 *>(&s_k[kr][sw0]);
             __half2 *dst1 = reinterpret_cast<__half2 *>(&s_k[kr][sw1]);
             if (t_abs < t_end) {
-                const uint8_t *k_row = k_head + static_cast<uint64_t>(t_abs) * KV_NVFP4_ROW_BYTES;
+                const uint8_t *k_row = k_tile + static_cast<uint64_t>(kr) * KV_NVFP4_ROW_BYTES;
                 uint2 pk = __ldg(reinterpret_cast<const uint2 *>(k_row) + blk);
                 __half sc = __ldg(reinterpret_cast<const __half *>(k_row + 128u) + blk);
                 __half2 hs = __half2half2(sc);
@@ -3341,7 +3352,7 @@ __device__ __forceinline__ void qsa_gqa_nvfp4_stage1(
             uint32_t vp = vr >> 1;
             uint32_t vodd = vr & 1u;
             if (t_abs < t_end) {
-                const uint8_t *v_row = v_head + static_cast<uint64_t>(t_abs) * KV_NVFP4_ROW_BYTES;
+                const uint8_t *v_row = v_tile + static_cast<uint64_t>(vr) * KV_NVFP4_ROW_BYTES;
                 uint2 pk = __ldg(reinterpret_cast<const uint2 *>(v_row) + blk);
                 __half sc = __ldg(reinterpret_cast<const __half *>(v_row + 128u) + blk);
                 __half2 hs = __half2half2(sc);
@@ -3426,11 +3437,11 @@ __device__ __forceinline__ void qsa_gqa_nvfp4_stage1(
 extern "C" __global__ void k_b_qsa_gqa_prefill(
     float *__restrict__ partial_buf,
     const float *__restrict__ q,
-    const uint8_t *__restrict__ k_cache,
-    const uint8_t *__restrict__ v_cache,
+    const uint8_t *kv_pool,
+    const uint32_t *block_table,
     const uint32_t *__restrict__ pos_ptr,
     const uint32_t *__restrict__ batch_ptr,
-    uint32_t max_seq_len,
+    uint32_t max_blocks,
     uint32_t q_heads,
     uint32_t q_per_kv
 ) {
@@ -3443,7 +3454,7 @@ extern "C" __global__ void k_b_qsa_gqa_prefill(
     uint32_t max_splits = (B <= 8u) ? 64u : 16u;
     uint32_t pos0 = *pos_ptr;
     uint32_t total_max_seq = pos0 + B;
-    uint32_t split_len = (((total_max_seq + max_splits - 1u) / max_splits) + 31u) & ~31u;
+    uint32_t split_len = (((total_max_seq + max_splits - 1u) / max_splits) + 63u) & ~63u;
     if (split_len < 64u) split_len = 64u;
     uint32_t eff_splits = (total_max_seq + split_len - 1u) / split_len;
 
@@ -3459,12 +3470,11 @@ extern "C" __global__ void k_b_qsa_gqa_prefill(
     } s_u;
 
     uint32_t kh = blockIdx.x;
-    const uint8_t *k_head = k_cache + static_cast<uint64_t>(kh) * max_seq_len * KV_NVFP4_ROW_BYTES;
-    const uint8_t *v_head = v_cache + static_cast<uint64_t>(kh) * max_seq_len * KV_NVFP4_ROW_BYTES;
+    const uint32_t *head_bt = block_table + static_cast<uint64_t>(kh) * max_blocks;
     uint32_t q_tile_len = (total_q - q_base < 64u) ? (total_q - q_base) : 64u;
 
     qsa_gqa_nvfp4_stage1(
-        partial_buf, q, k_head, v_head, s_Q, s_u.k, s_u.vt,
+        partial_buf, q, kv_pool, head_bt, s_Q, s_u.k, s_u.vt,
         kh, q_heads, q_per_kv, 0u, pos0, q_base, q_tile_len, t_start, t_end, max_splits, sk
     );
 }
@@ -6737,12 +6747,16 @@ extern "C" __global__ void k_mb_qsa_qk_rope_cache(
             float x1 = s_x[pair + 32u];
             res = (d < 32u) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
         }
-        uint32_t max_seq_len = desc->kv_max_seq[l];
-        uint64_t layer_stride = 2ULL * static_cast<uint64_t>(max_seq_len) * KV_NVFP4_ROW_BYTES;
-        uint64_t row_off = static_cast<uint64_t>(qsa_idx) * layer_stride
-            + (static_cast<uint64_t>(kh) * max_seq_len + pos) * KV_NVFP4_ROW_BYTES;
-        store_kv_nvfp4_row(reinterpret_cast<uint8_t *>(desc->k_cache_base[l]) + row_off, d, res);
-        store_kv_nvfp4_row(reinterpret_cast<uint8_t *>(desc->v_cache_base[l]) + row_off, d, vv);
+        uint32_t max_blocks = desc->kv_max_blocks[l];
+        uint32_t kv_heads = gridDim.x - q_heads;
+        const uint32_t *head_bt = reinterpret_cast<const uint32_t *>(desc->kv_block_table[l])
+            + static_cast<uint64_t>(qsa_idx * kv_heads + kh) * max_blocks;
+        uint32_t phys_blk = head_bt[pos >> KV_BLOCK_SHIFT];
+        uint8_t *kv_pool = reinterpret_cast<uint8_t *>(desc->kv_pool_base[l]);
+        uint64_t blk_base = static_cast<uint64_t>(phys_blk) * KV_BLOCK_BYTES;
+        uint64_t row_off = static_cast<uint64_t>(pos & KV_BLOCK_MASK) * KV_NVFP4_ROW_BYTES;
+        store_kv_nvfp4_row(kv_pool + blk_base + row_off, d, res);
+        store_kv_nvfp4_row(kv_pool + blk_base + KV_BLOCK_HALF_BYTES + row_off, d, vv);
     }
 }
 
@@ -6793,7 +6807,7 @@ extern "C" __global__ void k_mb_qsa_gqa_decode(
         uint32_t lane = tid & 31u;
 
         uint32_t lane_max_seq = desc->pos[l] + k_blk;
-        uint32_t split_len = (((lane_max_seq + max_splits - 1u) / max_splits) + 31u) & ~31u;
+        uint32_t split_len = (((lane_max_seq + max_splits - 1u) / max_splits) + 63u) & ~63u;
         if (split_len < 64u) split_len = 64u;
         uint32_t eff_splits = (lane_max_seq + split_len - 1u) / split_len;
 
@@ -6850,7 +6864,7 @@ extern "C" __global__ void k_mb_qsa_gqa_decode(
 
     uint32_t pos_l = desc->pos[l];
     uint32_t lane_max_seq = pos_l + k_blk;
-    uint32_t split_len = (((lane_max_seq + max_splits - 1u) / max_splits) + 31u) & ~31u;
+    uint32_t split_len = (((lane_max_seq + max_splits - 1u) / max_splits) + 63u) & ~63u;
     if (split_len < 64u) split_len = 64u;
     uint32_t eff_splits = (lane_max_seq + split_len - 1u) / split_len;
 
@@ -6860,17 +6874,15 @@ extern "C" __global__ void k_mb_qsa_gqa_decode(
     uint32_t t_end = (t_start + split_len < lane_max_seq) ? (t_start + split_len) : lane_max_seq;
 
     uint32_t kh = blockIdx.x;
-    uint32_t max_seq_len = desc->kv_max_seq[l];
+    uint32_t max_blocks = desc->kv_max_blocks[l];
     uint32_t kv_heads = q_heads / q_per_kv;
-    uint64_t layer_stride = static_cast<uint64_t>(kv_heads) * static_cast<uint64_t>(max_seq_len) * KV_NVFP4_ROW_BYTES;
-    uint64_t head_off = static_cast<uint64_t>(qsa_idx) * layer_stride
-        + static_cast<uint64_t>(kh) * max_seq_len * KV_NVFP4_ROW_BYTES;
-    const uint8_t *k_head = reinterpret_cast<const uint8_t *>(desc->k_cache_base[l]) + head_off;
-    const uint8_t *v_head = reinterpret_cast<const uint8_t *>(desc->v_cache_base[l]) + head_off;
+    const uint32_t *head_bt = reinterpret_cast<const uint32_t *>(desc->kv_block_table[l])
+        + static_cast<uint64_t>(qsa_idx * kv_heads + kh) * max_blocks;
+    const uint8_t *kv_pool = reinterpret_cast<const uint8_t *>(desc->kv_pool_base[l]);
     uint32_t q_tile_len = (lane_q - q_base < 64u) ? (lane_q - q_base) : 64u;
 
     qsa_gqa_nvfp4_stage1(
-        partial_buf, q, k_head, v_head, s_Q, s_u.k, s_u.vt,
+        partial_buf, q, kv_pool, head_bt, s_Q, s_u.k, s_u.vt,
         kh, q_heads, q_per_kv, l * k_blk, pos_l, q_base, q_tile_len, t_start, t_end, max_splits, sk
     );
 }
@@ -8230,11 +8242,11 @@ extern "C" __global__ __launch_bounds__(256, 2) void k_p_qsa_gqa_prefill(
     float *__restrict__ attn_out_sc,
     const float *__restrict__ q,
     const float *__restrict__ gate,
-    const uint8_t *__restrict__ k_cache,
-    const uint8_t *__restrict__ v_cache,
+    const uint8_t *kv_pool,
+    const uint32_t *block_table,
     const uint32_t *__restrict__ pos_ptr,
     const uint32_t *__restrict__ batch_ptr,
-    uint32_t max_seq_len,
+    uint32_t max_blocks,
     uint32_t q_heads,
     uint32_t q_per_kv,
     uint32_t qsa_idx,
@@ -8248,12 +8260,10 @@ extern "C" __global__ __launch_bounds__(256, 2) void k_p_qsa_gqa_prefill(
     uint32_t n_active_y = (q_total + 63u) >> 6;
     if (blockIdx.y >= n_active_y) return;
     if (desc != nullptr) {
-        max_seq_len = desc->kv_max_seq[0];
-        uint64_t layer_stride = static_cast<uint64_t>(gridDim.x)
-            * static_cast<uint64_t>(max_seq_len)
-            * static_cast<uint64_t>(kv_token_bytes);
-        k_cache = reinterpret_cast<const uint8_t *>(desc->k_cache_base[0] + static_cast<uint64_t>(qsa_idx) * layer_stride);
-        v_cache = reinterpret_cast<const uint8_t *>(desc->v_cache_base[0] + static_cast<uint64_t>(qsa_idx) * layer_stride);
+        max_blocks = desc->kv_max_blocks[0];
+        kv_pool = reinterpret_cast<const uint8_t *>(desc->kv_pool_base[0]);
+        block_table = reinterpret_cast<const uint32_t *>(desc->kv_block_table[0])
+            + static_cast<uint64_t>(qsa_idx * gridDim.x) * max_blocks;
     }
 
     // Reverse CTA order so longest-history tokens start first (hides tail latency)
@@ -8310,8 +8320,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void k_p_qsa_gqa_prefill(
     uint32_t my_seq0 = (qr0 < q_tile_len) ? (pos0 + (q_base + qr0) / q_per_kv + 1u) : 0u;
     uint32_t my_seq1 = (qr1 < q_tile_len) ? (pos0 + (q_base + qr1) / q_per_kv + 1u) : 0u;
 
-    uint64_t kv_head_off = static_cast<uint64_t>(kh) * max_seq_len * KV_NVFP4_ROW_BYTES;
-    const uint8_t *kv_head = ((tid >> 7) != 0u ? v_cache : k_cache) + kv_head_off;
+    const uint32_t *head_bt = block_table + static_cast<uint64_t>(kh) * max_blocks;
+    const uint8_t *kv_pool_branch = kv_pool + ((tid >> 7) != 0u ? KV_BLOCK_HALF_BYTES : 0ULL);
     __half (*kv_smem)[256] = ((tid >> 7) != 0u) ? s_V : s_u.K;
     uint32_t t128 = tid & 127u;
     uint32_t smem_Q_base = smem_u32addr(&s_Q[0][0]);
@@ -8333,6 +8343,10 @@ extern "C" __global__ __launch_bounds__(256, 2) void k_p_qsa_gqa_prefill(
 
     #pragma unroll 1
     for (uint32_t t0 = 0u; t0 < tile_max_seq; t0 += 16u) {
+        uint32_t phys_blk = __ldg(head_bt + (t0 >> KV_BLOCK_SHIFT));
+        const uint8_t *kv_tile = kv_pool_branch
+            + static_cast<uint64_t>(phys_blk) * KV_BLOCK_BYTES
+            + static_cast<uint64_t>(t0 & KV_BLOCK_MASK) * KV_NVFP4_ROW_BYTES;
         // 1. Simultaneous coalesced NVFP4 dequant: Warps 0..3 -> s_u.K[16][256], Warps 4..7 -> s_V[16][256]
         #pragma unroll 1
         for (uint32_t u = 0u; u < 2u; ++u) {
@@ -8343,7 +8357,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void k_p_qsa_gqa_prefill(
             uint32_t sw0 = ((blk * 2u) ^ (row & 7u)) << 3;
             uint32_t sw1 = ((blk * 2u + 1u) ^ (row & 7u)) << 3;
             if (t_abs < tile_max_seq) {
-                const uint8_t *kv_row = kv_head + static_cast<uint64_t>(t_abs) * KV_NVFP4_ROW_BYTES;
+                const uint8_t *kv_row = kv_tile + static_cast<uint64_t>(row) * KV_NVFP4_ROW_BYTES;
                 uint2 pk = __ldg(reinterpret_cast<const uint2 *>(kv_row) + blk);
                 __half sc = __ldg(reinterpret_cast<const __half *>(kv_row + 128u) + blk);
                 __half2 hs = __half2half2(sc);

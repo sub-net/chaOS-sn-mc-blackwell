@@ -815,13 +815,24 @@ impl ShmClient {
                 .f32(temperature)
                 .u64(seed)
                 .u32(loop_depth);
-            let resp = self.rpc(MsgType::TokenStep, rp_req.as_slice(), Duration::from_secs(30))?;
-            let rp = ReplySlice(resp.payload_slice());
-            let restored_pos = rp.u32_or(0, 0) as usize;
-            let dma_ns = rp.u64_or(4, 0);
-            if restored_pos == hit_len {
-                self.touch_prefix_slot(slot_idx as usize, true);
-                return Ok((hit_len, p2, p1, dma_ns, hit_len));
+            match self.rpc(MsgType::TokenStep, rp_req.as_slice(), Duration::from_secs(30)) {
+                Ok(resp) => {
+                    let rp = ReplySlice(resp.payload_slice());
+                    let restored_pos = rp.u32_or(0, 0) as usize;
+                    let dma_ns = rp.u64_or(4, 0);
+                    if restored_pos == hit_len {
+                        self.touch_prefix_slot(slot_idx as usize, true);
+                        return Ok((hit_len, p2, p1, dma_ns, hit_len));
+                    }
+                    if let Some(slot) = self.prefix_slots.get_mut(slot_idx as usize) {
+                        *slot = None;
+                    }
+                }
+                Err(_) => {
+                    if let Some(slot) = self.prefix_slots.get_mut(slot_idx as usize) {
+                        *slot = None;
+                    }
+                }
             }
         }
         self.reset_session(temperature, seed, loop_depth)?;
@@ -1552,7 +1563,15 @@ impl ShmClient {
             .f32(temperature)
             .u64(seed)
             .u32(loop_depth);
-        let resp = self.rpc(MsgType::TokenStep, p.as_slice(), Duration::from_secs(30))?;
+        let resp = match self.rpc(MsgType::TokenStep, p.as_slice(), Duration::from_secs(30)) {
+            Ok(r) => r,
+            Err(e) => {
+                if let Some(slot) = self.prefix_slots.get_mut(cache_slot_id as usize) {
+                    *slot = None;
+                }
+                return Err(e);
+            }
+        };
         let rp = ReplySlice(resp.payload_slice());
         if rp.len() < 12 {
             return Err("truncated SlotCacheRestore reply".into());

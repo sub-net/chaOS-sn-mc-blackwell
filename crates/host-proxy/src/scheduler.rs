@@ -873,6 +873,7 @@ impl Scheduler {
                 if fin.reason != "error" && fin.reason != "abort" {
                     let _ = aj.job.tx.send(JobEvent::Done { finish_reason: fin.reason });
                 }
+                let _ = self.client.reset_active_slot(aj.slot_id, 0.0, 1, 0);
                 self.free_slots[aj.slot_id as usize] = true;
                 false
             } else {

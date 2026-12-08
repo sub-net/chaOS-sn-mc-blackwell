@@ -357,10 +357,9 @@ impl Qwen4Engine {
         let q_dim = hdr.qsa_q_dim();
         let q_rows = q_dim * 2;
         let kv_rows = hdr.qsa_kv_dim();
-        let max_seq = self.max_seq_len;
-        let kv_layer_stride = (kv_heads as u64) * (max_seq as u64) * (self.kv_token_bytes as u64);
-        let layer_k_va = self.k_cache_va + qsa_idx * kv_layer_stride;
-        let layer_v_va = self.v_cache_va + qsa_idx * kv_layer_stride;
+        let max_blocks = self.kv_max_blocks;
+        let layer_bt_va = self.active_slots[0].block_table_va
+            + qsa_idx * (kv_heads as u64) * (max_blocks as u64) * 4;
 
         let qkv_specs = lora.map(|lo| [
             (lo.a[0], lo.b[0], sb + scratch::QKV, q_rows, 0u32, 0u64),
@@ -398,15 +397,15 @@ impl Qwen4Engine {
             &PQsaQkRopeCache {
                 q_out: sb + scratch::Z_BUF,
                 gate_out: sb + scratch::QSA_GATE,
-                k_cache: layer_k_va,
-                v_cache: layer_v_va,
+                kv_pool: self.kv_pool_va,
+                block_table: layer_bt_va,
                 q_gate_raw: sb + scratch::QKV,
                 k_raw: sb + scratch::QSA_K_RAW,
                 v_raw: sb + scratch::QSA_V_RAW,
                 q_norm_w: wb + l.attn[4],
                 k_norm_w: wb + l.attn[5],
                 pos_ptr: sb + scratch::SCALAR_POS,
-                max_seq_len: max_seq,
+                max_blocks,
                 q_heads,
                 rope_delta_ptr: sb + scratch::SCALAR_ROPE_DELTA,
             },
@@ -419,11 +418,11 @@ impl Qwen4Engine {
             &PBQsaGqaPrefill {
                 partial_buf: sb + scratch::QSA_SPLIT_PARTIAL,
                 q: sb + scratch::Z_BUF,
-                k_cache: layer_k_va,
-                v_cache: layer_v_va,
+                kv_pool: self.kv_pool_va,
+                block_table: layer_bt_va,
                 pos_ptr: sb + scratch::SCALAR_POS,
                 batch_ptr: sb + scratch::SCALAR_ONE,
-                max_seq_len: max_seq,
+                max_blocks,
                 q_heads,
                 q_per_kv: hdr.qsa_q_per_kv(),
             },
@@ -898,10 +897,9 @@ impl Qwen4Engine {
         let q_heads = hdr.num_attn_heads;
         let kv_heads = hdr.num_kv_heads;
         let q_dim = hdr.qsa_q_dim();
-        let max_seq = self.max_seq_len;
-        let kv_layer_stride = (kv_heads as u64) * (max_seq as u64) * (self.kv_token_bytes as u64);
-        let layer_k_va = self.k_cache_va + qsa_idx * kv_layer_stride;
-        let layer_v_va = self.v_cache_va + qsa_idx * kv_layer_stride;
+        let max_blocks = self.kv_max_blocks;
+        let layer_bt_va = self.active_slots[0].block_table_va
+            + qsa_idx * (kv_heads as u64) * (max_blocks as u64) * 4;
 
         self.push_b_qsa_qkv_proj(hdr, l, lora)?;
         self.push_k(
@@ -911,15 +909,15 @@ impl Qwen4Engine {
             &PBQsaQkRopeCache {
                 q_out: sb + scratch::B_Z_BUF,
                 gate_out: sb + scratch::B_QSA_GATE,
-                k_cache: layer_k_va,
-                v_cache: layer_v_va,
+                kv_pool: self.kv_pool_va,
+                block_table: layer_bt_va,
                 q_gate_raw: sb + scratch::B_QKV,
                 k_raw: sb + scratch::B_QSA_K_RAW,
                 v_raw: sb + scratch::B_QSA_V_RAW,
                 q_norm_w: wb + l.attn[4],
                 k_norm_w: wb + l.attn[5],
                 pos_ptr: sb + scratch::SCALAR_POS,
-                max_seq_len: max_seq,
+                max_blocks,
                 q_heads,
                 batch_ptr: bp,
                 rope_delta_ptr: sb + scratch::SCALAR_ROPE_DELTA,
@@ -938,11 +936,11 @@ impl Qwen4Engine {
             &PBQsaGqaPrefill {
                 partial_buf: sb + scratch::QSA_SPLIT_PARTIAL,
                 q: sb + scratch::B_Z_BUF,
-                k_cache: layer_k_va,
-                v_cache: layer_v_va,
+                kv_pool: self.kv_pool_va,
+                block_table: layer_bt_va,
                 pos_ptr: sb + scratch::SCALAR_POS,
                 batch_ptr: bp,
-                max_seq_len: max_seq,
+                max_blocks,
                 q_heads,
                 q_per_kv,
             },

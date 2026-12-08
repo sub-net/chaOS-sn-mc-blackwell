@@ -1,12 +1,13 @@
 //! Runtime session, slot, prefix-cache, and step execution methods for [`Qwen4Engine`].
 
 use chaos::gb202::exec::ExecError;
-use chaos::gb202::runtime::{BlackwellRuntime, GraphSlice};
+use chaos::gb202::runtime::GraphSlice;
 use chaos::pci::MmioRegion;
 use inference::format::DF2_NUM_LAYERS;
 use inference::kernels::{
     MAX_BATCH_SLOTS, MbBatchDesc, PREFILL_MAX_BATCH, df, param_bytes, scratch,
 };
+use inference::kv_pool::{KV_BLOCK_BYTES, KvPoolError};
 
 use super::{ActiveSlot, PrefixSlot, Qwen4Engine};
 
@@ -47,6 +48,124 @@ impl Qwen4Engine {
         }
     }
 
+    #[inline]
+    pub(super) fn active_kv_streams(&self, use_t1: bool) -> usize {
+        let n_qsa = if use_t1 && self.has_dual_t1 {
+            self.n_qsa_t1
+        } else {
+            self.n_qsa_total
+        };
+        (n_qsa as usize) * (self.kv_heads as usize)
+    }
+
+    /// DMA-upload `active_tables[aid][0..streams][first_blk..=last_blk]` into GPU `block_table_va`.
+    fn sync_active_block_table_range(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        aid: usize,
+        streams: usize,
+        first_blk: usize,
+        last_blk: usize,
+    ) -> Result<(), ExecError> {
+        if streams == 0 || first_blk > last_blk {
+            return Ok(());
+        }
+        let bt_va = self.active_slots[aid].block_table_va;
+        let max_blocks = self.kv_max_blocks as u64;
+        let kv_pool = &self.kv_pool;
+        let rt = &mut self.rt;
+        let mut s = 0usize;
+        while s < streams {
+            let chunk_end = (s + 64).min(streams);
+            let mut ops: [(u64, &[u8]); 64] = [(0, &[]); 64];
+            let mut n_ops = 0usize;
+            for stream in s..chunk_end {
+                let dst = bt_va + ((stream as u64) * max_blocks + (first_blk as u64)) * 4;
+                let src = kv_pool.active_stream_slice_bytes(aid, stream, first_blk, last_blk);
+                ops[n_ops] = (dst, src);
+                n_ops += 1;
+            }
+            rt.upload_vram_dma_batch(bar0, bar1, &ops[..n_ops])?;
+            s = chunk_end;
+        }
+        Ok(())
+    }
+
+    /// Ensure `[pos .. pos + tokens_needed)` on active slot `aid` has exclusively owned
+    /// (`refcount == 1`) physical KV blocks, performing COW copies and LRU prefix eviction
+    /// automatically if the pool is tight.
+    pub(super) fn ensure_slot_kv_writable(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        aid: usize,
+        pos: u32,
+        tokens_needed: u32,
+        use_t1: bool,
+    ) -> Result<(), ExecError> {
+        if tokens_needed == 0 {
+            return Ok(());
+        }
+        let streams = self.active_kv_streams(use_t1);
+        let kv_pool_va = self.kv_pool_va;
+        let mut cow_ops = [(0u64, 0u64, 0u64); 128];
+        let mut n_cows: usize;
+        let mut cow_err: Option<ExecError>;
+
+        let plan = loop {
+            n_cows = 0;
+            cow_err = None;
+            let rt = &mut self.rt;
+            let res = self.kv_pool.ensure_writable(aid, pos, tokens_needed, streams, |old_blk, new_blk| {
+                if cow_err.is_some() {
+                    return;
+                }
+                if n_cows == cow_ops.len() {
+                    if let Err(e) = rt.copy_vram_dma_batch(bar0, bar1, &cow_ops[..n_cows]) {
+                        cow_err = Some(e);
+                        return;
+                    }
+                    n_cows = 0;
+                }
+                let dst = kv_pool_va + (new_blk as u64) * KV_BLOCK_BYTES;
+                let src = kv_pool_va + (old_blk as u64) * KV_BLOCK_BYTES;
+                cow_ops[n_cows] = (dst, src, KV_BLOCK_BYTES);
+                n_cows += 1;
+            });
+            match res {
+                Ok(p) => break p,
+                Err(KvPoolError::OutOfBlocks) => {
+                    if let Some((evicted_cid, _)) = self.kv_pool.evict_lru_prefix() {
+                        if evicted_cid < self.prefix_slots.len() {
+                            self.prefix_slots[evicted_cid].valid = false;
+                        }
+                        continue;
+                    }
+                    return Err(ExecError::DmaOutOfMemory);
+                }
+                Err(_) => return Err(ExecError::MissingStaticInfo),
+            }
+        };
+        if let Some(e) = cow_err {
+            return Err(e);
+        }
+        if n_cows > 0 {
+            self.rt.copy_vram_dma_batch(bar0, bar1, &cow_ops[..n_cows])?;
+        }
+        if plan.modified {
+            self.sync_active_block_table_range(
+                bar0,
+                bar1,
+                aid,
+                plan.streams,
+                plan.first_blk,
+                plan.last_blk,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Validate a unique set of active slots against `use_t1` and KV headroom, then populate `desc`.
     fn validate_and_fill_mb_lanes(
         &self,
@@ -74,7 +193,7 @@ impl Qwen4Engine {
             if sl.pos.saturating_add(tokens_needed) > sl.max_seq {
                 return Err(ExecError::DmaOutOfMemory);
             }
-            sl.fill_mb_lane(desc, lane, accept_len);
+            sl.fill_mb_lane(desc, lane, accept_len, self.kv_pool_va);
         }
         Ok(())
     }
@@ -167,6 +286,7 @@ impl Qwen4Engine {
             self.rt.memset_vram_dma(bar0, bar1, df_k_va, df_ring_len, 0)?;
             self.rt.memset_vram_dma(bar0, bar1, df_v_va, df_ring_len, 0)?;
         }
+        self.kv_pool.release_active_slot(sid);
         let sl = &mut self.active_slots[sid];
         sl.pos = 0;
         sl.rope_delta = 0;
@@ -211,7 +331,14 @@ impl Qwen4Engine {
         if !cslot.valid || cslot.use_t1 != want_t1 || cslot.saved_pos > aslot.max_seq {
             return Err(ExecError::MissingStaticInfo);
         }
-        let dt_ns = self.copy_slot_vram_state(bar0, bar1, aslot, cslot, cslot.saved_pos, want_t1, false)?;
+        let t0 = chaos::time::now_ns();
+        let (n_blks, streams) = self
+            .kv_pool
+            .restore_prefix(aid, cid)
+            .map_err(|_| ExecError::MissingStaticInfo)?;
+        self.sync_active_block_table_range(bar0, bar1, aid, streams, 0, n_blks - 1)?;
+        let _ = self.copy_slot_vram_state(bar0, bar1, aslot, cslot, want_t1, false)?;
+        let dt_ns = chaos::time::now_ns().saturating_sub(t0);
         let inv_temp = if temp > 1e-5 { 1.0 / temp } else { 0.0 };
         let eff_seed = seed.max(1);
         let sl = &mut self.active_slots[aid];
@@ -253,6 +380,11 @@ impl Qwen4Engine {
             ..Default::default()
         };
         self.validate_and_fill_mb_lanes(&mut desc, lane_slots, use_t1, 1, 1)?;
+        for &sid_u32 in lane_slots {
+            let sid = sid_u32 as usize;
+            let sl_pos = self.active_slots[sid].pos;
+            self.ensure_slot_kv_writable(bar0, bar1, sid, sl_pos, 1, use_t1)?;
+        }
 
         let pkt = Self::make_scalar_pkt(0, 0.0, 1, b as u32, 0, 0, b as u32, 0);
         self.rt.upload_vram_dma_batch(
@@ -313,7 +445,10 @@ impl Qwen4Engine {
         if self.active_slots[sid].pos.saturating_add(token_count) > self.active_slots[sid].max_seq {
             return Err(ExecError::DmaOutOfMemory);
         }
-        let body = self.active_mb_decode(self.active_slots[sid].use_t1);
+        let sl_pos = self.active_slots[sid].pos;
+        let sl_use_t1 = self.active_slots[sid].use_t1;
+        self.ensure_slot_kv_writable(bar0, bar1, sid, sl_pos, token_count, sl_use_t1)?;
+        let body = self.active_mb_decode(sl_use_t1);
 
         let mut total_gpu_ns = 0u64;
         let mut out_tok = 0u32;
@@ -328,7 +463,7 @@ impl Qwen4Engine {
                 verify_mode: 0,
                 ..Default::default()
             };
-            sl.fill_mb_lane(&mut desc, 0, batch as u32);
+            sl.fill_mb_lane(&mut desc, 0, batch as u32, self.kv_pool_va);
 
             let chunk = &pairs_bytes[idx * pair_sz..(idx + batch) * pair_sz];
             self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::B_PAIRS_BF16, chunk)?;
@@ -399,7 +534,7 @@ impl Qwen4Engine {
             }
             let sl = self.active_slots[sid];
             desc.pos[li] = sl.pos;
-            desc.kv_max_seq[li] = sl.max_seq;
+            desc.kv_max_blocks[li] = sl.max_blocks;
             desc.anchor_id[li] = anchor_ids[li];
             desc.df_k_ring_base[li] = sl.df_k_ring_va;
             desc.df_v_ring_base[li] = sl.df_v_ring_va;
@@ -472,6 +607,11 @@ impl Qwen4Engine {
             ..Default::default()
         };
         self.validate_and_fill_mb_lanes(&mut desc, lane_slots, use_t1, k_blk, 0)?;
+        for &sid_u32 in lane_slots {
+            let sid = sid_u32 as usize;
+            let sl_pos = self.active_slots[sid].pos;
+            self.ensure_slot_kv_writable(bar0, bar1, sid, sl_pos, k_blk, use_t1)?;
+        }
 
         // Pack IPC-supplied draft_ids into stride-8 per lane for k_mb_df_check_accept!
         let mut dids_gpu = [0u32; MAX_BATCH_SLOTS * 8];
@@ -538,63 +678,40 @@ impl Qwen4Engine {
         Ok((acc_lens, out_toks, dt_total))
     }
 
-    /// Unified CE DMA transfer between any `ActiveSlot` and a GDDR7 `PrefixSlot` (`save=true`:
-    /// active -> prefix; `save=false`: prefix -> active). Uses `hdr.num_kv_heads` and flushes in
-    /// 128-op chunks so large head counts never drop DMA copies.
-    #[allow(clippy::too_many_arguments)]
+    /// Unified CE DMA transfer of non-KV recurrent/ring state (GDN/PLE/DFlash2) between an
+    /// `ActiveSlot` and a `PrefixSlot` (`save=true`: active -> prefix; `save=false`: prefix -> active).
+    /// QSA KV blocks are zero-copy refcounted in `self.kv_pool` and never copied here.
     fn copy_slot_vram_state(
         &mut self,
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
         aslot: ActiveSlot,
         cslot: PrefixSlot,
-        pos: u32,
         use_t1: bool,
         save: bool,
     ) -> Result<u64, ExecError> {
-        let kv_heads = self.header.map(|h| h.num_kv_heads as usize).unwrap_or(2);
         let n_gdn = if use_t1 { self.n_gdn_t1 } else { self.n_gdn_total } as u64;
-        let n_qsa = if use_t1 { self.n_qsa_t1 } else { self.n_qsa_total } as usize;
         let gdn_s_len = n_gdn * self.gdn_layer_s_bytes;
         let gdn_conv_len = n_gdn * self.gdn_layer_conv_bytes;
         let ple_len = self.ple_conv_bytes;
         let df_ring_len = (DF2_NUM_LAYERS as u64) * self.df_ring_layer_stride;
 
         let t0 = chaos::time::now_ns();
-        let mut ops = [(0u64, 0u64, 0u64); 128];
+        let mut ops = [(0u64, 0u64, 0u64); 8];
         let mut n_ops = 0usize;
-        let mut enqueue = |rt: &mut BlackwellRuntime, a: u64, c: u64, len: u64| -> Result<(), ExecError> {
-            if len == 0 {
-                return Ok(());
+        let mut enqueue = |a: u64, c: u64, len: u64| {
+            if len > 0 {
+                ops[n_ops] = if save { (c, a, len) } else { (a, c, len) };
+                n_ops += 1;
             }
-            if n_ops == ops.len() {
-                rt.copy_vram_dma_batch(bar0, bar1, &ops[..n_ops])?;
-                n_ops = 0;
-            }
-            ops[n_ops] = if save { (c, a, len) } else { (a, c, len) };
-            n_ops += 1;
-            Ok(())
         };
 
-        enqueue(&mut self.rt, aslot.gdn_s_va, cslot.gdn_s_va, gdn_s_len)?;
-        enqueue(&mut self.rt, aslot.gdn_conv_va, cslot.gdn_conv_va, gdn_conv_len)?;
-        enqueue(&mut self.rt, aslot.ple_conv_va, cslot.ple_conv_va, ple_len)?;
+        enqueue(aslot.gdn_s_va, cslot.gdn_s_va, gdn_s_len);
+        enqueue(aslot.gdn_conv_va, cslot.gdn_conv_va, gdn_conv_len);
+        enqueue(aslot.ple_conv_va, cslot.ple_conv_va, ple_len);
         if self.df_enabled {
-            enqueue(&mut self.rt, aslot.df_k_ring_va, cslot.df_k_ring_va, df_ring_len)?;
-            enqueue(&mut self.rt, aslot.df_v_ring_va, cslot.df_v_ring_va, df_ring_len)?;
-        }
-
-        let active_head_stride = (aslot.max_seq as u64) * (self.kv_token_bytes as u64);
-        let cache_head_stride = (self.prefix_max_seq as u64) * (self.kv_token_bytes as u64);
-        let copy_len = (pos as u64) * (self.kv_token_bytes as u64);
-        if copy_len > 0 {
-            let n_heads = n_qsa * kv_heads;
-            for h in 0..n_heads {
-                let a_off = (h as u64) * active_head_stride;
-                let c_off = (h as u64) * cache_head_stride;
-                enqueue(&mut self.rt, aslot.k_cache_va + a_off, cslot.k_cache_va + c_off, copy_len)?;
-                enqueue(&mut self.rt, aslot.v_cache_va + a_off, cslot.v_cache_va + c_off, copy_len)?;
-            }
+            enqueue(aslot.df_k_ring_va, cslot.df_k_ring_va, df_ring_len);
+            enqueue(aslot.df_v_ring_va, cslot.df_v_ring_va, df_ring_len);
         }
         if n_ops > 0 {
             self.rt.copy_vram_dma_batch(bar0, bar1, &ops[..n_ops])?;
@@ -602,7 +719,8 @@ impl Qwen4Engine {
         Ok(chaos::time::now_ns().saturating_sub(t0))
     }
 
-    /// Snapshot active slot `active_slot_id` GDN/PLE/DFlash2/QSA-KV state into GDDR7 prefix cache slot `slot_id`.
+    /// Snapshot active slot `active_slot_id` GDN/PLE/DFlash2 state (via CE DMA) and QSA KV blocks
+    /// (zero-copy refcount share) into prefix cache slot `slot_id`.
     pub fn save_prefix_slot_from_active(
         &mut self,
         bar0: &MmioRegion,
@@ -627,7 +745,13 @@ impl Qwen4Engine {
             return Err(ExecError::MissingStaticInfo);
         }
         let cslot = self.prefix_slots[idx];
-        let dt_ns = self.copy_slot_vram_state(bar0, bar1, aslot, cslot, pos, use_t1, true)?;
+        let streams = self.active_kv_streams(use_t1);
+        let t0 = chaos::time::now_ns();
+        self.kv_pool
+            .save_prefix(idx, aid, pos, streams)
+            .map_err(|_| ExecError::MissingStaticInfo)?;
+        let _ = self.copy_slot_vram_state(bar0, bar1, aslot, cslot, use_t1, true)?;
+        let dt_ns = chaos::time::now_ns().saturating_sub(t0);
         self.prefix_slots[idx].saved_pos = pos;
         self.prefix_slots[idx].use_t1 = use_t1;
         self.prefix_slots[idx].valid = true;
@@ -668,6 +792,7 @@ impl Qwen4Engine {
         if self.pos.saturating_add(token_count) > self.max_seq_len {
             return Err(ExecError::DmaOutOfMemory);
         }
+        self.ensure_slot_kv_writable(bar0, bar1, 0, self.pos, token_count, self.active_use_t1)?;
 
         let mrope_active = core::mem::take(&mut self.mrope_active);
         let prefill_s = self.active_prefill_batch();

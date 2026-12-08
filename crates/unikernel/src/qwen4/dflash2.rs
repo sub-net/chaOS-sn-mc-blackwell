@@ -1002,6 +1002,7 @@ impl Qwen4Engine {
         if self.pos.saturating_add(batch) > self.max_seq_len {
             return Err(ExecError::DmaOutOfMemory);
         }
+        self.ensure_slot_kv_writable(bar0, bar1, 0, self.pos, batch, self.active_use_t1)?;
 
         // Fused single-submit Verify + On-GPU CheckAccept + Commit + DF2 Ring Update!
         // Coalesce all pending ctx-ring tokens + B_PAIRS_BF16 + DRAFT_IDS + SCALARS into 1 CE DMA.
