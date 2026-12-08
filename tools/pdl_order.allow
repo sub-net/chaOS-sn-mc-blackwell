@@ -34,3 +34,9 @@ k_mb_gdn_conv_silu p+8,p+16
 
 # k_mb_gdn_delta_rule: p+64 = norm_w (weights), p+72 = desc (MbBatchDesc)
 k_mb_gdn_delta_rule p+64,p+72
+
+# k_b_qsa_qk_rope_cache: p+56 = q_norm_w, p+64 = k_norm_w (weights), p+72 = pos_ptr, p+84 = q_heads_meta, p+88 = batch_ptr, p+96 = rope_delta_ptr, p+104 = mrope_pos, p+112 = mrope_mode_ptr, p+120 = desc
+k_b_qsa_qk_rope_cache p+56,p+64,p+72,p+84,p+88,p+96,p+104,p+112,p+120
+
+# k_mb_qsa_qk_rope_cache: p+40 = q_norm_w, p+48 = k_norm_w (weights), p+56 = desc (MbBatchDesc)
+k_mb_qsa_qk_rope_cache p+40,p+48,p+56
