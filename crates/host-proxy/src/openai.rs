@@ -366,7 +366,7 @@ fn prepare_chat_job(
     let max_tokens = req
         .max_completion_tokens
         .or(req.max_tokens)
-        .unwrap_or(512)
+        .unwrap_or(8192)
         .clamp(1, 8192);
     let temperature = req.temperature.unwrap_or(0.0);
     if !temperature.is_finite() || temperature < 0.0 {
