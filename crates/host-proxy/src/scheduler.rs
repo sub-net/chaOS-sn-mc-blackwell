@@ -244,6 +244,71 @@ fn emit_prefill_first_token(
     true
 }
 
+/// Target GPU time for an interleaved `B0` prefill chunk while decoders are streaming (90 ms).
+const B0_TARGET_NS: u64 = 90_000_000;
+/// GPU time quantum per extra `Case B` decode round after a heavy `B0` prefill chunk (55 ms).
+const B0_COOLDOWN_UNIT_NS: u64 = 55_000_000;
+/// Maximum remaining tokens for a prefix-hit or short prompt to preempt a long cold prefill.
+const B0_FAST_HIT_REM_TOK: usize = 512;
+/// Maximum consecutive fast-hit preemptions before serving one chunk of the FIFO head.
+const B0_MAX_FAST_PREEMPTS: u32 = 4;
+
+/// Context-aware `pf_large` chunk budget (TileKV §3.4): scales down as preceding cached KV
+/// context `next_idx` grows so deep prefix hits do not blow past the streaming TPOT budget.
+#[inline]
+fn b0_tc_chunk_cap(
+    pf_cap: usize,
+    next_idx: usize,
+    has_active_decoders: bool,
+    last_over_budget: bool,
+) -> usize {
+    if !has_active_decoders {
+        return pf_cap;
+    }
+    let ctx_cap = if next_idx < 8_192 {
+        512
+    } else if next_idx < 24_576 {
+        256
+    } else if next_idx < 49_152 {
+        192
+    } else {
+        128
+    };
+    let cap = if last_over_budget {
+        (ctx_cap / 2).max(96)
+    } else {
+        ctx_cap
+    };
+    pf_cap.min(cap)
+}
+
+/// Number of `Case B` decode rounds to run after a `B0` prefill step that took `dt_ns` while
+/// decoders are streaming: `< 110 ms` keeps 1:1 alternation; heavier steps yield 2..=4 rounds.
+#[inline]
+fn b0_cooldown_for_ns(dt_ns: u64) -> u32 {
+    ((dt_ns / B0_COOLDOWN_UNIT_NS) as u32).clamp(1, 4)
+}
+
+/// Choose the next prefilling slot index from `(index, remaining_tokens)` pairs.
+/// Prefers short prefix hits (`remaining <= B0_FAST_HIT_REM_TOK`) to finish and join `Case B`
+/// decode quickly, with a hard `B0_MAX_FAST_PREEMPTS` cap so long cold misses never starve.
+fn select_b0_prefill_candidate(
+    candidates: &[(usize, usize)],
+    fast_preempts: u32,
+) -> Option<(usize, bool)> {
+    let &(fifo_idx, _) = candidates.first()?;
+    if fast_preempts < B0_MAX_FAST_PREEMPTS
+        && let Some(&(best_idx, _)) = candidates
+            .iter()
+            .filter(|&&(_, rem)| rem <= B0_FAST_HIT_REM_TOK)
+            .min_by_key(|&&(idx, rem)| (rem, idx))
+        && best_idx != fifo_idx
+    {
+        return Some((best_idx, true));
+    }
+    Some((fifo_idx, false))
+}
+
 struct Scheduler {
     model: Arc<MappedModel>,
     client: ShmClient,
@@ -259,7 +324,9 @@ struct Scheduler {
     waiting: VecDeque<ChatJob>,
     active: Vec<ActiveJob>,
     rr_prefer_t1: bool,
-    last_was_b0_prefill: bool,
+    b0_decode_cooldown: u32,
+    last_b0_over_budget: bool,
+    b0_fast_preempts: u32,
 }
 
 impl Scheduler {
@@ -296,7 +363,9 @@ impl Scheduler {
             waiting: VecDeque::new(),
             active: Vec::with_capacity(max_slots),
             rr_prefer_t1: false,
-            last_was_b0_prefill: false,
+            b0_decode_cooldown: 0,
+            last_b0_over_budget: false,
+            b0_fast_preempts: 0,
         }
     }
 
@@ -341,18 +410,26 @@ impl Scheduler {
                 continue;
             }
 
-            // Case B0: Fast batched slot prefill for any concurrently admitted job still in Prefill.
-            // Alternate 1 prefill chunk (64 tok) with 1 decode step when decoders are active so
-            // concurrent decoders never stall during auxiliary prefill.
+            // Case B0: Context-aware batched slot prefill for concurrently admitted jobs still in
+            // Prefill. Uses decode-slack cooldown (`b0_decode_cooldown`) and hit-first selection
+            // so deep prefix hits do not stall streaming decoders and short hits join decode fast.
             let has_active_decoders = self.active.iter().any(|a| matches!(a.phase, SlotPhase::Decode { .. }));
-            if (!self.last_was_b0_prefill || !has_active_decoders)
-                && let Some(pidx) = self.active.iter().position(|a| matches!(a.phase, SlotPhase::Prefill { .. }))
+            if !has_active_decoders {
+                self.b0_decode_cooldown = 0;
+                self.last_b0_over_budget = false;
+            }
+            if (self.b0_decode_cooldown == 0 || !has_active_decoders)
+                && let Some((pidx, preempted)) = self.pick_b0_prefill_slot()
             {
+                if preempted {
+                    self.b0_fast_preempts = self.b0_fast_preempts.saturating_add(1);
+                } else {
+                    self.b0_fast_preempts = 0;
+                }
                 self.step_b0_prefill(pidx);
-                self.last_was_b0_prefill = true;
                 continue;
             }
-            self.last_was_b0_prefill = false;
+            self.b0_decode_cooldown = self.b0_decode_cooldown.saturating_sub(1);
 
             // Case B: Multi-slot continuous batching (`bs = 1..MAX_BATCH_SLOTS` sharing weights in one GPU launch!)
             self.step_multi_batch();
@@ -642,10 +719,22 @@ impl Scheduler {
         }
     }
 
+    fn pick_b0_prefill_slot(&self) -> Option<(usize, bool)> {
+        let mut candidates: Vec<(usize, usize)> = Vec::with_capacity(self.active.len());
+        for (idx, aj) in self.active.iter().enumerate() {
+            if let SlotPhase::Prefill { next_idx, .. } = aj.phase {
+                let rem = aj.job.prompt_tokens.len().saturating_sub(next_idx);
+                candidates.push((idx, rem));
+            }
+        }
+        select_b0_prefill_candidate(&candidates, self.b0_fast_preempts)
+    }
+
     fn step_b0_prefill(&mut self, pidx: usize) {
         let has_active_decoders = self.active.iter().any(|a| matches!(a.phase, SlotPhase::Decode { .. }));
         let pf_cap = self.client.pf_cap();
         let mut remove_it = false;
+        let mut measured_gpu_ns: Option<u64> = None;
         {
             let aj = &mut self.active[pidx];
             let (next_idx, cached_tokens, restore_ns, next_cp) = match &aj.phase {
@@ -664,10 +753,15 @@ impl Scheduler {
             let tc_target = next_cp.unwrap_or_else(|| plen.saturating_sub(1));
             let tc_avail = tc_target.saturating_sub(next_idx);
             // Interleaved Tensor Core `pf_large` chunked prefill on ANY active slot!
-            // Cap to 512 tokens while decoders are streaming to bound inter-token latency (~70-100 ms),
-            // or full `pf_cap` when only prefillers are active.
+            // Context-aware chunk cap scales down with cached KV length `next_idx` while decoders
+            // are streaming to bound inter-token latency, or full `pf_cap` with no decoders.
             if pf_cap >= 96 && tc_avail >= 96 {
-                let tc_chunk = if has_active_decoders { pf_cap.min(512) } else { pf_cap };
+                let tc_chunk = b0_tc_chunk_cap(
+                    pf_cap,
+                    next_idx,
+                    has_active_decoders,
+                    self.last_b0_over_budget,
+                );
                 let end = next_idx + tc_avail.min(tc_chunk);
                 let skip_df = target_end.saturating_sub(end) > inference::format::DF2_WINDOW as usize;
                 match self.client.step_slot_pf_large(
@@ -680,6 +774,7 @@ impl Scheduler {
                     skip_df,
                 ) {
                     Ok((dt_ns, np2, np1)) => {
+                        measured_gpu_ns = Some(dt_ns);
                         aj.prev2 = np2;
                         aj.prev1 = np1;
                         aj.committed_tokens.extend_from_slice(&aj.job.prompt_tokens[next_idx..end]);
@@ -718,6 +813,7 @@ impl Scheduler {
                     aj.job.eos_id, aj.prev2, aj.prev1, is_last,
                 ) {
                     Ok((sampled, dt_ns, np2, np1)) => {
+                        measured_gpu_ns = Some(dt_ns);
                         aj.prev2 = np2;
                         aj.prev1 = np1;
                         aj.committed_tokens.extend_from_slice(&aj.job.prompt_tokens[next_idx..end]);
@@ -765,6 +861,14 @@ impl Scheduler {
                     }
                 }
             }
+        }
+        if has_active_decoders {
+            let dt_ns = measured_gpu_ns.unwrap_or(0);
+            self.last_b0_over_budget = dt_ns > B0_TARGET_NS;
+            self.b0_decode_cooldown = b0_cooldown_for_ns(dt_ns);
+        } else {
+            self.last_b0_over_budget = false;
+            self.b0_decode_cooldown = 0;
         }
         if remove_it {
             let slot = self.active.remove(pidx).slot_id as usize;
@@ -907,4 +1011,41 @@ pub fn spawn_gpu_scheduler(
     let scheduler = Scheduler::new(model, client, digit0, metrics);
     std::thread::spawn(move || scheduler.run(job_rx));
     job_tx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_aware_chunk_scales_down_with_cached_kv_and_overrun() {
+        assert_eq!(b0_tc_chunk_cap(4096, 65_536, false, true), 4096);
+        assert_eq!(b0_tc_chunk_cap(4096, 0, true, false), 512);
+        assert_eq!(b0_tc_chunk_cap(4096, 16_384, true, false), 256);
+        assert_eq!(b0_tc_chunk_cap(4096, 32_768, true, false), 192);
+        assert_eq!(b0_tc_chunk_cap(4096, 65_536, true, false), 128);
+        assert_eq!(b0_tc_chunk_cap(4096, 65_536, true, true), 96);
+        assert_eq!(b0_tc_chunk_cap(4096, 16_384, true, true), 128);
+    }
+
+    #[test]
+    fn cooldown_preserves_1_to_1_under_budget_and_yields_on_heavy_hits() {
+        assert_eq!(b0_cooldown_for_ns(20_000_000), 1);
+        assert_eq!(b0_cooldown_for_ns(109_000_000), 1);
+        assert_eq!(b0_cooldown_for_ns(120_000_000), 2);
+        assert_eq!(b0_cooldown_for_ns(180_000_000), 3);
+        assert_eq!(b0_cooldown_for_ns(400_000_000), 4);
+    }
+
+    #[test]
+    fn hit_first_preempts_long_miss_and_caps_starvation() {
+        let slots = [(0, 12_000), (1, 180), (2, 40)];
+        assert_eq!(select_b0_prefill_candidate(&slots, 0), Some((2, true)));
+        assert_eq!(
+            select_b0_prefill_candidate(&slots, B0_MAX_FAST_PREEMPTS),
+            Some((0, false))
+        );
+        let long_only = [(0, 12_000), (1, 4_000)];
+        assert_eq!(select_b0_prefill_candidate(&long_only, 0), Some((0, false)));
+    }
 }
