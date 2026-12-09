@@ -138,6 +138,7 @@ KERNEL_NAMES = [
     "k_loop_copy_norm_hc",
     "k_tc_bf16_splitk_reduce",
     "k_loop_mixer_stage2",
+    "k_p_qsa_gqa_prefill_reduce",
 ]
 
 

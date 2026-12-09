@@ -9,7 +9,7 @@ use inference::kernels::{
     PDfQkRopeRing, PDfRmsNormQuant, PDfSwigluQuant, PLoopEntryFinish, PLoopEntryPrep,
     PLoopMixerFinish, PMbPleFused, PPGdnChunk64Out, PPGdnChunk64Prep, PPGdnChunk64Recur,
     PPHcMixQuant, PPMoeAddHc, PPMoeGroupCsr, PPMoeNvfp4DownAcc, PPMoeNvfp4GateUp, PPQsaGqaPrefill,
-    PTcBf16Gemm, PTcBf16SplitKReduce, PTcI8Gemm, scratch,
+    PPQsaGqaPrefillReduce, PTcBf16Gemm, PTcBf16SplitKReduce, PTcI8Gemm, scratch,
 };
 
 use super::dflash2::DfConfig;
@@ -840,9 +840,13 @@ impl Qwen4Engine {
             + qi * (kv_heads as u64) * (max_blocks as u64) * 4;
         let q_per_kv = hdr.qsa_q_per_kv();
         let q_total = cap * q_per_kv;
+        // Reuse dead `pf.qsa_gate` (`gate_out=0`, gate is read directly from `pf.qkv`) as the
+        // Split-K partial buffer: `partial_slots * 1024 B` O + `partial_slots * 8 B` (m, l).
+        let max_splits_cap: u32 = 16;
+        let partial_slots: u32 = (pf.qsa_gate_bytes / 1032).min(u32::MAX as u64) as u32;
         self.push_k(
             KernelId::PQsaGqaPrefill,
-            [kv_heads, q_total.div_ceil(64), 1],
+            [kv_heads, q_total.div_ceil(64), max_splits_cap],
             [256, 1, 1],
             &PPQsaGqaPrefill {
                 attn_out_i8: pf.attn_mid_i8,
@@ -860,6 +864,29 @@ impl Qwen4Engine {
                 desc: sb + scratch::MB_DESC,
                 kv_token_bytes: self.kv_token_bytes,
                 gate_interleaved: 1,
+                partial_buf: pf.qsa_gate,
+                partial_slots,
+                max_splits_cap,
+            },
+            true,
+        )?;
+        self.push_k(
+            KernelId::PQsaGqaPrefillReduce,
+            [q_heads, cap, 1],
+            [256, 1, 1],
+            &PPQsaGqaPrefillReduce {
+                attn_out_i8: pf.attn_mid_i8,
+                attn_out_sc: pf.attn_mid_sc,
+                partial_buf: pf.qsa_gate,
+                gate: pf.qkv,
+                pos_ptr: sb + scratch::SCALAR_POS,
+                batch_ptr: bp,
+                q_heads,
+                q_per_kv,
+                partial_slots,
+                max_splits_cap,
+                gate_interleaved: 1,
+                _pad: 0,
             },
             true,
         )

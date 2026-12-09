@@ -5,7 +5,7 @@ use core::mem::size_of;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHQ4KERN";
 pub const KERNEL_VERSION: u32 = 1;
-pub const NUM_KERNELS: usize = 113;
+pub const NUM_KERNELS: usize = 114;
 pub const PREFILL_MAX_BATCH: usize = 32;
 pub const MAX_BATCH_SLOTS: usize = 8;
 
@@ -156,6 +156,7 @@ pub enum KernelId {
     LoopCopyNormHc = 110,
     TcBf16SplitKReduce = 111,
     LoopMixerStage2 = 112,
+    PQsaGqaPrefillReduce = 113,
 }
 
 impl KernelId {
@@ -246,6 +247,7 @@ impl KernelId {
                 | Self::PMoeNvfp4DownAcc
                 | Self::PMoeAddHc
                 | Self::PQsaGqaPrefill
+                | Self::PQsaGqaPrefillReduce
                 | Self::PGdnChunk64Prep
                 | Self::PGdnChunk64Recur
                 | Self::PGdnChunk64Out
@@ -1718,8 +1720,29 @@ pub struct PPQsaGqaPrefill {
     pub desc: u64,
     pub kv_token_bytes: u32,
     pub gate_interleaved: u32,
+    pub partial_buf: u64,
+    pub partial_slots: u32,
+    pub max_splits_cap: u32,
 }
 const _: () = assert!(size_of::<PPQsaGqaPrefill>() <= 128);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PPQsaGqaPrefillReduce {
+    pub attn_out_i8: u64,
+    pub attn_out_sc: u64,
+    pub partial_buf: u64,
+    pub gate: u64,
+    pub pos_ptr: u64,
+    pub batch_ptr: u64,
+    pub q_heads: u32,
+    pub q_per_kv: u32,
+    pub partial_slots: u32,
+    pub max_splits_cap: u32,
+    pub gate_interleaved: u32,
+    pub _pad: u32,
+}
+const _: () = assert!(size_of::<PPQsaGqaPrefillReduce>() <= 128);
 
 #[repr(C)]
 #[derive(Clone, Copy)]

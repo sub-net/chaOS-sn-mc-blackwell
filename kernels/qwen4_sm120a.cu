@@ -8405,12 +8405,60 @@ extern "C" __global__ void k_p_moe_add_hc(
 // 86. Prefill GQA-Grouped Tensor Core FlashAttention-2 NVFP4 QSA (HMMA.16816)
 //     Grid: (kv_heads, B_cap.div_ceil(16 / q_per_kv), 1), Block: (128, 1, 1) — 33 KiB smem!
 // ---------------------------------------------------------------------------
+// Shared Split-K planner for `k_p_qsa_gqa_prefill` (Stage 1) and `k_p_qsa_gqa_prefill_reduce` (Stage 2).
+// Engages KV splitting along `gridDim.z` when Q-tile CTAs alone under-fill GB202 (~384 CTAs =
+// 170..188 SMs x 2 CTAs/SM) on long cached prefixes (TileKV §3.2 shared-read split-prefix regime),
+// while keeping `eff_splits == 1` (zero Stage-2 traffic) for cold large-batch prefills and short contexts.
+__device__ __forceinline__ void p_qsa_splitk_plan(
+    uint32_t B,
+    uint32_t pos0,
+    uint32_t q_heads,
+    uint32_t q_per_kv,
+    uint32_t partial_slots,
+    uint32_t max_splits_cap,
+    uint32_t &eff_splits_out,
+    uint32_t &split_len_out
+) {
+    uint32_t total_max_seq = pos0 + B;
+    uint32_t kv_heads = q_heads / q_per_kv;
+    uint32_t q_tiles = (B * q_per_kv + 63u) >> 6;
+    uint32_t q_ctas = kv_heads * q_tiles;
+
+    uint32_t want_splits = 1u;
+    if (partial_slots > 0u && max_splits_cap > 1u && q_ctas > 0u && q_ctas < 384u && total_max_seq >= 2048u) {
+        uint32_t mem_splits = partial_slots / (B * q_heads);
+        uint32_t occ_splits = (384u + q_ctas - 1u) / q_ctas;
+        uint32_t kv_splits = total_max_seq >> 9; // >= 512 KV tokens per split
+        want_splits = max_splits_cap;
+        if (mem_splits < want_splits) want_splits = mem_splits;
+        if (occ_splits < want_splits) want_splits = occ_splits;
+        if (kv_splits < want_splits) want_splits = kv_splits;
+        if (want_splits < 1u) want_splits = 1u;
+    }
+
+    if (want_splits <= 1u) {
+        eff_splits_out = 1u;
+        split_len_out = total_max_seq;
+        return;
+    }
+
+    // Align split_len up to 64 tokens (= 1 KV_BLOCK_TOKENS, multiple of 16-row KV tile).
+    uint32_t split_len = (((total_max_seq + want_splits - 1u) / want_splits) + 63u) & ~63u;
+    if (split_len < 64u) split_len = 64u;
+    uint32_t eff_splits = (total_max_seq + split_len - 1u) / split_len;
+    if (eff_splits > want_splits) eff_splits = want_splits;
+    eff_splits_out = eff_splits;
+    split_len_out = split_len;
+}
+
+// ---------------------------------------------------------------------------
 // 86. Prefill FlashAttention-2 GQA (NVFP4 KV, HMMA.16816 FP32 acc, 8 warps = 256 threads)
-//     Grid: (kv_heads, ceil(B_cap * q_per_kv / 64), 1), Block: (256, 1, 1)
+//     Grid: (kv_heads, ceil(B_cap * q_per_kv / 64), max_splits_cap), Block: (256, 1, 1)
 //     Dense cross-token GQA packing (64 Q rows/CTA), Bc=16 simultaneous coalesced non-transposed
 //     K+V NVFP4 dequant (Warps 0..3 K -> s_u.K, Warps 4..7 V -> s_V, STS.128), ldmatrix.x4 for
 //     Q and K and ldmatrix.x4.trans for non-transposed V, <= 128 regs (2 CTAs/SM = 16 warps/SM,
-//     0 spills), 48 KiB smem, ex2.approx.ftz.f32, fast causal skip, direct interleaved gate read.
+//     0 spills), 48 KiB smem, ex2.approx.ftz.f32, fast causal skip, direct interleaved gate read,
+//     dynamic gridDim.z Split-K for medium prefix hits over long cached KV.
 // ---------------------------------------------------------------------------
 extern "C" __global__ __launch_bounds__(256, 2) void k_p_qsa_gqa_prefill(
     int8_t *__restrict__ attn_out_i8,
@@ -8427,13 +8475,24 @@ extern "C" __global__ __launch_bounds__(256, 2) void k_p_qsa_gqa_prefill(
     uint32_t qsa_idx,
     const MbBatchDesc *__restrict__ desc,
     uint32_t kv_token_bytes,
-    uint32_t gate_interleaved
+    uint32_t gate_interleaved,
+    float *__restrict__ partial_buf,
+    uint32_t partial_slots,
+    uint32_t max_splits_cap
 ) {
     pdl_wait();
     uint32_t B = *batch_ptr;
     uint32_t q_total = B * q_per_kv;
     uint32_t n_active_y = (q_total + 63u) >> 6;
     if (blockIdx.y >= n_active_y) return;
+
+    uint32_t pos0 = *pos_ptr;
+    uint32_t eff_splits = 1u;
+    uint32_t split_len = 0u;
+    p_qsa_splitk_plan(B, pos0, q_heads, q_per_kv, partial_slots, max_splits_cap, eff_splits, split_len);
+    uint32_t sk = blockIdx.z;
+    if (sk >= eff_splits) return;
+
     if (desc != nullptr) {
         max_blocks = desc->kv_max_blocks[0];
         kv_pool = reinterpret_cast<const uint8_t *>(desc->kv_pool_base[0]);
@@ -8455,11 +8514,27 @@ extern "C" __global__ __launch_bounds__(256, 2) void k_p_qsa_gqa_prefill(
 
     uint32_t kh = blockIdx.x;
     uint32_t tid = threadIdx.x;           // 0..255
-    uint32_t pos0 = *pos_ptr;
     uint32_t bi_first = q_base / q_per_kv;
     uint32_t bi_last = (q_base + q_tile_len - 1u) / q_per_kv;
     uint32_t tile_min_seq = pos0 + bi_first + 1u;
     uint32_t tile_max_seq = pos0 + bi_last + 1u;
+
+    uint32_t t_start = (eff_splits > 1u) ? (sk * split_len) : 0u;
+    uint32_t tile_end = (eff_splits > 1u && t_start + split_len < tile_max_seq)
+        ? (t_start + split_len)
+        : tile_max_seq;
+    if (t_start >= tile_max_seq) {
+        // Causal empty split: all keys in this split are strictly after every token in this Q tile.
+        if (tid < q_tile_len) {
+            uint32_t qi = q_base + tid;
+            uint32_t bi = qi / q_per_kv;
+            uint32_t h = kh * q_per_kv + (qi - bi * q_per_kv);
+            uint64_t ml_base = static_cast<uint64_t>(partial_slots) * 256u;
+            uint64_t slot = (static_cast<uint64_t>(bi) * q_heads + h) * eff_splits + sk;
+            *reinterpret_cast<float2 *>(partial_buf + ml_base + slot * 2u) = make_float2(-1e30f, 0.0f);
+        }
+        return;
+    }
 
     // Load Q[64][256] pre-scaled by 1/sqrt(256) * log2(e) into XOR-swizzled s_Q (256 threads = 1 row/iter!)
     constexpr float Q_LOG2_SCALE = 0.0625f * 1.4426950408889634f;
@@ -8517,7 +8592,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void k_p_qsa_gqa_prefill(
     }
 
     #pragma unroll 1
-    for (uint32_t t0 = 0u; t0 < tile_max_seq; t0 += 16u) {
+    for (uint32_t t0 = t_start; t0 < tile_end; t0 += 16u) {
         uint32_t phys_blk = __ldg(head_bt + (t0 >> KV_BLOCK_SHIFT));
         const uint8_t *kv_tile = kv_pool_branch
             + static_cast<uint64_t>(phys_blk) * KV_BLOCK_BYTES
@@ -8531,7 +8606,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void k_p_qsa_gqa_prefill(
             uint32_t t_abs = t0 + row;
             uint32_t sw0 = ((blk * 2u) ^ (row & 7u)) << 3;
             uint32_t sw1 = ((blk * 2u + 1u) ^ (row & 7u)) << 3;
-            if (t_abs < tile_max_seq) {
+            if (t_abs < tile_end) {
                 const uint8_t *kv_row = kv_tile + static_cast<uint64_t>(row) * KV_NVFP4_ROW_BYTES;
                 uint2 pk = __ldg(reinterpret_cast<const uint2 *>(kv_row) + blk);
                 __half sc = __ldg(reinterpret_cast<const __half *>(kv_row + 128u) + blk);
@@ -8597,10 +8672,12 @@ extern "C" __global__ __launch_bounds__(256, 2) void k_p_qsa_gqa_prefill(
         __syncthreads();
 
         // 3. Combine both D-halves + online softmax (only 8 s_acc regs + 4 pa regs!)
-        bool full_unmasked = (t0 + 16u <= tile_min_seq);
+        bool full_unmasked = (t0 + 16u <= tile_min_seq) && (t0 + 16u <= tile_end);
         float rmax0 = -1e30f;
         float rmax1 = -1e30f;
         uint32_t other_dh = dh ^ 1u;
+        uint32_t lim0 = (my_seq0 < tile_end) ? my_seq0 : tile_end;
+        uint32_t lim1 = (my_seq1 < tile_end) ? my_seq1 : tile_end;
         #pragma unroll
         for (uint32_t ni = 0u; ni < 2u; ++ni) {
             uint32_t c_sw = (ni * 8u + t4 * 2u) ^ sw_row;
@@ -8612,10 +8689,10 @@ extern "C" __global__ __launch_bounds__(256, 2) void k_p_qsa_gqa_prefill(
             s_acc[ni][3] += o1.y;
             if (!full_unmasked) {
                 uint32_t k0 = t0 + ni * 8u + t4 * 2u;
-                if (k0      >= my_seq0) s_acc[ni][0] = -1e30f;
-                if (k0 + 1u >= my_seq0) s_acc[ni][1] = -1e30f;
-                if (k0      >= my_seq1) s_acc[ni][2] = -1e30f;
-                if (k0 + 1u >= my_seq1) s_acc[ni][3] = -1e30f;
+                if (k0      >= lim0) s_acc[ni][0] = -1e30f;
+                if (k0 + 1u >= lim0) s_acc[ni][1] = -1e30f;
+                if (k0      >= lim1) s_acc[ni][2] = -1e30f;
+                if (k0 + 1u >= lim1) s_acc[ni][3] = -1e30f;
             }
             rmax0 = fmaxf(rmax0, fmaxf(s_acc[ni][0], s_acc[ni][1]));
             rmax1 = fmaxf(rmax1, fmaxf(s_acc[ni][2], s_acc[ni][3]));
@@ -8700,9 +8777,14 @@ extern "C" __global__ __launch_bounds__(256, 2) void k_p_qsa_gqa_prefill(
         __syncthreads();
     }
 
-    // Epilogue: reload B freshly so it doesn't occupy a register across the KV loop
-    uint32_t B_ep;
+    // Epilogue: reload B and pos0 freshly so neither occupies a register across the KV loop
+    uint32_t B_ep, pos0_ep;
     asm volatile("ld.global.u32 %0, [%1];" : "=r"(B_ep) : "l"(batch_ptr));
+    asm volatile("ld.global.u32 %0, [%1];" : "=r"(pos0_ep) : "l"(pos_ptr));
+    uint32_t eff_splits_ep = 1u;
+    uint32_t split_len_ep = 0u;
+    p_qsa_splitk_plan(B_ep, pos0_ep, q_heads, q_per_kv, partial_slots, max_splits_cap, eff_splits_ep, split_len_ep);
+
     uint32_t q_tot_ep = B_ep * q_per_kv;
     uint32_t q_base_ep = (((q_tot_ep + 63u) >> 6) - 1u - blockIdx.y) * 64u;
     uint32_t q_len_ep = (q_tot_ep - q_base_ep < 64u) ? (q_tot_ep - q_base_ep) : 64u;
@@ -8715,6 +8797,37 @@ extern "C" __global__ __launch_bounds__(256, 2) void k_p_qsa_gqa_prefill(
     uint32_t h0 = h_base + (qi0 - bi0 * q_per_kv);
     uint32_t h1 = h_base + (qi1 - bi1 * q_per_kv);
     uint32_t d_off = dh * 128u;
+
+    if (eff_splits_ep > 1u) {
+        uint64_t ml_base = static_cast<uint64_t>(partial_slots) * 256u;
+        uint32_t sk_ep = blockIdx.z;
+        if (qr0 < q_len_ep) {
+            uint64_t slot0 = (static_cast<uint64_t>(bi0) * q_heads + h0) * eff_splits_ep + sk_ep;
+            float *dst0 = partial_buf + slot0 * 256u + d_off;
+            #pragma unroll
+            for (uint32_t ni = 0u; ni < 16u; ++ni) {
+                uint32_t d0 = ni * 8u + t4 * 2u;
+                *reinterpret_cast<float2 *>(dst0 + d0) = make_float2(o_acc[ni][0], o_acc[ni][1]);
+            }
+            if (dh == 0u && t4 == 0u) {
+                *reinterpret_cast<float2 *>(partial_buf + ml_base + slot0 * 2u) = make_float2(m0, l0);
+            }
+        }
+        if (qr1 < q_len_ep) {
+            uint64_t slot1 = (static_cast<uint64_t>(bi1) * q_heads + h1) * eff_splits_ep + sk_ep;
+            float *dst1 = partial_buf + slot1 * 256u + d_off;
+            #pragma unroll
+            for (uint32_t ni = 0u; ni < 16u; ++ni) {
+                uint32_t d0 = ni * 8u + t4 * 2u;
+                *reinterpret_cast<float2 *>(dst1 + d0) = make_float2(o_acc[ni][2], o_acc[ni][3]);
+            }
+            if (dh == 0u && t4 == 0u) {
+                *reinterpret_cast<float2 *>(partial_buf + ml_base + slot1 * 2u) = make_float2(m1, l1);
+            }
+        }
+        return;
+    }
+
     float am0 = 0.0f;
     if (qr0 < q_len_ep) {
         uint64_t g_off0 = (gate_interleaved != 0u)
@@ -8786,6 +8899,90 @@ extern "C" __global__ __launch_bounds__(256, 2) void k_p_qsa_gqa_prefill(
         }
         if (dh == 0u && t4 == 0u) attn_out_sc[static_cast<uint64_t>(bi1) * q_heads + h1] = qsc1;
     }
+}
+
+// ---------------------------------------------------------------------------
+// 113. Prefill FlashAttention-2 GQA Split-K Stage 2 Reduction + Gate + Per-Head INT8 Quant
+//      Grid: (q_heads, B_cap, 1), Block: (256, 1, 1) — immediate early exit when eff_splits <= 1.
+//      Combines Stage 1 `(O, m, l)` partials using base-2 `ex2_approx(s_m - g_m)` matching Stage 1.
+// ---------------------------------------------------------------------------
+extern "C" __global__ void k_p_qsa_gqa_prefill_reduce(
+    int8_t *__restrict__ attn_out_i8,
+    float *__restrict__ attn_out_sc,
+    const float *__restrict__ partial_buf,
+    const float *__restrict__ gate,
+    const uint32_t *__restrict__ pos_ptr,
+    const uint32_t *__restrict__ batch_ptr,
+    uint32_t q_heads,
+    uint32_t q_per_kv,
+    uint32_t partial_slots,
+    uint32_t max_splits_cap,
+    uint32_t gate_interleaved,
+    uint32_t _pad
+) {
+    pdl_wait();
+    uint32_t B = *batch_ptr;
+    uint32_t bi = blockIdx.y;
+    if (bi >= B) return;
+
+    uint32_t pos0 = *pos_ptr;
+    uint32_t eff_splits = 1u;
+    uint32_t split_len = 0u;
+    p_qsa_splitk_plan(B, pos0, q_heads, q_per_kv, partial_slots, max_splits_cap, eff_splits, split_len);
+    if (eff_splits <= 1u) return;
+
+    __shared__ float s_m[32];
+    __shared__ float s_l[32];
+    __shared__ float s_red[8];
+
+    uint32_t h = blockIdx.x;
+    uint32_t tid = threadIdx.x;
+    uint32_t warp_id = tid >> 5;
+    uint32_t lane = tid & 31u;
+
+    uint64_t ml_base = static_cast<uint64_t>(partial_slots) * 256u;
+    uint64_t slot_base = (static_cast<uint64_t>(bi) * q_heads + h) * eff_splits;
+
+    if (tid < eff_splits) {
+        float2 ml = *reinterpret_cast<const float2 *>(partial_buf + ml_base + (slot_base + tid) * 2u);
+        s_m[tid] = ml.x;
+        s_l[tid] = ml.y;
+    }
+    __syncthreads();
+
+    float g_m = -1e30f;
+    for (uint32_t s = 0u; s < eff_splits; ++s) {
+        if (s_l[s] > 0.0f) g_m = fmaxf(g_m, s_m[s]);
+    }
+    float g_l = 0.0f;
+    float g_acc = 0.0f;
+    for (uint32_t s = 0u; s < eff_splits; ++s) {
+        float ls = s_l[s];
+        if (ls > 0.0f) {
+            float sc = ex2_approx(s_m[s] - g_m);
+            g_l += ls * sc;
+            g_acc += partial_buf[(slot_base + s) * 256u + tid] * sc;
+        }
+    }
+
+    uint32_t q_dim = q_heads * 256u;
+    uint64_t g_off = (gate_interleaved != 0u)
+        ? (static_cast<uint64_t>(bi) * (q_dim * 2u) + static_cast<uint64_t>(h) * 512u + 256u + tid)
+        : (static_cast<uint64_t>(bi) * q_dim + static_cast<uint64_t>(h) * 256u + tid);
+    float g = sigmoid_f32(__ldg(gate + g_off));
+    float y = (g_acc / fmaxf(g_l, 1e-12f)) * g;
+
+    float am = warp_max(fabsf(y));
+    if (lane == 0u) s_red[warp_id] = am;
+    __syncthreads();
+    float mx = fmaxf(
+        fmaxf(fmaxf(s_red[0], s_red[1]), fmaxf(s_red[2], s_red[3])),
+        fmaxf(fmaxf(s_red[4], s_red[5]), fmaxf(s_red[6], s_red[7]))
+    );
+    float qsc = fmaxf(mx, 1e-12f) * (1.0f / 127.0f);
+    uint64_t out_off = static_cast<uint64_t>(bi) * q_dim + static_cast<uint64_t>(h) * 256u + tid;
+    attn_out_i8[out_off] = f32_to_i8(y, 1.0f / qsc);
+    if (tid == 0u) attn_out_sc[static_cast<uint64_t>(bi) * q_heads + h] = qsc;
 }
 
 // ---------------------------------------------------------------------------
