@@ -1903,4 +1903,90 @@ mod prefix_eviction_tests {
         ];
         assert_eq!(pick_prefix_eviction_slot(&slots, now), 1);
     }
+
+    #[test]
+    fn replay_mixed_agent_and_one_hit_workload_beats_plain_lru() {
+        // Offline trace replay on 16 prefix slots (matching gpu02 chaOS Ring-0):
+        // 4 active multi-turn Hermes agent sessions (32k-64k tokens, turning every 25s)
+        // interleaved with a steady stream of one-hit single-turn prompts (2k-8k tokens, every 2s).
+        #[derive(Clone)]
+        struct Req {
+            key: u32,
+            tokens: usize,
+            t_sec: u64,
+        }
+        let mut trace = Vec::new();
+        let mut one_hit_id = 1000u32;
+        for step in 0..240u64 {
+            let t = step * 2;
+            // Every 12s, one of the 4 active long-context agents takes a turn (48s cadence per agent),
+            // interleaved with 20 one-hit single-turn calls per cycle (overflowing the 16-slot LRU window).
+            if step % 6 == 0 {
+                let agent = ((step / 6) % 4) as u32;
+                let tok = 32_768 + (agent as usize) * 8_192;
+                trace.push(Req { key: agent, tokens: tok, t_sec: t });
+            } else {
+                // Single-turn one-hit call (never reused).
+                let tok = 2_048 + ((step as usize % 4) * 2_048);
+                trace.push(Req { key: one_hit_id, tokens: tok, t_sec: t });
+                one_hit_id += 1;
+            }
+        }
+
+        let base = Instant::now() - Duration::from_secs(10_000);
+        let run_sim = |use_smart: bool| -> (usize, usize) {
+            let mut slots: Vec<Option<PrefixEntry>> = vec![None; 16];
+            let mut clock = 0u64;
+            let mut agent_hits = 0usize;
+            let mut tokens_saved = 0usize;
+            for req in &trace {
+                let now = base + Duration::from_secs(req.t_sec);
+                if let Some(pos) = slots.iter().position(|s| {
+                    s.as_ref().is_some_and(|e| e.prev1 == req.key)
+                }) {
+                    clock += 1;
+                    let ent = slots[pos].as_mut().unwrap();
+                    ent.hits += 1;
+                    ent.last_used = clock;
+                    ent.last_touch = now;
+                    agent_hits += 1;
+                    tokens_saved += req.tokens;
+                    continue;
+                }
+                let victim = if use_smart {
+                    pick_prefix_eviction_slot(&slots, now)
+                } else {
+                    slots
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, s)| s.as_ref().map_or(0, |e| e.last_used))
+                        .map(|(i, _)| i)
+                        .unwrap()
+                };
+                clock += 1;
+                slots[victim] = Some(PrefixEntry {
+                    tokens: vec![1u32; req.tokens],
+                    loop_depth: 2,
+                    prev2: 0,
+                    prev1: req.key,
+                    last_used: clock,
+                    hits: 0,
+                    last_touch: now,
+                });
+            }
+            (agent_hits, tokens_saved)
+        };
+
+        let (lru_hits, lru_saved) = run_sim(false);
+        let (smart_hits, smart_saved) = run_sim(true);
+        eprintln!(
+            "REPLAY_RESULT: plain_lru hits={lru_hits} saved_tok={lru_saved} | smart hits={smart_hits} saved_tok={smart_saved}"
+        );
+        // After warm-up (4 agent cold starts out of 40 agent turns = 36 possible hits),
+        // quick-demotion + depth-weighting must preserve active agent prefixes
+        // while plain LRU thrashes under the 20-request one-hit burst.
+        assert!(smart_hits >= 32, "expected >=32 smart hits, got {smart_hits}");
+        assert!(smart_hits > lru_hits, "expected smart ({smart_hits}) > plain LRU ({lru_hits})");
+        assert!(smart_saved > lru_saved);
+    }
 }
