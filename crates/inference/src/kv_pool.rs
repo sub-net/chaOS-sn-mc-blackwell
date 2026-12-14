@@ -126,6 +126,7 @@ pub struct KvBlockPool {
     prefix_streams: [usize; KV_MAX_PREFIX_SLOTS],
     prefix_valid: [bool; KV_MAX_PREFIX_SLOTS],
     prefix_lru: [u64; KV_MAX_PREFIX_SLOTS],
+    prefix_hits: [u32; KV_MAX_PREFIX_SLOTS],
     lru_clock: u64,
 }
 
@@ -151,6 +152,7 @@ impl KvBlockPool {
             prefix_streams: [0; KV_MAX_PREFIX_SLOTS],
             prefix_valid: [false; KV_MAX_PREFIX_SLOTS],
             prefix_lru: [0; KV_MAX_PREFIX_SLOTS],
+            prefix_hits: [0; KV_MAX_PREFIX_SLOTS],
             lru_clock: 0,
         }
     }
@@ -197,6 +199,7 @@ impl KvBlockPool {
                 prefix_streams: [0; KV_MAX_PREFIX_SLOTS],
                 prefix_valid: [false; KV_MAX_PREFIX_SLOTS],
                 prefix_lru: [0; KV_MAX_PREFIX_SLOTS],
+                prefix_hits: [0; KV_MAX_PREFIX_SLOTS],
                 lru_clock: 0,
             })
         }
@@ -480,6 +483,7 @@ impl KvBlockPool {
         self.prefix_streams[cid] = 0;
         self.prefix_valid[cid] = false;
         self.prefix_lru[cid] = 0;
+        self.prefix_hits[cid] = 0;
         freed
     }
 
@@ -529,6 +533,7 @@ impl KvBlockPool {
         self.prefix_streams[cid] = streams;
         self.prefix_valid[cid] = true;
         self.prefix_lru[cid] = self.lru_clock;
+        self.prefix_hits[cid] = 0;
         Ok(n_blks)
     }
 
@@ -562,20 +567,36 @@ impl KvBlockPool {
         self.active_streams[aid] = streams;
         self.lru_clock = self.lru_clock.wrapping_add(1);
         self.prefix_lru[cid] = self.lru_clock;
+        self.prefix_hits[cid] = self.prefix_hits[cid].saturating_add(1);
         Ok((n_blks, streams))
     }
 
-    /// Evict the least-recently-used valid prefix slot to reclaim unshared physical blocks.
+    /// Evict a valid prefix slot to reclaim unshared physical blocks.
+    ///
+    /// Uses two-tier quick demotion + depth-bucket protection (arxiv:2609.28870):
+    /// 1. Probation slots (`prefix_hits == 0`, one-hit prompts) evict before promoted slots (`prefix_hits > 0`).
+    /// 2. Within a tier, shallower depth buckets (`<8` blocks / `<64` blocks / `>=64` blocks) evict first
+    ///    so cheap short prompts do not evict expensive deep agent prefixes.
+    /// 3. Equal tier and depth bucket fall back to pure LRU recency.
     pub fn evict_lru_prefix(&mut self) -> Option<(usize, u32)> {
         if !self.is_initialized() {
             return None;
         }
-        let mut best: Option<(usize, u64)> = None;
+        let mut best: Option<(usize, (u8, u8, u64))> = None;
         for cid in 0..self.cfg.num_prefix_slots {
             if self.prefix_valid[cid] {
-                let lru = self.prefix_lru[cid];
-                if best.is_none_or(|(_, best_lru)| lru < best_lru) {
-                    best = Some((cid, lru));
+                let tier = u8::from(self.prefix_hits[cid] > 0);
+                let blks = self.prefix_blocks[cid];
+                let depth_bucket = if blks >= 64 {
+                    2u8
+                } else if blks >= 8 {
+                    1u8
+                } else {
+                    0u8
+                };
+                let key = (tier, depth_bucket, self.prefix_lru[cid]);
+                if best.is_none_or(|(_, best_key)| key < best_key) {
+                    best = Some((cid, key));
                 }
             }
         }
@@ -724,5 +745,63 @@ mod tests {
         let ok = pool.ensure_writable(1, 0, 128, 2, |_, _| {}).unwrap();
         assert_eq!(ok.allocated_new, 4);
         assert_eq!(pool.free_blocks(), 0);
+    }
+
+    #[test]
+    fn quick_demotion_evicts_probation_before_reused_prefix() {
+        let cfg = KvPoolConfig {
+            total_phys_blocks: 12,
+            num_active_slots: 2,
+            num_prefix_slots: 2,
+            total_streams: 2,
+            max_blocks: 8,
+        };
+        let (_buf, mut pool) = make_pool(cfg);
+
+        // Save cid=0 and restore it once so it is promoted out of probation (hits == 1).
+        pool.ensure_writable(0, 0, 128, 2, |_, _| {}).unwrap();
+        pool.save_prefix(0, 0, 128, 2).unwrap();
+        pool.release_active_slot(0);
+        pool.restore_prefix(1, 0).unwrap();
+        pool.release_active_slot(1);
+
+        // Save newer one-hit prompt into cid=1 (higher LRU clock, but hits == 0 probation).
+        pool.ensure_writable(0, 0, 128, 2, |_, _| {}).unwrap();
+        pool.save_prefix(1, 0, 128, 2).unwrap();
+        pool.release_active_slot(0);
+
+        // Quick demotion must evict cid=1 (probation), preserving promoted cid=0.
+        assert_eq!(pool.evict_lru_prefix(), Some((1, 4)));
+        assert_eq!(pool.evict_lru_prefix(), Some((0, 4)));
+    }
+
+    #[test]
+    fn depth_bucket_protects_deep_prefix_over_shallow_prefix() {
+        let cfg = KvPoolConfig {
+            total_phys_blocks: 32,
+            num_active_slots: 2,
+            num_prefix_slots: 2,
+            total_streams: 1,
+            max_blocks: 16,
+        };
+        let (_buf, mut pool) = make_pool(cfg);
+
+        // Save deep prefix (8 blocks = 512 tokens, depth_bucket=1) in cid=0 and promote it.
+        pool.ensure_writable(0, 0, 512, 1, |_, _| {}).unwrap();
+        pool.save_prefix(0, 0, 512, 1).unwrap();
+        pool.release_active_slot(0);
+        pool.restore_prefix(1, 0).unwrap();
+        pool.release_active_slot(1);
+
+        // Save newer shallow prefix (2 blocks = 128 tokens, depth_bucket=0) in cid=1 and promote it.
+        pool.ensure_writable(0, 0, 128, 1, |_, _| {}).unwrap();
+        pool.save_prefix(1, 0, 128, 1).unwrap();
+        pool.release_active_slot(0);
+        pool.restore_prefix(1, 1).unwrap();
+        pool.release_active_slot(1);
+
+        // Compute-aware eviction must evict shallow cid=1 before deep cid=0.
+        assert_eq!(pool.evict_lru_prefix(), Some((1, 2)));
+        assert_eq!(pool.evict_lru_prefix(), Some((0, 8)));
     }
 }

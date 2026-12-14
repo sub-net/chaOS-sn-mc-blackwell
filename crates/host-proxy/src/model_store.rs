@@ -1087,29 +1087,9 @@ impl ShmClient {
             self.touch_prefix_slot(idx, false);
             return Ok(0);
         }
-        // Pick first empty slot, or evict by lowest reuse value (Basalt b2cc878d):
-        // score = (1 + hits) * tokens_saved / idle_secs, protecting long & hot agent prefixes.
-        let now = Instant::now();
-        let mut target_idx = 0usize;
-        let mut best_score = f64::INFINITY;
-        let mut best_lru = u64::MAX;
-        for (idx, slot) in self.prefix_slots.iter().enumerate() {
-            match slot {
-                None => {
-                    target_idx = idx;
-                    break;
-                }
-                Some(ent) => {
-                    let idle_secs = now.saturating_duration_since(ent.last_touch).as_secs_f64().max(1.0);
-                    let score = ((1u64.saturating_add(ent.hits)) as f64) * (ent.tokens.len() as f64) / idle_secs;
-                    if score < best_score || (score == best_score && ent.last_used < best_lru) {
-                        best_score = score;
-                        best_lru = ent.last_used;
-                        target_idx = idx;
-                    }
-                }
-            }
-        }
+        // Pick first empty slot, or evict via two-tier quick demotion + depth-weighted score
+        // (arxiv:2609.28870): probation entries (hits == 0) evict before active reused sessions.
+        let target_idx = pick_prefix_eviction_slot(&self.prefix_slots, Instant::now());
         // Invalidate host metadata BEFORE overwriting VRAM slot `target_idx` so a length
         // mismatch or RPC error can never leave stale metadata pointing at overwritten KV.
         self.prefix_slots[target_idx] = None;
@@ -1832,5 +1812,95 @@ impl ShmClient {
             results.push((toks, np2, np1));
         }
         Ok((results, dt_draft.saturating_add(dt_verify)))
+    }
+}
+
+/// Protected prefix slots idle longer than this (30 min) drop back to the probation tier
+/// so dead sessions cannot pin GDDR7 slots indefinitely.
+const PREFIX_PROTECTED_STALE_SECS: f64 = 1800.0;
+
+/// Select which prefix-cache slot to fill or evict (arxiv:2609.28870).
+///
+/// 1. Any empty slot (`None`) is returned immediately.
+/// 2. Two-tier quick demotion: probation slots (`hits == 0`) and stale protected slots
+///    (`idle >= 30 min`) are always evicted before active reused sessions (`hits > 0`).
+/// 3. Within a tier, eviction minimizes compute-aware reuse value:
+///    `score = (1 + hits) * tokens * (1 + tokens / 16384.0) / idle_secs`,
+///    weighting deeper prefixes super-linearly to reflect attention prefill cost.
+fn pick_prefix_eviction_slot(slots: &[Option<PrefixEntry>], now: Instant) -> usize {
+    let mut target_idx = 0usize;
+    let mut best_tier = u8::MAX;
+    let mut best_score = f64::INFINITY;
+    let mut best_lru = u64::MAX;
+    for (idx, slot) in slots.iter().enumerate() {
+        let Some(ent) = slot else {
+            return idx;
+        };
+        let idle_secs = now.saturating_duration_since(ent.last_touch).as_secs_f64().max(1.0);
+        let tier = u8::from(ent.hits > 0 && idle_secs < PREFIX_PROTECTED_STALE_SECS);
+        let tok = ent.tokens.len() as f64;
+        let depth_cost = tok * (1.0 + tok / 16384.0);
+        let score = ((1u64.saturating_add(ent.hits)) as f64) * depth_cost / idle_secs;
+        let is_better = tier < best_tier
+            || (tier == best_tier
+                && (score < best_score || (score == best_score && ent.last_used < best_lru)));
+        if is_better {
+            best_tier = tier;
+            best_score = score;
+            best_lru = ent.last_used;
+            target_idx = idx;
+        }
+    }
+    target_idx
+}
+
+#[cfg(test)]
+mod prefix_eviction_tests {
+    use super::*;
+
+    fn mk_entry(tokens: usize, hits: u64, last_used: u64, idle_secs: u64, now: Instant) -> Option<PrefixEntry> {
+        Some(PrefixEntry {
+            tokens: vec![1u32; tokens],
+            loop_depth: 2,
+            prev2: 0,
+            prev1: 0,
+            last_used,
+            hits,
+            last_touch: now - Duration::from_secs(idle_secs),
+        })
+    }
+
+    #[test]
+    fn quick_demotion_evicts_fresh_one_hit_before_active_agent() {
+        let now = Instant::now();
+        let slots = vec![
+            // Active multi-turn agent paused 30s between tool calls (hits=5, 16k tokens).
+            mk_entry(16_000, 5, 10, 30, now),
+            // Brand-new single-turn one-hit prompt (hits=0, 8k tokens, idle=1s).
+            mk_entry(8_000, 0, 11, 1, now),
+        ];
+        assert_eq!(pick_prefix_eviction_slot(&slots, now), 1);
+    }
+
+    #[test]
+    fn stale_protected_session_yields_to_active_reused_session() {
+        let now = Instant::now();
+        let slots = vec![
+            // Dead session from 45 min ago (stale > 30 min -> demoted to probation).
+            mk_entry(32_000, 12, 1, 2700, now),
+            // Active session with fewer hits but touched 20s ago.
+            mk_entry(8_000, 2, 20, 20, now),
+        ];
+        assert_eq!(pick_prefix_eviction_slot(&slots, now), 0);
+    }
+
+    #[test]
+    fn depth_weighting_protects_expensive_deep_prefix_within_same_tier() {
+        let now = Instant::now();
+        let slots = vec![
+            mk_entry(32_768, 2, 10, 15, now),
+            mk_entry(4_096, 2, 11, 15, now),
+        ];
+        assert_eq!(pick_prefix_eviction_slot(&slots, now), 1);
     }
 }
