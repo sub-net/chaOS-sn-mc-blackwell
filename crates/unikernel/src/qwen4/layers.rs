@@ -9,11 +9,11 @@ use inference::kernels::{
     PBMoeNvfp4DownHc, PBMoeNvfp4GateUp, PBMoeRouterTopk8, PPMoeAddHc, PPMoeGroupCsr,
     PBPleFused, PBQsaGqaPrefill, PBQsaQkRopeCache, PBQsaQkvProj, PBSharedGateUpSilu, PBTapCopy,
     PBf16MatvecHcCombine, PBf16ToF32, PGdnConvSilu, PGdnDeltaRule, PGdnInProj, PHcDownInject,
-    PHcNorm, PHcUpMix, PInitResHc, PLmHeadBpPrep, PLmHeadBpRescore, PLmHeadBpScreen, PLoopCopyHc,
-    PLoopEntryFinish, PLoopEntryPrep, PLoopMixerFinish, PLoopMixerStage1, PLoopMixerStage2,
-    PLoraDownR16, PLoraUpAddR16, PMbGdnConvSilu, PMbGdnDeltaRule, PMbPleFused, PMbQsaGqaDecode,
-    PMbQsaQkRopeCache, PMoeNvfp4DownHc, PMoeNvfp4GateUp, PMoeRouterTopk8, PPleFused, PQsaGqaDecode,
-    PQsaQkRopeCache, PQsaQkvProj, PSharedGateUpSilu, df, scratch,
+    PHcNorm, PHcUpMix, PInitResHc, PLoopCopyHc, PLoopEntryFinish, PLoopEntryPrep,
+    PLoopMixerFinish, PLoopMixerStage1, PLoopMixerStage2, PLoraDownR16, PLoraUpAddR16, PMbArgmaxS1, PMbGdnConvSilu,
+    PMbGdnDeltaRule, PMbPleFused, PMbQsaGqaDecode, PMbQsaQkRopeCache, PMoeNvfp4DownHc,
+    PMoeNvfp4GateUp, PMoeRouterTopk8, PPleFused, PQsaGqaDecode, PQsaQkRopeCache, PQsaQkvProj,
+    PSampleStage1, PSampleStage2, PSharedGateUpSilu, df, scratch,
 };
 
 use super::{Qwen4Engine, inv_sqrt_f32};
@@ -1905,7 +1905,7 @@ impl Qwen4Engine {
         }
     }
 
-    /// Record `decode_head` (final HC + 4+4 bit-plane exact lm_head screen/rescore, PDL OFF).
+    /// Record `decode_head` (final HC + lm_head + sampler, PDL OFF).
     pub(super) fn record_decode_head(&mut self, hdr: &ModelHeader) -> Result<GraphSlice, ExecError> {
         let wb = self.weights_va;
         let sb = self.scratch_va;
@@ -1919,77 +1919,47 @@ impl Qwen4Engine {
             wb + hdr.final_hc_up,
             None,
         )?;
-        self.push_k(
-            KernelId::LmHeadBpPrep,
-            [1, 1, 1],
-            [256, 1, 1],
-            &PLmHeadBpPrep {
-                meta: sb + scratch::LM_BP_META,
-                x_i8: sb + scratch::CUR_I8,
-                batch_ptr: sb + scratch::SCALAR_ONE,
-                desc: 0,
-                k: h,
-            },
+        self.push_i8_matvec(
+            sb + scratch::LOGITS,
+            wb + hdr.lm_head,
+            sb + scratch::CUR_I8,
+            sb + scratch::CUR_SC,
+            hdr.vocab_size,
+            h,
+            1.0,
+            0,
             true,
         )?;
         self.push_k(
-            KernelId::LmHeadBpScreen,
-            [hdr.vocab_size.div_ceil(64), 1, 1],
-            [128, 1, 1],
-            &PLmHeadBpScreen {
+            KernelId::SampleStage1,
+            [256, 1, 1],
+            [256, 1, 1],
+            &PSampleStage1 {
+                block_vals: sb + scratch::SAMPLE_VALS,
+                block_ids: sb + scratch::SAMPLE_IDS,
                 logits: sb + scratch::LOGITS,
-                w: wb + hdr.lm_head,
-                x_i8: sb + scratch::CUR_I8,
-                x_sc: sb + scratch::CUR_SC,
-                meta: sb + scratch::LM_BP_META,
-                batch_ptr: sb + scratch::SCALAR_ONE,
+                vocab: hdr.vocab_size,
+                _pad: 0,
                 inv_temp_ptr: sb + scratch::SCALAR_INV_TEMP,
                 seed_ptr: sb + scratch::SCALAR_SEED,
-                pos_ptr: 0,
-                desc: 0,
-                m: hdr.vocab_size,
-                k: h,
             },
             true,
         )?;
         self.push_k(
-            KernelId::LmHeadBpRescore,
-            [64, 1, 1],
-            [256, 1, 1],
-            &PLmHeadBpRescore {
-                part_vals: sb + scratch::SAMPLE_VALS,
-                part_ids: sb + scratch::SAMPLE_IDS,
-                logits: sb + scratch::LOGITS,
-                w: wb + hdr.lm_head,
-                x_i8: sb + scratch::CUR_I8,
-                x_sc: sb + scratch::CUR_SC,
-                meta: sb + scratch::LM_BP_META,
-                batch_ptr: sb + scratch::SCALAR_ONE,
-                inv_temp_ptr: sb + scratch::SCALAR_INV_TEMP,
-                seed_ptr: sb + scratch::SCALAR_SEED,
-                pos_ptr: 0,
-                desc: 0,
-                m: hdr.vocab_size,
-                k: h,
-            },
-            true,
-        )?;
-        self.push_k(
-            KernelId::BArgmaxS2,
+            KernelId::SampleStage2,
             [1, 1, 1],
-            [64, 1, 1],
-            &PBArgmaxS2 {
-                out_argmax: sb + scratch::SCALAR_OUT_TOK,
-                part_vals: sb + scratch::SAMPLE_VALS,
-                part_ids: sb + scratch::SAMPLE_IDS,
-                batch_ptr: sb + scratch::SCALAR_ONE,
+            [256, 1, 1],
+            &PSampleStage2 {
+                out_token: sb + scratch::SCALAR_OUT_TOK,
+                block_vals: sb + scratch::SAMPLE_VALS,
+                block_ids: sb + scratch::SAMPLE_IDS,
             },
             true,
         )?;
         self.rt.end_chained_graph_slice(head_start)
     }
 
-    /// Record `mb_head` (batched final HC + quant + 4+4 bit-plane exact lm_head + BArgmaxS2, PDL OFF).
+    /// Record `mb_head` (batched final HC + quant + TC lm_head + MbArgmaxS1/BArgmaxS2, PDL OFF).
     pub(super) fn record_mb_head(&mut self, hdr: &ModelHeader) -> Result<GraphSlice, ExecError> {
         let wb = self.weights_va;
         let sb = self.scratch_va;
@@ -2015,58 +1985,31 @@ impl Qwen4Engine {
             PREFILL_MAX_BATCH as u32,
             true,
         )?;
-        self.push_k(
-            KernelId::LmHeadBpPrep,
-            [PREFILL_MAX_BATCH as u32, 1, 1],
-            [256, 1, 1],
-            &PLmHeadBpPrep {
-                meta: sb + scratch::LM_BP_META,
-                x_i8: sb + scratch::B_CUR_I8,
-                batch_ptr: bp,
-                desc: sb + scratch::MB_DESC,
-                k: h,
-            },
+        self.push_tc_i8(
+            db + df::LOGITS_B8,
+            0,
+            0,
+            wb + hdr.lm_head,
+            sb + scratch::B_CUR_I8,
+            sb + scratch::B_CUR_SC,
+            hdr.vocab_size,
+            h,
+            h,
+            0,
+            0,
+            1.0,
+            PREFILL_MAX_BATCH as u32,
             true,
         )?;
         self.push_k(
-            KernelId::LmHeadBpScreen,
-            [hdr.vocab_size.div_ceil(64), 1, 1],
-            [128, 1, 1],
-            &PLmHeadBpScreen {
-                logits: db + df::LOGITS_B8,
-                w: wb + hdr.lm_head,
-                x_i8: sb + scratch::B_CUR_I8,
-                x_sc: sb + scratch::B_CUR_SC,
-                meta: sb + scratch::LM_BP_META,
-                batch_ptr: bp,
-                inv_temp_ptr: sb + scratch::SCALAR_INV_TEMP,
-                seed_ptr: sb + scratch::SCALAR_SEED,
-                pos_ptr: 0,
-                desc: sb + scratch::MB_DESC,
-                m: hdr.vocab_size,
-                k: h,
-            },
-            true,
-        )?;
-        self.push_k(
-            KernelId::LmHeadBpRescore,
+            KernelId::MbArgmaxS1,
             [64, PREFILL_MAX_BATCH as u32, 1],
             [256, 1, 1],
-            &PLmHeadBpRescore {
+            &PMbArgmaxS1 {
                 part_vals: db + df::PART_VALS,
                 part_ids: db + df::PART_IDS,
                 logits: db + df::LOGITS_B8,
-                w: wb + hdr.lm_head,
-                x_i8: sb + scratch::B_CUR_I8,
-                x_sc: sb + scratch::B_CUR_SC,
-                meta: sb + scratch::LM_BP_META,
-                batch_ptr: bp,
-                inv_temp_ptr: sb + scratch::SCALAR_INV_TEMP,
-                seed_ptr: sb + scratch::SCALAR_SEED,
-                pos_ptr: 0,
                 desc: sb + scratch::MB_DESC,
-                m: hdr.vocab_size,
-                k: h,
             },
             true,
         )?;

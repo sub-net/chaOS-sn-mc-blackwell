@@ -5,7 +5,7 @@ use core::mem::size_of;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHQ4KERN";
 pub const KERNEL_VERSION: u32 = 1;
-pub const NUM_KERNELS: usize = 119;
+pub const NUM_KERNELS: usize = 115;
 pub const PREFILL_MAX_BATCH: usize = 32;
 pub const MAX_BATCH_SLOTS: usize = 8;
 
@@ -158,10 +158,6 @@ pub enum KernelId {
     LoopMixerStage2 = 112,
     PQsaGqaPrefillReduce = 113,
     GdnSSnapFp8 = 114,
-    RepackLmHead44 = 115,
-    LmHeadBpPrep = 116,
-    LmHeadBpScreen = 117,
-    LmHeadBpRescore = 118,
 }
 
 impl KernelId {
@@ -202,9 +198,6 @@ impl KernelId {
                 | Self::BArgmaxS1
                 | Self::BArgmaxS2
                 | Self::MbArgmaxS1
-                | Self::LmHeadBpPrep
-                | Self::LmHeadBpScreen
-                | Self::LmHeadBpRescore
                 | Self::DfInitBlock
                 | Self::DfRmsNormQuant
                 | Self::DfConv2PreQuant
@@ -340,7 +333,6 @@ pub mod scratch {
     pub const SCALAR_ROPE_DELTA: u64 = SCALARS + 52;  // i32 (mRoPE decode offset: rope_pos = pos + delta)
     pub const SCALAR_MROPE_MODE: u64 = SCALARS + 56;  // u32 (0 = 1D pos+delta, 1 = 3D MROPE_POS)
     pub const GDN_SNAP_DESC: u64 = 0x0000_4100;       // 32 B GdnSnapDesc for FP8 GDN S prefix snapshots
-    pub const LM_BP_META: u64 = 0x0000_4200;          // 512 B LmBpMeta (s_all/s_pos/s_neg/best_lo_ord[32])
     pub const MB_DESC: u64 = 0x0000_4400;             // 720 B MbBatchDesc for multi-slot batching
 
     pub const RES_HC: u64 = 0x0001_0000;          // 64 KiB [4, <=2560] F32
@@ -2058,59 +2050,4 @@ pub struct GdnSnapDesc {
 #[derive(Clone, Copy)]
 pub struct PGdnSSnapFp8 {
     pub desc: u64,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct PRepackLmHead44 {
-    pub dst: u64,
-    pub src: u64,
-    pub rows: u32,
-    pub k: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct PLmHeadBpPrep {
-    pub meta: u64,
-    pub x_i8: u64,
-    pub batch_ptr: u64,
-    pub desc: u64,
-    pub k: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct PLmHeadBpScreen {
-    pub logits: u64,
-    pub w: u64,
-    pub x_i8: u64,
-    pub x_sc: u64,
-    pub meta: u64,
-    pub batch_ptr: u64,
-    pub inv_temp_ptr: u64,
-    pub seed_ptr: u64,
-    pub pos_ptr: u64,
-    pub desc: u64,
-    pub m: u32,
-    pub k: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct PLmHeadBpRescore {
-    pub part_vals: u64,
-    pub part_ids: u64,
-    pub logits: u64,
-    pub w: u64,
-    pub x_i8: u64,
-    pub x_sc: u64,
-    pub meta: u64,
-    pub batch_ptr: u64,
-    pub inv_temp_ptr: u64,
-    pub seed_ptr: u64,
-    pub pos_ptr: u64,
-    pub desc: u64,
-    pub m: u32,
-    pub k: u32,
 }

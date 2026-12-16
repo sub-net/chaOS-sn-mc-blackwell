@@ -140,10 +140,6 @@ KERNEL_NAMES = [
     "k_loop_mixer_stage2",
     "k_p_qsa_gqa_prefill_reduce",
     "k_gdn_s_snap_fp8",
-    "k_repack_lm_head_44",
-    "k_lm_head_bp_prep",
-    "k_lm_head_bp_screen",
-    "k_lm_head_bp_rescore",
 ]
 
 
