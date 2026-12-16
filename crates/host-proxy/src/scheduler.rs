@@ -321,9 +321,10 @@ const DF2_CONF_CAL: [[f32; 11]; 7] = [
     [0.050, 0.060, 0.088, 0.166, 0.260, 0.339, 0.441, 0.539, 0.641, 0.828, 0.954],
 ];
 
-/// Relative step cost `cost[k]` for verifying `k` drafts (`k = 0`: `decode_one`, `k = 1..=7`: `ver(k+1)`),
-/// matching `gpu02` measured `dec1+df2` (`1.00`) to `ver8+df2` (`1.86-1.91`) on both RTX 5090 and RTX PRO 6000.
-const DF2_STEP_COST_SLOPE: f32 = 0.125;
+/// Concave relative step cost `cost[k]` for verifying `k` drafts (`k = 0`: `decode_one`,
+/// `k = 1..=7`: `ver(k+1)`). Models the fixed `dec1 -> ver2` kernel switch jump (`1.00 -> 1.24`)
+/// and sublinear marginal MoE expert overlap across `ver3..ver8` (`+0.09` down to `+0.05`).
+const DF2_STEP_COSTS: [f32; 8] = [1.00, 1.24, 1.33, 1.41, 1.48, 1.54, 1.60, 1.65];
 
 #[inline]
 fn df2_calibrated_accept(pos: usize, conf: f32) -> f32 {
@@ -335,19 +336,18 @@ fn df2_calibrated_accept(pos: usize, conf: f32) -> f32 {
 }
 
 /// Pick the draft count `k in 0..=max_k` maximizing expected accepted tokens per unit GPU time
-/// `E_k / cost(k)`, where `S_k = prod_{j<k} cal(j, conf[j])` and `E_k = 1 + sum_{m=1..=k} S_m`.
+/// `E_k / cost[k]`, where `S_k = prod_{j<k} cal(j, conf[j])` and `E_k = 1 + sum_{m=1..=k} S_m`.
 fn pick_adaptive_df2_k(confs: &[f32; 7], max_k: usize) -> usize {
     let limit = max_k.min(7);
     let mut survival = 1.0f32;
     let mut expected = 1.0f32;
     let mut best_k = 0usize;
-    let mut best_rate = 1.0f32; // E_0 / cost(0) = 1.0 / 1.0
+    let mut best_rate = 1.0 / DF2_STEP_COSTS[0];
     for j in 0..limit {
         survival *= df2_calibrated_accept(j, confs[j]);
         expected += survival;
         let k = j + 1;
-        let cost = 1.0 + DF2_STEP_COST_SLOPE * (k as f32);
-        let rate = expected / cost;
+        let rate = expected / DF2_STEP_COSTS[k];
         if rate > best_rate {
             best_rate = rate;
             best_k = k;
