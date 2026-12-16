@@ -1,8 +1,8 @@
 //! `no_std` GPU-side per-head-stream paged KV block pool allocator.
 //!
-//! Each physical block (`KV_BLOCK_BYTES = 19_456 B`) stores `KV_BLOCK_TOKENS = 64`
+//! Each physical block (`KV_BLOCK_BYTES = 18_432 B`) stores `KV_BLOCK_TOKENS = 64`
 //! NVFP4 rows of K (`144 B/row`, UE4M3 block-16 scales, `[0..9_216)`) followed by
-//! V (`160 B/row`, FP16 block-16 scales, `[9_216..19_456)`) for a single
+//! V (`144 B/row`, UE4M3 block-16 scales, `[9_216..18_432)`) for a single
 //! `(qsa_idx, kv_head)` stream.
 //!
 //! Block tables are laid out per active slot as `[total_streams, max_blocks]` of `u32`
@@ -22,13 +22,13 @@ pub const KV_BLOCK_MASK: u32 = 63;
 
 /// Bytes per NVFP4 K row (`128 B` packed `e2m1x2` + `16 B` UE4M3 block-16 scales).
 pub const KV_NVFP4_K_ROW_BYTES: u64 = 144;
-/// Bytes per NVFP4 V row (`128 B` packed `e2m1x2` + `32 B` FP16 block-16 scales).
-pub const KV_NVFP4_ROW_BYTES: u64 = 160;
+/// Bytes per NVFP4 V row (`128 B` packed `e2m1x2` + `16 B` UE4M3 block-16 scales).
+pub const KV_NVFP4_ROW_BYTES: u64 = 144;
 /// Bytes for K half of one physical block (`64 * 144 = 9_216 B = 9 KiB`).
 pub const KV_BLOCK_K_BYTES: u64 = (KV_BLOCK_TOKENS as u64) * KV_NVFP4_K_ROW_BYTES;
-/// Bytes for V half of one physical block (`64 * 160 = 10_240 B = 10 KiB`).
+/// Bytes for V half of one physical block (`64 * 144 = 9_216 B = 9 KiB`).
 pub const KV_BLOCK_HALF_BYTES: u64 = (KV_BLOCK_TOKENS as u64) * KV_NVFP4_ROW_BYTES;
-/// Total bytes per physical K+V block (`19_456 B = 19 KiB`, 1 KiB-aligned).
+/// Total bytes per physical K+V block (`18_432 B = 18 KiB`, 1 KiB-aligned).
 pub const KV_BLOCK_BYTES: u64 = KV_BLOCK_K_BYTES + KV_BLOCK_HALF_BYTES;
 
 /// Sentinel entry in block tables for an unallocated logical block.
