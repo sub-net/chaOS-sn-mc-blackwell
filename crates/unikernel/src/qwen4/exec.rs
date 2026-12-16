@@ -866,7 +866,7 @@ impl Qwen4Engine {
         let mut ops = [(0u64, 0u64, 0u64); 512];
         let mut n_ops = 0usize;
 
-        let flush_ops = |rt: &mut chaos::gb202::runtime::Gb202Runtime,
+        let flush_ops = |rt: &mut chaos::gb202::runtime::BlackwellRuntime,
                          ops: &[(u64, u64, u64)],
                          n: &mut usize|
          -> Result<(), ExecError> {
@@ -877,7 +877,7 @@ impl Qwen4Engine {
             Ok(())
         };
 
-        let mut push_op = |rt: &mut chaos::gb202::runtime::Gb202Runtime,
+        let mut push_op = |rt: &mut chaos::gb202::runtime::BlackwellRuntime,
                            stage_off: u64,
                            vram_va: u64,
                            seg_len: u64|
