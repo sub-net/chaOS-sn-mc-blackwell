@@ -413,8 +413,8 @@ impl Qwen4Engine {
         )?;
         self.push_k(
             KernelId::BQsaGqaPrefill,
-            [kv_heads, 1, 64],
-            [128, 1, 1],
+            [kv_heads, 1, 96],
+            [256, 1, 1],
             &PBQsaGqaPrefill {
                 partial_buf: sb + scratch::QSA_SPLIT_PARTIAL,
                 q: sb + scratch::Z_BUF,
@@ -937,8 +937,8 @@ impl Qwen4Engine {
         let q_tiles = ((PREFILL_MAX_BATCH as u32) * q_per_kv).div_ceil(64);
         self.push_k(
             KernelId::BQsaGqaPrefill,
-            [kv_heads, q_tiles, 64],
-            [128, 1, 1],
+            [kv_heads, q_tiles, 96],
+            [256, 1, 1],
             &PBQsaGqaPrefill {
                 partial_buf: sb + scratch::QSA_SPLIT_PARTIAL,
                 q: sb + scratch::B_Z_BUF,
@@ -1258,11 +1258,11 @@ impl Qwen4Engine {
             q_heads,
             q_per_kv,
         };
-        // Stage 1: Split-K GQA HMMA.16816 Tensor Core FlashDecoding (grid.z = 64 > 1)
+        // Stage 1: Split-K GQA NVFP4 Tensor Core FlashDecoding (grid.z = 96 > 1)
         self.push_k(
             KernelId::MbQsaGqaDecode,
-            [kv_heads, mb_q_tiles_cap, 64],
-            [128, 1, 1],
+            [kv_heads, mb_q_tiles_cap, 96],
+            [256, 1, 1],
             &mb_gqa_params,
             true,
         )?;
@@ -1270,7 +1270,7 @@ impl Qwen4Engine {
         self.push_k(
             KernelId::MbQsaGqaDecode,
             [q_heads, PREFILL_MAX_BATCH as u32, 1],
-            [128, 1, 1],
+            [256, 1, 1],
             &mb_gqa_params,
             true,
         )?;
