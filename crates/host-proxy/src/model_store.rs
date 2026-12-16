@@ -557,6 +557,10 @@ impl HiDraftSlot {
 }
 
 /// Plan `(orig_page, dst_vpage, ring_page)` installs for changed far slots (`<= 24`).
+/// Applies set-overlap hysteresis: when `far_start` has not moved and at most 2 of the 24
+/// selected pages are absent from the currently installed set (`>= 91.7%` hit rate), skips
+/// re-shuffling the sorted ring slots to eliminate wasted PCIe DMA while reacting immediately
+/// whenever target attention moves to a new context region (`missing >= 3`).
 fn plan_hidraft_installs(
     slot: &HiDraftSlot,
     new_pos: usize,
@@ -574,13 +578,24 @@ fn plan_hidraft_installs(
     let far_vpage0 = far_start / 64;
     let ring_pages = DF2_RING_CAP / 64;
     let mut target_slots = [u32::MAX; 24];
-    let mut installs = Vec::with_capacity(24);
     for j in 0..24 {
         let orig_page = sel[2 + j];
         if (orig_page as usize) >= slot.pages.len() {
             return None;
         }
         target_slots[j] = orig_page;
+    }
+    if slot.installed_far_start == far_start {
+        let missing = target_slots
+            .iter()
+            .filter(|&&p| !slot.installed_slots.contains(&p))
+            .count();
+        if missing <= 2 {
+            return Some((far_start, slot.installed_slots, Vec::new()));
+        }
+    }
+    let mut installs = Vec::with_capacity(24);
+    for (j, &orig_page) in target_slots.iter().enumerate() {
         if slot.installed_far_start == far_start && slot.installed_slots[j] == orig_page {
             continue;
         }
@@ -2563,7 +2578,7 @@ impl ShmClient {
             .saturating_add(installs.len() as u64);
         if self.hidraft_installs_total <= 8 || (self.hidraft_installs_total & 31) == 0 {
             eprintln!(
-                "[hidraft] slot={} pos={} far_start={} installed={}/24 pages (total_rounds={} total_pages={} dma={:.2}ms)",
+                "[hidraft] slot={} pos={} far_start={} installed={}/24 pages (total_rounds={} total_pages={} dma={:.2}ms sel={:?})",
                 sid,
                 self.slot_pos[sid],
                 far_start,
@@ -2571,6 +2586,7 @@ impl ShmClient {
                 self.hidraft_installs_total,
                 self.hidraft_pages_installed_total,
                 (total_dma_ns as f64) / 1e6,
+                &target_slots[..8],
             );
         }
     }
@@ -2870,12 +2886,18 @@ mod prefix_eviction_tests {
         assert_eq!(far_start2, far_start);
         assert!(installs2.is_empty());
 
-        // 2 changed pages in selection -> only 2 slots installed!
+        // 2 changed pages in selection -> hysteresis skips redundant slot shuffle!
         sel[2 + 5] = 55;
         sel[2 + 20] = 205;
         let (_, _, installs3) = plan_hidraft_installs(&slot, 48753, &sel).unwrap();
-        assert_eq!(installs3.len(), 2);
-        assert_eq!(installs3[0].0, 55);
-        assert_eq!(installs3[1].0, 205);
+        assert!(installs3.is_empty());
+
+        // 3 changed pages in selection -> refreshes immediately (only changed indices uploaded)!
+        sel[2 + 12] = 125;
+        let (_, _, installs4) = plan_hidraft_installs(&slot, 48753, &sel).unwrap();
+        assert_eq!(installs4.len(), 3);
+        assert_eq!(installs4[0].0, 55);
+        assert_eq!(installs4[1].0, 125);
+        assert_eq!(installs4[2].0, 205);
     }
 }
