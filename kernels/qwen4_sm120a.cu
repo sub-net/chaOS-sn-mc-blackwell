@@ -2647,16 +2647,16 @@ extern "C" __global__ void k_b_gdn_in_proj(
     const int8_t *__restrict__ x_i8,
     const float *__restrict__ x_sc_p16,
     const uint32_t *__restrict__ batch_ptr,
-    uint32_t dims0,
-    uint32_t dims1,
+    uint32_t H,
+    uint32_t gdn_qkv,
+    uint32_t gdn_v_dim,
+    uint32_t gdn_v_heads,
     const uint16_t *__restrict__ conv_w,
     float *__restrict__ conv_state,
-    float *__restrict__ save_conv_in
+    const uint32_t *__restrict__ verify_mode_ptr,
+    float *__restrict__ save_conv_in,
+    float *__restrict__ save_qkv
 ) {
-    uint32_t H = dims0 & 0xFFFFu;
-    uint32_t gdn_qkv = dims0 >> 16;
-    uint32_t gdn_v_dim = dims1 & 0xFFFFu;
-    uint32_t gdn_v_heads = dims1 >> 16;
     uint32_t warp_id = threadIdx.x >> 5;
     uint32_t lane = threadIdx.x & 31u;
     uint32_t g_row = blockIdx.x * 4u + warp_id;
@@ -2708,9 +2708,8 @@ extern "C" __global__ void k_b_gdn_in_proj(
         uint32_t verify_mode = 0u;
         float cs0 = 0.0f, cs1 = 0.0f, cs2 = 0.0f;
         float cw0 = 0.0f, cw1 = 0.0f, cw2 = 0.0f, cw3 = 0.0f;
-        float *save_qkv = save_conv_in + (0x04400000ULL >> 2);
         if (fuse_conv && lane == 0u) {
-            verify_mode = batch_ptr[1]; // SCALAR_VERIFY_MODE == SCALAR_BATCH + 4
+            verify_mode = *verify_mode_ptr;
             const float *st = conv_state + loc_row * 3u;
             cs0 = st[0];
             cs1 = st[1];

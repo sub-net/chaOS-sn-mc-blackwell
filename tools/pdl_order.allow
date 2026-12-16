@@ -11,8 +11,8 @@
 # k_b_hc_up_mix: p+24 = W_up (weights), p+48 = batch_ptr (SCALARS), p+56 = H, p+60 = hc_lo
 k_b_hc_up_mix p+24,p+48,p+56,p+60
 
-# k_b_gdn_in_proj: p+32 = W_qkv, p+40 = W_z, p+104 = conv_w (weights), p+88 = batch_ptr (+4 = verify_mode), p+96 = dims0, p+100 = dims1
-k_b_gdn_in_proj p+32,p+40,p+88,p+96,p+100,p+104
+# k_b_gdn_in_proj: p+32 = W_qkv, p+40 = W_z, p+112 = conv_w (weights), p+88 = batch_ptr, p+128 = verify_mode_ptr, p+96 = H, p+100 = gdn_qkv, p+104 = gdn_v_dim
+k_b_gdn_in_proj p+32,p+40,p+88,p+96,p+100,p+104,p+112,p+128
 
 # k_b_gdn_conv_silu: p+8 = conv_w (weights), p+24 = batch_ptr, p+32 = verify_mode_ptr
 k_b_gdn_conv_silu p+8,p+24,p+32

@@ -688,7 +688,7 @@ impl Qwen4Engine {
         hdr: &ModelHeader,
         l: &LayerOffsets,
         lora: Option<&LoopLayerLoraOffsets>,
-        fused_conv: Option<(u64, u64, u64)>,
+        fused_conv: Option<(u64, u64, u64, u64, u64)>,
     ) -> Result<bool, ExecError> {
         let wb = self.weights_va;
         let sb = self.scratch_va;
@@ -703,11 +703,11 @@ impl Qwen4Engine {
             (lo.a[3], lo.b[3], sb + scratch::B_B_BUF, gdn_v_heads, 0, 0),
         ]);
         let has_in_lora = in_specs.as_ref().is_some_and(|s| Self::has_any_lora(s));
-        let (conv_w, conv_state, save_conv_in, conv_fused) =
-            if !has_in_lora && let Some((cw, cs, sci)) = fused_conv {
-                (cw, cs, sci, true)
+        let (conv_w, conv_state, verify_mode_ptr, save_conv_in, save_qkv, conv_fused) =
+            if !has_in_lora && let Some((cw, cs, vmp, sci, sq)) = fused_conv {
+                (cw, cs, vmp, sci, sq, true)
             } else {
-                (0, 0, 0, false)
+                (0, 0, 0, 0, 0, false)
             };
         self.push_k(
             KernelId::BGdnInProj,
@@ -726,11 +726,15 @@ impl Qwen4Engine {
                 x_i8: sb + scratch::B_CUR_I8,
                 x_sc: sb + scratch::B_CUR_SC_P16,
                 batch_ptr: sb + scratch::SCALAR_BATCH,
-                dims0: (hdr.hidden_size & 0xFFFF) | ((gdn_qkv & 0xFFFF) << 16),
-                dims1: (gdn_v_dim & 0xFFFF) | ((gdn_v_heads & 0xFFFF) << 16),
+                hidden_size: hdr.hidden_size,
+                gdn_qkv,
+                gdn_v_dim,
+                gdn_v_heads,
                 conv_w,
                 conv_state,
+                verify_mode_ptr,
                 save_conv_in,
+                save_qkv,
             },
             !has_in_lora,
         )?;
@@ -848,7 +852,7 @@ impl Qwen4Engine {
             hdr,
             l,
             lora,
-            Some((wb + l.attn[4], layer_conv_va, save_conv_in)),
+            Some((wb + l.attn[4], layer_conv_va, vmp, save_conv_in, save_qkv)),
         )?;
         if !conv_fused {
             self.push_k(
