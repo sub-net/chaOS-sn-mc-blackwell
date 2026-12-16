@@ -129,12 +129,25 @@ fn format_prometheus_metrics(state: &ServerState) -> String {
     if t.temp_mc > 0 {
         emit("chaos_blackwell_gpu_temperature_celsius", "gauge", "Live Ring-0 GSP-RM GPU die temperature in Celsius.", format_args!("{:.3}", (t.temp_mc as f64) / 1000.0));
     }
+    if t.mem_temp_mc > 0 {
+        emit("chaos_blackwell_gpu_mem_temperature_celsius", "gauge", "Live Ring-0 RUSD GDDR7 memory junction temperature in Celsius.", format_args!("{:.3}", (t.mem_temp_mc as f64) / 1000.0));
+    }
     if t.power_mw > 0 {
         emit("chaos_blackwell_gpu_power_watts", "gauge", "Live Ring-0 GSP-RM GPU power draw in watts.", format_args!("{:.3}", (t.power_mw as f64) / 1000.0));
     }
     if t.power_limit_mw > 0 {
         emit("chaos_blackwell_gpu_power_limit_watts", "gauge", "Enforced Ring-0 GSP-RM TGP power limit in watts.", format_args!("{:.3}", (t.power_limit_mw as f64) / 1000.0));
     }
+    if t.gpc_mhz > 0 {
+        emit("chaos_blackwell_gpu_gpc_clock_mhz", "gauge", "Live Ring-0 RUSD graphics/GPC clock frequency in MHz.", format_args!("{}", t.gpc_mhz));
+    }
+    if t.mclk_mhz > 0 {
+        emit("chaos_blackwell_gpu_mem_clock_mhz", "gauge", "Live Ring-0 RUSD GDDR7 memory clock frequency in MHz.", format_args!("{}", t.mclk_mhz));
+    }
+    if t.fan_rpm > 0 {
+        emit("chaos_blackwell_gpu_fan_rpm", "gauge", "Live Ring-0 RUSD primary GPU fan speed in RPM.", format_args!("{}", t.fan_rpm));
+    }
+    emit("chaos_blackwell_gpu_throttle_mask", "gauge", "Live Ring-0 RUSD clock throttle reason bitmask (0 = none).", format_args!("{}", t.throttle_mask));
     emit("chaos_blackwell_gpu_vram_total_bytes", "gauge", "Total GPU VRAM in bytes.", format_args!("{}", state.vram_mib * 1024 * 1024));
     emit("chaos_blackwell_gpu_vram_used_bytes", "gauge", "Allocated GPU VRAM in bytes.", format_args!("{}", (t.vram_used_mib as u64) * 1024 * 1024));
     if t.pstate != u32::MAX {
@@ -303,6 +316,11 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
             } else {
                 Value::Null
             };
+            let mem_temp_c = if t.mem_temp_mc > 0 {
+                json!((t.mem_temp_mc as f64) / 1000.0)
+            } else {
+                Value::Null
+            };
             let power_w = if t.power_mw > 0 {
                 json!((t.power_mw as f64) / 1000.0)
             } else {
@@ -313,6 +331,9 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
             } else {
                 Value::Null
             };
+            let gpc_mhz = if t.gpc_mhz > 0 { json!(t.gpc_mhz) } else { Value::Null };
+            let mclk_mhz = if t.mclk_mhz > 0 { json!(t.mclk_mhz) } else { Value::Null };
+            let fan_rpm = if t.fan_rpm > 0 { json!(t.fan_rpm) } else { Value::Null };
             let pstate = if t.pstate != u32::MAX {
                 json!(t.pstate)
             } else {
@@ -328,8 +349,13 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     "vram_mib": state.vram_mib,
                     "vram_used_mib": t.vram_used_mib,
                     "gpu_temp_c": temp_c,
+                    "gpu_mem_temp_c": mem_temp_c,
                     "gpu_power_w": power_w,
                     "gpu_power_limit_w": power_limit_w,
+                    "gpu_gpc_mhz": gpc_mhz,
+                    "gpu_mclk_mhz": mclk_mhz,
+                    "gpu_fan_rpm": fan_rpm,
+                    "gpu_throttle_mask": t.throttle_mask,
                     "gpu_pstate": pstate,
                     "gpu_telemetry_seq": t.seq,
                     "prefix_slots": state.prefix_slots,

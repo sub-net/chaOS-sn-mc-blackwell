@@ -16,7 +16,9 @@ use chaos::gb202::gsp::{
     self, GspAbiVersion, GspSession, GspSystemInfo, StagedBootloader, StagedFirmware,
 };
 use chaos::gb202::runtime::BlackwellRuntime;
-use chaos::ipc::{BULK_CHUNK_MAX, BULK_OFFSET, GspState, GuestState, Message, MsgType, ShmLayout};
+use chaos::ipc::{
+    BULK_CHUNK_MAX, BULK_OFFSET, GspState, GuestState, Message, MsgType, ShmGpuTelemetry, ShmLayout,
+};
 use chaos::pci::MmioRegion;
 use chaos::pci::pci::{
     PCI_DEVICE_RTX_5090, PCI_DEVICE_RTX_PRO_6000_SERVER, PCI_DEVICE_RTX_PRO_6000_WS,
@@ -515,22 +517,32 @@ fn refresh_gpu_telemetry(
     if let (Some(eng), Some((session, bar0, _))) = (qwen4_engine, active_gsp.as_mut()) {
         let t = eng.rt.query_telemetry(bar0, session);
         if t.is_fresh() {
-            shm.record_gpu_telemetry(
-                t.temp_mc,
-                t.power_mw,
-                t.power_limit_mw,
-                t.pstate,
-                t.vram_used_mib,
-            );
+            shm.record_gpu_telemetry(ShmGpuTelemetry {
+                temp_mc: t.temp_mc,
+                mem_temp_mc: t.mem_temp_mc,
+                power_mw: t.power_mw,
+                power_limit_mw: t.power_limit_mw,
+                gpc_mhz: t.gpc_mhz,
+                mclk_mhz: t.mclk_mhz,
+                fan_rpm: t.fan_rpm,
+                throttle_mask: t.throttle_mask,
+                pstate: t.pstate,
+                vram_used_mib: t.vram_used_mib,
+                seq: 0,
+            });
             if log_reading {
                 kprintln!(
-                    "[telem] temp={}.{}C (raw={} st={:#x}) pwr={}W/{}W pstate={:#x} vram={}MiB",
+                    "[telem] temp={}.{}C mem={}.{}C pwr={}W/{}W clk={}/{}MHz fan={}rpm thr={:#x} pstate={:#x} vram={}MiB",
                     t.temp_mc / 1000,
                     (t.temp_mc % 1000) / 100,
-                    t.raw_temp,
-                    t.temp_status,
+                    t.mem_temp_mc / 1000,
+                    (t.mem_temp_mc % 1000) / 100,
                     t.power_mw / 1000,
                     t.power_limit_mw / 1000,
+                    t.gpc_mhz,
+                    t.mclk_mhz,
+                    t.fan_rpm,
+                    t.throttle_mask,
                     t.pstate,
                     t.vram_used_mib,
                 );
