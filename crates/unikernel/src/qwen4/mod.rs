@@ -993,7 +993,7 @@ impl Qwen4Engine {
     ) -> Result<(), ExecError> {
         self.push_k(
             KernelId::BNvfp4Gemm1W,
-            [m.div_ceil(4), 1, 1],
+            [m.div_ceil(16), 1, 1],
             [128, 1, 1],
             &PBNvfp4Gemm1W {
                 out,
@@ -1026,7 +1026,7 @@ impl Qwen4Engine {
     ) -> Result<(), ExecError> {
         self.push_k(
             KernelId::BNvfp4Swiglu1W,
-            [m.div_ceil(4), 1, 1],
+            [m.div_ceil(16), 1, 1],
             [128, 1, 1],
             &PBNvfp4Swiglu1W {
                 out,

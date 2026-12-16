@@ -549,7 +549,6 @@ impl Qwen4Engine {
     fn record_df_conv2_pre(
         &mut self,
         df: DfConfig,
-        norm_w: u64,
         conv_proj_w: u64,
         conv_base_w: u64,
         batch_ptr: u64,
@@ -557,22 +556,6 @@ impl Qwen4Engine {
         block_size: u32,
     ) -> Result<(), ExecError> {
         let db = self.df_va;
-        self.push_k(
-            KernelId::DfRmsNormQuant,
-            [max_b, 1, 1],
-            [256, 1, 1],
-            &PDfRmsNormQuant {
-                y_f32: db + df::XN,
-                y_i8: db + df::XN_I8,
-                y_sc: db + df::XN_SC,
-                src: db + df::X,
-                w_bf16: norm_w,
-                row_offset: 0,
-                hidden_size: df.h,
-                batch_ptr,
-            },
-            true,
-        )?;
         self.push_b_i8_gemm_bp(db + df::DYN, conv_proj_w, db + df::XN_I8, db + df::XN_SC, df.dyn_dim, df.h, 1.0, 0, batch_ptr, true)?;
         self.push_k(
             KernelId::DfConv2PreQuant,
@@ -592,10 +575,13 @@ impl Qwen4Engine {
         )
     }
 
-    fn record_df_conv2_post(
+    #[allow(clippy::too_many_arguments)]
+    fn record_df_conv2_post_norm(
         &mut self,
         df: DfConfig,
         conv_base_w: u64,
+        next_norm_w: u64,
+        norm_row_offset: u32,
         batch_ptr: u64,
         max_b: u32,
         block_size: u32,
@@ -613,6 +599,12 @@ impl Qwen4Engine {
                 hidden_size: df.h,
                 block_size,
                 batch_ptr,
+                y_f32: db + df::XN,
+                y_i8: db + df::XN_I8,
+                y_sc: db + df::XN_SC,
+                norm_w: next_norm_w,
+                norm_row_offset,
+                _pad: 0,
             },
             true,
         )
@@ -667,6 +659,29 @@ impl Qwen4Engine {
             )?;
         }
 
+        let (tail_bp, tail_max_b, tail_row_off) = if is_mb {
+            (bp, max_b, 0u32)
+        } else {
+            (sb + scratch::SCALAR_DF_BATCH_7, 7u32, 1u32)
+        };
+        // Initial layer-0 RMSNorm+Quant; every subsequent norm (all 10) fuses into the preceding DfConv2PostAdd.
+        self.push_k(
+            KernelId::DfRmsNormQuant,
+            [max_b, 1, 1],
+            [256, 1, 1],
+            &PDfRmsNormQuant {
+                y_f32: db + df::XN,
+                y_i8: db + df::XN_I8,
+                y_sc: db + df::XN_SC,
+                src: db + df::X,
+                w_bf16: wb + dfh.layers[0].input_layernorm,
+                row_offset: 0,
+                hidden_size: df.h,
+                batch_ptr: bp,
+            },
+            true,
+        )?;
+
         let df_q_per_kv = df.q_heads / df.kv_heads;
         for dl in 0..DF2_NUM_LAYERS {
             let dlo = &dfh.layers[dl];
@@ -675,7 +690,6 @@ impl Qwen4Engine {
             // Attention sublayer wrapped in 2-tap group-16 dynamic conv
             self.record_df_conv2_pre(
                 df,
-                wb + dlo.input_layernorm,
                 wb + dlo.attn_conv_proj,
                 wb + dlo.attn_conv_base,
                 bp,
@@ -783,12 +797,19 @@ impl Qwen4Engine {
             } else {
                 self.push_b_nvfp4_gemm_bp(db + df::TMP, wb + dlo.o_proj, db + df::CONV_I8, db + df::CONV_SC, df.h, df.q_dim, 1.0, bp, true)?;
             }
-            self.record_df_conv2_post(df, wb + dlo.attn_conv_base, bp, max_b, block_size)?;
+            self.record_df_conv2_post_norm(
+                df,
+                wb + dlo.attn_conv_base,
+                wb + dlo.post_attention_layernorm,
+                0,
+                bp,
+                max_b,
+                block_size,
+            )?;
 
             // MLP sublayer wrapped in 2-tap group-16 dynamic conv
             self.record_df_conv2_pre(
                 df,
-                wb + dlo.post_attention_layernorm,
                 wb + dlo.mlp_conv_proj,
                 wb + dlo.mlp_conv_base,
                 bp,
@@ -804,39 +825,32 @@ impl Qwen4Engine {
                 self.push_b_quant_i8_bp(db + df::H_I8, db + df::H_SC, db + df::GATE, df.inter, bp, max_b, true)?;
                 self.push_b_nvfp4_gemm_bp(db + df::TMP, wb + dlo.down_proj, db + df::H_I8, db + df::H_SC, df.h, df.inter, 1.0, bp, true)?;
             }
-            self.record_df_conv2_post(df, wb + dlo.mlp_conv_base, bp, max_b, block_size)?;
+            let (next_norm_w, next_row_off) = if dl + 1 < DF2_NUM_LAYERS {
+                (wb + dfh.layers[dl + 1].input_layernorm, 0u32)
+            } else {
+                (wb + dfh.norm, tail_row_off)
+            };
+            self.record_df_conv2_post_norm(
+                df,
+                wb + dlo.mlp_conv_base,
+                next_norm_w,
+                next_row_off,
+                bp,
+                max_b,
+                block_size,
+            )?;
         }
 
-        // Tail: norm -> mapped 42,048-row draft lm_head -> Top-16 -> path selection
-        let (tail_bp, tail_max_b, tail_row_off) = if is_mb {
-            (bp, max_b, 0u32)
+        // Tail: SEL_G overlaps mapped 42,048-row draft lm_head -> Top-16 -> path selection
+        self.push_b_gemm_bp(db + df::SEL_G, wb + dfh.sel_hidden_proj, db + df::XN, 256, df.h, 1.0, 0, tail_bp, false)?;
+        let mapped_id = if is_mb {
+            KernelId::TcI8GemmMapped
         } else {
-            (sb + scratch::SCALAR_DF_BATCH_7, 7u32, 1u32)
-        };
-        self.push_k(
-            KernelId::DfRmsNormQuant,
-            [tail_max_b, 1, 1],
-            [256, 1, 1],
-            &PDfRmsNormQuant {
-                y_f32: db + df::XN,
-                y_i8: db + df::XN_I8,
-                y_sc: db + df::XN_SC,
-                src: db + df::X,
-                w_bf16: wb + dfh.norm,
-                row_offset: tail_row_off,
-                hidden_size: df.h,
-                batch_ptr: tail_bp,
-            },
-            true,
-        )?;
-        let (mapped_id, mapped_grid_x) = if is_mb {
-            (KernelId::TcI8GemmMapped, (DF2_DRAFT_VOCAB_N as u32).div_ceil(64))
-        } else {
-            (KernelId::BI8Gemm1WMapped, (DF2_DRAFT_VOCAB_N as u32).div_ceil(4))
+            KernelId::BI8Gemm1WMapped
         };
         self.push_k(
             mapped_id,
-            [mapped_grid_x, 1, 1],
+            [(DF2_DRAFT_VOCAB_N as u32).div_ceil(64), 1, 1],
             [128, 1, 1],
             &PBI8Gemm1WMapped {
                 out: db + df::LOGITS_B8,
@@ -879,7 +893,6 @@ impl Qwen4Engine {
             },
             true,
         )?;
-        self.push_b_gemm_bp(db + df::SEL_G, wb + dfh.sel_hidden_proj, db + df::XN, 256, df.h, 1.0, 0, tail_bp, true)?;
         if is_mb {
             self.push_k(
                 KernelId::MbDfSelectPath,

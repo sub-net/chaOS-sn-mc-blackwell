@@ -1192,6 +1192,12 @@ pub struct PDfConv2PostAdd {
     pub hidden_size: u32,
     pub block_size: u32,
     pub batch_ptr: u64,
+    pub y_f32: u64,
+    pub y_i8: u64,
+    pub y_sc: u64,
+    pub norm_w: u64,
+    pub norm_row_offset: u32,
+    pub _pad: u32,
 }
 
 #[repr(C)]
