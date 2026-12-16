@@ -6,17 +6,19 @@ use std::mem::size_of;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use chaos_ipc::{BULK_CHUNK_MAX, BULK_OFFSET, Message, MsgType, ShmLayout};
-use inference::format::{DF2_WINDOW, ModelHeader, build_ple_lut, ple_lookup_bf16_bytes};
+use inference::format::{DF2_NUM_LAYERS, DF2_RING_CAP, DF2_WINDOW, ModelHeader, build_ple_lut, ple_lookup_bf16_bytes};
 use inference::kernels::{
     MAX_BATCH_SLOTS, PREFILL_MAX_BATCH, STEP_MODE_CACHE_EVICT, STEP_MODE_CACHE_EXPORT_CHUNK,
     STEP_MODE_CACHE_EXPORT_META, STEP_MODE_CACHE_IMPORT_BEGIN, STEP_MODE_CACHE_IMPORT_CHUNK,
     STEP_MODE_CACHE_INFO, STEP_MODE_CACHE_RESTORE, STEP_MODE_CACHE_SAVE, STEP_MODE_DF_DRAFT,
-    STEP_MODE_DF_MASK_INIT, STEP_MODE_DF_VERIFY, STEP_MODE_MB_DF_DRAFT, STEP_MODE_MB_DF_VERIFY,
-    STEP_MODE_MB_STEP, STEP_MODE_PF_EXEC, STEP_MODE_PF_STAGE, STEP_MODE_PREFILL, STEP_MODE_SAMPLE,
+    STEP_MODE_DF_MASK_INIT, STEP_MODE_DF_VERIFY, STEP_MODE_HIDRAFT_EXPORT,
+    STEP_MODE_HIDRAFT_INSTALL, STEP_MODE_MB_DF_DRAFT, STEP_MODE_MB_DF_VERIFY, STEP_MODE_MB_STEP,
+    STEP_MODE_PF_EXEC, STEP_MODE_PF_STAGE, STEP_MODE_PREFILL, STEP_MODE_SAMPLE,
     STEP_MODE_SET_CLK_OFFSETS, STEP_MODE_SET_MROPE, STEP_MODE_SLOT_CACHE_RESTORE,
     STEP_MODE_SLOT_PREFILL, STEP_MODE_SLOT_RESET, STEP_MODE_VIS_EXEC, STEP_MODE_VIS_STAGE,
     STEP_MODE_VIS_UPLOAD,
@@ -162,6 +164,7 @@ struct PrefixEntry {
     last_used: u64,
     hits: u64,
     last_touch: Instant,
+    hidraft_pages: Vec<Arc<[u8]>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -387,6 +390,21 @@ impl MappedModel {
     }
 
     #[inline]
+    pub fn hidraft_page_bytes(&self) -> usize {
+        let kv = self
+            .header()
+            .map(|h| {
+                if h.dflash2.num_kv_heads != 0 {
+                    h.dflash2.num_kv_heads as usize
+                } else {
+                    2
+                }
+            })
+            .unwrap_or(2);
+        DF2_NUM_LAYERS * 2 * 64 * kv * 128
+    }
+
+    #[inline]
     pub fn has_loop_adapter(&self) -> bool {
         self.header().is_some_and(|h| h.loop_adapter.present != 0)
     }
@@ -504,6 +522,73 @@ struct ParkedPrefixEntry {
     last_used: u64,
     hits: u64,
     data: Vec<u8>,
+    hidraft_pages: Vec<Arc<[u8]>>,
+}
+
+/// Per-active-slot HiDraft (`arxiv:2612.14420`) host-DDR5 drafter KV page store & ring tracker.
+#[derive(Clone)]
+struct HiDraftSlot {
+    pages: Vec<Arc<[u8]>>,
+    installed_far_start: u32,
+    installed_slots: [u32; 24],
+}
+
+impl HiDraftSlot {
+    fn new() -> Self {
+        Self {
+            pages: Vec::new(),
+            installed_far_start: u32::MAX,
+            installed_slots: [u32::MAX; 24],
+        }
+    }
+
+    fn clear(&mut self) {
+        self.pages.clear();
+        self.installed_far_start = u32::MAX;
+        self.installed_slots = [u32::MAX; 24];
+    }
+
+    fn restore_from(&mut self, pages: &[Arc<[u8]>]) {
+        self.pages.clear();
+        self.pages.extend(pages.iter().cloned());
+        self.installed_far_start = u32::MAX;
+        self.installed_slots = [u32::MAX; 24];
+    }
+}
+
+/// Plan `(orig_page, dst_vpage, ring_page)` installs for changed far slots (`<= 24`).
+fn plan_hidraft_installs(
+    slot: &HiDraftSlot,
+    new_pos: usize,
+    sel: &[u32; 26],
+) -> Option<(u32, [u32; 24], Vec<(u32, u32, u32)>)> {
+    if new_pos < DF2_WINDOW as usize {
+        return None;
+    }
+    let count = (sel[0] as usize).min(24);
+    if count < 24 {
+        return None;
+    }
+    let local_start = ((new_pos - 512) & !63) as u32;
+    let far_start = local_start.checked_sub(24 * 64)?;
+    let far_vpage0 = far_start / 64;
+    let ring_pages = DF2_RING_CAP / 64;
+    let mut target_slots = [u32::MAX; 24];
+    let mut installs = Vec::with_capacity(24);
+    for j in 0..24 {
+        let orig_page = sel[2 + j];
+        if (orig_page as usize) >= slot.pages.len() {
+            return None;
+        }
+        target_slots[j] = orig_page;
+        if slot.installed_far_start == far_start && slot.installed_slots[j] == orig_page {
+            continue;
+        }
+        let dst_vpage = far_vpage0 + j as u32;
+        let ring_page = dst_vpage % ring_pages;
+        installs.push((orig_page, dst_vpage, ring_page));
+    }
+    Some((far_start, target_slots, installs))
 }
 
 /// Low-level `ivshmem` bulk-capable IPC client talking to the Ring-0 `chaOS` unikernel.
@@ -520,6 +605,11 @@ pub struct ShmClient {
     park_keep_vram: usize,
     host_parks_total: u64,
     host_reloads_total: u64,
+    slot_pos: [usize; MAX_BATCH_SLOTS],
+    hidraft_slots: [HiDraftSlot; MAX_BATCH_SLOTS],
+    hidraft_enabled: bool,
+    hidraft_installs_total: u64,
+    hidraft_pages_installed_total: u64,
     max_seq_len: u32,
     prefix_max_seq: usize,
     active_slots_cap: usize,
@@ -551,6 +641,9 @@ impl ShmClient {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(12);
+        let hidraft_enabled = std::env::var("CHAOS_HIDRAFT")
+            .map(|v| !matches!(v.as_str(), "0" | "false" | "FALSE" | "off" | "OFF"))
+            .unwrap_or(true);
         Ok(Self {
             base_ptr,
             len,
@@ -564,12 +657,21 @@ impl ShmClient {
             park_keep_vram,
             host_parks_total: 0,
             host_reloads_total: 0,
+            slot_pos: [0; MAX_BATCH_SLOTS],
+            hidraft_slots: std::array::from_fn(|_| HiDraftSlot::new()),
+            hidraft_enabled,
+            hidraft_installs_total: 0,
+            hidraft_pages_installed_total: 0,
             max_seq_len: 131_072,
             prefix_max_seq: 32_768,
             active_slots_cap: 1,
             aux_slot_max_seq: 32_768,
             pf_cap: 0,
         })
+    }
+
+    pub fn hidraft_enabled(&self) -> bool {
+        self.hidraft_enabled
     }
 
     pub fn host_cache_enabled(&self) -> bool {
@@ -879,10 +981,12 @@ impl ShmClient {
         Ok(n_qmds)
     }
 
-    pub fn reset_session(&self, temperature: f32, seed: u64, loop_depth: u32) -> Result<(), String> {
+    pub fn reset_session(&mut self, temperature: f32, seed: u64, loop_depth: u32) -> Result<(), String> {
         let mut p = PayloadWriter::new();
         p.f32(temperature).u64(seed).u32(loop_depth);
         let _ = self.rpc(MsgType::SessionReset, p.as_slice(), Duration::from_secs(10))?;
+        self.slot_pos[0] = 0;
+        self.hidraft_slots[0].clear();
         Ok(())
     }
 
@@ -920,6 +1024,13 @@ impl ShmClient {
                     let dma_ns = rp.u64_or(4, 0);
                     if restored_pos == hit_len {
                         self.touch_prefix_slot(slot_idx as usize, true);
+                        self.slot_pos[0] = hit_len;
+                        if let Some(Some(ent)) = self.prefix_slots.get(slot_idx as usize) {
+                            let pages = ent.hidraft_pages.clone();
+                            self.hidraft_slots[0].restore_from(&pages);
+                        } else {
+                            self.hidraft_slots[0].clear();
+                        }
                         return Ok((hit_len, p2, p1, dma_ns.saturating_add(promote_ns), hit_len));
                     }
                     if let Some(slot) = self.prefix_slots.get_mut(slot_idx as usize) {
@@ -1215,6 +1326,13 @@ impl ShmClient {
                 self.host_prefix_bytes = self.host_prefix_bytes.saturating_sub(old.data.len());
             }
             self.prefix_clock = self.prefix_clock.wrapping_add(1);
+            let sid = (active_slot_id as usize).min(MAX_BATCH_SLOTS - 1);
+            let n_pages = saved_pos / 64;
+            let hidraft_pages = if self.hidraft_slots[sid].pages.len() >= n_pages {
+                self.hidraft_slots[sid].pages[..n_pages].to_vec()
+            } else {
+                Vec::new()
+            };
             self.prefix_slots[target_idx] = Some(PrefixEntry {
                 tokens: tokens.to_vec(),
                 loop_depth,
@@ -1223,6 +1341,7 @@ impl ShmClient {
                 last_used: self.prefix_clock,
                 hits: 0,
                 last_touch: Instant::now(),
+                hidraft_pages,
             });
         }
         Ok(dma_ns)
@@ -1238,6 +1357,7 @@ impl ShmClient {
         mut prev1: u32,
         want_sample_last: bool,
         use_t1: bool,
+        want_hidraft: bool,
         cancel: &AtomicBool,
     ) -> Result<(u32, u64, u32, u32), String> {
         let pair_bytes = model.header().expect("validated header").pair_bytes();
@@ -1254,11 +1374,16 @@ impl ShmClient {
         } else {
             tokens.len()
         };
-        while self.pf_cap >= 96 && (prefill_end - i) >= 96 {
+        let eff_pf_cap = if want_hidraft {
+            self.pf_cap.min(DF2_WINDOW as usize)
+        } else {
+            self.pf_cap
+        };
+        while eff_pf_cap >= 96 && (prefill_end - i) >= 96 {
             if cancel.load(Ordering::Relaxed) {
                 return Err("client disconnected".into());
             }
-            let chunk = (prefill_end - i).min(self.pf_cap);
+            let chunk = (prefill_end - i).min(eff_pf_cap);
             let t_st = Instant::now();
             let mut staged = 0usize;
             while staged < chunk {
@@ -1282,15 +1407,18 @@ impl ShmClient {
             }
             let stage_ms = t_st.elapsed().as_secs_f64() * 1000.0;
             let t_ex = Instant::now();
-            // Skip DFlash2 ring commit on intermediate chunks > DF2_WINDOW tokens before prompt end (only needed
-            // within DF2_WINDOW of a saved checkpoint or generation start).
+            // Skip DFlash2 ring commit on intermediate chunks > DF2_WINDOW tokens before prompt end unless HiDraft is archiving.
             let rem_in_range = tokens.len() - (i + chunk);
-            let skip_df = u32::from(rem_in_range > DF2_WINDOW as usize);
+            let skip_df = u32::from(!want_hidraft && rem_in_range > DF2_WINDOW as usize);
             let mut ep = PayloadWriter::new();
             ep.u32(chunk as u32).u32(STEP_MODE_PF_EXEC).u32(skip_df);
             let resp = self.rpc(MsgType::TokenStep, ep.as_slice(), Duration::from_secs(120))?;
             let gpu_ns = ReplySlice(resp.payload_slice()).u64_or(0, 0);
             total_gpu_ns = total_gpu_ns.saturating_add(gpu_ns);
+            self.slot_pos[0] += chunk;
+            if want_hidraft {
+                self.hidraft_archive_completed(model, 0);
+            }
             eprintln!(
                 "[pf]   B={} stage={:.1}ms gpu={:.1}ms wall_exec={:.1}ms ({:.0} tok/s)",
                 chunk,
@@ -1321,6 +1449,10 @@ impl ShmClient {
             if rp.len() >= 12 {
                 sampled = rp.u32_at(0);
                 total_gpu_ns = total_gpu_ns.saturating_add(rp.u64_at(4));
+            }
+            self.slot_pos[0] += n;
+            if want_hidraft {
+                self.hidraft_archive_completed(model, 0);
             }
             i += n;
         }
@@ -1392,6 +1524,7 @@ impl ShmClient {
 
         // 3. Prefill up to each semantic checkpoint and save snapshot in GDDR7.
         let use_t1 = loop_depth == 1 || !model.has_loop_adapter();
+        let want_hidraft = self.hidraft_enabled && model.has_dflash2() && n_tok >= DF2_WINDOW as usize;
         let mut total_gpu_ns = 0u64;
         for cp in cps {
             if cp > cur_pos {
@@ -1403,6 +1536,7 @@ impl ShmClient {
                     prev1,
                     false,
                     use_t1,
+                    want_hidraft,
                     cancel,
                 )?;
                 total_gpu_ns = total_gpu_ns.saturating_add(dt);
@@ -1422,6 +1556,7 @@ impl ShmClient {
             prev1,
             true,
             use_t1,
+            want_hidraft,
             cancel,
         )?;
         total_gpu_ns = total_gpu_ns.saturating_add(dt);
@@ -1509,6 +1644,10 @@ impl ShmClient {
         let next_tok = rp.u32_at(0);
         let gpu_ns = rp.u64_at(4);
         let (np2, np1) = advance_ple(prev1, cur_tok, eos_id);
+        self.slot_pos[0] += 1;
+        if self.hidraft_enabled && model.has_dflash2() && self.slot_pos[0] >= DF2_WINDOW as usize {
+            self.hidraft_archive_completed(model, 0);
+        }
         Ok((next_tok, gpu_ns, np2, np1))
     }
 
@@ -1561,10 +1700,23 @@ impl ShmClient {
         }
         let accept_len = (vrp.u32_at(0) as usize).clamp(1, batch);
         let dt_verify = vrp.u64_at(4);
-        let out_bulk = self.bulk_slice(64);
-        let mut out_toks = Vec::with_capacity(accept_len);
-        for i in 0..accept_len {
-            out_toks.push(u32::from_le_bytes(out_bulk[i * 4..i * 4 + 4].try_into().unwrap()));
+        let (out_toks, hidraft_sel) = {
+            let out_bulk = self.bulk_slice(64 + 26 * 4);
+            let mut toks = Vec::with_capacity(accept_len);
+            for i in 0..accept_len {
+                toks.push(u32::from_le_bytes(out_bulk[i * 4..i * 4 + 4].try_into().unwrap()));
+            }
+            let mut hsel = [0u32; 26];
+            for i in 0..26 {
+                let o = 64 + i * 4;
+                hsel[i] = u32::from_le_bytes(out_bulk[o..o + 4].try_into().unwrap());
+            }
+            (toks, hsel)
+        };
+        self.slot_pos[0] += accept_len;
+        if self.hidraft_enabled && model.has_dflash2() && self.slot_pos[0] >= DF2_WINDOW as usize {
+            self.hidraft_archive_completed(model, 0);
+            self.hidraft_apply_selection(model, 0, &hidraft_sel);
         }
         let (np2, np1) = hist_after[accept_len - 1];
         Ok((out_toks, dt_verify, np2, np1))
@@ -1658,6 +1810,7 @@ impl ShmClient {
         let prev1 = ent.prev1;
         let last_used = ent.last_used;
         let hits = ent.hits;
+        let hidraft_pages = ent.hidraft_pages.clone();
 
         // Avoid duplicate serialization if an identical entry is already parked in DDR5.
         if self
@@ -1731,6 +1884,7 @@ impl ShmClient {
             last_used,
             hits,
             data,
+            hidraft_pages,
         };
         if !insert_host_cache_entry(
             &mut self.host_prefix_cache,
@@ -1911,6 +2065,7 @@ impl ShmClient {
             last_used: self.prefix_clock,
             hits: entry.hits,
             last_touch: Instant::now(),
+            hidraft_pages: entry.hidraft_pages,
         });
         self.host_reloads_total = self.host_reloads_total.saturating_add(1);
         let wall_ns = t0.elapsed().as_nanos() as u64;
@@ -1961,6 +2116,9 @@ impl ShmClient {
             .u64(seed)
             .u32(loop_depth);
         let _ = self.rpc(MsgType::TokenStep, p.as_slice(), Duration::from_secs(10))?;
+        let sid = (slot_id as usize).min(MAX_BATCH_SLOTS - 1);
+        self.slot_pos[sid] = 0;
+        self.hidraft_slots[sid].clear();
         Ok(())
     }
 
@@ -1995,6 +2153,14 @@ impl ShmClient {
         let restored_pos = rp.u32_at(0) as usize;
         let dma_ns = rp.u64_at(4);
         self.touch_prefix_slot(cache_slot_id as usize, true);
+        let sid = (active_slot_id as usize).min(MAX_BATCH_SLOTS - 1);
+        self.slot_pos[sid] = restored_pos;
+        if let Some(Some(ent)) = self.prefix_slots.get(cache_slot_id as usize) {
+            let pages = ent.hidraft_pages.clone();
+            self.hidraft_slots[sid].restore_from(&pages);
+        } else {
+            self.hidraft_slots[sid].clear();
+        }
         Ok((restored_pos, dma_ns))
     }
 
@@ -2040,6 +2206,13 @@ impl ShmClient {
             *slot = rp.u32_at(bi * 4);
         }
         let gpu_ns = rp.u64_at(g_off);
+        for &(sid_u32, _, _, _) in lanes {
+            let sid = (sid_u32 as usize).min(MAX_BATCH_SLOTS - 1);
+            self.slot_pos[sid] += 1;
+            if self.hidraft_enabled && model.has_dflash2() && self.slot_pos[sid] >= DF2_WINDOW as usize {
+                self.hidraft_archive_completed(model, sid);
+            }
+        }
         Ok((out, gpu_ns))
     }
 
@@ -2096,6 +2269,11 @@ impl ShmClient {
             .u32(slot_id);
         let resp = self.rpc(MsgType::TokenStep, ep.as_slice(), Duration::from_secs(120))?;
         let gpu_ns = ReplySlice(resp.payload_slice()).u64_or(0, 0);
+        let sid = (slot_id as usize).min(MAX_BATCH_SLOTS - 1);
+        self.slot_pos[sid] += chunk;
+        if !skip_df && self.hidraft_enabled && model.has_dflash2() {
+            self.hidraft_archive_completed(model, sid);
+        }
         Ok((gpu_ns, prev2, prev1))
     }
 
@@ -2134,6 +2312,11 @@ impl ShmClient {
             if rp.len() >= 12 {
                 sampled = rp.u32_at(0);
                 total_gpu_ns = total_gpu_ns.saturating_add(rp.u64_at(4));
+            }
+            let sid = (slot_id as usize).min(MAX_BATCH_SLOTS - 1);
+            self.slot_pos[sid] += n;
+            if self.hidraft_enabled && model.has_dflash2() && self.slot_pos[sid] >= DF2_WINDOW as usize {
+                self.hidraft_archive_completed(model, sid);
             }
             i += n;
         }
@@ -2238,18 +2421,158 @@ impl ShmClient {
             return Err("truncated MbDfVerify reply".into());
         }
         let dt_verify = vrp.u64_at(g_off);
-        let obulk = ReplySlice(self.bulk_slice(MAX_BATCH_SLOTS * 8 * 4));
-        let mut results = Vec::with_capacity(l_cnt);
-        for li in 0..l_cnt {
-            let acc = (vrp.u32_at(li * 4) as usize).clamp(1, k_blk);
-            let mut toks = Vec::with_capacity(acc);
-            for t in 0..acc {
-                toks.push(obulk.u32_at((li * 8 + t) * 4));
+        let toks_len = MAX_BATCH_SLOTS * 8 * 4;
+        let hd_len = MAX_BATCH_SLOTS * 26 * 4;
+        let (results, hidraft_sels) = {
+            let obulk = ReplySlice(self.bulk_slice(toks_len + hd_len));
+            let mut res = Vec::with_capacity(l_cnt);
+            let mut hsels = [[0u32; 26]; MAX_BATCH_SLOTS];
+            for li in 0..l_cnt {
+                let acc = (vrp.u32_at(li * 4) as usize).clamp(1, k_blk);
+                let mut toks = Vec::with_capacity(acc);
+                for t in 0..acc {
+                    toks.push(obulk.u32_at((li * 8 + t) * 4));
+                }
+                for i in 0..26 {
+                    hsels[li][i] = obulk.u32_at(toks_len + (li * 26 + i) * 4);
+                }
+                let (np2, np1) = hist_after[li][acc - 1];
+                res.push((toks, np2, np1));
             }
-            let (np2, np1) = hist_after[li][acc - 1];
-            results.push((toks, np2, np1));
+            (res, hsels)
+        };
+        for (li, &(sid_u32, _, _, _, _)) in lanes.iter().enumerate() {
+            let sid = (sid_u32 as usize).min(MAX_BATCH_SLOTS - 1);
+            self.slot_pos[sid] += results[li].0.len();
+            if self.hidraft_enabled && model.has_dflash2() && self.slot_pos[sid] >= DF2_WINDOW as usize {
+                self.hidraft_archive_completed(model, sid);
+                self.hidraft_apply_selection(model, sid, &hidraft_sels[li]);
+            }
         }
         Ok((results, dt_draft.saturating_add(dt_verify)))
+    }
+
+    /// Archive any newly completed 64-token DFlash2 pages from active slot `sid`'s GPU ring
+    /// into Host DDR5 `self.hidraft_slots[sid].pages` (bounded to un-overwritten ring pages).
+    fn hidraft_archive_completed(&mut self, model: &MappedModel, sid: usize) {
+        let cur_pages = self.slot_pos[sid] / 64;
+        let have = self.hidraft_slots[sid].pages.len();
+        if cur_pages <= have {
+            return;
+        }
+        let ring_pages = (DF2_RING_CAP / 64) as usize;
+        if cur_pages - have > ring_pages {
+            return;
+        }
+        if self.hidraft_slots[sid].installed_far_start != u32::MAX {
+            let safe_from = (self.slot_pos[sid].saturating_sub(512) & !63) / 64;
+            if have < safe_from {
+                return;
+            }
+        }
+        let page_bytes = model.hidraft_page_bytes();
+        if page_bytes == 0 {
+            return;
+        }
+        let max_per_rpc = ((12 * 1024 * 1024) / page_bytes).clamp(1, 32);
+        let mut p = have;
+        while p < cur_pages {
+            let n = (cur_pages - p).min(max_per_rpc);
+            let mut req = PayloadWriter::new();
+            req.u32(sid as u32)
+                .u32(STEP_MODE_HIDRAFT_EXPORT)
+                .u32(p as u32)
+                .u32(n as u32);
+            let Ok(resp) = self.rpc(MsgType::TokenStep, req.as_slice(), Duration::from_secs(10)) else {
+                break;
+            };
+            let rp = ReplySlice(resp.payload_slice());
+            let written = rp.u32_or(0, 0) as usize;
+            if written != n * page_bytes {
+                break;
+            }
+            let copied: Vec<Arc<[u8]>> = {
+                let bulk = self.bulk_slice(written);
+                (0..n)
+                    .map(|i| Arc::<[u8]>::from(&bulk[i * page_bytes..(i + 1) * page_bytes]))
+                    .collect()
+            };
+            self.hidraft_slots[sid].pages.extend(copied);
+            p += n;
+        }
+    }
+
+    /// Apply target middle-layer top-24 far page selection to slot `sid`'s DFlash2 ring,
+    /// uploading ONLY slots whose `(orig_page, dst_vpage)` changed since the previous round.
+    fn hidraft_apply_selection(&mut self, model: &MappedModel, sid: usize, sel: &[u32; 26]) {
+        let Some((far_start, target_slots, installs)) =
+            plan_hidraft_installs(&self.hidraft_slots[sid], self.slot_pos[sid], sel)
+        else {
+            return;
+        };
+        if installs.is_empty() {
+            return;
+        }
+        let page_bytes = model.hidraft_page_bytes();
+        if page_bytes == 0 {
+            return;
+        }
+        let max_per_rpc = ((12 * 1024 * 1024) / (page_bytes + 16)).clamp(1, 24);
+        let mut idx = 0usize;
+        let mut total_dma_ns = 0u64;
+        while idx < installs.len() {
+            let n = (installs.len() - idx).min(max_per_rpc);
+            let hdr_bytes = n * 16;
+            let total_bytes = hdr_bytes + n * page_bytes;
+            {
+                let page_refs: Vec<Arc<[u8]>> = installs[idx..idx + n]
+                    .iter()
+                    .map(|&(orig_page, _, _)| Arc::clone(&self.hidraft_slots[sid].pages[orig_page as usize]))
+                    .collect();
+                let bulk = self.bulk_mut(total_bytes);
+                for (i, &(orig_page, dst_vpage, ring_page)) in
+                    installs[idx..idx + n].iter().enumerate()
+                {
+                    let ho = i * 16;
+                    bulk[ho..ho + 4].copy_from_slice(&orig_page.to_le_bytes());
+                    bulk[ho + 4..ho + 8].copy_from_slice(&dst_vpage.to_le_bytes());
+                    bulk[ho + 8..ho + 12].copy_from_slice(&ring_page.to_le_bytes());
+                    bulk[ho + 12..ho + 16].copy_from_slice(&0u32.to_le_bytes());
+                    let po = hdr_bytes + i * page_bytes;
+                    bulk[po..po + page_bytes].copy_from_slice(&page_refs[i]);
+                }
+            }
+            let mut req = PayloadWriter::new();
+            req.u32(sid as u32)
+                .u32(STEP_MODE_HIDRAFT_INSTALL)
+                .u32(n as u32);
+            match self.rpc(MsgType::TokenStep, req.as_slice(), Duration::from_secs(10)) {
+                Ok(resp) => {
+                    total_dma_ns =
+                        total_dma_ns.saturating_add(ReplySlice(resp.payload_slice()).u64_or(0, 0));
+                }
+                Err(_) => return,
+            }
+            idx += n;
+        }
+        self.hidraft_slots[sid].installed_far_start = far_start;
+        self.hidraft_slots[sid].installed_slots = target_slots;
+        self.hidraft_installs_total = self.hidraft_installs_total.saturating_add(1);
+        self.hidraft_pages_installed_total = self
+            .hidraft_pages_installed_total
+            .saturating_add(installs.len() as u64);
+        if self.hidraft_installs_total <= 8 || (self.hidraft_installs_total & 31) == 0 {
+            eprintln!(
+                "[hidraft] slot={} pos={} far_start={} installed={}/24 pages (total_rounds={} total_pages={} dma={:.2}ms)",
+                sid,
+                self.slot_pos[sid],
+                far_start,
+                installs.len(),
+                self.hidraft_installs_total,
+                self.hidraft_pages_installed_total,
+                (total_dma_ns as f64) / 1e6,
+            );
+        }
     }
 }
 
@@ -2357,6 +2680,7 @@ mod prefix_eviction_tests {
             last_used,
             hits,
             last_touch: now - Duration::from_secs(idle_secs),
+            hidraft_pages: Vec::new(),
         })
     }
 
@@ -2462,6 +2786,7 @@ mod prefix_eviction_tests {
                     last_used: clock,
                     hits: 0,
                     last_touch: now,
+                    hidraft_pages: Vec::new(),
                 });
             }
             (agent_hits, tokens_saved)
@@ -2495,6 +2820,7 @@ mod prefix_eviction_tests {
             last_used,
             hits,
             data: vec![0u8; bytes],
+            hidraft_pages: Vec::new(),
         };
 
         // Reused deep prefix (hits=3, 100B) and one-hit probation prefix (hits=0, 100B).
@@ -2517,5 +2843,39 @@ mod prefix_eviction_tests {
         assert_eq!(m.map(|(_, len)| len), Some(4));
         // If VRAM already matches len=4, host cache does not trigger a redundant reload.
         assert_eq!(find_best_host_prefix_match(&cache, &prompt, 2, prompt.len(), 4), None);
+    }
+
+    #[test]
+    fn hidraft_far_slot_diff_and_ring_bounds() {
+        let mut slot = HiDraftSlot::new();
+        for _ in 0..800 {
+            slot.pages.push(Arc::<[u8]>::from(vec![0u8; 4]));
+        }
+        let mut sel = [0u32; 26];
+        sel[0] = 24;
+        sel[1] = 750;
+        for j in 0..24 {
+            sel[2 + j] = (j as u32) * 10;
+        }
+        // First install at pos=48748 -> all 24 slots installed, zero ring wrap collision with local window.
+        let (far_start, target, installs) = plan_hidraft_installs(&slot, 48748, &sel).unwrap();
+        assert_eq!(far_start, ((48748 - 512) & !63) - 24 * 64);
+        assert_eq!(installs.len(), 24);
+        assert!((48748 + 8) - (far_start as usize) <= DF2_RING_CAP as usize);
+        slot.installed_far_start = far_start;
+        slot.installed_slots = target;
+
+        // Same local_start (pos advances +5) and identical selection -> 0 installs!
+        let (far_start2, _, installs2) = plan_hidraft_installs(&slot, 48753, &sel).unwrap();
+        assert_eq!(far_start2, far_start);
+        assert!(installs2.is_empty());
+
+        // 2 changed pages in selection -> only 2 slots installed!
+        sel[2 + 5] = 55;
+        sel[2 + 20] = 205;
+        let (_, _, installs3) = plan_hidraft_installs(&slot, 48753, &sel).unwrap();
+        assert_eq!(installs3.len(), 2);
+        assert_eq!(installs3[0].0, 55);
+        assert_eq!(installs3[1].0, 205);
     }
 }

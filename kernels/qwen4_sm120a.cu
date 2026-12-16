@@ -1546,7 +1546,7 @@ __device__ __forceinline__ uint32_t b_qsa_max_splits(uint32_t B, uint32_t q_head
 extern "C" __global__ void k_qsa_gqa_decode(
     int8_t *__restrict__ attn_out_i8,
     float *__restrict__ attn_out_sc,
-    const float *__restrict__ partial_buf,
+    float *__restrict__ partial_buf,
     const float *__restrict__ gate,
     const uint32_t *__restrict__ pos_ptr,
     const uint32_t *__restrict__ batch_ptr,
@@ -1610,7 +1610,11 @@ extern "C" __global__ void k_qsa_gqa_decode(
     );
     float qsc = fmaxf(mx, 1e-12f) * (1.0f / 127.0f);
     attn_out_i8[off] = f32_to_i8(y, 1.0f / qsc);
-    if (tid == 0u) attn_out_sc[static_cast<uint64_t>(bi) * q_heads + h] = qsc;
+    if (tid == 0u) {
+        constexpr uint64_t LSE_BASE = 13u * 1024u * 256u; // 13 MiB / 4 B
+        attn_out_sc[static_cast<uint64_t>(bi) * q_heads + h] = qsc;
+        partial_buf[LSE_BASE + static_cast<uint64_t>(bi) * q_heads + h] = g_m + __log2f(fmaxf(g_l, 1e-12f));
+    }
 }
 
 extern "C" __global__ void k_moe_router_topk8(
@@ -5331,7 +5335,7 @@ __device__ __forceinline__ void df_qk_rope_ring_impl(
         q_out[static_cast<uint64_t>(bi) * q_dim + h * 128u + d] = rot;
     } else {
         uint32_t kh = (has_q != 0u) ? (h - df_q_heads) : h;
-        uint32_t slot = pos % 2112u;
+        uint32_t slot = pos % 2176u;
         uint64_t ring_idx = (static_cast<uint64_t>(slot) * df_kv_heads + kh) * 128u + d;
         k_ring[ring_idx] = f32_to_fp8_e4m3(rot);
         v_ring[ring_idx] = f32_to_fp8_e4m3(v_in[static_cast<uint64_t>(bi) * kv_dim + kh * 128u + d]);
@@ -5525,7 +5529,7 @@ __device__ __forceinline__ void df_window_gqa_stage1(
             uint32_t sw1 = ((c16 * 2u + 1u) ^ (kr & 7u)) << 3;
             uint32_t p_abs = p0 + kr;
             if (p_abs < p_end) {
-                uint32_t slot = p_abs % 2112u;
+                uint32_t slot = p_abs % 2176u;
                 uint4 v4 = __ldg(reinterpret_cast<const uint4 *>(
                     k_ring + (static_cast<uint64_t>(slot) * df_kv_heads + kh) * 128u) + c16);
                 uint32_t a0, a1, a2, a3;
@@ -5639,7 +5643,7 @@ __device__ __forceinline__ void df_window_gqa_stage1(
             uint32_t sw1 = ((c16 * 2u + 1u) ^ (vr & 7u)) << 3;
             uint32_t p_abs = p0 + vr;
             if (p_abs < p_end) {
-                uint32_t slot = p_abs % 2112u;
+                uint32_t slot = p_abs % 2176u;
                 uint4 v4 = __ldg(reinterpret_cast<const uint4 *>(
                     v_ring + (static_cast<uint64_t>(slot) * df_kv_heads + kh) * 128u) + c16);
                 uint32_t a0, a1, a2, a3;
@@ -7480,7 +7484,11 @@ extern "C" __global__ __launch_bounds__(256, 2) void k_mb_qsa_gqa_decode(
         );
         float qsc = fmaxf(mx, 1e-12f) * (1.0f / 127.0f);
         attn_out_i8[off] = f32_to_i8(y, 1.0f / qsc);
-        if (tid == 0u) attn_out_sc[static_cast<uint64_t>(bi) * q_heads + h] = qsc;
+        if (tid == 0u) {
+            constexpr uint64_t LSE_BASE = 13u * 1024u * 256u; // 13 MiB / 4 B
+            attn_out_sc[static_cast<uint64_t>(bi) * q_heads + h] = qsc;
+            partial_buf[LSE_BASE + static_cast<uint64_t>(bi) * q_heads + h] = g_m + __log2f(fmaxf(g_l, 1e-12f));
+        }
         return;
     }
 
@@ -13978,4 +13986,423 @@ extern "C" __global__ void k_p_gdn_chunk64_recur_v48(
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 121: k_qsa_hidraft_score — HiDraft (arxiv:2612.14420) Middle-Layer Exact Page Scorer
+//      Computes s_b = sum_{q in Q} sum_{j in b} a_{q,j} for every far 64-token page b
+//      using engine-native NVFP4 mma.m16n8k64 on target Q and paged K (no V reads!).
+//      Reads exact global log2-LSE written at QSA_SPLIT_PARTIAL + 13 MiB by Stage 2,
+//      writes page scores at QSA_SPLIT_PARTIAL + 13.25 MiB [lane * 8192 + page_b].
+//      Grid: (128, batch_lanes, 1), Block: (256, 1, 1). Early-exits when pos < 2048.
+// ---------------------------------------------------------------------------
+extern "C" __global__ void k_qsa_hidraft_score(
+    float *__restrict__ partial_buf,
+    const float *__restrict__ q,
+    const uint8_t *__restrict__ kv_pool,
+    const uint32_t *__restrict__ block_table,
+    const uint32_t *__restrict__ pos_ptr,
+    const uint32_t *__restrict__ batch_ptr,
+    const uint32_t *__restrict__ verify_mode_ptr,
+    const MbBatchDesc *__restrict__ desc,
+    uint32_t qsa_idx,
+    uint32_t max_blocks,
+    uint32_t q_heads,
+    uint32_t q_per_kv
+) {
+    uint32_t l = blockIdx.y;
+    uint32_t pos = 0u;
+    uint32_t k_blk = 0u;
+    uint32_t bi_base = 0u;
+    uint32_t kv_heads = q_heads / q_per_kv;
+
+    if (desc != nullptr) {
+        if (desc->verify_mode == 0u || l >= desc->batch_size) return;
+        pos = desc->pos[l];
+        k_blk = desc->tokens_per_lane;
+        bi_base = l * k_blk;
+        kv_pool = reinterpret_cast<const uint8_t *>(desc->kv_pool_base[l]);
+        max_blocks = desc->kv_max_blocks[l];
+        block_table = reinterpret_cast<const uint32_t *>(desc->kv_block_table[l])
+            + static_cast<uint64_t>(qsa_idx * kv_heads) * max_blocks;
+    } else {
+        if (*verify_mode_ptr == 0u || l != 0u) return;
+        pos = *pos_ptr;
+        k_blk = *batch_ptr;
+        bi_base = 0u;
+    }
+
+    if (pos < 2048u || k_blk == 0u) return;
+    uint32_t local_start = (pos - 512u) & ~63u;
+    uint32_t far_pages = local_start >> 6;
+    if (far_pages == 0u) return;
+    if (far_pages > 8192u) far_pages = 8192u;
+    if (k_blk > 8u) k_blk = 8u;
+    uint32_t lane_q = k_blk * q_per_kv;
+    if (lane_q > 128u) lane_q = 128u;
+
+    constexpr uint64_t LSE_BASE   = 13u * 1024u * 256u;          // 13.00 MiB / 4 B
+    constexpr uint64_t SCORE_BASE = 13u * 1024u * 256u + 65536u; // 13.25 MiB / 4 B
+    constexpr float Q_LOG2_SCALE  = 0.0625f * 1.4426950408889634f;
+
+    __shared__ uint8_t s_Q[128 * KV_NVFP4_K_ROW_BYTES]; // 18,432 B
+    __shared__ float s_G[128];                          //    512 B
+    __shared__ struct {
+        uint32_t f4[32][32];
+        uint32_t sf[32][4];
+    } s_K;                                              //  4,608 B
+    __shared__ float s_S[2][64][32];                    // 16,384 B
+    __shared__ float s_red[8];                          //     32 B -> 39,968 B total
+
+    uint32_t tid = threadIdx.x;
+    uint32_t warp_id = tid >> 5;
+    uint32_t lane = tid & 31u;
+    uint32_t qg = warp_id >> 1;
+    uint32_t dh = warp_id & 1u;
+    uint32_t grp = lane >> 2;
+    uint32_t t4 = lane & 3u;
+    uint32_t q_dim = q_heads * 256u;
+    float *score_out = partial_buf + SCORE_BASE + static_cast<uint64_t>(l) * 8192u;
+
+    for (uint32_t kh = 0u; kh < kv_heads; ++kh) {
+        uint32_t h_base = kh * q_per_kv;
+        // Stage all Q rows for this KV head into s_Q (NVFP4) and s_G (global log2-LSE)
+        #pragma unroll 1
+        for (uint32_t qr = 0u; qr < lane_q; ++qr) {
+            uint32_t t_loc = qr / q_per_kv;
+            uint32_t bi = bi_base + t_loc;
+            uint32_t h = h_base + (qr - t_loc * q_per_kv);
+            float qv = q[static_cast<uint64_t>(bi) * q_dim + static_cast<uint64_t>(h) * 256u + tid];
+            store_kv_nvfp4_q_fast(s_Q + qr * KV_NVFP4_K_ROW_BYTES, tid, qv);
+            if (tid == 0u) {
+                s_G[qr] = partial_buf[LSE_BASE + static_cast<uint64_t>(bi) * q_heads + h];
+            }
+        }
+        // Pad up to next multiple of 64 so MMA reads clean zeros
+        uint32_t q_pad = (lane_q + 63u) & ~63u;
+        for (uint32_t qr = lane_q; qr < q_pad; ++qr) {
+            store_kv_nvfp4_q_fast(s_Q + qr * KV_NVFP4_K_ROW_BYTES, tid, 0.0f);
+            if (tid == 0u) s_G[qr] = 1e30f;
+        }
+        __syncthreads();
+
+        const uint32_t *head_bt = block_table + static_cast<uint64_t>(kh) * max_blocks;
+
+        #pragma unroll 1
+        for (uint32_t page_b = blockIdx.x; page_b < far_pages; page_b += gridDim.x) {
+            uint32_t phys_blk = __ldg(head_bt + page_b);
+            uint64_t blk_base = static_cast<uint64_t>(phys_blk) * KV_BLOCK_BYTES;
+            float page_sum = 0.0f;
+
+            #pragma unroll 1
+            for (uint32_t half = 0u; half < 2u; ++half) {
+                const uint8_t *k_tile = kv_pool + blk_base + (half * 32u * 144u);
+                // Coalesced NVFP4 K load for 32 tokens
+                {
+                    uint32_t k_load_r = tid >> 3;
+                    uint32_t k_load_c = tid & 7u;
+                    const uint8_t *k_row = k_tile + (k_load_r * 144u);
+                    uint4 kv4 = __ldg(reinterpret_cast<const uint4 *>(k_row) + k_load_c);
+                    s_K.f4[k_load_r][k_load_c * 4u + 0u] = kv4.x;
+                    s_K.f4[k_load_r][k_load_c * 4u + 1u] = kv4.y;
+                    s_K.f4[k_load_r][k_load_c * 4u + 2u] = kv4.z;
+                    s_K.f4[k_load_r][k_load_c * 4u + 3u] = kv4.w;
+                    if (k_load_c == 0u) {
+                        uint4 ks4 = __ldg(reinterpret_cast<const uint4 *>(k_row + 128u));
+                        s_K.sf[k_load_r][0] = clean_ue4m3(ks4.x);
+                        s_K.sf[k_load_r][1] = clean_ue4m3(ks4.y);
+                        s_K.sf[k_load_r][2] = clean_ue4m3(ks4.z);
+                        s_K.sf[k_load_r][3] = clean_ue4m3(ks4.w);
+                    }
+                }
+                __syncthreads();
+
+                for (uint32_t qt = 0u; qt < lane_q; qt += 64u) {
+                    uint32_t q_len = (lane_q - qt < 64u) ? (lane_q - qt) : 64u;
+                    uint32_t l_qr0 = qg * 16u + grp;
+                    const uint32_t *qr0_f4 = reinterpret_cast<const uint32_t *>(s_Q + (qt + l_qr0) * KV_NVFP4_K_ROW_BYTES) + dh * 16u;
+                    const uint32_t *qr1_f4 = reinterpret_cast<const uint32_t *>(s_Q + (qt + l_qr0 + 8u) * KV_NVFP4_K_ROW_BYTES) + dh * 16u;
+                    const uint32_t *qr0_sf = reinterpret_cast<const uint32_t *>(s_Q + (qt + l_qr0) * KV_NVFP4_K_ROW_BYTES + 128u) + dh * 2u;
+                    const uint32_t *qr1_sf = reinterpret_cast<const uint32_t *>(s_Q + (qt + l_qr0 + 8u) * KV_NVFP4_K_ROW_BYTES + 128u) + dh * 2u;
+
+                    float s_acc[4][4];
+                    #pragma unroll
+                    for (uint32_t ni = 0u; ni < 4u; ++ni) {
+                        s_acc[ni][0] = 0.0f; s_acc[ni][1] = 0.0f; s_acc[ni][2] = 0.0f; s_acc[ni][3] = 0.0f;
+                    }
+                    uint32_t kw_base = dh * 16u;
+                    uint32_t ks_base = dh * 2u;
+                    {
+                        uint32_t qa0 = qr0_f4[t4];
+                        uint32_t qa1 = qr1_f4[t4];
+                        uint32_t qa2 = qr0_f4[4u + t4];
+                        uint32_t qa3 = qr1_f4[4u + t4];
+                        uint32_t qsfa = clean_ue4m3((t4 & 1u) == 0u ? qr0_sf[0] : qr1_sf[0]);
+                        #pragma unroll
+                        for (uint32_t ni = 0u; ni < 4u; ++ni) {
+                            uint32_t kr = ni * 8u + grp;
+                            mma_m16n8k64_nvfp4(
+                                s_acc[ni][0], s_acc[ni][1], s_acc[ni][2], s_acc[ni][3],
+                                qa0, qa1, qa2, qa3,
+                                s_K.f4[kr][kw_base + t4], s_K.f4[kr][kw_base + 4u + t4],
+                                qsfa, s_K.sf[kr][ks_base]
+                            );
+                        }
+                    }
+                    {
+                        uint32_t qa0 = qr0_f4[8u + t4];
+                        uint32_t qa1 = qr1_f4[8u + t4];
+                        uint32_t qa2 = qr0_f4[12u + t4];
+                        uint32_t qa3 = qr1_f4[12u + t4];
+                        uint32_t qsfa = clean_ue4m3((t4 & 1u) == 0u ? qr0_sf[1] : qr1_sf[1]);
+                        #pragma unroll
+                        for (uint32_t ni = 0u; ni < 4u; ++ni) {
+                            uint32_t kr = ni * 8u + grp;
+                            mma_m16n8k64_nvfp4(
+                                s_acc[ni][0], s_acc[ni][1], s_acc[ni][2], s_acc[ni][3],
+                                qa0, qa1, qa2, qa3,
+                                s_K.f4[kr][kw_base + 8u + t4], s_K.f4[kr][kw_base + 12u + t4],
+                                qsfa, s_K.sf[kr][ks_base + 1u]
+                            );
+                        }
+                    }
+
+                    uint32_t sw_row = (grp & 3u) << 3;
+                    #pragma unroll
+                    for (uint32_t ni = 0u; ni < 4u; ++ni) {
+                        uint32_t c_sw = (ni * 8u + t4 * 2u) ^ sw_row;
+                        *reinterpret_cast<float2 *>(&s_S[dh][l_qr0][c_sw]) = make_float2(s_acc[ni][0], s_acc[ni][1]);
+                        *reinterpret_cast<float2 *>(&s_S[dh][l_qr0 + 8u][c_sw]) = make_float2(s_acc[ni][2], s_acc[ni][3]);
+                    }
+                    __syncthreads();
+
+                    if (dh == 0u) {
+                        float g0 = (l_qr0 < q_len) ? s_G[qt + l_qr0] : 1e30f;
+                        float g1 = (l_qr0 + 8u < q_len) ? s_G[qt + l_qr0 + 8u] : 1e30f;
+                        #pragma unroll
+                        for (uint32_t ni = 0u; ni < 4u; ++ni) {
+                            uint32_t c_sw = (ni * 8u + t4 * 2u) ^ sw_row;
+                            float2 o0 = *reinterpret_cast<const float2 *>(&s_S[1][l_qr0][c_sw]);
+                            float2 o1 = *reinterpret_cast<const float2 *>(&s_S[1][l_qr0 + 8u][c_sw]);
+                            if (l_qr0 < q_len) {
+                                float a0 = fmaxf((s_acc[ni][0] + o0.x) * Q_LOG2_SCALE - g0, -60.0f);
+                                float a1 = fmaxf((s_acc[ni][1] + o0.y) * Q_LOG2_SCALE - g0, -60.0f);
+                                page_sum += ex2_approx(a0) + ex2_approx(a1);
+                            }
+                            if (l_qr0 + 8u < q_len) {
+                                float a2 = fmaxf((s_acc[ni][2] + o1.x) * Q_LOG2_SCALE - g1, -60.0f);
+                                float a3 = fmaxf((s_acc[ni][3] + o1.y) * Q_LOG2_SCALE - g1, -60.0f);
+                                page_sum += ex2_approx(a2) + ex2_approx(a3);
+                            }
+                        }
+                    }
+                    __syncthreads();
+                }
+            }
+
+            // Reduce page_sum across all 256 threads
+            float ws = warp_sum(page_sum);
+            if (lane == 0u) s_red[warp_id] = ws;
+            __syncthreads();
+            if (tid == 0u) {
+                float tot = s_red[0] + s_red[2] + s_red[4] + s_red[6];
+                if (kh == 0u) {
+                    score_out[page_b] = tot;
+                } else {
+                    score_out[page_b] += tot;
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 122: k_hidraft_topk24 — Select Top-24 Far Pages and Sort Ascending
+//      Reads QSA_SPLIT_PARTIAL + 13.25 MiB [lane * 8192 + page_b], writes
+//      df::HIDRAFT_SEL + lane * 32 * 4: [0]=count, [1]=far_pages, [2..2+count]=sorted IDs.
+//      Grid: (batch_lanes, 1, 1), Block: (256, 1, 1).
+// ---------------------------------------------------------------------------
+extern "C" __global__ void k_hidraft_topk24(
+    uint32_t *__restrict__ sel_out,
+    float *__restrict__ partial_buf,
+    const uint32_t *__restrict__ pos_ptr,
+    const uint32_t *__restrict__ verify_mode_ptr,
+    const MbBatchDesc *__restrict__ desc
+) {
+    uint32_t l = blockIdx.x;
+    uint32_t tid = threadIdx.x;
+    uint32_t warp_id = tid >> 5;
+    uint32_t lane = tid & 31u;
+    uint32_t *out = sel_out + l * 32u;
+
+    uint32_t pos = 0u;
+    if (desc != nullptr) {
+        if (desc->verify_mode == 0u || l >= desc->batch_size) {
+            if (tid == 0u) { out[0] = 0u; out[1] = 0u; }
+            return;
+        }
+        pos = desc->pos[l];
+    } else {
+        if (*verify_mode_ptr == 0u || l != 0u) {
+            if (tid == 0u) { out[0] = 0u; out[1] = 0u; }
+            return;
+        }
+        pos = *pos_ptr;
+    }
+
+    if (pos < 2048u) {
+        if (tid == 0u) { out[0] = 0u; out[1] = 0u; }
+        return;
+    }
+    uint32_t far_pages = ((pos - 512u) & ~63u) >> 6;
+    if (far_pages > 8192u) far_pages = 8192u;
+    if (far_pages <= 24u) {
+        if (tid < far_pages) out[2u + tid] = tid;
+        if (tid == 0u) { out[0] = far_pages; out[1] = far_pages; }
+        return;
+    }
+
+    constexpr uint64_t SCORE_BASE = 13u * 1024u * 256u + 65536u;
+    float *scores = partial_buf + SCORE_BASE + static_cast<uint64_t>(l) * 8192u;
+
+    __shared__ float s_val[8];
+    __shared__ uint32_t s_idx[8];
+    __shared__ uint32_t s_picked[24];
+
+    for (uint32_t r = 0u; r < 24u; ++r) {
+        float best_v = -1.0f;
+        uint32_t best_i = 0u;
+        for (uint32_t p = tid; p < far_pages; p += 256u) {
+            float v = scores[p];
+            if (v > best_v) {
+                best_v = v;
+                best_i = p;
+            }
+        }
+        for (uint32_t off = 16u; off > 0u; off >>= 1) {
+            float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
+            uint32_t oi = __shfl_xor_sync(0xFFFFFFFFu, best_i, off);
+            if (ov > best_v || (ov == best_v && oi < best_i)) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if (lane == 0u) {
+            s_val[warp_id] = best_v;
+            s_idx[warp_id] = best_i;
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            float gv = s_val[0];
+            uint32_t gi = s_idx[0];
+            for (uint32_t w = 1u; w < 8u; ++w) {
+                if (s_val[w] > gv || (s_val[w] == gv && s_idx[w] < gi)) {
+                    gv = s_val[w];
+                    gi = s_idx[w];
+                }
+            }
+            s_picked[r] = gi;
+            scores[gi] = -1.0f;
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0u) {
+        // Insertion sort 24 page IDs in ascending original order
+        for (uint32_t i = 1u; i < 24u; ++i) {
+            uint32_t key = s_picked[i];
+            uint32_t j = i;
+            while (j > 0u && s_picked[j - 1u] > key) {
+                s_picked[j] = s_picked[j - 1u];
+                --j;
+            }
+            s_picked[j] = key;
+        }
+        out[0] = 24u;
+        out[1] = far_pages;
+    }
+    __syncthreads();
+    if (tid < 24u) {
+        out[2u + tid] = s_picked[tid];
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 123: k_df_hidraft_xfer — Unified DFlash2 HiDraft Page Export (mode=1) &
+//      Delta-RoPE Install (mode=0)
+//      Per-page packed staging layout: [num_pages][5 layers][2 (K, V)][64][df_kv_heads][128] FP8.
+//      Grid: (df_kv_heads, 32 * 64, 5), Block: (128, 1, 1).
+// ---------------------------------------------------------------------------
+struct HiDraftXferEntry {
+    uint32_t orig_page;
+    uint32_t dst_vpage;
+    uint32_t ring_page;
+    uint32_t _pad;
+};
+
+struct HiDraftXferDesc {
+    uint64_t df_k_ring_va;
+    uint64_t df_v_ring_va;
+    uint64_t stage_va;
+    uint32_t df_ring_layer_stride;
+    uint32_t df_kv_heads;
+    uint32_t num_pages;
+    uint32_t mode; // 0 = install (stage -> ring + delta-RoPE on K), 1 = export (ring -> stage)
+    float rope_inv_step;
+    uint32_t _pad;
+    HiDraftXferEntry entries[32];
+};
+
+extern "C" __global__ void k_df_hidraft_xfer(const HiDraftXferDesc *__restrict__ desc) {
+    uint32_t page_i = blockIdx.y >> 6;
+    if (page_i >= desc->num_pages) return;
+    uint32_t tok = blockIdx.y & 63u;
+    uint32_t dl = blockIdx.z;
+    uint32_t kh = blockIdx.x;
+    uint32_t d = threadIdx.x;
+    uint32_t kv_heads = desc->df_kv_heads;
+    if (kh >= kv_heads) return;
+
+    uint64_t layer_page_bytes = 64ULL * static_cast<uint64_t>(kv_heads) * 128ULL;
+    uint64_t page_bytes = 5ULL * 2ULL * layer_page_bytes;
+    uint64_t stage_layer_off = static_cast<uint64_t>(page_i) * page_bytes + static_cast<uint64_t>(dl) * (2ULL * layer_page_bytes);
+    uint64_t in_page_off = (static_cast<uint64_t>(tok) * kv_heads + kh) * 128ULL + d;
+
+    HiDraftXferEntry e = desc->entries[page_i];
+    uint64_t ring_layer_off = static_cast<uint64_t>(dl) * static_cast<uint64_t>(desc->df_ring_layer_stride);
+    uint64_t ring_off = ring_layer_off + (static_cast<uint64_t>(e.ring_page * 64u + tok) * kv_heads + kh) * 128ULL + d;
+
+    uint8_t *k_ring = reinterpret_cast<uint8_t *>(desc->df_k_ring_va);
+    uint8_t *v_ring = reinterpret_cast<uint8_t *>(desc->df_v_ring_va);
+    uint8_t *stage  = reinterpret_cast<uint8_t *>(desc->stage_va);
+
+    if (desc->mode != 0u) {
+        // Export: ring -> packed per-page staging (raw coalesced FP8 copy)
+        stage[stage_layer_off + in_page_off] = __ldg(k_ring + ring_off);
+        stage[stage_layer_off + layer_page_bytes + in_page_off] = __ldg(v_ring + ring_off);
+        return;
+    }
+
+    // Install: packed per-page staging -> ring with exact delta-RoPE on K, raw copy on V
+    __shared__ float s_k[128];
+    s_k[d] = fp8_e4m3_to_f32(__ldg(stage + stage_layer_off + in_page_off));
+    uint8_t v_val = __ldg(stage + stage_layer_off + layer_page_bytes + in_page_off);
+    __syncthreads();
+
+    int32_t delta_pos = (static_cast<int32_t>(e.dst_vpage) - static_cast<int32_t>(e.orig_page)) * 64;
+    uint32_t pair = d & 63u;
+    float inv_freq = __expf(-static_cast<float>(pair * 2u) * desc->rope_inv_step);
+    constexpr double INV_TWO_PI = 0.15915494309189533577;
+    constexpr double TWO_PI     = 6.28318530717958647692;
+    double ang_d = static_cast<double>(delta_pos) * static_cast<double>(inv_freq);
+    float ang = static_cast<float>(ang_d - rint(ang_d * INV_TWO_PI) * TWO_PI);
+    float cs, sn;
+    __sincosf(ang, &sn, &cs);
+    float x0 = s_k[pair];
+    float x1 = s_k[pair + 64u];
+    float rot = (d < 64u) ? (x0 * cs - x1 * sn) : (x1 * cs + x0 * sn);
+
+    k_ring[ring_off] = f32_to_fp8_e4m3(rot);
+    v_ring[ring_off] = v_val;
 }

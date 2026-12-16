@@ -1044,14 +1044,23 @@ impl Scheduler {
             // Context-aware chunk cap scales down with cached KV length `next_idx` while decoders
             // are streaming to bound inter-token latency, or full `pf_cap` with no decoders.
             if pf_cap >= 96 && tc_avail >= 96 {
+                let want_hidraft = self.use_dflash2
+                    && self.client.hidraft_enabled()
+                    && plen >= inference::format::DF2_WINDOW as usize;
                 let tc_chunk = b0_tc_chunk_cap(
                     pf_cap,
                     next_idx,
                     has_active_decoders,
                     self.last_b0_over_budget,
                 );
+                let tc_chunk = if want_hidraft {
+                    tc_chunk.min(inference::format::DF2_WINDOW as usize)
+                } else {
+                    tc_chunk
+                };
                 let end = next_idx + tc_avail.min(tc_chunk);
-                let skip_df = target_end.saturating_sub(end) > inference::format::DF2_WINDOW as usize;
+                let skip_df = !want_hidraft
+                    && target_end.saturating_sub(end) > inference::format::DF2_WINDOW as usize;
                 match self.client.step_slot_pf_large(
                     &self.model,
                     aj.slot_id,

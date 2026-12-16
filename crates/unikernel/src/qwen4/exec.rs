@@ -4,9 +4,10 @@ use chaos::gb202::exec::ExecError;
 use chaos::gb202::runtime::GraphSlice;
 use chaos::kprintln;
 use chaos::pci::MmioRegion;
-use inference::format::DF2_NUM_LAYERS;
+use inference::format::{DF2_NUM_LAYERS, DF2_RING_CAP};
 use inference::kernels::{
-    GdnSnapDesc, MAX_BATCH_SLOTS, MbBatchDesc, PREFILL_MAX_BATCH, df, param_bytes, scratch,
+    GdnSnapDesc, HiDraftXferDesc, HiDraftXferEntry, MAX_BATCH_SLOTS, MbBatchDesc,
+    PREFILL_MAX_BATCH, df, param_bytes, scratch,
 };
 use inference::kv_pool::{KV_BLOCK_BYTES, KV_BLOCK_TOKENS, KV_INVALID_BLOCK, KvPoolError};
 
@@ -609,7 +610,7 @@ impl Qwen4Engine {
         draft_ids: &[[u32; 7]; MAX_BATCH_SLOTS],
         k_blk: u32,
         use_t1: bool,
-    ) -> Result<([u32; MAX_BATCH_SLOTS], [[u32; 8]; MAX_BATCH_SLOTS], u64), ExecError> {
+    ) -> Result<([u32; MAX_BATCH_SLOTS], [[u32; 8]; MAX_BATCH_SLOTS], [[u32; 26]; MAX_BATCH_SLOTS], u64), ExecError> {
         let hdr = self.header.ok_or(ExecError::MissingStaticInfo)?;
         let pair_sz = hdr.pair_bytes();
         let l_cnt = lane_slots.len();
@@ -675,6 +676,21 @@ impl Qwen4Engine {
 
         let mut raw = [0u8; PREFILL_MAX_BATCH * 4];
         self.rt.download_vram_dma(bar0, bar1, self.df_va + df::OUT_ARGMAX, &mut raw)?;
+        let any_far = lane_slots
+            .iter()
+            .any(|&sid| self.active_slots[sid as usize].pos >= 2048);
+        let mut hidraft_sels = [[0u32; 26]; MAX_BATCH_SLOTS];
+        if any_far {
+            let mut hraw = [0u8; MAX_BATCH_SLOTS * 32 * 4];
+            self.rt.download_vram_dma(bar0, bar1, self.df_va + df::HIDRAFT_SEL, &mut hraw)?;
+            for li in 0..l_cnt {
+                let base = li * 32 * 4;
+                for i in 0..26 {
+                    let o = base + i * 4;
+                    hidraft_sels[li][i] = u32::from_le_bytes(hraw[o..o + 4].try_into().unwrap());
+                }
+            }
+        }
 
         let mut acc_lens = [0u32; MAX_BATCH_SLOTS];
         let mut out_toks = [[0u32; 8]; MAX_BATCH_SLOTS];
@@ -700,7 +716,128 @@ impl Qwen4Engine {
                 self.pos = self.active_slots[0].pos;
             }
         }
-        Ok((acc_lens, out_toks, dt_total))
+        Ok((acc_lens, out_toks, hidraft_sels, dt_total))
+    }
+
+    #[inline]
+    pub fn hidraft_page_bytes(&self) -> usize {
+        (DF2_NUM_LAYERS as usize) * 2 * 64 * (self.df_kv_heads as usize) * 128
+    }
+
+    /// Export `num_pages` (`1..=32`) contiguous DFlash2 64-token pages starting at `start_page`
+    /// from active slot `slot_id`'s `(k_ring, v_ring)` into packed per-page `dst_buf`.
+    pub fn hidraft_export_pages(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot_id: u32,
+        start_page: u32,
+        num_pages: u32,
+        dst_buf: &mut [u8],
+    ) -> Result<(u32, u64), ExecError> {
+        let sid = slot_id as usize;
+        let ring_pages = DF2_RING_CAP / 64;
+        if !self.graph_ready
+            || !self.df_enabled
+            || sid >= self.num_active_slots
+            || !self.active_slots[sid].allocated
+            || num_pages == 0
+            || num_pages > 32
+        {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let page_bytes = self.hidraft_page_bytes();
+        let total_bytes = (num_pages as usize).saturating_mul(page_bytes);
+        if total_bytes == 0 || dst_buf.len() < total_bytes {
+            return Err(ExecError::DmaOutOfMemory);
+        }
+        let sl = self.active_slots[sid];
+        let mut entries = [HiDraftXferEntry::default(); 32];
+        for i in 0..(num_pages as usize) {
+            let p = start_page.wrapping_add(i as u32);
+            entries[i] = HiDraftXferEntry {
+                orig_page: p,
+                dst_vpage: p,
+                ring_page: p % ring_pages,
+                _pad: 0,
+            };
+        }
+        let desc = HiDraftXferDesc {
+            df_k_ring_va: sl.df_k_ring_va,
+            df_v_ring_va: sl.df_v_ring_va,
+            stage_va: self.df_va + df::GDN_SAVE_CONV_IN,
+            df_ring_layer_stride: self.df_ring_layer_stride as u32,
+            df_kv_heads: self.df_kv_heads,
+            num_pages,
+            mode: 1,
+            rope_inv_step: self.df_rope_inv_step,
+            _pad: 0,
+            entries,
+        };
+        let t0 = chaos::time::now_ns();
+        self.rt.upload_vram_dma(bar0, bar1, self.df_va + df::HIDRAFT_DESC, param_bytes(&desc))?;
+        let _ = self.rt.submit_slices_and_wait(bar0, bar1, &[self.hidraft_xfer_slice], 500_000_000)?;
+        self.rt.download_vram_dma(
+            bar0,
+            bar1,
+            self.df_va + df::GDN_SAVE_CONV_IN,
+            &mut dst_buf[..total_bytes],
+        )?;
+        Ok((total_bytes as u32, chaos::time::now_ns().saturating_sub(t0)))
+    }
+
+    /// Install `entries.len()` (`1..=32`) packed DFlash2 64-token pages from `page_data` into
+    /// active slot `slot_id`'s `(k_ring, v_ring)` with exact `delta-RoPE` on `K`.
+    pub fn hidraft_install_pages(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot_id: u32,
+        entries_in: &[HiDraftXferEntry],
+        page_data: &[u8],
+    ) -> Result<u64, ExecError> {
+        let sid = slot_id as usize;
+        let n = entries_in.len();
+        if !self.graph_ready
+            || !self.df_enabled
+            || sid >= self.num_active_slots
+            || !self.active_slots[sid].allocated
+            || n == 0
+            || n > 32
+        {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let page_bytes = self.hidraft_page_bytes();
+        let total_bytes = n.saturating_mul(page_bytes);
+        if total_bytes == 0 || page_data.len() < total_bytes {
+            return Err(ExecError::DmaOutOfMemory);
+        }
+        let sl = self.active_slots[sid];
+        let mut entries = [HiDraftXferEntry::default(); 32];
+        entries[..n].copy_from_slice(entries_in);
+        let desc = HiDraftXferDesc {
+            df_k_ring_va: sl.df_k_ring_va,
+            df_v_ring_va: sl.df_v_ring_va,
+            stage_va: self.df_va + df::GDN_SAVE_CONV_IN,
+            df_ring_layer_stride: self.df_ring_layer_stride as u32,
+            df_kv_heads: self.df_kv_heads,
+            num_pages: n as u32,
+            mode: 0,
+            rope_inv_step: self.df_rope_inv_step,
+            _pad: 0,
+            entries,
+        };
+        let t0 = chaos::time::now_ns();
+        self.rt.upload_vram_dma_batch(
+            bar0,
+            bar1,
+            &[
+                (self.df_va + df::HIDRAFT_DESC, param_bytes(&desc)),
+                (self.df_va + df::GDN_SAVE_CONV_IN, &page_data[..total_bytes]),
+            ],
+        )?;
+        let _ = self.rt.submit_slices_and_wait(bar0, bar1, &[self.hidraft_xfer_slice], 500_000_000)?;
+        Ok(chaos::time::now_ns().saturating_sub(t0))
     }
 
     /// Unified CE DMA transfer of non-KV recurrent/ring state (GDN/PLE/DFlash2) between an

@@ -5,7 +5,7 @@ use core::mem::size_of;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHQ4KERN";
 pub const KERNEL_VERSION: u32 = 1;
-pub const NUM_KERNELS: usize = 121;
+pub const NUM_KERNELS: usize = 124;
 pub const PREFILL_MAX_BATCH: usize = 32;
 pub const MAX_BATCH_SLOTS: usize = 8;
 
@@ -44,6 +44,8 @@ pub const STEP_MODE_CACHE_IMPORT_BEGIN: u32 = 22;
 pub const STEP_MODE_CACHE_IMPORT_CHUNK: u32 = 23;
 pub const STEP_MODE_CACHE_EVICT: u32 = 24;
 pub const STEP_MODE_SET_CLK_OFFSETS: u32 = 25;
+pub const STEP_MODE_HIDRAFT_EXPORT: u32 = 26;
+pub const STEP_MODE_HIDRAFT_INSTALL: u32 = 27;
 
 /// Canonical kernel indices matching `tools/build_kernels.py` `KERNEL_NAMES`.
 #[repr(usize)]
@@ -170,6 +172,9 @@ pub enum KernelId {
     BGdnOutProjNvfp4Hc = 118,
     PfNvfp4Gemm = 119,
     PGdnChunk64RecurV48 = 120,
+    QsaHiDraftScore = 121,
+    HiDraftTopk24 = 122,
+    DfHiDraftXfer = 123,
 }
 
 impl KernelId {
@@ -499,6 +504,8 @@ pub mod df {
     pub const DRAFT_ROW_IDS: u64 = 0x0B70_0000;    // 256 KiB  [42048] U32 (40960 base + 64 spec + 1024 ctx ring)
     pub const PAIR_DOTS: u64 = 0x0B74_0000;        // 16 KiB   [7, 16, 16] F32
     pub const ANCHOR_BF16: u64 = 0x0B75_0000;      // 64 KiB   [8, <=2560] BF16 (up to 8 anchors for MB-DF2)
+    pub const HIDRAFT_SEL: u64 = 0x0B76_0000;      // 4 KiB    [8, 32] U32 ([count, far_pages, pages[0..24]])
+    pub const HIDRAFT_DESC: u64 = 0x0B76_1000;     // 4 KiB    HiDraftXferDesc for k_df_hidraft_xfer
 }
 
 #[inline]
@@ -2082,4 +2089,61 @@ pub struct PPfNvfp4Gemm {
     pub k: u32,
     pub hc_combine: u32,
     pub scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PQsaHiDraftScore {
+    pub partial_buf: u64,
+    pub q: u64,
+    pub kv_pool: u64,
+    pub block_table: u64,
+    pub pos_ptr: u64,
+    pub batch_ptr: u64,
+    pub verify_mode_ptr: u64,
+    pub desc: u64,
+    pub qsa_idx: u32,
+    pub max_blocks: u32,
+    pub q_heads: u32,
+    pub q_per_kv: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PHiDraftTopk24 {
+    pub sel_out: u64,
+    pub partial_buf: u64,
+    pub pos_ptr: u64,
+    pub verify_mode_ptr: u64,
+    pub desc: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct HiDraftXferEntry {
+    pub orig_page: u32,
+    pub dst_vpage: u32,
+    pub ring_page: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HiDraftXferDesc {
+    pub df_k_ring_va: u64,
+    pub df_v_ring_va: u64,
+    pub stage_va: u64,
+    pub df_ring_layer_stride: u32,
+    pub df_kv_heads: u32,
+    pub num_pages: u32,
+    pub mode: u32,
+    pub rope_inv_step: f32,
+    pub _pad: u32,
+    pub entries: [HiDraftXferEntry; 32],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PDfHiDraftXfer {
+    pub desc: u64,
 }

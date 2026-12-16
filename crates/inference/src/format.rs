@@ -23,7 +23,7 @@ pub const LOOP_FLAG_DELTA_RMS_MATCH: u32 = 1 << 1;
 pub const DF2_NUM_LAYERS: usize = 5;
 pub const DF2_NUM_TAPS: usize = 5;
 pub const DF2_WINDOW: u32 = 2048;
-pub const DF2_RING_CAP: u32 = 2112;
+pub const DF2_RING_CAP: u32 = 2176;
 /// `DFlash2Offsets.flags` bit 0: draft block attention is bidirectional (`is_causal: false`).
 pub const DF2_FLAG_NON_CAUSAL: u32 = 1 << 0;
 /// `DFlash2Offsets.flags` bit 1: tap 4-stream HC mean at end of completed layer `li == tl`

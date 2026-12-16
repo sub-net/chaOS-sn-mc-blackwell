@@ -146,6 +146,9 @@ KERNEL_NAMES = [
     "k_b_gdn_out_proj_nvfp4_hc",
     "k_pf_nvfp4_gemm",
     "k_p_gdn_chunk64_recur_v48",
+    "k_qsa_hidraft_score",
+    "k_hidraft_topk24",
+    "k_df_hidraft_xfer",
 ]
 
 

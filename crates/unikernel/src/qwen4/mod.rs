@@ -21,8 +21,8 @@ use inference::format::{DF2_NUM_LAYERS, LOOP_MAX_PASSES, ModelHeader};
 use inference::kernels::{
     DF2_DRAFT_VOCAB_N, KernelBundle, KernelId, KernelMeta, MAX_BATCH_SLOTS, MbBatchDesc,
     NUM_KERNELS, PREFILL_MAX_BATCH, PBBf16Gemm, PBI8Gemm, PBInitResHc, PBNvfp4Gemm1W,
-    PBNvfp4Swiglu1W, PBQuantI8, PBf16Matvec, PGdnSSnapFp8, PHcNorm, PI8Matvec, PInitResHc,
-    PQuantI8ToNvfp4, df, param_bytes, scratch, vis,
+    PBNvfp4Swiglu1W, PBQuantI8, PBf16Matvec, PDfHiDraftXfer, PGdnSSnapFp8, PHcNorm, PI8Matvec,
+    PInitResHc, PQuantI8ToNvfp4, df, param_bytes, scratch, vis,
 };
 use inference::kv_pool::{
     KV_BLOCK_BYTES, KV_BLOCK_SHIFT, KV_BLOCK_TOKENS, KV_NVFP4_ROW_BYTES, KvBlockPool, KvPoolConfig,
@@ -301,6 +301,10 @@ pub struct Qwen4Engine {
     pf_large_body_t1: GraphSlice,
     pf_large_df_commit: GraphSlice,
     gdn_s_snap_slice: GraphSlice,
+    hidraft_xfer_slice: GraphSlice,
+    mid_qsa_layer: usize,
+    df_kv_heads: u32,
+    df_rope_inv_step: f32,
     gpu_fault_count: u64,
     vis_enabled: bool,
     vis_out_hidden: usize,
@@ -435,6 +439,10 @@ impl Qwen4Engine {
             pf_large_body_t1: GraphSlice::default(),
             pf_large_df_commit: GraphSlice::default(),
             gdn_s_snap_slice: GraphSlice::default(),
+            hidraft_xfer_slice: GraphSlice::default(),
+            mid_qsa_layer: usize::MAX,
+            df_kv_heads: 0,
+            df_rope_inv_step: 0.0,
             gpu_fault_count: 0,
             vis_enabled: false,
             vis_out_hidden: 0,
@@ -1606,7 +1614,7 @@ impl Qwen4Engine {
         };
 
         let s = self.begin_pdl_slice();
-        self.record_b_qsa_attn(hdr, l_qsa, 0, None)?;
+        self.record_b_qsa_attn(hdr, l_qsa, 0, None, false)?;
         let qsa = self.end_pdl_slice(s)?;
 
         let s = self.begin_pdl_slice();
@@ -1877,6 +1885,23 @@ impl Qwen4Engine {
         }
 
         let df = DfConfig::from_header(hdr);
+        self.df_kv_heads = df.kv_heads;
+        self.df_rope_inv_step = df.rope_inv_step;
+        {
+            let mut qsa_layers = [0usize; 64];
+            let mut n_qsa_phys = 0usize;
+            for li in 0..(hdr.num_layers as usize).min(64) {
+                if hdr.is_full_attn(li) {
+                    qsa_layers[n_qsa_phys] = li;
+                    n_qsa_phys += 1;
+                }
+            }
+            self.mid_qsa_layer = if n_qsa_phys > 0 {
+                qsa_layers[n_qsa_phys / 2]
+            } else {
+                usize::MAX
+            };
+        }
         if self.df_enabled {
             self.init_df2_vocab_and_nvfp4(bar0, bar1, hdr, df)?;
         }
@@ -1940,6 +1965,19 @@ impl Qwen4Engine {
                 true,
             )?;
             self.gdn_s_snap_slice = self.rt.end_graph_slice(snap_start);
+        }
+        if self.df_enabled {
+            let hd_start = self.rt.begin_graph_slice();
+            self.push_k(
+                KernelId::DfHiDraftXfer,
+                [df.kv_heads, 32 * 64, DF2_NUM_LAYERS as u32],
+                [128, 1, 1],
+                &PDfHiDraftXfer {
+                    desc: db + df::HIDRAFT_DESC,
+                },
+                true,
+            )?;
+            self.hidraft_xfer_slice = self.rt.end_graph_slice(hd_start);
         }
 
         // --- High-Throughput Tensor Core Large-Batch Prefill Graphs (B <= pf.cap, T=loop_depth + optional dual T=1) ---

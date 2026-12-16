@@ -779,10 +779,14 @@ fn ipc_poll_loop(
                                         draft_ids[i] = u32::from_le_bytes(bulk[o..o + 4].try_into().unwrap());
                                     }
                                     match eng.step_verify(bar0, bar1.as_ref(), &bulk[..byte_len], arg0, &draft_ids) {
-                                        Ok((accept_len, toks, gpu_ns)) => {
-                                            if let Some(out_bulk) = shm_bulk_slice_mut(shm, 64) {
+                                        Ok((accept_len, toks, hidraft_sel, gpu_ns)) => {
+                                            if let Some(out_bulk) = shm_bulk_slice_mut(shm, 64 + 26 * 4) {
                                                 for i in 0..16 {
                                                     out_bulk[i * 4..i * 4 + 4].copy_from_slice(&toks[i].to_le_bytes());
+                                                }
+                                                for i in 0..26 {
+                                                    let o = 64 + i * 4;
+                                                    out_bulk[o..o + 4].copy_from_slice(&hidraft_sel[i].to_le_bytes());
                                                 }
                                             }
                                             let mut out = [0u8; 12];
@@ -1046,6 +1050,90 @@ fn ipc_poll_loop(
                                 out[24..28].copy_from_slice(&(r.mclk_min_khz as u32).to_le_bytes());
                                 out[28..32].copy_from_slice(&(r.mclk_max_khz as u32).to_le_bytes());
                                 push_reply(shm, Message::new(MsgType::ModelAck, msg.seq, &out));
+                            }
+                            inference::kernels::STEP_MODE_HIDRAFT_EXPORT => {
+                                if p.len() < 16 {
+                                    send_error(shm, msg.seq, 41);
+                                } else {
+                                    let start_page = u32::from_le_bytes(p[8..12].try_into().unwrap());
+                                    let num_pages = u32::from_le_bytes(p[12..16].try_into().unwrap());
+                                    let need = (num_pages as usize).saturating_mul(eng.hidraft_page_bytes());
+                                    let Some(dst_buf) = shm_bulk_slice_mut(shm, need) else {
+                                        send_error(shm, msg.seq, 41);
+                                        continue;
+                                    };
+                                    match eng.hidraft_export_pages(
+                                        bar0,
+                                        bar1.as_ref(),
+                                        arg0,
+                                        start_page,
+                                        num_pages,
+                                        dst_buf,
+                                    ) {
+                                        Ok((written, dma_ns)) => {
+                                            let mut out = [0u8; 12];
+                                            out[0..4].copy_from_slice(&written.to_le_bytes());
+                                            out[4..12].copy_from_slice(&dma_ns.to_le_bytes());
+                                            push_reply(shm, Message::new(MsgType::ModelAck, msg.seq, &out));
+                                        }
+                                        Err(err) => {
+                                            kprintln!(
+                                                "[q4]   HiDraftExport slot={} start={} n={} failed: {:?}",
+                                                arg0, start_page, num_pages, err
+                                            );
+                                            send_error(shm, msg.seq, 42);
+                                        }
+                                    }
+                                }
+                            }
+                            inference::kernels::STEP_MODE_HIDRAFT_INSTALL => {
+                                if p.len() < 12 {
+                                    send_error(shm, msg.seq, 43);
+                                } else {
+                                    let num_pages = u32::from_le_bytes(p[8..12].try_into().unwrap()) as usize;
+                                    let hdr_bytes = num_pages.saturating_mul(16);
+                                    let data_bytes = num_pages.saturating_mul(eng.hidraft_page_bytes());
+                                    let tot = hdr_bytes.saturating_add(data_bytes);
+                                    if num_pages == 0 || num_pages > 32 {
+                                        send_error(shm, msg.seq, 43);
+                                        continue;
+                                    }
+                                    let Some(src_buf) = shm_bulk_slice(shm, tot) else {
+                                        send_error(shm, msg.seq, 43);
+                                        continue;
+                                    };
+                                    let mut entries = [inference::kernels::HiDraftXferEntry::default(); 32];
+                                    for i in 0..num_pages {
+                                        let o = i * 16;
+                                        entries[i] = inference::kernels::HiDraftXferEntry {
+                                            orig_page: u32::from_le_bytes(src_buf[o..o + 4].try_into().unwrap()),
+                                            dst_vpage: u32::from_le_bytes(src_buf[o + 4..o + 8].try_into().unwrap()),
+                                            ring_page: u32::from_le_bytes(src_buf[o + 8..o + 12].try_into().unwrap()),
+                                            _pad: 0,
+                                        };
+                                    }
+                                    match eng.hidraft_install_pages(
+                                        bar0,
+                                        bar1.as_ref(),
+                                        arg0,
+                                        &entries[..num_pages],
+                                        &src_buf[hdr_bytes..tot],
+                                    ) {
+                                        Ok(dma_ns) => {
+                                            push_reply(
+                                                shm,
+                                                Message::new(MsgType::ModelAck, msg.seq, &dma_ns.to_le_bytes()),
+                                            );
+                                        }
+                                        Err(err) => {
+                                            kprintln!(
+                                                "[q4]   HiDraftInstall slot={} n={} failed: {:?}",
+                                                arg0, num_pages, err
+                                            );
+                                            send_error(shm, msg.seq, 44);
+                                        }
+                                    }
+                                }
                             }
                             inference::kernels::STEP_MODE_SLOT_RESET => {
                                 let temp = if p.len() >= 12 {
@@ -1317,13 +1405,19 @@ fn ipc_poll_loop(
                                         None
                                     };
                                     match step_res {
-                                        Some(Ok((acc_lens, out_toks, gpu_ns))) => {
-                                            let obulk_len = inference::kernels::MAX_BATCH_SLOTS * 8 * 4;
+                                        Some(Ok((acc_lens, out_toks, hidraft_sels, gpu_ns))) => {
+                                            let toks_len = inference::kernels::MAX_BATCH_SLOTS * 8 * 4;
+                                            let hd_len = inference::kernels::MAX_BATCH_SLOTS * 26 * 4;
+                                            let obulk_len = toks_len + hd_len;
                                             if let Some(obulk) = shm_bulk_slice_mut(shm, obulk_len) {
                                                 for li in 0..inference::kernels::MAX_BATCH_SLOTS {
                                                     for t in 0..8 {
                                                         let o = (li * 8 + t) * 4;
                                                         obulk[o..o + 4].copy_from_slice(&out_toks[li][t].to_le_bytes());
+                                                    }
+                                                    for i in 0..26 {
+                                                        let o = toks_len + (li * 26 + i) * 4;
+                                                        obulk[o..o + 4].copy_from_slice(&hidraft_sels[li][i].to_le_bytes());
                                                     }
                                                 }
                                                 let mut out = [0u8; inference::kernels::MAX_BATCH_SLOTS * 4 + 8];

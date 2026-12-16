@@ -9,11 +9,11 @@ use inference::kernels::{
     PBMoeNvfp4DownHc, PBMoeNvfp4GateUp, PBMoeRouterTopk8, PPMoeAddHc, PPMoeGroupCsr,
     PBPleFused, PBQsaGqaPrefill, PBQsaQkRopeCache, PBQsaQkvProj, PBSharedGateUpSilu, PBTapCopy,
     PBf16MatvecHcCombine, PBf16ToF32, PGdnConvSilu, PGdnDeltaRule, PGdnInProj, PHcDownInject,
-    PHcNorm, PHcUpMix, PInitResHc, PLoopCopyHc, PLoopEntryFinish, PLoopEntryPrep,
+    PHcNorm, PHcUpMix, PHiDraftTopk24, PInitResHc, PLoopCopyHc, PLoopEntryFinish, PLoopEntryPrep,
     PLoopMixerFinish, PLoopMixerStage1, PLoopMixerStage2, PLoraDownR16, PLoraUpAddR16, PMbArgmaxS1, PMbGdnConvSilu,
     PMbGdnDeltaRule, PMbPleFused, PMbQsaGqaDecode, PMbQsaQkRopeCache, PMoeNvfp4DownHc,
-    PMoeNvfp4GateUp, PMoeRouterTopk8, PPleFused, PQsaGqaDecode, PQsaQkRopeCache, PQsaQkvProj,
-    PSampleStage1, PSampleStage2, PSharedGateUpSilu, df, scratch,
+    PMoeNvfp4GateUp, PMoeRouterTopk8, PPleFused, PQsaGqaDecode, PQsaHiDraftScore, PQsaQkRopeCache,
+    PQsaQkvProj, PSampleStage1, PSampleStage2, PSharedGateUpSilu, df, scratch,
 };
 
 use super::{Qwen4Engine, inv_sqrt_f32};
@@ -896,6 +896,7 @@ impl Qwen4Engine {
         l: &LayerOffsets,
         qsa_idx: u64,
         lora: Option<&LoopLayerLoraOffsets>,
+        score_hidraft: bool,
     ) -> Result<(), ExecError> {
         let wb = self.weights_va;
         let sb = self.scratch_va;
@@ -967,6 +968,41 @@ impl Qwen4Engine {
             },
             true,
         )?;
+        if score_hidraft {
+            self.push_k(
+                KernelId::QsaHiDraftScore,
+                [128, 1, 1],
+                [256, 1, 1],
+                &PQsaHiDraftScore {
+                    partial_buf: sb + scratch::QSA_SPLIT_PARTIAL,
+                    q: sb + scratch::B_Z_BUF,
+                    kv_pool: self.kv_pool_va,
+                    block_table: layer_bt_va,
+                    pos_ptr: sb + scratch::SCALAR_POS,
+                    batch_ptr: bp,
+                    verify_mode_ptr: sb + scratch::SCALAR_VERIFY_MODE,
+                    desc: 0,
+                    qsa_idx: qsa_idx as u32,
+                    max_blocks,
+                    q_heads,
+                    q_per_kv,
+                },
+                true,
+            )?;
+            self.push_k(
+                KernelId::HiDraftTopk24,
+                [1, 1, 1],
+                [256, 1, 1],
+                &PHiDraftTopk24 {
+                    sel_out: self.df_va + df::HIDRAFT_SEL,
+                    partial_buf: sb + scratch::QSA_SPLIT_PARTIAL,
+                    pos_ptr: sb + scratch::SCALAR_POS,
+                    verify_mode_ptr: sb + scratch::SCALAR_VERIFY_MODE,
+                    desc: 0,
+                },
+                true,
+            )?;
+        }
         self.push_b_gemm_hc_combine(hdr, wb + l.attn[3], q_dim, 8, false, lora)
     }
 
@@ -1217,6 +1253,7 @@ impl Qwen4Engine {
         l: &LayerOffsets,
         qsa_idx: u32,
         lora: Option<&LoopLayerLoraOffsets>,
+        score_hidraft: bool,
     ) -> Result<(), ExecError> {
         let wb = self.weights_va;
         let sb = self.scratch_va;
@@ -1274,6 +1311,41 @@ impl Qwen4Engine {
             &mb_gqa_params,
             true,
         )?;
+        if score_hidraft {
+            self.push_k(
+                KernelId::QsaHiDraftScore,
+                [128, MAX_BATCH_SLOTS as u32, 1],
+                [256, 1, 1],
+                &PQsaHiDraftScore {
+                    partial_buf: sb + scratch::QSA_SPLIT_PARTIAL,
+                    q: sb + scratch::B_Z_BUF,
+                    kv_pool: 0,
+                    block_table: 0,
+                    pos_ptr: 0,
+                    batch_ptr: 0,
+                    verify_mode_ptr: 0,
+                    desc,
+                    qsa_idx,
+                    max_blocks: 0,
+                    q_heads,
+                    q_per_kv,
+                },
+                true,
+            )?;
+            self.push_k(
+                KernelId::HiDraftTopk24,
+                [MAX_BATCH_SLOTS as u32, 1, 1],
+                [256, 1, 1],
+                &PHiDraftTopk24 {
+                    sel_out: self.df_va + df::HIDRAFT_SEL,
+                    partial_buf: sb + scratch::QSA_SPLIT_PARTIAL,
+                    pos_ptr: 0,
+                    verify_mode_ptr: 0,
+                    desc,
+                },
+                true,
+            )?;
+        }
         self.push_b_gemm_hc_combine(hdr, wb + l.attn[3], q_dim, 8, false, lora)
     }
 
@@ -1768,9 +1840,10 @@ impl Qwen4Engine {
             }
             *gdn_idx += 1;
         } else {
+            let score_hidraft = self.df_enabled && is_final_pass && li == self.mid_qsa_layer;
             match kind {
-                BatchLayerKind::Prefill => self.record_b_qsa_attn(hdr, l, *qsa_idx, lora)?,
-                BatchLayerKind::MultiBatch => self.record_mb_qsa_attn(hdr, l, *qsa_idx as u32, lora)?,
+                BatchLayerKind::Prefill => self.record_b_qsa_attn(hdr, l, *qsa_idx, lora, score_hidraft)?,
+                BatchLayerKind::MultiBatch => self.record_mb_qsa_attn(hdr, l, *qsa_idx as u32, lora, score_hidraft)?,
             }
             *qsa_idx += 1;
         }

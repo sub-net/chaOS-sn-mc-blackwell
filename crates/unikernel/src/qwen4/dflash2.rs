@@ -1012,7 +1012,7 @@ impl Qwen4Engine {
         pairs_bytes: &[u8],
         batch: u32,
         draft_ids: &[u32; 15],
-    ) -> Result<(u32, [u32; 16], u64), ExecError> {
+    ) -> Result<(u32, [u32; 16], [u32; 26], u64), ExecError> {
         let hdr = self.header.ok_or(ExecError::MissingStaticInfo)?;
         if !self.graph_ready || !self.df_enabled || batch < 2 || batch > 16 {
             return Err(ExecError::MissingStaticInfo);
@@ -1069,6 +1069,14 @@ impl Qwen4Engine {
 
         let mut raw = [0u8; 64];
         self.rt.download_vram_dma(bar0, bar1, self.df_va + df::OUT_ARGMAX, &mut raw)?;
+        let mut hidraft_sel = [0u32; 26];
+        if self.pos >= 2048 {
+            let mut hraw = [0u8; 26 * 4];
+            self.rt.download_vram_dma(bar0, bar1, self.df_va + df::HIDRAFT_SEL, &mut hraw)?;
+            for i in 0..26 {
+                hidraft_sel[i] = u32::from_le_bytes(hraw[i * 4..i * 4 + 4].try_into().unwrap());
+            }
+        }
         let mut target_toks = [0u32; 16];
         for i in 0..16 {
             let raw_tok = u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
@@ -1089,6 +1097,6 @@ impl Qwen4Engine {
         for &tok in &target_toks[..(accept_len as usize).min(16)] {
             self.queue_df_ctx_token(tok);
         }
-        Ok((accept_len, target_toks, dt_total))
+        Ok((accept_len, target_toks, hidraft_sel, dt_total))
     }
 }
