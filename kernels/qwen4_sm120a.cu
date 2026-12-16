@@ -298,6 +298,17 @@ __device__ __forceinline__ __half2 ue4m3x2_to_h2(uint16_t u8_pair) {
     return *reinterpret_cast<const __half2 *>(&h2_bits);
 }
 
+// Native sm_120a 4x FP8 E4M3FN -> 4x IEEE FP16 (2 x u32 half2 pairs)
+__device__ __forceinline__ void e4m3x4_to_f16x4(uint32_t w, uint32_t &lo, uint32_t &hi) {
+    asm("{\n\t"
+        ".reg .b16 b0, b1;\n\t"
+        "mov.b32 {b0, b1}, %2;\n\t"
+        "cvt.rn.f16x2.e4m3x2 %0, b0;\n\t"
+        "cvt.rn.f16x2.e4m3x2 %1, b1;\n\t"
+        "}"
+        : "=r"(lo), "=r"(hi) : "r"(w));
+}
+
 // Engine-native NVFP4 K/Q row writer: 128 B packed e2m1x2 + 16 B UE4M3 block-16 scales (144 B/row).
 __device__ __forceinline__ void store_kv_nvfp4_k_row(
     uint8_t *__restrict__ row,
@@ -5018,8 +5029,8 @@ extern "C" __global__ void k_df_conv2_post_add(
 
 __device__ __forceinline__ void df_qk_rope_ring_impl(
     float *__restrict__ q_out,
-    uint16_t *__restrict__ k_ring,
-    uint16_t *__restrict__ v_ring,
+    uint8_t *__restrict__ k_ring,
+    uint8_t *__restrict__ v_ring,
     const float *__restrict__ q_in,
     const float *__restrict__ k_in,
     const float *__restrict__ v_in,
@@ -5080,15 +5091,15 @@ __device__ __forceinline__ void df_qk_rope_ring_impl(
         uint32_t kh = (has_q != 0u) ? (h - df_q_heads) : h;
         uint32_t slot = pos % 2112u;
         uint64_t ring_idx = (static_cast<uint64_t>(slot) * df_kv_heads + kh) * 128u + d;
-        k_ring[ring_idx] = f32_to_bf16(rot);
-        v_ring[ring_idx] = f32_to_bf16(v_in[static_cast<uint64_t>(bi) * kv_dim + kh * 128u + d]);
+        k_ring[ring_idx] = f32_to_fp8_e4m3(rot);
+        v_ring[ring_idx] = f32_to_fp8_e4m3(v_in[static_cast<uint64_t>(bi) * kv_dim + kh * 128u + d]);
     }
 }
 
 extern "C" __global__ void k_df_qk_rope_ring(
     float *__restrict__ q_out,
-    uint16_t *__restrict__ k_ring,
-    uint16_t *__restrict__ v_ring,
+    uint8_t *__restrict__ k_ring,
+    uint8_t *__restrict__ v_ring,
     const float *__restrict__ q_in,
     const float *__restrict__ k_in,
     const float *__restrict__ v_in,
@@ -5111,8 +5122,8 @@ extern "C" __global__ void k_df_qk_rope_ring(
     if (has_q == 0u && B > 2048u && b < (B - 2048u)) return;
     if (desc != nullptr) {
         uint64_t l_off = static_cast<uint64_t>(df_layer_idx) * static_cast<uint64_t>(df_ring_layer_stride);
-        k_ring = reinterpret_cast<uint16_t *>(desc->df_k_ring_base[0] + l_off);
-        v_ring = reinterpret_cast<uint16_t *>(desc->df_v_ring_base[0] + l_off);
+        k_ring = reinterpret_cast<uint8_t *>(desc->df_k_ring_base[0] + l_off);
+        v_ring = reinterpret_cast<uint8_t *>(desc->df_v_ring_base[0] + l_off);
     }
     df_qk_rope_ring_impl(
         q_out, k_ring, v_ring, q_in, k_in, v_in, q_norm_w, k_norm_w,
@@ -5165,10 +5176,11 @@ __device__ __forceinline__ void df_window_gqa_stage2(
 }
 
 __device__ __forceinline__ void df_window_gqa_stage1(
+    float *__restrict__ attn_out,
     float *__restrict__ partial_buf,
     const float *__restrict__ q,
-    const uint16_t *__restrict__ k_ring,
-    const uint16_t *__restrict__ v_ring,
+    const uint8_t *__restrict__ k_ring,
+    const uint8_t *__restrict__ v_ring,
     uint16_t (&s_Q)[64][128],
     uint16_t (&s_kv)[32][128],
     uint32_t kh,
@@ -5182,6 +5194,7 @@ __device__ __forceinline__ void df_window_gqa_stage1(
     uint32_t q_tile_len,
     uint32_t p_start,
     uint32_t p_end,
+    uint32_t eff_splits,
     uint32_t max_splits,
     uint32_t sk
 ) {
@@ -5207,7 +5220,7 @@ __device__ __forceinline__ void df_window_gqa_stage1(
                 uint32_t bi = bi_base + (qi / q_per_kv);
                 uint32_t h = h_base + (qi % q_per_kv);
                 float qv = q[static_cast<uint64_t>(bi) * q_dim + h * 128u + c] * 0.08838834764831845f;
-                s_Q[qr][sc] = f32_to_bf16(qv);
+                s_Q[qr][sc] = __half_as_ushort(__float2half_rn(qv));
             } else {
                 s_Q[qr][sc] = 0u;
             }
@@ -5253,22 +5266,39 @@ __device__ __forceinline__ void df_window_gqa_stage1(
         o_acc[ni][0] = 0.0f; o_acc[ni][1] = 0.0f; o_acc[ni][2] = 0.0f; o_acc[ni][3] = 0.0f;
     }
 
+    auto pack_p2 = [](float a, float b) -> uint32_t {
+        __half2 h = __floats2half2_rn(a, b);
+        return *reinterpret_cast<const uint32_t *>(&h);
+    };
+
     #pragma unroll 1
     for (uint32_t p0 = p_start; p0 < p_end; p0 += 32u) {
+        // Load 32x128 FP8 E4M3 K tile (4 KiB = 2x LDG.128/thread) -> hardware F2FP -> XOR-swizzled FP16 s_kv
         #pragma unroll
-        for (uint32_t u = 0u; u < 4u; ++u) {
+        for (uint32_t u = 0u; u < 2u; ++u) {
             uint32_t idx = u * 128u + tid_lin;
-            uint32_t kr = idx >> 4;
-            uint32_t c8 = idx & 15u;
-            uint32_t sw_col = (c8 ^ (kr & 7u)) << 3;
+            uint32_t kr = idx >> 3;
+            uint32_t c16 = idx & 7u;
+            uint32_t sw0 = ((c16 * 2u) ^ (kr & 7u)) << 3;
+            uint32_t sw1 = ((c16 * 2u + 1u) ^ (kr & 7u)) << 3;
             uint32_t p_abs = p0 + kr;
-            bool ok = (p_abs < p_end);
-            uint32_t slot = ok ? (p_abs % 2112u) : 0u;
-            const void *kp = k_ring + (static_cast<uint64_t>(slot) * df_kv_heads + kh) * 128u + (c8 << 3);
-            cp_async_ca_16(smem_u32addr(&s_kv[kr][sw_col]), kp, ok);
+            if (p_abs < p_end) {
+                uint32_t slot = p_abs % 2112u;
+                uint4 v4 = __ldg(reinterpret_cast<const uint4 *>(
+                    k_ring + (static_cast<uint64_t>(slot) * df_kv_heads + kh) * 128u) + c16);
+                uint32_t a0, a1, a2, a3;
+                e4m3x4_to_f16x4(v4.x, a0, a1);
+                e4m3x4_to_f16x4(v4.y, a2, a3);
+                *reinterpret_cast<uint4 *>(&s_kv[kr][sw0]) = make_uint4(a0, a1, a2, a3);
+                e4m3x4_to_f16x4(v4.z, a0, a1);
+                e4m3x4_to_f16x4(v4.w, a2, a3);
+                *reinterpret_cast<uint4 *>(&s_kv[kr][sw1]) = make_uint4(a0, a1, a2, a3);
+            } else {
+                uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4 *>(&s_kv[kr][sw0]) = z4;
+                *reinterpret_cast<uint4 *>(&s_kv[kr][sw1]) = z4;
+            }
         }
-        cp_async_commit();
-        cp_async_wait_group<0>();
         __syncthreads();
 
         uint32_t pa0[2], pa1[2], pa2[2], pa3[2];
@@ -5285,12 +5315,12 @@ __device__ __forceinline__ void df_window_gqa_stage1(
                 ldmatrix_x4(a0, a1, a2, a3, smem_u32addr(&s_Q[q_row][((c8_lo + q_c8_hi) ^ sw_l) << 3]));
                 uint32_t b0_lo, b0_hi, b1_lo, b1_hi;
                 ldmatrix_x4(b0_lo, b0_hi, b1_lo, b1_hi, smem_u32addr(&s_kv[k_row0][((c8_lo + k_c8_hi) ^ sw_l) << 3]));
-                mma_m16n8k16_bf16(s_acc[0][0], s_acc[0][1], s_acc[0][2], s_acc[0][3], a0, a1, a2, a3, b0_lo, b0_hi);
-                mma_m16n8k16_bf16(s_acc[1][0], s_acc[1][1], s_acc[1][2], s_acc[1][3], a0, a1, a2, a3, b1_lo, b1_hi);
+                mma_m16n8k16_f16(s_acc[0][0], s_acc[0][1], s_acc[0][2], s_acc[0][3], a0, a1, a2, a3, b0_lo, b0_hi);
+                mma_m16n8k16_f16(s_acc[1][0], s_acc[1][1], s_acc[1][2], s_acc[1][3], a0, a1, a2, a3, b1_lo, b1_hi);
                 uint32_t b2_lo, b2_hi, b3_lo, b3_hi;
                 ldmatrix_x4(b2_lo, b2_hi, b3_lo, b3_hi, smem_u32addr(&s_kv[k_row1][((c8_lo + k_c8_hi) ^ sw_l) << 3]));
-                mma_m16n8k16_bf16(s_acc[2][0], s_acc[2][1], s_acc[2][2], s_acc[2][3], a0, a1, a2, a3, b2_lo, b2_hi);
-                mma_m16n8k16_bf16(s_acc[3][0], s_acc[3][1], s_acc[3][2], s_acc[3][3], a0, a1, a2, a3, b3_lo, b3_hi);
+                mma_m16n8k16_f16(s_acc[2][0], s_acc[2][1], s_acc[2][2], s_acc[2][3], a0, a1, a2, a3, b2_lo, b2_hi);
+                mma_m16n8k16_f16(s_acc[3][0], s_acc[3][1], s_acc[3][2], s_acc[3][3], a0, a1, a2, a3, b3_lo, b3_hi);
             }
 
             float rmax0 = -1e30f;
@@ -5341,10 +5371,10 @@ __device__ __forceinline__ void df_window_gqa_stage1(
                 float q11 = (k0_hi + 1u >= my_lo1 && k0_hi + 1u < my_hi1 && m1_new > -1e29f) ? __expf(s_acc[n_hi][3] - m1_new) : 0.0f;
                 lsum0 += p00 + p01 + q00 + q01;
                 lsum1 += p10 + p11 + q10 + q11;
-                pa0[ks] = pack_f32x2_bf16(p00, p01);
-                pa1[ks] = pack_f32x2_bf16(p10, p11);
-                pa2[ks] = pack_f32x2_bf16(q00, q01);
-                pa3[ks] = pack_f32x2_bf16(q10, q11);
+                pa0[ks] = pack_p2(p00, p01);
+                pa1[ks] = pack_p2(p10, p11);
+                pa2[ks] = pack_p2(q00, q01);
+                pa3[ks] = pack_p2(q10, q11);
             }
             lsum0 += __shfl_xor_sync(0xFFFFFFFFu, lsum0, 1);
             lsum0 += __shfl_xor_sync(0xFFFFFFFFu, lsum0, 2);
@@ -5357,20 +5387,32 @@ __device__ __forceinline__ void df_window_gqa_stage1(
         }
         __syncthreads();
 
+        // Load 32x128 FP8 E4M3 V tile (4 KiB = 2x LDG.128/thread) -> hardware F2FP -> XOR-swizzled FP16 s_kv
         #pragma unroll
-        for (uint32_t u = 0u; u < 4u; ++u) {
+        for (uint32_t u = 0u; u < 2u; ++u) {
             uint32_t idx = u * 128u + tid_lin;
-            uint32_t vr = idx >> 4;
-            uint32_t c8 = idx & 15u;
-            uint32_t sw_col = (c8 ^ (vr & 7u)) << 3;
+            uint32_t vr = idx >> 3;
+            uint32_t c16 = idx & 7u;
+            uint32_t sw0 = ((c16 * 2u) ^ (vr & 7u)) << 3;
+            uint32_t sw1 = ((c16 * 2u + 1u) ^ (vr & 7u)) << 3;
             uint32_t p_abs = p0 + vr;
-            bool ok = (p_abs < p_end);
-            uint32_t slot = ok ? (p_abs % 2112u) : 0u;
-            const void *vp = v_ring + (static_cast<uint64_t>(slot) * df_kv_heads + kh) * 128u + (c8 << 3);
-            cp_async_ca_16(smem_u32addr(&s_kv[vr][sw_col]), vp, ok);
+            if (p_abs < p_end) {
+                uint32_t slot = p_abs % 2112u;
+                uint4 v4 = __ldg(reinterpret_cast<const uint4 *>(
+                    v_ring + (static_cast<uint64_t>(slot) * df_kv_heads + kh) * 128u) + c16);
+                uint32_t a0, a1, a2, a3;
+                e4m3x4_to_f16x4(v4.x, a0, a1);
+                e4m3x4_to_f16x4(v4.y, a2, a3);
+                *reinterpret_cast<uint4 *>(&s_kv[vr][sw0]) = make_uint4(a0, a1, a2, a3);
+                e4m3x4_to_f16x4(v4.z, a0, a1);
+                e4m3x4_to_f16x4(v4.w, a2, a3);
+                *reinterpret_cast<uint4 *>(&s_kv[vr][sw1]) = make_uint4(a0, a1, a2, a3);
+            } else {
+                uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4 *>(&s_kv[vr][sw0]) = z4;
+                *reinterpret_cast<uint4 *>(&s_kv[vr][sw1]) = z4;
+            }
         }
-        cp_async_commit();
-        cp_async_wait_group<0>();
         __syncthreads();
 
         if (warp_active) {
@@ -5383,14 +5425,40 @@ __device__ __forceinline__ void df_window_gqa_stage1(
                     uint32_t c8_v = p * 2u + v_c8_hi;
                     uint32_t b0_0, b1_0, b0_1, b1_1;
                     ldmatrix_x4_trans(b0_0, b1_0, b0_1, b1_1, smem_u32addr(&s_kv[vr0][(c8_v ^ vr_sw) << 3]));
-                    mma_m16n8k16_bf16(o_acc[p * 2u     ][0], o_acc[p * 2u     ][1], o_acc[p * 2u     ][2], o_acc[p * 2u     ][3],
-                                      pa0[ks], pa1[ks], pa2[ks], pa3[ks], b0_0, b1_0);
-                    mma_m16n8k16_bf16(o_acc[p * 2u + 1u][0], o_acc[p * 2u + 1u][1], o_acc[p * 2u + 1u][2], o_acc[p * 2u + 1u][3],
-                                      pa0[ks], pa1[ks], pa2[ks], pa3[ks], b0_1, b1_1);
+                    mma_m16n8k16_f16(o_acc[p * 2u     ][0], o_acc[p * 2u     ][1], o_acc[p * 2u     ][2], o_acc[p * 2u     ][3],
+                                     pa0[ks], pa1[ks], pa2[ks], pa3[ks], b0_0, b1_0);
+                    mma_m16n8k16_f16(o_acc[p * 2u + 1u][0], o_acc[p * 2u + 1u][1], o_acc[p * 2u + 1u][2], o_acc[p * 2u + 1u][3],
+                                     pa0[ks], pa1[ks], pa2[ks], pa3[ks], b0_1, b1_1);
                 }
             }
         }
         __syncthreads();
+    }
+
+    if (eff_splits == 1u) {
+        if (qr0 < q_tile_len) {
+            uint32_t h0 = h_base + (qi0 % q_per_kv);
+            float inv0 = 1.0f / fmaxf(l0, 1e-12f);
+            float *dst0 = attn_out + static_cast<uint64_t>(bi0) * q_dim + h0 * 128u;
+            #pragma unroll
+            for (uint32_t ni = 0u; ni < 16u; ++ni) {
+                uint32_t d0 = ni * 8u + t4 * 2u;
+                dst0[d0] = o_acc[ni][0] * inv0;
+                dst0[d0 + 1u] = o_acc[ni][1] * inv0;
+            }
+        }
+        if (qr1 < q_tile_len) {
+            uint32_t h1 = h_base + (qi1 % q_per_kv);
+            float inv1 = 1.0f / fmaxf(l1, 1e-12f);
+            float *dst1 = attn_out + static_cast<uint64_t>(bi1) * q_dim + h1 * 128u;
+            #pragma unroll
+            for (uint32_t ni = 0u; ni < 16u; ++ni) {
+                uint32_t d0 = ni * 8u + t4 * 2u;
+                dst1[d0] = o_acc[ni][2] * inv1;
+                dst1[d0 + 1u] = o_acc[ni][3] * inv1;
+            }
+        }
+        return;
     }
 
     if (qr0 < q_tile_len) {
@@ -5429,8 +5497,8 @@ extern "C" __global__ void k_df_window_gqa(
     float *__restrict__ attn_out,
     float *__restrict__ partial_buf,
     const float *__restrict__ q,
-    const uint16_t *__restrict__ k_ring,
-    const uint16_t *__restrict__ v_ring,
+    const uint8_t *__restrict__ k_ring,
+    const uint8_t *__restrict__ v_ring,
     const uint32_t *__restrict__ pos_ptr,
     uint32_t df_q_heads,
     uint32_t df_kv_heads,
@@ -5442,7 +5510,7 @@ extern "C" __global__ void k_df_window_gqa(
     uint32_t blk_lo = (base_pos >= 2047u) ? (base_pos - 2047u) : 0u;
     uint32_t blk_hi = base_pos + block_size;
     uint32_t win_len = blk_hi - blk_lo;
-    constexpr uint32_t MAX_SPLITS = 64u;
+    constexpr uint32_t MAX_SPLITS = 36u;
     uint32_t split_len = (((win_len + MAX_SPLITS - 1u) / MAX_SPLITS) + 31u) & ~31u;
     if (split_len < 64u) split_len = 64u;
     uint32_t eff_splits = (win_len + split_len - 1u) / split_len;
@@ -5457,6 +5525,7 @@ extern "C" __global__ void k_df_window_gqa(
     } s_u;
 
     if (gridDim.z == 1u) {
+        if (eff_splits == 1u) return;
         uint32_t bi = blockIdx.y;
         if (bi >= block_size) return;
         df_window_gqa_stage2(attn_out, partial_buf, s_u.s2.m, s_u.s2.l, bi, blockIdx.x, df_q_heads, eff_splits, MAX_SPLITS);
@@ -5475,9 +5544,9 @@ extern "C" __global__ void k_df_window_gqa(
     uint32_t q_tile_len = (total_q - q_base < 64u) ? (total_q - q_base) : 64u;
 
     df_window_gqa_stage1(
-        partial_buf, q, k_ring, v_ring, s_Q, s_u.kv,
+        attn_out, partial_buf, q, k_ring, v_ring, s_Q, s_u.kv,
         blockIdx.x, df_q_heads, df_kv_heads, is_causal,
-        0u, base_pos, blk_hi, q_base, q_tile_len, p_start, p_end, MAX_SPLITS, sk
+        0u, base_pos, blk_hi, q_base, q_tile_len, p_start, p_end, eff_splits, MAX_SPLITS, sk
     );
 }
 
@@ -7391,8 +7460,8 @@ extern "C" __global__ void k_mb_df_qk_rope_ring(
     uint32_t l = bi / k_blk;
     uint32_t t = bi % k_blk;
     if (commit_only != 0u && t >= desc->accept_len[l]) return;
-    uint16_t *k_ring = reinterpret_cast<uint16_t *>(desc->df_k_ring_base[l] + ring_layer_off);
-    uint16_t *v_ring = reinterpret_cast<uint16_t *>(desc->df_v_ring_base[l] + ring_layer_off);
+    uint8_t *k_ring = reinterpret_cast<uint8_t *>(desc->df_k_ring_base[l] + ring_layer_off);
+    uint8_t *v_ring = reinterpret_cast<uint8_t *>(desc->df_v_ring_base[l] + ring_layer_off);
     df_qk_rope_ring_impl(
         q_out, k_ring, v_ring, q_in, k_in, v_in, q_norm_w, k_norm_w,
         bi, desc->pos[l] + t, has_q, df_q_heads, df_kv_heads, rope_inv_step
@@ -7400,9 +7469,9 @@ extern "C" __global__ void k_mb_df_qk_rope_ring(
 }
 
 // ---------------------------------------------------------------------------
-// 77. Multi-Slot DFlash2 Split-K GQA HMMA.16816.BF16 Sliding-Window Attention
-//     Stage 1 (gridDim.z > 1): Grid (df_kv_heads, ceil(32*q_per_kv/64)+8, 64), Block (128,1,1)
-//     Stage 2 (gridDim.z == 1): Grid (df_q_heads, PREFILL_MAX_BATCH, 1), Block (128,1,1) — 768 parallel CTAs!
+// 77. Multi-Slot DFlash2 Split-K GQA HMMA.16816.F16 Sliding-Window Attention (FP8 E4M3 KV ring)
+//     Stage 1 (gridDim.z > 1): Grid (df_kv_heads, ceil(32*q_per_kv/64)+8, 36), Block (128,1,1)
+//     Stage 2 (gridDim.z == 1): Grid (df_q_heads, PREFILL_MAX_BATCH, 1), Block (128,1,1)
 //     24 KiB smem total: s_q (16 KiB) + s_u (8 KiB), 0 spills, full PDL!
 // ---------------------------------------------------------------------------
 extern "C" __global__ void k_mb_df_window_gqa(
@@ -7421,7 +7490,7 @@ extern "C" __global__ void k_mb_df_window_gqa(
     uint32_t total_bi = batch_size * k_blk;
     if (total_bi == 0u) return;
 
-    uint32_t max_splits = (total_bi <= 8u) ? 64u : 16u;
+    uint32_t max_splits = (total_bi <= 8u) ? 36u : 16u;
 
     __shared__ uint16_t s_Q[64][128];
     __shared__ union {
@@ -7442,6 +7511,7 @@ extern "C" __global__ void k_mb_df_window_gqa(
         uint32_t split_len = (((win_len + max_splits - 1u) / max_splits) + 31u) & ~31u;
         if (split_len < 64u) split_len = 64u;
         uint32_t eff_splits = (win_len + split_len - 1u) / split_len;
+        if (eff_splits == 1u) return;
         df_window_gqa_stage2(attn_out, partial_buf, s_u.s2.m, s_u.s2.l, bi, blockIdx.x, df_q_heads, eff_splits, max_splits);
         return;
     }
@@ -7469,13 +7539,13 @@ extern "C" __global__ void k_mb_df_window_gqa(
     uint32_t p_end = (p_start + split_len < blk_hi) ? (p_start + split_len) : blk_hi;
     uint32_t q_tile_len = (lane_q - q_base < 64u) ? (lane_q - q_base) : 64u;
 
-    const uint16_t *k_ring = reinterpret_cast<const uint16_t *>(desc->df_k_ring_base[l] + ring_layer_off);
-    const uint16_t *v_ring = reinterpret_cast<const uint16_t *>(desc->df_v_ring_base[l] + ring_layer_off);
+    const uint8_t *k_ring = reinterpret_cast<const uint8_t *>(desc->df_k_ring_base[l] + ring_layer_off);
+    const uint8_t *v_ring = reinterpret_cast<const uint8_t *>(desc->df_v_ring_base[l] + ring_layer_off);
 
     df_window_gqa_stage1(
-        partial_buf, q, k_ring, v_ring, s_Q, s_u.kv,
+        attn_out, partial_buf, q, k_ring, v_ring, s_Q, s_u.kv,
         blockIdx.x, df_q_heads, df_kv_heads, is_causal,
-        l * k_blk, base_pos, blk_hi, q_base, q_tile_len, p_start, p_end, max_splits, sk
+        l * k_blk, base_pos, blk_hi, q_base, q_tile_len, p_start, p_end, eff_splits, max_splits, sk
     );
 }
 

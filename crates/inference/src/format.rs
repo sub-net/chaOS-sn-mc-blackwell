@@ -343,7 +343,8 @@ impl ModelHeader {
         } else {
             128
         };
-        (DF2_RING_CAP as u64) * kv * hd * 2
+        // FP8 E4M3FN (1 B/elem) per-layer ring stride for DFlash2 K or V.
+        (DF2_RING_CAP as u64) * kv * hd
     }
 }
 

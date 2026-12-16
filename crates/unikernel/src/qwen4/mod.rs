@@ -160,8 +160,10 @@ fn alloc_slot_vram(
     let (_, gdn_s_va) = rt.alloc_vram_mapped_deferred(bar0, gdn_s_bytes, 2 * 1024 * 1024)?;
     let (_, gdn_conv_va) = rt.alloc_vram_mapped_deferred(bar0, gdn_conv_bytes, 2 * 1024 * 1024)?;
     let (_, ple_conv_va) = rt.alloc_vram_mapped_deferred(bar0, ple_conv_bytes, 0x1000)?;
-    let (_, df_k_ring_va) = rt.alloc_vram_mapped_deferred(bar0, df_ring_bytes, 2 * 1024 * 1024)?;
-    let (_, df_v_ring_va) = rt.alloc_vram_mapped_deferred(bar0, df_ring_bytes, 2 * 1024 * 1024)?;
+    let df_ring_aligned = (df_ring_bytes + 0xFFFF) & !0xFFFF;
+    let (_, df_k_ring_va) =
+        rt.alloc_vram_mapped_deferred(bar0, df_ring_aligned * 2, 2 * 1024 * 1024)?;
+    let df_v_ring_va = df_k_ring_va + df_ring_aligned;
     let block_table_va = if block_table_bytes > 0 {
         let (_, va) = rt.alloc_vram_mapped_deferred(bar0, block_table_bytes, 0x1000)?;
         va
@@ -679,10 +681,11 @@ impl Qwen4Engine {
             let kv_pool_floor: u64 = ((n_qsa * kv_heads * (max_seq as u64) * kv_tok_bytes * 2)
                 .clamp(2 * 1024 * 1024 * 1024, 4 * 1024 * 1024 * 1024))
             .saturating_add(512 * 1024 * 1024);
+            let df_ring_pair_aligned = ((df_ring_bytes + 0xFFFF) & !0xFFFF) * 2;
             let non_kv_slot_est = align2m(gdn_s_bytes)
                 + align2m(gdn_conv_bytes)
                 + align4k(ple_conv_bytes)
-                + align2m(df_ring_bytes) * 2;
+                + align2m(df_ring_pair_aligned);
             let aux_slot_est = non_kv_slot_est + align4k(bt_bytes);
             let mut n_active = 1usize;
             while n_active < MAX_BATCH_SLOTS

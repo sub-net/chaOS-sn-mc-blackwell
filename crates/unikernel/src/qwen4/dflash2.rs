@@ -737,7 +737,7 @@ impl Qwen4Engine {
                     df_kv_heads: df.kv_heads,
                     is_causal: df.is_causal,
                 };
-                self.push_k(KernelId::MbDfWindowGqa, [df.kv_heads, mb_df_q_tiles, 64], [128, 1, 1], &mb_df_gqa_p, true)?;
+                self.push_k(KernelId::MbDfWindowGqa, [df.kv_heads, mb_df_q_tiles, 36], [128, 1, 1], &mb_df_gqa_p, true)?;
                 self.push_k(KernelId::MbDfWindowGqa, [df.q_heads, max_b, 1], [128, 1, 1], &mb_df_gqa_p, true)?;
             } else {
                 let kr = self.df_k_ring_va + layer_off;
@@ -779,10 +779,10 @@ impl Qwen4Engine {
                     is_causal: df.is_causal,
                     block_size: 8,
                 };
-                // Stage 1: Split-K GQA HMMA.16816.BF16 over 2048-tok BF16 ring (grid.z = 64)
+                // Stage 1: Split-K GQA HMMA.16816.F16 over 2048-tok FP8 E4M3 ring (grid.z = 36)
                 self.push_k(
                     KernelId::DfWindowGqa,
-                    [df.kv_heads, (8 * df_q_per_kv).div_ceil(64), 64],
+                    [df.kv_heads, (8 * df_q_per_kv).div_ceil(64), 36],
                     [128, 1, 1],
                     &df_gqa_p,
                     true,
