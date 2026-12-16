@@ -17,8 +17,9 @@ use inference::kernels::{
     STEP_MODE_CACHE_INFO, STEP_MODE_CACHE_RESTORE, STEP_MODE_CACHE_SAVE, STEP_MODE_DF_DRAFT,
     STEP_MODE_DF_MASK_INIT, STEP_MODE_DF_VERIFY, STEP_MODE_MB_DF_DRAFT, STEP_MODE_MB_DF_VERIFY,
     STEP_MODE_MB_STEP, STEP_MODE_PF_EXEC, STEP_MODE_PF_STAGE, STEP_MODE_PREFILL, STEP_MODE_SAMPLE,
-    STEP_MODE_SET_MROPE, STEP_MODE_SLOT_CACHE_RESTORE, STEP_MODE_SLOT_PREFILL,
-    STEP_MODE_SLOT_RESET, STEP_MODE_VIS_EXEC, STEP_MODE_VIS_STAGE, STEP_MODE_VIS_UPLOAD,
+    STEP_MODE_SET_CLK_OFFSETS, STEP_MODE_SET_MROPE, STEP_MODE_SLOT_CACHE_RESTORE,
+    STEP_MODE_SLOT_PREFILL, STEP_MODE_SLOT_RESET, STEP_MODE_VIS_EXEC, STEP_MODE_VIS_STAGE,
+    STEP_MODE_VIS_UPLOAD,
 };
 use crate::vision::{PreprocessedImage, pack_vision_weights_bf16};
 
@@ -601,6 +602,44 @@ impl ShmClient {
         self.active_slots_cap
     }
 
+    /// Probe VBIOS VF clock bounds (`0x2080_9029`) and optionally apply opt-in
+    /// `CHAOS_GPCCLK_OFFSET_MHZ` / `CHAOS_MCLK_OFFSET_MHZ` (effective MHz, clamped to VBIOS).
+    /// When neither env var is set, runs read-only (`probe_only = true`) with zero GPU mutation.
+    pub fn apply_env_clock_offsets(&self) {
+        let gpc_env = std::env::var("CHAOS_GPCCLK_OFFSET_MHZ").ok();
+        let mem_env = std::env::var("CHAOS_MCLK_OFFSET_MHZ").ok();
+        let probe_only = gpc_env.is_none() && mem_env.is_none();
+        let gpc_mhz: i32 = gpc_env.and_then(|v| v.parse().ok()).unwrap_or(0);
+        let mem_eff_mhz: i32 = mem_env.and_then(|v| v.parse().ok()).unwrap_or(0);
+        let mut p = PayloadWriter::new();
+        p.u32(gpc_mhz as u32)
+            .u32(STEP_MODE_SET_CLK_OFFSETS)
+            .i32(mem_eff_mhz)
+            .u32(u32::from(probe_only));
+        match self.rpc(MsgType::TokenStep, p.as_slice(), Duration::from_secs(10)) {
+            Ok(resp) => {
+                let rp = ReplySlice(resp.payload_slice());
+                if rp.len() >= 32 {
+                    let st = rp.u32_at(0);
+                    let mask = rp.u32_at(4);
+                    let gpc_khz = rp.u32_at(8) as i32;
+                    let mclk_khz = rp.u32_at(12) as i32;
+                    let gpc_min = rp.u32_at(16) as i32;
+                    let gpc_max = rp.u32_at(20) as i32;
+                    let mclk_min = rp.u32_at(24) as i32;
+                    let mclk_max = rp.u32_at(28) as i32;
+                    eprintln!(
+                        "[clk]  probe={} req=(gpc={}MHz, mclk_eff={}MHz) applied=({}kHz, {}kHz) vbios_gpc=[{},{}]kHz vbios_mclk=[{},{}]kHz mask={:#x} status={:#x}",
+                        probe_only, gpc_mhz, mem_eff_mhz, gpc_khz, mclk_khz, gpc_min, gpc_max, mclk_min, mclk_max, mask, st
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!("[clk]  clock offset probe/set skipped: {e}");
+            }
+        }
+    }
+
     pub fn query_cache_info(&mut self) -> Result<(usize, u32, u32), String> {
         let mut w = PayloadWriter::new();
         w.u32(0).u32(STEP_MODE_CACHE_INFO);
@@ -825,6 +864,7 @@ impl ShmClient {
         };
         let (cache_slots, eff_max_seq, kv_tok_bytes) =
             self.query_cache_info().unwrap_or((0, max_seq_len, 512));
+        self.apply_env_clock_offsets();
         eprintln!(
             "[load] READY in {:.2}s ({} pre-recorded sm_120a QMDs, dflash2={}, loop_T={}, prefix_slots={}, max_seq={}, kv_row={}B, pf_cap={})",
             t0.elapsed().as_secs_f64(),

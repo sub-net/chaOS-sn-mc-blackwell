@@ -250,6 +250,13 @@ const B0_TARGET_NS: u64 = 90_000_000;
 const B0_COOLDOWN_UNIT_NS: u64 = 55_000_000;
 /// Maximum remaining tokens for a prefix-hit or short prompt to preempt a long cold prefill.
 const B0_FAST_HIT_REM_TOK: usize = 512;
+/// Maximum remaining tokens for a fast prefix-hit tail eligible for zero-cooldown batch join.
+const B0_FAST_TAIL_REM_TOK: usize = 64;
+/// Maximum GPU step latency (45 ms) for a finished tail prefill to chain another fast tail without
+/// waiting for a decode cooldown round.
+const B0_FAST_TAIL_NS: u64 = 45_000_000;
+/// Cap consecutive zero-cooldown fast-tail joins so active decoders stay responsive (< 180 ms).
+const B0_MAX_FAST_CHAIN: u32 = 4;
 /// Maximum consecutive fast-hit preemptions before serving one chunk of the FIFO head.
 const B0_MAX_FAST_PREEMPTS: u32 = 4;
 
@@ -378,6 +385,7 @@ struct Scheduler {
     active: Vec<ActiveJob>,
     rr_prefer_t1: bool,
     b0_decode_cooldown: u32,
+    b0_fast_chain: u32,
     last_b0_over_budget: bool,
     b0_fast_preempts: u32,
 }
@@ -422,6 +430,7 @@ impl Scheduler {
             active: Vec::with_capacity(max_slots),
             rr_prefer_t1: false,
             b0_decode_cooldown: 0,
+            b0_fast_chain: 0,
             last_b0_over_budget: false,
             b0_fast_preempts: 0,
         }
@@ -487,6 +496,7 @@ impl Scheduler {
             let has_active_decoders = self.active.iter().any(|a| matches!(a.phase, SlotPhase::Decode { .. }));
             if !has_active_decoders {
                 self.b0_decode_cooldown = 0;
+                self.b0_fast_chain = 0;
                 self.last_b0_over_budget = false;
             }
             if (self.b0_decode_cooldown == 0 || !has_active_decoders)
@@ -503,6 +513,7 @@ impl Scheduler {
             self.b0_decode_cooldown = self.b0_decode_cooldown.saturating_sub(1);
 
             // Case B: Multi-slot continuous batching (`bs = 1..MAX_BATCH_SLOTS` sharing weights in one GPU launch!)
+            self.b0_fast_chain = 0;
             self.step_multi_batch();
         }
     }
@@ -843,6 +854,7 @@ impl Scheduler {
         let has_active_decoders = self.active.iter().any(|a| matches!(a.phase, SlotPhase::Decode { .. }));
         let pf_cap = self.client.pf_cap();
         let mut remove_it = false;
+        let mut finished_fast_tail = false;
         let mut measured_gpu_ns: Option<u64> = None;
         {
             let aj = &mut self.active[pidx];
@@ -934,6 +946,7 @@ impl Scheduler {
                             SlotPhase::Decode { .. } => unreachable!(),
                         };
                         if is_last {
+                            finished_fast_tail = end.saturating_sub(next_idx) <= B0_FAST_TAIL_REM_TOK;
                             if emit_prefill_first_token(
                                 &aj.job, aj.slot_max_seq, sampled, total_gpu_ns, cached_tokens, restore_ns,
                             ) {
@@ -971,17 +984,34 @@ impl Scheduler {
                 }
             }
         }
-        if has_active_decoders {
-            let dt_ns = measured_gpu_ns.unwrap_or(0);
-            self.last_b0_over_budget = dt_ns > B0_TARGET_NS;
-            self.b0_decode_cooldown = b0_cooldown_for_ns(dt_ns);
-        } else {
-            self.last_b0_over_budget = false;
-            self.b0_decode_cooldown = 0;
-        }
         if remove_it {
             let slot = self.active.remove(pidx).slot_id as usize;
             self.free_slots[slot] = true;
+        }
+        if has_active_decoders {
+            let dt_ns = measured_gpu_ns.unwrap_or(0);
+            self.last_b0_over_budget = dt_ns > B0_TARGET_NS;
+            let another_fast_tail = self.active.iter().any(|a| match &a.phase {
+                SlotPhase::Prefill { next_idx, .. } => {
+                    a.job.prompt_tokens.len().saturating_sub(*next_idx) <= B0_FAST_TAIL_REM_TOK
+                }
+                SlotPhase::Decode { .. } => false,
+            });
+            if finished_fast_tail
+                && dt_ns <= B0_FAST_TAIL_NS
+                && self.b0_fast_chain < B0_MAX_FAST_CHAIN
+                && another_fast_tail
+            {
+                self.b0_fast_chain += 1;
+                self.b0_decode_cooldown = 0;
+            } else {
+                self.b0_fast_chain = 0;
+                self.b0_decode_cooldown = b0_cooldown_for_ns(dt_ns);
+            }
+        } else {
+            self.last_b0_over_budget = false;
+            self.b0_fast_chain = 0;
+            self.b0_decode_cooldown = 0;
         }
     }
 

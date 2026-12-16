@@ -43,6 +43,7 @@ pub const STEP_MODE_CACHE_EXPORT_CHUNK: u32 = 21;
 pub const STEP_MODE_CACHE_IMPORT_BEGIN: u32 = 22;
 pub const STEP_MODE_CACHE_IMPORT_CHUNK: u32 = 23;
 pub const STEP_MODE_CACHE_EVICT: u32 = 24;
+pub const STEP_MODE_SET_CLK_OFFSETS: u32 = 25;
 
 /// Canonical kernel indices matching `tools/build_kernels.py` `KERNEL_NAMES`.
 #[repr(usize)]

@@ -1003,6 +1003,50 @@ fn ipc_poll_loop(
                                     }
                                 }
                             }
+                            inference::kernels::STEP_MODE_SET_CLK_OFFSETS => {
+                                let gpc_mhz = arg0 as i32;
+                                let mem_eff_mhz = if p.len() >= 12 {
+                                    i32::from_le_bytes(p[8..12].try_into().unwrap())
+                                } else {
+                                    0
+                                };
+                                let probe_only = if p.len() >= 16 {
+                                    u32::from_le_bytes(p[12..16].try_into().unwrap()) != 0
+                                } else {
+                                    true
+                                };
+                                let r = eng.rt.apply_clock_offsets(
+                                    bar0,
+                                    session,
+                                    gpc_mhz,
+                                    mem_eff_mhz,
+                                    probe_only,
+                                );
+                                kprintln!(
+                                    "[clk]  probe={} req=(gpc={}MHz, mclk_eff={}MHz) applied=({}kHz, {}kHz) vbios_gpc=[{},{}]kHz vbios_mclk=[{},{}]kHz mask={:#x} status={:#x}",
+                                    probe_only,
+                                    gpc_mhz,
+                                    mem_eff_mhz,
+                                    r.gpc_applied_khz,
+                                    r.mclk_applied_khz,
+                                    r.gpc_min_khz,
+                                    r.gpc_max_khz,
+                                    r.mclk_min_khz,
+                                    r.mclk_max_khz,
+                                    r.patched_mask,
+                                    r.status
+                                );
+                                let mut out = [0u8; 32];
+                                out[0..4].copy_from_slice(&r.status.to_le_bytes());
+                                out[4..8].copy_from_slice(&r.patched_mask.to_le_bytes());
+                                out[8..12].copy_from_slice(&(r.gpc_applied_khz as u32).to_le_bytes());
+                                out[12..16].copy_from_slice(&(r.mclk_applied_khz as u32).to_le_bytes());
+                                out[16..20].copy_from_slice(&(r.gpc_min_khz as u32).to_le_bytes());
+                                out[20..24].copy_from_slice(&(r.gpc_max_khz as u32).to_le_bytes());
+                                out[24..28].copy_from_slice(&(r.mclk_min_khz as u32).to_le_bytes());
+                                out[28..32].copy_from_slice(&(r.mclk_max_khz as u32).to_le_bytes());
+                                push_reply(shm, Message::new(MsgType::ModelAck, msg.seq, &out));
+                            }
                             inference::kernels::STEP_MODE_SLOT_RESET => {
                                 let temp = if p.len() >= 12 {
                                     f32::from_le_bytes(p[8..12].try_into().unwrap())
