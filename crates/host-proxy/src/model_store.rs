@@ -557,10 +557,10 @@ impl HiDraftSlot {
 }
 
 /// Plan `(orig_page, dst_vpage, ring_page)` installs for changed far slots (`<= 24`).
-/// Applies set-overlap hysteresis: when `far_start` has not moved and at most 2 of the 24
-/// selected pages are absent from the currently installed set (`>= 91.7%` hit rate), skips
-/// re-shuffling the sorted ring slots to eliminate wasted PCIe DMA while reacting immediately
-/// whenever target attention moves to a new context region (`missing >= 3`).
+/// Applies 75% set-overlap hysteresis: when `far_start` has not moved and at most 6 of the 24
+/// selected pages are absent from the currently installed set (`>= 18/24` hit rate), skips
+/// re-shuffling the sorted ring slots (eliminating noisy bottom-tail churn) while refreshing
+/// immediately whenever target attention moves to a new context region (`missing >= 7`).
 fn plan_hidraft_installs(
     slot: &HiDraftSlot,
     new_pos: usize,
@@ -590,7 +590,7 @@ fn plan_hidraft_installs(
             .iter()
             .filter(|&&p| !slot.installed_slots.contains(&p))
             .count();
-        if missing <= 2 {
+        if missing <= 6 {
             return Some((far_start, slot.installed_slots, Vec::new()));
         }
     }
@@ -2886,18 +2886,18 @@ mod prefix_eviction_tests {
         assert_eq!(far_start2, far_start);
         assert!(installs2.is_empty());
 
-        // 2 changed pages in selection -> hysteresis skips redundant slot shuffle!
-        sel[2 + 5] = 55;
-        sel[2 + 20] = 205;
+        // <=6 changed pages in selection -> 75% hysteresis skips noisy tail reshuffle!
+        for k in 0..6 {
+            sel[2 + k * 3] = (k as u32) * 30 + 5;
+        }
         let (_, _, installs3) = plan_hidraft_installs(&slot, 48753, &sel).unwrap();
         assert!(installs3.is_empty());
 
-        // 3 changed pages in selection -> refreshes immediately (only changed indices uploaded)!
-        sel[2 + 12] = 125;
+        // 7 changed pages in selection -> refreshes immediately (only changed indices uploaded)!
+        sel[2 + 20] = 205;
         let (_, _, installs4) = plan_hidraft_installs(&slot, 48753, &sel).unwrap();
-        assert_eq!(installs4.len(), 3);
-        assert_eq!(installs4[0].0, 55);
-        assert_eq!(installs4[1].0, 125);
-        assert_eq!(installs4[2].0, 205);
+        assert_eq!(installs4.len(), 7);
+        assert_eq!(installs4[0].0, 5);
+        assert_eq!(installs4[6].0, 205);
     }
 }
