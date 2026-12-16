@@ -1286,7 +1286,7 @@ fn ipc_poll_loop(
                                         slots[li] = ((packed_slots >> (li * 8)) & 0xFF) as u32;
                                     }
                                     let dids_len = inference::kernels::MAX_BATCH_SLOTS * 7 * 4;
-                                    let checked_lens = if k_blk == 4 || k_blk == 8 {
+                                    let checked_lens = if (2..=8).contains(&k_blk) {
                                         l_cnt
                                             .checked_mul(k_blk as usize)
                                             .and_then(|t| t.checked_mul(eng.pair_bytes()))
