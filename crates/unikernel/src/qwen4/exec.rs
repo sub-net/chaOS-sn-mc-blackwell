@@ -5,7 +5,7 @@ use chaos::gb202::runtime::GraphSlice;
 use chaos::pci::MmioRegion;
 use inference::format::DF2_NUM_LAYERS;
 use inference::kernels::{
-    MAX_BATCH_SLOTS, MbBatchDesc, PREFILL_MAX_BATCH, df, param_bytes, scratch,
+    GdnSnapDesc, MAX_BATCH_SLOTS, MbBatchDesc, PREFILL_MAX_BATCH, df, param_bytes, scratch,
 };
 use inference::kv_pool::{KV_BLOCK_BYTES, KvPoolError};
 
@@ -691,7 +691,9 @@ impl Qwen4Engine {
         save: bool,
     ) -> Result<u64, ExecError> {
         let n_gdn = if use_t1 { self.n_gdn_t1 } else { self.n_gdn_total } as u64;
-        let gdn_s_len = n_gdn * self.gdn_layer_s_bytes;
+        let rows_per_layer = self.gdn_layer_s_bytes / (128 * 4);
+        let max_rows = (self.n_gdn_total as u64) * rows_per_layer;
+        let n_rows = (n_gdn * rows_per_layer) as u32;
         let gdn_conv_len = n_gdn * self.gdn_layer_conv_bytes;
         let ple_len = self.ple_conv_bytes;
         let df_ring_len = (DF2_NUM_LAYERS as u64) * self.df_ring_layer_stride;
@@ -706,7 +708,6 @@ impl Qwen4Engine {
             }
         };
 
-        enqueue(aslot.gdn_s_va, cslot.gdn_s_va, gdn_s_len);
         enqueue(aslot.gdn_conv_va, cslot.gdn_conv_va, gdn_conv_len);
         enqueue(aslot.ple_conv_va, cslot.ple_conv_va, ple_len);
         if self.df_enabled {
@@ -715,6 +716,27 @@ impl Qwen4Engine {
         }
         if n_ops > 0 {
             self.rt.copy_vram_dma_batch(bar0, bar1, &ops[..n_ops])?;
+        }
+        if n_rows > 0 {
+            let snap_desc = GdnSnapDesc {
+                fp32_va: aslot.gdn_s_va,
+                fp8_va: cslot.gdn_s_va,
+                scale_va: cslot.gdn_s_va + max_rows * 128,
+                n_rows,
+                mode: if save { 0 } else { 1 },
+            };
+            self.rt.upload_vram_dma(
+                bar0,
+                bar1,
+                self.scratch_va + scratch::GDN_SNAP_DESC,
+                param_bytes(&snap_desc),
+            )?;
+            let _ = self.rt.submit_slices_and_wait(
+                bar0,
+                bar1,
+                &[self.gdn_s_snap_slice],
+                500_000_000,
+            )?;
         }
         Ok(chaos::time::now_ns().saturating_sub(t0))
     }

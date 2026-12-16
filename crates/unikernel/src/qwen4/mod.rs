@@ -21,8 +21,8 @@ use inference::format::{DF2_NUM_LAYERS, LOOP_MAX_PASSES, ModelHeader};
 use inference::kernels::{
     DF2_DRAFT_VOCAB_N, KernelBundle, KernelId, KernelMeta, MAX_BATCH_SLOTS, MbBatchDesc,
     NUM_KERNELS, PREFILL_MAX_BATCH, PBBf16Gemm, PBI8Gemm, PBInitResHc, PBNvfp4Gemm1W,
-    PBNvfp4Swiglu1W, PBQuantI8, PBf16Matvec, PHcNorm, PI8Matvec, PInitResHc, df, param_bytes,
-    scratch, vis,
+    PBNvfp4Swiglu1W, PBQuantI8, PBf16Matvec, PGdnSSnapFp8, PHcNorm, PI8Matvec, PInitResHc, df,
+    param_bytes, scratch, vis,
 };
 use inference::kv_pool::{
     KV_BLOCK_BYTES, KV_BLOCK_SHIFT, KV_BLOCK_TOKENS, KV_NVFP4_ROW_BYTES, KvBlockPool, KvPoolConfig,
@@ -298,6 +298,7 @@ pub struct Qwen4Engine {
     pf_large_body: GraphSlice,
     pf_large_body_t1: GraphSlice,
     pf_large_df_commit: GraphSlice,
+    gdn_s_snap_slice: GraphSlice,
     vis_enabled: bool,
     vis_out_hidden: usize,
     vis_weights_va: u64,
@@ -428,6 +429,7 @@ impl Qwen4Engine {
             pf_large_body: GraphSlice::default(),
             pf_large_body_t1: GraphSlice::default(),
             pf_large_df_commit: GraphSlice::default(),
+            gdn_s_snap_slice: GraphSlice::default(),
             vis_enabled: false,
             vis_out_hidden: 0,
             vis_weights_va: 0,
@@ -721,16 +723,22 @@ impl Qwen4Engine {
             self.num_active_slots = n_active;
             self.aux_slot_max_seq = max_seq;
 
-            // 4. GDDR7 prefix-cache checkpoint slots 0..MAX_PREFIX_SLOTS (GDN/PLE/DF2 only —
-            //    ZERO dedicated QSA KV VRAM; prefix KV blocks are zero-copy refcounted in the pool!).
+            // 4. GDDR7 prefix-cache checkpoint slots 0..MAX_PREFIX_SLOTS (GDN S stored as 3.88x
+            //    compressed FP8 E4M3 + per-128-row FP32 scale; zero dedicated QSA KV VRAM!).
+            let gdn_s_snap_bytes =
+                n_gdn * (hdr.linear_num_v_heads as u64) * 128 * 132;
+            let prefix_slot_est = align2m(gdn_s_snap_bytes)
+                + align2m(gdn_conv_bytes)
+                + align4k(ple_conv_bytes)
+                + align2m(df_ring_pair_aligned);
             let mut allocated_slots = 0usize;
             while allocated_slots < MAX_PREFIX_SLOTS
-                && self.rt.free_vram_bytes() >= non_kv_slot_est.saturating_add(kv_pool_floor)
+                && self.rt.free_vram_bytes() >= prefix_slot_est.saturating_add(kv_pool_floor)
             {
                 let a = alloc_slot_vram(
                     &mut self.rt,
                     bar0,
-                    gdn_s_bytes,
+                    gdn_s_snap_bytes,
                     gdn_conv_bytes,
                     ple_conv_bytes,
                     df_ring_bytes,
@@ -1837,6 +1845,19 @@ impl Qwen4Engine {
             self.mb_df_commit = self.record_df_commit(hdr, df, Some(sb + scratch::MB_DESC))?;
             self.mb_df_draft_b4 = self.record_df_draft(hdr, df, DfDraftMode::MultiBatch { k_blk: 4 })?;
             self.mb_df_draft_b8 = self.record_df_draft(hdr, df, DfDraftMode::MultiBatch { k_blk: 8 })?;
+        }
+        {
+            let snap_start = self.rt.begin_graph_slice();
+            self.push_k(
+                KernelId::GdnSSnapFp8,
+                [1024, 1, 1],
+                [128, 1, 1],
+                &PGdnSSnapFp8 {
+                    desc: sb + scratch::GDN_SNAP_DESC,
+                },
+                true,
+            )?;
+            self.gdn_s_snap_slice = self.rt.end_graph_slice(snap_start);
         }
 
         // --- High-Throughput Tensor Core Large-Batch Prefill Graphs (B <= pf.cap, T=loop_depth + optional dual T=1) ---

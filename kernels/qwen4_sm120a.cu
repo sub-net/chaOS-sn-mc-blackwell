@@ -12555,3 +12555,46 @@ extern "C" __global__ void k_tc_lora_up_add_r16(
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// 114. FP8 E4M3FN + Per-128-Row FP32 Scale GDN Prefix-Cache State Snapshot
+//      3.88x VRAM reduction (512 B FP32 -> 128 B FP8 + 4 B scale = 132 B/row)
+//      Grid: (1024, 1, 1), Block: (128, 1, 1)
+// ---------------------------------------------------------------------------
+struct GdnSnapDesc {
+    uint64_t fp32_va;
+    uint64_t fp8_va;
+    uint64_t scale_va;
+    uint32_t n_rows;
+    uint32_t mode; // 0 = pack FP32 -> FP8+scale (save), 1 = unpack FP8+scale -> FP32 (restore)
+};
+
+extern "C" __global__ void k_gdn_s_snap_fp8(const GdnSnapDesc *__restrict__ desc) {
+    float *fp32_base = reinterpret_cast<float *>(desc->fp32_va);
+    uint8_t *fp8_base = reinterpret_cast<uint8_t *>(desc->fp8_va);
+    float *scale_base = reinterpret_cast<float *>(desc->scale_va);
+    uint32_t n_rows = desc->n_rows;
+    uint32_t mode = desc->mode;
+    uint32_t d = threadIdx.x;
+    __shared__ float s_am[4];
+
+    if (mode == 0u) {
+        for (uint32_t r = blockIdx.x; r < n_rows; r += gridDim.x) {
+            float v = fp32_base[static_cast<uint64_t>(r) * 128u + d];
+            float am = warp_max(fabsf(v));
+            if ((d & 31u) == 0u) s_am[d >> 5] = am;
+            __syncthreads();
+            float amax = fmaxf(fmaxf(s_am[0], s_am[1]), fmaxf(s_am[2], s_am[3]));
+            float sc = fmaxf(amax * (1.0f / 448.0f), 1e-12f);
+            if (d == 0u) scale_base[r] = sc;
+            fp8_base[static_cast<uint64_t>(r) * 128u + d] = f32_to_fp8_e4m3(v * (1.0f / sc));
+            __syncthreads();
+        }
+    } else {
+        for (uint32_t r = blockIdx.x; r < n_rows; r += gridDim.x) {
+            float sc = __ldg(scale_base + r);
+            uint8_t b = __ldg(fp8_base + static_cast<uint64_t>(r) * 128u + d);
+            fp32_base[static_cast<uint64_t>(r) * 128u + d] = fp8_e4m3_to_f32(b) * sc;
+        }
+    }
+}

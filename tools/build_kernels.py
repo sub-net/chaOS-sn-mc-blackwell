@@ -139,6 +139,7 @@ KERNEL_NAMES = [
     "k_tc_bf16_splitk_reduce",
     "k_loop_mixer_stage2",
     "k_p_qsa_gqa_prefill_reduce",
+    "k_gdn_s_snap_fp8",
 ]
 
 

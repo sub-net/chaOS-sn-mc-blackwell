@@ -5,7 +5,7 @@ use core::mem::size_of;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHQ4KERN";
 pub const KERNEL_VERSION: u32 = 1;
-pub const NUM_KERNELS: usize = 114;
+pub const NUM_KERNELS: usize = 115;
 pub const PREFILL_MAX_BATCH: usize = 32;
 pub const MAX_BATCH_SLOTS: usize = 8;
 
@@ -157,6 +157,7 @@ pub enum KernelId {
     TcBf16SplitKReduce = 111,
     LoopMixerStage2 = 112,
     PQsaGqaPrefillReduce = 113,
+    GdnSSnapFp8 = 114,
 }
 
 impl KernelId {
@@ -331,6 +332,7 @@ pub mod scratch {
     pub const SCALAR_ONE: u64 = SCALARS + 48;         // u32 (constant 1)
     pub const SCALAR_ROPE_DELTA: u64 = SCALARS + 52;  // i32 (mRoPE decode offset: rope_pos = pos + delta)
     pub const SCALAR_MROPE_MODE: u64 = SCALARS + 56;  // u32 (0 = 1D pos+delta, 1 = 3D MROPE_POS)
+    pub const GDN_SNAP_DESC: u64 = 0x0000_4100;       // 32 B GdnSnapDesc for FP8 GDN S prefix snapshots
     pub const MB_DESC: u64 = 0x0000_4400;             // 720 B MbBatchDesc for multi-slot batching
 
     pub const RES_HC: u64 = 0x0001_0000;          // 64 KiB [4, <=2560] F32
@@ -2032,4 +2034,20 @@ pub struct PVitF32ToBf16 {
     pub in_f32: u64,
     pub n_rows_ptr: u64,
     pub dim: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GdnSnapDesc {
+    pub fp32_va: u64,
+    pub fp8_va: u64,
+    pub scale_va: u64,
+    pub n_rows: u32,
+    pub mode: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PGdnSSnapFp8 {
+    pub desc: u64,
 }
