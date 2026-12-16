@@ -9,7 +9,7 @@ use inference::kernels::{
     PDfQkRopeRing, PDfRmsNormQuant, PDfSwigluQuant, PLoopEntryFinish, PLoopEntryPrep,
     PLoopMixerFinish, PMbPleFused, PPGdnChunk64Out, PPGdnChunk64Prep, PPGdnChunk64Recur,
     PPHcMixQuant, PPMoeAddHc, PPMoeGroupCsr, PPMoeNvfp4DownAcc, PPMoeNvfp4GateUp, PPQsaGqaPrefill,
-    PPQsaGqaPrefillReduce, PTcBf16Gemm, PTcBf16SplitKReduce, PTcI8Gemm, scratch,
+    PPQsaGqaPrefillReduce, PPfNvfp4Gemm, PTcBf16Gemm, PTcBf16SplitKReduce, PTcI8Gemm, scratch,
 };
 
 use super::dflash2::DfConfig;
@@ -197,6 +197,43 @@ impl PfArena {
 }
 
 impl Qwen4Engine {
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn push_pf_nvfp4(
+        &mut self,
+        out: u64,
+        res_hc: u64,
+        inject: u64,
+        w: u64,
+        x_fp4: u64,
+        m: u32,
+        k: u32,
+        hc_combine: u32,
+        scale: f32,
+        cap: u32,
+        wait_after: bool,
+    ) -> Result<(), ExecError> {
+        let bp = self.scratch_va + scratch::SCALAR_BATCH;
+        self.push_k(
+            KernelId::PfNvfp4Gemm,
+            [m.div_ceil(128), cap.div_ceil(64), 1],
+            [256, 1, 1],
+            &PPfNvfp4Gemm {
+                out,
+                res_hc,
+                inject,
+                w,
+                x_fp4,
+                batch_ptr: bp,
+                m,
+                k,
+                hc_combine,
+                scale,
+            },
+            wait_after,
+        )
+    }
+
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn push_tc_i8(
@@ -556,8 +593,13 @@ impl Qwen4Engine {
         // Launch tiny a/b projections first so they fill SMs alongside the big qkv/z GEMMs.
         self.push_tc_bf16(pf.a_buf, wb + l.attn[2], pf.cur, gdn_v_heads, h, 0, 1.0, cap, false)?;
         self.push_tc_bf16(pf.b_buf, wb + l.attn[3], pf.cur, gdn_v_heads, h, 0, 1.0, cap, false)?;
-        self.push_tc_i8(pf.qkv, 0, 0, wb + l.attn[0], pf.cur_i8, pf.cur_sc, gdn_qkv, h, h, 0, 0, 1.0, cap, false)?;
-        self.push_tc_i8(pf.z_buf, 0, 0, wb + l.attn[1], pf.cur_i8, pf.cur_sc, gdn_v_dim, h, h, 0, 0, 1.0, cap, !has_in_lora)?;
+        if self.gdn_nvfp4_enabled {
+            self.push_pf_nvfp4(pf.qkv, 0, 0, wb + l.attn[0], pf.moe_x_h16, gdn_qkv, h, 0, 4.0, cap, false)?;
+            self.push_pf_nvfp4(pf.z_buf, 0, 0, wb + l.attn[1], pf.moe_x_h16, gdn_v_dim, h, 0, 4.0, cap, !has_in_lora)?;
+        } else {
+            self.push_tc_i8(pf.qkv, 0, 0, wb + l.attn[0], pf.cur_i8, pf.cur_sc, gdn_qkv, h, h, 0, 0, 1.0, cap, false)?;
+            self.push_tc_i8(pf.z_buf, 0, 0, wb + l.attn[1], pf.cur_i8, pf.cur_sc, gdn_v_dim, h, h, 0, 0, 1.0, cap, !has_in_lora)?;
+        }
         if let Some(ref specs) = in_specs && has_in_lora {
             self.push_pf_lora_down_r16(pf.cur, 0, h, 0, specs, true)?;
             self.push_pf_lora_up_r16(specs, true)?;
@@ -700,6 +742,7 @@ impl Qwen4Engine {
             &PPGdnChunk64Out {
                 out_i8: pf.attn_mid_i8,
                 out_sc: pf.attn_mid_sc,
+                out_fp4: if self.gdn_nvfp4_enabled { pf.qkv } else { 0 },
                 qkv: pf.x_norm,
                 z: pf.z_buf,
                 v_new: u_out,
@@ -728,7 +771,11 @@ impl Qwen4Engine {
         let gdn_v_dim = hdr.gdn_v_dim();
         let out_specs = lora.map(|lo| [(lo.a[4], lo.b[4], pf.res_hc, h, 2u32, pf.hc_inject)]);
         let has_out_lora = out_specs.as_ref().is_some_and(|s| Self::has_any_lora(s));
-        self.push_tc_i8(0, pf.res_hc, pf.hc_inject, wb + l.attn[8], pf.attn_mid_i8, pf.attn_mid_sc, h, gdn_v_dim, 128, 0, 1, 1.0, cap, !has_out_lora)?;
+        if self.gdn_nvfp4_enabled {
+            self.push_pf_nvfp4(0, pf.res_hc, pf.hc_inject, wb + l.attn[8], pf.qkv, h, gdn_v_dim, 1, 4.0, cap, !has_out_lora)?;
+        } else {
+            self.push_tc_i8(0, pf.res_hc, pf.hc_inject, wb + l.attn[8], pf.attn_mid_i8, pf.attn_mid_sc, h, gdn_v_dim, 128, 0, 1, 1.0, cap, !has_out_lora)?;
+        }
         if let Some(ref specs) = out_specs && has_out_lora {
             self.push_pf_lora_down_r16(pf.attn_mid_i8, pf.attn_mid_sc, gdn_v_dim, 128, specs, true)?;
             self.push_pf_lora_up_r16(specs, true)?;
@@ -1116,7 +1163,7 @@ impl Qwen4Engine {
             wb + l.attn_hc_down,
             wb + l.attn_hc_up,
             wb + l.attn_hc_inject,
-            0,
+            if !hdr.is_full_attn(li) && self.gdn_nvfp4_enabled { pf.moe_x_h16 } else { 0 },
         )?;
         self.maybe_record_tap(hdr, li, is_final_pass, false, pf.df_taps, pf.cur, bp, cap)?;
 

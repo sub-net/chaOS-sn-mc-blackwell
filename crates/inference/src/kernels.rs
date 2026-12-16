@@ -5,7 +5,7 @@ use core::mem::size_of;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHQ4KERN";
 pub const KERNEL_VERSION: u32 = 1;
-pub const NUM_KERNELS: usize = 115;
+pub const NUM_KERNELS: usize = 120;
 pub const PREFILL_MAX_BATCH: usize = 32;
 pub const MAX_BATCH_SLOTS: usize = 8;
 
@@ -158,6 +158,11 @@ pub enum KernelId {
     LoopMixerStage2 = 112,
     PQsaGqaPrefillReduce = 113,
     GdnSSnapFp8 = 114,
+    GdnInProjNvfp4 = 115,
+    GdnOutProjNvfp4Hc = 116,
+    BGdnInProjNvfp4 = 117,
+    BGdnOutProjNvfp4Hc = 118,
+    PfNvfp4Gemm = 119,
 }
 
 impl KernelId {
@@ -252,6 +257,9 @@ impl KernelId {
                 | Self::PGdnChunk64Prep
                 | Self::PGdnChunk64Recur
                 | Self::PGdnChunk64Out
+                | Self::BGdnInProjNvfp4
+                | Self::BGdnOutProjNvfp4Hc
+                | Self::PfNvfp4Gemm
         )
     }
 }
@@ -1791,6 +1799,7 @@ pub struct PPGdnChunk64Recur {
 pub struct PPGdnChunk64Out {
     pub out_i8: u64,
     pub out_sc: u64,
+    pub out_fp4: u64,
     pub qkv: u64,
     pub z: u64,
     pub v_new: u64,
@@ -2050,4 +2059,19 @@ pub struct GdnSnapDesc {
 #[derive(Clone, Copy)]
 pub struct PGdnSSnapFp8 {
     pub desc: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PPfNvfp4Gemm {
+    pub out: u64,
+    pub res_hc: u64,
+    pub inject: u64,
+    pub w: u64,
+    pub x_fp4: u64,
+    pub batch_ptr: u64,
+    pub m: u32,
+    pub k: u32,
+    pub hc_combine: u32,
+    pub scale: f32,
 }

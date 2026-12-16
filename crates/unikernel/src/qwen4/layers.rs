@@ -257,7 +257,7 @@ impl Qwen4Engine {
         ]);
         let has_in_lora = in_specs.as_ref().is_some_and(|s| Self::has_any_lora(s));
         self.push_k(
-            KernelId::GdnInProj,
+            if self.gdn_nvfp4_enabled { KernelId::GdnInProjNvfp4 } else { KernelId::GdnInProj },
             [total_in_rows.div_ceil(4), 1, 1],
             [128, 1, 1],
             &PGdnInProj {
@@ -320,7 +320,7 @@ impl Qwen4Engine {
         let out_specs = lora.map(|lo| [(lo.a[4], lo.b[4], sb + scratch::RES_HC, h, 2u32, sb + scratch::HC_INJECT)]);
         let has_out_lora = out_specs.as_ref().is_some_and(|s| Self::has_any_lora(s));
         self.push_k(
-            KernelId::Bf16MatvecHcCombine,
+            if self.gdn_nvfp4_enabled { KernelId::GdnOutProjNvfp4Hc } else { KernelId::Bf16MatvecHcCombine },
             [h / 4, 1, 1],
             [128, 1, 1],
             &PBf16MatvecHcCombine {
@@ -703,7 +703,7 @@ impl Qwen4Engine {
         ]);
         let has_in_lora = in_specs.as_ref().is_some_and(|s| Self::has_any_lora(s));
         self.push_k(
-            KernelId::BGdnInProj,
+            if self.gdn_nvfp4_enabled { KernelId::BGdnInProjNvfp4 } else { KernelId::BGdnInProj },
             [total_in_rows.div_ceil(4), 1, 1],
             [128, 1, 1],
             &PBGdnInProj {
@@ -782,6 +782,7 @@ impl Qwen4Engine {
         w_va: u64,
         k: u32,
         head_shift: u32,
+        use_nvfp4: bool,
         lora: Option<&LoopLayerLoraOffsets>,
     ) -> Result<(), ExecError> {
         let sb = self.scratch_va;
@@ -789,7 +790,7 @@ impl Qwen4Engine {
         let out_specs = lora.map(|lo| [(lo.a[4], lo.b[4], sb + scratch::B_RES_HC, h, 2u32, sb + scratch::B_HC_INJECT)]);
         let has_out_lora = out_specs.as_ref().is_some_and(|s| Self::has_any_lora(s));
         self.push_k(
-            KernelId::BBf16GemmHcCombine,
+            if use_nvfp4 { KernelId::BGdnOutProjNvfp4Hc } else { KernelId::BBf16GemmHcCombine },
             [h / 4, 1, 1],
             [128, 1, 1],
             &PBBf16GemmHcCombine {
@@ -881,7 +882,7 @@ impl Qwen4Engine {
             },
             true,
         )?;
-        self.push_b_gemm_hc_combine(hdr, wb + l.attn[8], gdn_v_dim, 7, lora)
+        self.push_b_gemm_hc_combine(hdr, wb + l.attn[8], gdn_v_dim, 7, self.gdn_nvfp4_enabled, lora)
     }
 
     pub(super) fn record_b_qsa_attn(
@@ -961,7 +962,7 @@ impl Qwen4Engine {
             },
             true,
         )?;
-        self.push_b_gemm_hc_combine(hdr, wb + l.attn[3], q_dim, 8, lora)
+        self.push_b_gemm_hc_combine(hdr, wb + l.attn[3], q_dim, 8, false, lora)
     }
 
     pub(super) fn record_b_moe_block(
@@ -1202,7 +1203,7 @@ impl Qwen4Engine {
             },
             true,
         )?;
-        self.push_b_gemm_hc_combine(hdr, wb + l.attn[8], gdn_v_dim, 7, lora)
+        self.push_b_gemm_hc_combine(hdr, wb + l.attn[8], gdn_v_dim, 7, self.gdn_nvfp4_enabled, lora)
     }
 
     fn record_mb_qsa_attn(
@@ -1268,7 +1269,7 @@ impl Qwen4Engine {
             &mb_gqa_params,
             true,
         )?;
-        self.push_b_gemm_hc_combine(hdr, wb + l.attn[3], q_dim, 8, lora)
+        self.push_b_gemm_hc_combine(hdr, wb + l.attn[3], q_dim, 8, false, lora)
     }
 
     pub(super) fn record_loop_copy_hc(

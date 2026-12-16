@@ -140,6 +140,11 @@ KERNEL_NAMES = [
     "k_loop_mixer_stage2",
     "k_p_qsa_gqa_prefill_reduce",
     "k_gdn_s_snap_fp8",
+    "k_gdn_in_proj_nvfp4",
+    "k_gdn_out_proj_nvfp4_hc",
+    "k_b_gdn_in_proj_nvfp4",
+    "k_b_gdn_out_proj_nvfp4_hc",
+    "k_pf_nvfp4_gemm",
 ]
 
 

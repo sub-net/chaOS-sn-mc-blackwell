@@ -21,8 +21,8 @@ use inference::format::{DF2_NUM_LAYERS, LOOP_MAX_PASSES, ModelHeader};
 use inference::kernels::{
     DF2_DRAFT_VOCAB_N, KernelBundle, KernelId, KernelMeta, MAX_BATCH_SLOTS, MbBatchDesc,
     NUM_KERNELS, PREFILL_MAX_BATCH, PBBf16Gemm, PBI8Gemm, PBInitResHc, PBNvfp4Gemm1W,
-    PBNvfp4Swiglu1W, PBQuantI8, PBf16Matvec, PGdnSSnapFp8, PHcNorm, PI8Matvec, PInitResHc, df,
-    param_bytes, scratch, vis,
+    PBNvfp4Swiglu1W, PBQuantI8, PBf16Matvec, PGdnSSnapFp8, PHcNorm, PI8Matvec, PInitResHc,
+    PQuantI8ToNvfp4, df, param_bytes, scratch, vis,
 };
 use inference::kv_pool::{
     KV_BLOCK_BYTES, KV_BLOCK_SHIFT, KV_BLOCK_TOKENS, KV_NVFP4_ROW_BYTES, KvBlockPool, KvPoolConfig,
@@ -264,6 +264,8 @@ pub struct Qwen4Engine {
     df_ring_layer_stride: u64,
     df_enabled: bool,
     df_nvfp4_converted: bool,
+    gdn_nvfp4_converted: bool,
+    gdn_nvfp4_enabled: bool,
     df_ctx_ring_head: usize,
     df_ctx_pending: [(u64, [u8; 4]); 32],
     df_ctx_pending_len: usize,
@@ -399,6 +401,8 @@ impl Qwen4Engine {
             df_ring_layer_stride: 0,
             df_enabled: false,
             df_nvfp4_converted: false,
+            gdn_nvfp4_converted: false,
+            gdn_nvfp4_enabled: false,
             df_ctx_ring_head: 0,
             df_ctx_pending: [(0, [0; 4]); 32],
             df_ctx_pending_len: 0,
@@ -872,6 +876,8 @@ impl Qwen4Engine {
         self.header = Some(hdr);
         self.df_enabled = hdr.dflash2.present != 0;
         self.df_nvfp4_converted = false;
+        self.gdn_nvfp4_converted = false;
+        self.gdn_nvfp4_enabled = false;
         self.df_ctx_ring_head = 0;
         self.loop_depth = active_loop_depth;
         self.graph_ready = false;
@@ -1775,6 +1781,79 @@ impl Qwen4Engine {
         }))
     }
 
+    /// Track B3: round every unique GDN layer's dense INT8 projections (`in_proj_qkv`, `in_proj_z`,
+    /// `out_proj`) to NVFP4 (`4/6` block-16 MSE search) in-place on GPU before graph recording.
+    /// Keeps GDN `in_proj_a`/`in_proj_b` in BF16 and all QSA layers in INT8.
+    fn init_gdn_nvfp4(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        hdr: &ModelHeader,
+    ) -> Result<(), ExecError> {
+        let h = hdr.hidden_size;
+        let gdn_qkv = hdr.gdn_qkv_dim();
+        let gdn_v_dim = hdr.gdn_v_dim();
+        if !self.df_enabled || (h & 63) != 0 || (gdn_qkv & 63) != 0 || (gdn_v_dim & 63) != 0 {
+            self.gdn_nvfp4_enabled = false;
+            return Ok(());
+        }
+        let wb = self.weights_va;
+        let tmp_va = self.df_va + df::GDN_SAVE_CONV_IN; // 68 MiB contiguous free scratch during finalize
+        const TMP_CAP: u64 = 68 * 1024 * 1024;
+        if !self.gdn_nvfp4_converted {
+            let t0 = chaos::time::now_ns();
+            let mut n_mats = 0u32;
+            let num_layers = hdr.num_layers as usize;
+            for li in 0..num_layers {
+                if hdr.is_full_attn(li) {
+                    continue;
+                }
+                let l = &hdr.layers[li];
+                let mats: [(u64, u32, u32); 3] = [
+                    (wb + l.attn[0], gdn_qkv, h),
+                    (wb + l.attn[1], gdn_v_dim, h),
+                    (wb + l.attn[8], h, gdn_v_dim),
+                ];
+                for (w_va, m, k) in mats {
+                    let i8_body = (((m as u64) * (k as u64)) + 63) & !63;
+                    let i8_len = i8_body + (m as u64) * 4;
+                    if i8_len > TMP_CAP {
+                        self.gdn_nvfp4_enabled = false;
+                        return Ok(());
+                    }
+                    self.rt.copy_vram_dma_batch(bar0, bar1, &[(tmp_va, w_va, i8_len)])?;
+                    self.rt.begin_compute_batch();
+                    let qs = self.rt.begin_graph_slice();
+                    self.push_k(
+                        KernelId::QuantI8ToNvfp4,
+                        [m, 1, 1],
+                        [256, 1, 1],
+                        &PQuantI8ToNvfp4 {
+                            dst: w_va,
+                            src: tmp_va,
+                            m,
+                            k,
+                        },
+                        true,
+                    )?;
+                    let qs_slice = self.rt.end_graph_slice(qs);
+                    self.rt.sync_graphs_to_vram(bar0, bar1)?;
+                    let _ = self.rt.submit_slices_and_wait(bar0, bar1, &[qs_slice], 500_000_000)?;
+                    n_mats += 1;
+                }
+            }
+            self.gdn_nvfp4_converted = true;
+            let dt_us = chaos::time::now_ns().saturating_sub(t0) / 1_000;
+            kprintln!(
+                "[q4]   GDN NVFP4: {} projections rounded INT8->NVFP4 (4/6 MSE) in {}us",
+                n_mats,
+                dt_us
+            );
+        }
+        self.gdn_nvfp4_enabled = true;
+        Ok(())
+    }
+
     /// Handle `MsgType::ModelFinalize`: pre-record all hardware-chained `sm_120a` graphs into GDDR7.
     pub fn finalize_graph(
         &mut self,
@@ -1801,6 +1880,7 @@ impl Qwen4Engine {
         if self.df_enabled {
             self.init_df2_vocab_and_nvfp4(bar0, bar1, hdr, df)?;
         }
+        self.init_gdn_nvfp4(bar0, bar1, hdr)?;
 
         self.rt.begin_compute_batch();
         // Stage 4A: Blackwell QMD v5.0 CWD_MEMBAR_TASK_CHASING_ENABLE + c[0x0] PREFETCH_PRE.
