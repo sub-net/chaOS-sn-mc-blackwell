@@ -659,7 +659,7 @@ impl Qwen4Engine {
         let u_out = pf.qsa_gate + wu_half;
         self.push_k(
             KernelId::PGdnChunk64Recur,
-            [gdn_v_heads, 2, 1],
+            [gdn_v_heads, 4, 1],
             [256, 1, 1],
             &PPGdnChunk64Recur {
                 state_s: self.gdn_s_va + gi * self.gdn_layer_s_bytes,

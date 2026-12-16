@@ -9474,25 +9474,34 @@ extern "C" __global__ void k_p_gdn_chunk64_prep(
     }
     __syncthreads();
 
-    #pragma unroll 1
-    for (uint32_t ni = 0u; ni < 16u; ++ni) {
-        uint32_t cn = ni * 8u;
-        uint32_t vc = cn + grp;
-        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-        for (uint32_t ks = 0u; ks <= wm; ks += 16u) {
-            uint32_t k_a = ks + t4 * 2u;
-            uint32_t k_b = k_a + 8u;
-            uint32_t a0 = *reinterpret_cast<const uint32_t *>(&s_T[r0][k_a]);
-            uint32_t a1 = *reinterpret_cast<const uint32_t *>(&s_T[r1][k_a]);
-            uint32_t a2 = *reinterpret_cast<const uint32_t *>(&s_T[r0][k_b]);
-            uint32_t a3 = *reinterpret_cast<const uint32_t *>(&s_T[r1][k_b]);
-            uint32_t b_lo = *reinterpret_cast<const uint32_t *>(&s_u.kt[vc][k_a]);
-            uint32_t b_hi = *reinterpret_cast<const uint32_t *>(&s_u.kt[vc][k_b]);
-            mma_m16n8k16_bf16(d0, d1, d2, d3, a0, a1, a2, a3, b_lo, b_hi);
+    {
+        uint32_t a_row = wm + ((lane & 8u) ? 8u : 0u) + (lane & 7u);
+        uint32_t a_col = (lane & 16u) ? 8u : 0u;
+        uint32_t smem_T_base = smem_u32addr(&s_T[a_row][a_col]);
+        uint32_t b_row_off = ((lane & 16u) ? 8u : 0u) + (lane & 7u);
+        uint32_t b_col = (lane & 8u) ? 8u : 0u;
+        uint32_t smem_kt_base = smem_u32addr(&s_u.kt[b_row_off][b_col]);
+        #pragma unroll 1
+        for (uint32_t ni = 0u; ni < 16u; ni += 2u) {
+            uint32_t cn0 = ni * 8u;
+            uint32_t kt_n_off = cn0 * (72u * 2u);
+            float d0_0 = 0.0f, d0_1 = 0.0f, d0_2 = 0.0f, d0_3 = 0.0f;
+            float d1_0 = 0.0f, d1_1 = 0.0f, d1_2 = 0.0f, d1_3 = 0.0f;
+            for (uint32_t ks = 0u; ks <= wm; ks += 16u) {
+                uint32_t k_bytes = ks * 2u;
+                uint32_t a0, a1, a2, a3;
+                uint32_t b0_lo, b0_hi, b1_lo, b1_hi;
+                ldmatrix_x4(a0, a1, a2, a3, smem_T_base + k_bytes);
+                ldmatrix_x4(b0_lo, b0_hi, b1_lo, b1_hi, smem_kt_base + kt_n_off + k_bytes);
+                mma_m16n8k16_bf16(d0_0, d0_1, d0_2, d0_3, a0, a1, a2, a3, b0_lo, b0_hi);
+                mma_m16n8k16_bf16(d1_0, d1_1, d1_2, d1_3, a0, a1, a2, a3, b1_lo, b1_hi);
+            }
+            uint32_t c0 = cn0 + t4 * 2u;
+            *reinterpret_cast<uint32_t *>(&s_k[r0][c0     ]) = pack_f32x2_bf16(d0_0, d0_1);
+            *reinterpret_cast<uint32_t *>(&s_k[r1][c0     ]) = pack_f32x2_bf16(d0_2, d0_3);
+            *reinterpret_cast<uint32_t *>(&s_k[r0][c0 + 8u]) = pack_f32x2_bf16(d1_0, d1_1);
+            *reinterpret_cast<uint32_t *>(&s_k[r1][c0 + 8u]) = pack_f32x2_bf16(d1_2, d1_3);
         }
-        uint32_t c0 = cn + t4 * 2u;
-        *reinterpret_cast<uint32_t *>(&s_k[r0][c0]) = pack_f32x2_bf16(d0, d1);
-        *reinterpret_cast<uint32_t *>(&s_k[r1][c0]) = pack_f32x2_bf16(d2, d3);
     }
     __syncthreads();
 
@@ -9524,25 +9533,34 @@ extern "C" __global__ void k_p_gdn_chunk64_prep(
     }
     __syncthreads();
 
-    #pragma unroll 1
-    for (uint32_t ni = 0u; ni < 16u; ++ni) {
-        uint32_t cn = ni * 8u;
-        uint32_t vc = cn + grp;
-        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-        for (uint32_t ks = 0u; ks <= wm; ks += 16u) {
-            uint32_t k_a = ks + t4 * 2u;
-            uint32_t k_b = k_a + 8u;
-            uint32_t a0 = *reinterpret_cast<const uint32_t *>(&s_T[r0][k_a]);
-            uint32_t a1 = *reinterpret_cast<const uint32_t *>(&s_T[r1][k_a]);
-            uint32_t a2 = *reinterpret_cast<const uint32_t *>(&s_T[r0][k_b]);
-            uint32_t a3 = *reinterpret_cast<const uint32_t *>(&s_T[r1][k_b]);
-            uint32_t b_lo = *reinterpret_cast<const uint32_t *>(&s_u.kt[vc][k_a]);
-            uint32_t b_hi = *reinterpret_cast<const uint32_t *>(&s_u.kt[vc][k_b]);
-            mma_m16n8k16_bf16(d0, d1, d2, d3, a0, a1, a2, a3, b_lo, b_hi);
+    {
+        uint32_t a_row = wm + ((lane & 8u) ? 8u : 0u) + (lane & 7u);
+        uint32_t a_col = (lane & 16u) ? 8u : 0u;
+        uint32_t smem_T_base = smem_u32addr(&s_T[a_row][a_col]);
+        uint32_t b_row_off = ((lane & 16u) ? 8u : 0u) + (lane & 7u);
+        uint32_t b_col = (lane & 8u) ? 8u : 0u;
+        uint32_t smem_kt_base = smem_u32addr(&s_u.kt[b_row_off][b_col]);
+        #pragma unroll 1
+        for (uint32_t ni = 0u; ni < 16u; ni += 2u) {
+            uint32_t cn0 = ni * 8u;
+            uint32_t kt_n_off = cn0 * (72u * 2u);
+            float d0_0 = 0.0f, d0_1 = 0.0f, d0_2 = 0.0f, d0_3 = 0.0f;
+            float d1_0 = 0.0f, d1_1 = 0.0f, d1_2 = 0.0f, d1_3 = 0.0f;
+            for (uint32_t ks = 0u; ks <= wm; ks += 16u) {
+                uint32_t k_bytes = ks * 2u;
+                uint32_t a0, a1, a2, a3;
+                uint32_t b0_lo, b0_hi, b1_lo, b1_hi;
+                ldmatrix_x4(a0, a1, a2, a3, smem_T_base + k_bytes);
+                ldmatrix_x4(b0_lo, b0_hi, b1_lo, b1_hi, smem_kt_base + kt_n_off + k_bytes);
+                mma_m16n8k16_bf16(d0_0, d0_1, d0_2, d0_3, a0, a1, a2, a3, b0_lo, b0_hi);
+                mma_m16n8k16_bf16(d1_0, d1_1, d1_2, d1_3, a0, a1, a2, a3, b1_lo, b1_hi);
+            }
+            uint32_t c0 = cn0 + t4 * 2u;
+            *reinterpret_cast<uint32_t *>(&s_k[r0][c0     ]) = pack_f32x2_bf16(d0_0, d0_1);
+            *reinterpret_cast<uint32_t *>(&s_k[r1][c0     ]) = pack_f32x2_bf16(d0_2, d0_3);
+            *reinterpret_cast<uint32_t *>(&s_k[r0][c0 + 8u]) = pack_f32x2_bf16(d1_0, d1_1);
+            *reinterpret_cast<uint32_t *>(&s_k[r1][c0 + 8u]) = pack_f32x2_bf16(d1_2, d1_3);
         }
-        uint32_t c0 = cn + t4 * 2u;
-        *reinterpret_cast<uint32_t *>(&s_k[r0][c0]) = pack_f32x2_bf16(d0, d1);
-        *reinterpret_cast<uint32_t *>(&s_k[r1][c0]) = pack_f32x2_bf16(d2, d3);
     }
     __syncthreads();
 
@@ -9561,10 +9579,10 @@ extern "C" __global__ void k_p_gdn_chunk64_prep(
 
 // ---------------------------------------------------------------------------
 // 88. Prefill Chunk-64 WY Gated Delta Rule — Phase 2: Single-Wave Register-S Recurrence
-//     2 V-column tiles (64 cols each) per head -> 64..96 CTAs (single wave on GB202!),
-//     256 threads (8 warps = 4 K/row strips x 2 V halves), S_tile[128,64] in FP32 regs s_reg[2][4][4]
-//     + padded col-major BF16 mirror s_S_T[64][136] (0-way bank conflicts, 4x A-reuse, uint4 IO!).
-//     Grid: (gdn_v_heads, 2, 1), Block: (256, 1, 1) — 44.3 KiB smem, 0 spills!
+//     4 V-column tiles (32 cols each) per head -> 128..192 CTAs (full GB202 SM saturation!),
+//     256 threads (8 warps = 4 K/row strips x 2 V halves of 16 cols), S_tile[128,32] in FP32 regs
+//     s_reg[2][2][4] + col-major BF16 mirror s_S_T[32][136], ldmatrix.x4 in all 3 MMA stages,
+//     and precomputed exp(G)/exp(g_last-G) per chunk. Grid: (gdn_v_heads, 4, 1), Block: (256, 1, 1).
 // ---------------------------------------------------------------------------
 extern "C" __global__ void k_p_gdn_chunk64_recur(
     float *__restrict__ state_s,
@@ -9582,13 +9600,14 @@ extern "C" __global__ void k_p_gdn_chunk64_recur(
 ) {
     (void)gdn_qkv;
     pdl_wait();
-    __shared__ uint16_t s_S_T[64][136];     // 17,408 B (col-major BF16 mirror of S_tile[128, 64])
+    __shared__ uint16_t s_S_T[32][136];     //  8,704 B (col-major BF16 mirror of S_tile[128, 32])
     __shared__ union {
         uint16_t buf[64][136];              // 17,408 B (W / Q_dec / U / V_new / O_inter staging)
         uint16_t kt[128][72];               // 18,432 B (transposed K_dec)
     } s_u;
-    __shared__ uint16_t s_v_T[64][72];      //  9,216 B (transposed V_new)
-    __shared__ float s_G[64];               //    256 B -> 45,312 B total (44.25 KiB <= 48 KiB)
+    __shared__ uint16_t s_v_T[32][72];      //  4,608 B (transposed V_new)
+    __shared__ float s_expQ[64];            //    256 B (exp(G_t))
+    __shared__ float s_expK[64];            //    256 B (exp(g_last - G_t)) -> 32,256 B total (31.5 KiB!)
 
     if (desc != nullptr) {
         state_s = reinterpret_cast<float *>(
@@ -9599,7 +9618,7 @@ extern "C" __global__ void k_p_gdn_chunk64_recur(
     uint32_t B = *batch_ptr;
     uint32_t num_chunks = (B + 63u) >> 6;
     uint32_t h = blockIdx.x;
-    uint32_t v0 = blockIdx.y * 64u;
+    uint32_t v0 = blockIdx.y * 32u;
     uint32_t v_per_k = gdn_v_heads / gdn_k_heads;
     uint32_t kh = h / v_per_k;
 
@@ -9613,6 +9632,17 @@ extern "C" __global__ void k_p_gdn_chunk64_recur(
     uint32_t r0 = wk * 16u + grp;
     uint32_t r1 = r0 + 8u;
 
+    // Precomputed ldmatrix.x4 shared-memory base addresses (all strides 136 / 72 BF16s = 0-conflict!)
+    uint32_t a_sub_row = ((lane & 8u) ? 8u : 0u) + (lane & 7u);
+    uint32_t a_sub_col = (lane & 16u) ? 8u : 0u;
+    uint32_t b_sub_row = ((lane & 16u) ? 8u : 0u) + (lane & 7u);
+    uint32_t b_sub_col = (lane & 8u) ? 8u : 0u;
+    uint32_t smem_buf_a = smem_u32addr(&s_u.buf[wk * 16u + a_sub_row][a_sub_col]);
+    uint32_t smem_ST_b = smem_u32addr(&s_S_T[wv * 16u + b_sub_row][b_sub_col]);
+    uint32_t smem_kt_a0 = smem_u32addr(&s_u.kt[wk * 32u + a_sub_row][a_sub_col]);
+    uint32_t smem_kt_a1 = smem_u32addr(&s_u.kt[wk * 32u + 16u + a_sub_row][a_sub_col]);
+    uint32_t smem_vT_b = smem_u32addr(&s_v_T[wv * 16u + b_sub_row][b_sub_col]);
+
     const uint16_t *q_hm = qkv_hm + static_cast<uint64_t>(kh) * B * 128u;
     const uint16_t *k_hm = qkv_hm + static_cast<uint64_t>(gdn_k_heads + kh) * B * 128u;
     const uint16_t *w_hm = w_in + static_cast<uint64_t>(h) * B * 128u;
@@ -9620,16 +9650,16 @@ extern "C" __global__ void k_p_gdn_chunk64_recur(
     uint16_t *o_hm = o_inter + static_cast<uint64_t>(h) * B * 128u;
     const float *g_hm = g_cum + static_cast<uint64_t>(h) * B;
 
-    // Load initial S_tile[128, 64] into FP32 registers s_reg[2][4][4] and build BF16 mirror s_S_T[64][136]
+    // Load initial S_tile[128, 32] into FP32 registers s_reg[2][2][4] and build BF16 mirror s_S_T[32][136]
     float *S = state_s + static_cast<uint64_t>(h) * 16384u;
-    float s_reg[2][4][4];
+    float s_reg[2][2][4];
     #pragma unroll
     for (uint32_t km = 0u; km < 2u; ++km) {
         uint32_t kr0 = wk * 32u + km * 16u + grp;
         uint32_t kr1 = kr0 + 8u;
         #pragma unroll
-        for (uint32_t vn = 0u; vn < 4u; ++vn) {
-            uint32_t c0 = wv * 32u + vn * 8u + t4 * 2u;
+        for (uint32_t vn = 0u; vn < 2u; ++vn) {
+            uint32_t c0 = wv * 16u + vn * 8u + t4 * 2u;
             float2 f0 = *reinterpret_cast<const float2 *>(S + kr0 * 128u + v0 + c0);
             float2 f1 = *reinterpret_cast<const float2 *>(S + kr1 * 128u + v0 + c0);
             s_reg[km][vn][0] = f0.x;
@@ -9644,13 +9674,20 @@ extern "C" __global__ void k_p_gdn_chunk64_recur(
     }
     __syncthreads();
 
+    uint32_t u_row = tid >> 2;   // 0..63
+    uint32_t u_col8 = tid & 3u;  // 0..3 (4 x 8 BF16s = 32 V-cols)
+
     #pragma unroll 1
     for (uint32_t c = 0u; c < num_chunks; ++c) {
         uint32_t b0 = c * 64u;
         uint32_t c_len = (B - b0 < 64u) ? (B - b0) : 64u;
+        float g_last = g_hm[b0 + c_len - 1u];
+        float dec_last = __expf(g_last);
 
         if (tid < 64u) {
-            s_G[tid] = (tid < c_len) ? g_hm[b0 + tid] : 0.0f;
+            float gv = (tid < c_len) ? g_hm[b0 + tid] : 0.0f;
+            s_expQ[tid] = (tid < c_len) ? __expf(gv) : 0.0f;
+            s_expK[tid] = (tid < c_len) ? __expf(g_last - gv) : 0.0f;
         }
 
         // Step A: Load head-major W[c_len, 128] via coalesced uint4 -> s_u.buf[64][136]
@@ -9666,86 +9703,70 @@ extern "C" __global__ void k_p_gdn_chunk64_recur(
         }
         __syncthreads();
 
-        // Compute d[4][4] = W @ S_tile with 4x A-reuse (LDS.32, 0-way conflicts)
-        float d[4][4];
-        #pragma unroll
-        for (uint32_t ni = 0u; ni < 4u; ++ni) {
-            d[ni][0] = 0.0f; d[ni][1] = 0.0f; d[ni][2] = 0.0f; d[ni][3] = 0.0f;
-        }
+        // Compute d[2][4] = W @ S_tile via ldmatrix.x4 (2 LDSM for 2 MMAs per ks!)
+        float d0_0 = 0.0f, d0_1 = 0.0f, d0_2 = 0.0f, d0_3 = 0.0f;
+        float d1_0 = 0.0f, d1_1 = 0.0f, d1_2 = 0.0f, d1_3 = 0.0f;
         #pragma unroll
         for (uint32_t ks = 0u; ks < 128u; ks += 16u) {
-            uint32_t k_a = ks + t4 * 2u;
-            uint32_t k_b = k_a + 8u;
-            uint32_t a0 = *reinterpret_cast<const uint32_t *>(&s_u.buf[r0][k_a]);
-            uint32_t a1 = *reinterpret_cast<const uint32_t *>(&s_u.buf[r1][k_a]);
-            uint32_t a2 = *reinterpret_cast<const uint32_t *>(&s_u.buf[r0][k_b]);
-            uint32_t a3 = *reinterpret_cast<const uint32_t *>(&s_u.buf[r1][k_b]);
-            #pragma unroll
-            for (uint32_t ni = 0u; ni < 4u; ++ni) {
-                uint32_t vc = wv * 32u + ni * 8u + grp;
-                uint32_t b_lo = *reinterpret_cast<const uint32_t *>(&s_S_T[vc][k_a]);
-                uint32_t b_hi = *reinterpret_cast<const uint32_t *>(&s_S_T[vc][k_b]);
-                mma_m16n8k16_bf16(d[ni][0], d[ni][1], d[ni][2], d[ni][3], a0, a1, a2, a3, b_lo, b_hi);
-            }
+            uint32_t k_bytes = ks * 2u;
+            uint32_t a0, a1, a2, a3;
+            uint32_t b0_lo, b0_hi, b1_lo, b1_hi;
+            ldmatrix_x4(a0, a1, a2, a3, smem_buf_a + k_bytes);
+            ldmatrix_x4(b0_lo, b0_hi, b1_lo, b1_hi, smem_ST_b + k_bytes);
+            mma_m16n8k16_bf16(d0_0, d0_1, d0_2, d0_3, a0, a1, a2, a3, b0_lo, b0_hi);
+            mma_m16n8k16_bf16(d1_0, d1_1, d1_2, d1_3, a0, a1, a2, a3, b1_lo, b1_hi);
         }
         __syncthreads();
 
-        // Coalesced uint4 load of head-major U[c_len, v0..v0+63] into s_u.buf[64][0..63]
-        #pragma unroll
-        for (uint32_t u = 0u; u < 2u; ++u) {
-            uint32_t idx = u * 256u + tid;
-            uint32_t row = idx >> 3;
-            uint32_t col8 = idx & 7u;
-            uint4 uv4 = (row < c_len)
-                ? *reinterpret_cast<const uint4 *>(u_hm + static_cast<uint64_t>(b0 + row) * 128u + v0 + col8 * 8u)
+        // Coalesced uint4 load of head-major U[c_len, v0..v0+31] (1 uint4/thread!)
+        {
+            uint4 uv4 = (u_row < c_len)
+                ? *reinterpret_cast<const uint4 *>(u_hm + static_cast<uint64_t>(b0 + u_row) * 128u + v0 + u_col8 * 8u)
                 : make_uint4(0u, 0u, 0u, 0u);
-            *reinterpret_cast<uint4 *>(&s_u.buf[row][col8 * 8u]) = uv4;
+            *reinterpret_cast<uint4 *>(&s_u.buf[u_row][u_col8 * 8u]) = uv4;
         }
         __syncthreads();
 
-        // V_new = U - W @ S -> write back into s_u.buf (for coalesced STG.128) AND transpose into s_v_T[64][72]
-        #pragma unroll
-        for (uint32_t ni = 0u; ni < 4u; ++ni) {
-            uint32_t c0 = wv * 32u + ni * 8u + t4 * 2u;
-            if (r0 < c_len) {
-                uint32_t u0_pair = *reinterpret_cast<const uint32_t *>(&s_u.buf[r0][c0]);
-                uint16_t v00 = f32_to_bf16(bf16_to_f32(static_cast<uint16_t>(u0_pair & 0xFFFFu)) - d[ni][0]);
-                uint16_t v01 = f32_to_bf16(bf16_to_f32(static_cast<uint16_t>(u0_pair >> 16)) - d[ni][1]);
-                *reinterpret_cast<uint32_t *>(&s_u.buf[r0][c0]) = static_cast<uint32_t>(v00) | (static_cast<uint32_t>(v01) << 16);
-                s_v_T[c0     ][r0] = v00;
-                s_v_T[c0 + 1u][r0] = v01;
-            } else {
-                s_v_T[c0     ][r0] = 0u;
-                s_v_T[c0 + 1u][r0] = 0u;
-            }
-            if (r1 < c_len) {
-                uint32_t u1_pair = *reinterpret_cast<const uint32_t *>(&s_u.buf[r1][c0]);
-                uint16_t v10 = f32_to_bf16(bf16_to_f32(static_cast<uint16_t>(u1_pair & 0xFFFFu)) - d[ni][2]);
-                uint16_t v11 = f32_to_bf16(bf16_to_f32(static_cast<uint16_t>(u1_pair >> 16)) - d[ni][3]);
-                *reinterpret_cast<uint32_t *>(&s_u.buf[r1][c0]) = static_cast<uint32_t>(v10) | (static_cast<uint32_t>(v11) << 16);
-                s_v_T[c0     ][r1] = v10;
-                s_v_T[c0 + 1u][r1] = v11;
-            } else {
-                s_v_T[c0     ][r1] = 0u;
-                s_v_T[c0 + 1u][r1] = 0u;
-            }
-        }
-        __syncthreads();
-
-        // Coalesced uint4 store of V_new back to u_vnew
-        #pragma unroll
-        for (uint32_t u = 0u; u < 2u; ++u) {
-            uint32_t idx = u * 256u + tid;
-            uint32_t row = idx >> 3;
-            uint32_t col8 = idx & 7u;
-            if (row < c_len) {
-                *reinterpret_cast<uint4 *>(u_hm + static_cast<uint64_t>(b0 + row) * 128u + v0 + col8 * 8u) =
-                    *reinterpret_cast<const uint4 *>(&s_u.buf[row][col8 * 8u]);
+        // V_new = U - W @ S -> write back into s_u.buf (for coalesced STG.128) AND transpose into s_v_T[32][72]
+        {
+            float d_arr[2][4] = {{d0_0, d0_1, d0_2, d0_3}, {d1_0, d1_1, d1_2, d1_3}};
+            #pragma unroll
+            for (uint32_t ni = 0u; ni < 2u; ++ni) {
+                uint32_t c0 = wv * 16u + ni * 8u + t4 * 2u;
+                if (r0 < c_len) {
+                    uint32_t u0_pair = *reinterpret_cast<const uint32_t *>(&s_u.buf[r0][c0]);
+                    uint16_t v00 = f32_to_bf16(bf16_to_f32(static_cast<uint16_t>(u0_pair & 0xFFFFu)) - d_arr[ni][0]);
+                    uint16_t v01 = f32_to_bf16(bf16_to_f32(static_cast<uint16_t>(u0_pair >> 16)) - d_arr[ni][1]);
+                    *reinterpret_cast<uint32_t *>(&s_u.buf[r0][c0]) = static_cast<uint32_t>(v00) | (static_cast<uint32_t>(v01) << 16);
+                    s_v_T[c0     ][r0] = v00;
+                    s_v_T[c0 + 1u][r0] = v01;
+                } else {
+                    s_v_T[c0     ][r0] = 0u;
+                    s_v_T[c0 + 1u][r0] = 0u;
+                }
+                if (r1 < c_len) {
+                    uint32_t u1_pair = *reinterpret_cast<const uint32_t *>(&s_u.buf[r1][c0]);
+                    uint16_t v10 = f32_to_bf16(bf16_to_f32(static_cast<uint16_t>(u1_pair & 0xFFFFu)) - d_arr[ni][2]);
+                    uint16_t v11 = f32_to_bf16(bf16_to_f32(static_cast<uint16_t>(u1_pair >> 16)) - d_arr[ni][3]);
+                    *reinterpret_cast<uint32_t *>(&s_u.buf[r1][c0]) = static_cast<uint32_t>(v10) | (static_cast<uint32_t>(v11) << 16);
+                    s_v_T[c0     ][r1] = v10;
+                    s_v_T[c0 + 1u][r1] = v11;
+                } else {
+                    s_v_T[c0     ][r1] = 0u;
+                    s_v_T[c0 + 1u][r1] = 0u;
+                }
             }
         }
         __syncthreads();
 
-        // Step B: Coalesced uint4 load of Q_norm, scale by exp(s_G[t]) into s_u.buf[64][136]
+        // Coalesced uint4 store of V_new back to u_vnew (1 uint4/thread!)
+        if (u_row < c_len) {
+            *reinterpret_cast<uint4 *>(u_hm + static_cast<uint64_t>(b0 + u_row) * 128u + v0 + u_col8 * 8u) =
+                *reinterpret_cast<const uint4 *>(&s_u.buf[u_row][u_col8 * 8u]);
+        }
+        __syncthreads();
+
+        // Step B: Coalesced uint4 load of Q_norm, scale by precomputed s_expQ[row] into s_u.buf[64][136]
         #pragma unroll
         for (uint32_t u = 0u; u < 4u; ++u) {
             uint32_t idx = u * 256u + tid;
@@ -9754,7 +9775,7 @@ extern "C" __global__ void k_p_gdn_chunk64_recur(
             uint4 qout = make_uint4(0u, 0u, 0u, 0u);
             if (row < c_len) {
                 uint4 qv = *reinterpret_cast<const uint4 *>(q_hm + static_cast<uint64_t>(b0 + row) * 128u + col8 * 8u);
-                float sc = __expf(s_G[row]);
+                float sc = s_expQ[row];
                 qout.x = pack_f32x2_bf16(bf16_to_f32(static_cast<uint16_t>(qv.x & 0xFFFFu)) * sc,
                                          bf16_to_f32(static_cast<uint16_t>(qv.x >> 16)) * sc);
                 qout.y = pack_f32x2_bf16(bf16_to_f32(static_cast<uint16_t>(qv.y & 0xFFFFu)) * sc,
@@ -9768,53 +9789,38 @@ extern "C" __global__ void k_p_gdn_chunk64_recur(
         }
         __syncthreads();
 
-        // Compute O_inter = (exp(G) Q_norm) @ S_tile with 4x A-reuse
-        #pragma unroll
-        for (uint32_t ni = 0u; ni < 4u; ++ni) {
-            d[ni][0] = 0.0f; d[ni][1] = 0.0f; d[ni][2] = 0.0f; d[ni][3] = 0.0f;
-        }
+        // Compute O_inter = (exp(G) Q_norm) @ S_tile via ldmatrix.x4
+        d0_0 = 0.0f; d0_1 = 0.0f; d0_2 = 0.0f; d0_3 = 0.0f;
+        d1_0 = 0.0f; d1_1 = 0.0f; d1_2 = 0.0f; d1_3 = 0.0f;
         #pragma unroll
         for (uint32_t ks = 0u; ks < 128u; ks += 16u) {
-            uint32_t k_a = ks + t4 * 2u;
-            uint32_t k_b = k_a + 8u;
-            uint32_t a0 = *reinterpret_cast<const uint32_t *>(&s_u.buf[r0][k_a]);
-            uint32_t a1 = *reinterpret_cast<const uint32_t *>(&s_u.buf[r1][k_a]);
-            uint32_t a2 = *reinterpret_cast<const uint32_t *>(&s_u.buf[r0][k_b]);
-            uint32_t a3 = *reinterpret_cast<const uint32_t *>(&s_u.buf[r1][k_b]);
-            #pragma unroll
-            for (uint32_t ni = 0u; ni < 4u; ++ni) {
-                uint32_t vc = wv * 32u + ni * 8u + grp;
-                uint32_t b_lo = *reinterpret_cast<const uint32_t *>(&s_S_T[vc][k_a]);
-                uint32_t b_hi = *reinterpret_cast<const uint32_t *>(&s_S_T[vc][k_b]);
-                mma_m16n8k16_bf16(d[ni][0], d[ni][1], d[ni][2], d[ni][3], a0, a1, a2, a3, b_lo, b_hi);
-            }
+            uint32_t k_bytes = ks * 2u;
+            uint32_t a0, a1, a2, a3;
+            uint32_t b0_lo, b0_hi, b1_lo, b1_hi;
+            ldmatrix_x4(a0, a1, a2, a3, smem_buf_a + k_bytes);
+            ldmatrix_x4(b0_lo, b0_hi, b1_lo, b1_hi, smem_ST_b + k_bytes);
+            mma_m16n8k16_bf16(d0_0, d0_1, d0_2, d0_3, a0, a1, a2, a3, b0_lo, b0_hi);
+            mma_m16n8k16_bf16(d1_0, d1_1, d1_2, d1_3, a0, a1, a2, a3, b1_lo, b1_hi);
         }
         __syncthreads();
 
-        // Stage O_inter in s_u.buf[64][0..63] -> coalesced uint4 STG.128 to head-major o_inter
-        #pragma unroll
-        for (uint32_t ni = 0u; ni < 4u; ++ni) {
-            uint32_t c0 = wv * 32u + ni * 8u + t4 * 2u;
-            *reinterpret_cast<uint32_t *>(&s_u.buf[r0][c0]) = pack_f32x2_bf16(d[ni][0], d[ni][1]);
-            *reinterpret_cast<uint32_t *>(&s_u.buf[r1][c0]) = pack_f32x2_bf16(d[ni][2], d[ni][3]);
+        // Stage O_inter in s_u.buf[64][0..31] -> coalesced uint4 STG.128 to head-major o_inter
+        {
+            uint32_t c0 = wv * 16u + t4 * 2u;
+            *reinterpret_cast<uint32_t *>(&s_u.buf[r0][c0     ]) = pack_f32x2_bf16(d0_0, d0_1);
+            *reinterpret_cast<uint32_t *>(&s_u.buf[r1][c0     ]) = pack_f32x2_bf16(d0_2, d0_3);
+            *reinterpret_cast<uint32_t *>(&s_u.buf[r0][c0 + 8u]) = pack_f32x2_bf16(d1_0, d1_1);
+            *reinterpret_cast<uint32_t *>(&s_u.buf[r1][c0 + 8u]) = pack_f32x2_bf16(d1_2, d1_3);
         }
         __syncthreads();
 
-        #pragma unroll
-        for (uint32_t u = 0u; u < 2u; ++u) {
-            uint32_t idx = u * 256u + tid;
-            uint32_t row = idx >> 3;
-            uint32_t col8 = idx & 7u;
-            if (row < c_len) {
-                *reinterpret_cast<uint4 *>(o_hm + static_cast<uint64_t>(b0 + row) * 128u + v0 + col8 * 8u) =
-                    *reinterpret_cast<const uint4 *>(&s_u.buf[row][col8 * 8u]);
-            }
+        if (u_row < c_len) {
+            *reinterpret_cast<uint4 *>(o_hm + static_cast<uint64_t>(b0 + u_row) * 128u + v0 + u_col8 * 8u) =
+                *reinterpret_cast<const uint4 *>(&s_u.buf[u_row][u_col8 * 8u]);
         }
         __syncthreads();
 
-        // Step C: Load head-major K_norm via coalesced uint4, scale by exp(g_last - s_G[t]), transpose -> s_u.kt[128][72]
-        float g_last = s_G[c_len - 1u];
-        float dec_last = __expf(g_last);
+        // Step C: Load head-major K_norm via coalesced uint4, scale by precomputed s_expK[row], transpose -> s_u.kt[128][72]
         #pragma unroll
         for (uint32_t u = 0u; u < 4u; ++u) {
             uint32_t idx = u * 256u + tid;
@@ -9822,7 +9828,7 @@ extern "C" __global__ void k_p_gdn_chunk64_recur(
             uint32_t d0 = (idx & 15u) * 8u;
             if (row < c_len) {
                 uint4 kv = *reinterpret_cast<const uint4 *>(k_hm + static_cast<uint64_t>(b0 + row) * 128u + d0);
-                float sc = __expf(g_last - s_G[row]);
+                float sc = s_expK[row];
                 s_u.kt[d0 + 0u][row] = f32_to_bf16(bf16_to_f32(static_cast<uint16_t>(kv.x & 0xFFFFu)) * sc);
                 s_u.kt[d0 + 1u][row] = f32_to_bf16(bf16_to_f32(static_cast<uint16_t>(kv.x >> 16)) * sc);
                 s_u.kt[d0 + 2u][row] = f32_to_bf16(bf16_to_f32(static_cast<uint16_t>(kv.y & 0xFFFFu)) * sc);
@@ -9838,48 +9844,40 @@ extern "C" __global__ void k_p_gdn_chunk64_recur(
         }
         __syncthreads();
 
-        // Update FP32 register S_tile = exp(g_last) * S_tile + K_dec^T @ V_new (4x A-reuse, 0-way conflicts)
+        // Update FP32 register S_tile = exp(g_last) * S_tile + K_dec^T @ V_new via ldmatrix.x4 (reusing B across km=0,1!)
         #pragma unroll
         for (uint32_t km = 0u; km < 2u; ++km) {
-            uint32_t kr0 = wk * 32u + km * 16u + grp;
-            uint32_t kr1 = kr0 + 8u;
             #pragma unroll
-            for (uint32_t vn = 0u; vn < 4u; ++vn) {
+            for (uint32_t vn = 0u; vn < 2u; ++vn) {
                 s_reg[km][vn][0] *= dec_last;
                 s_reg[km][vn][1] *= dec_last;
                 s_reg[km][vn][2] *= dec_last;
                 s_reg[km][vn][3] *= dec_last;
             }
-            #pragma unroll
-            for (uint32_t ts = 0u; ts < 64u; ts += 16u) {
-                uint32_t t_a = ts + t4 * 2u;
-                uint32_t t_b = t_a + 8u;
-                uint32_t a0 = *reinterpret_cast<const uint32_t *>(&s_u.kt[kr0][t_a]);
-                uint32_t a1 = *reinterpret_cast<const uint32_t *>(&s_u.kt[kr1][t_a]);
-                uint32_t a2 = *reinterpret_cast<const uint32_t *>(&s_u.kt[kr0][t_b]);
-                uint32_t a3 = *reinterpret_cast<const uint32_t *>(&s_u.kt[kr1][t_b]);
-                #pragma unroll
-                for (uint32_t vn = 0u; vn < 4u; ++vn) {
-                    uint32_t vc = wv * 32u + vn * 8u + grp;
-                    uint32_t b_lo = *reinterpret_cast<const uint32_t *>(&s_v_T[vc][t_a]);
-                    uint32_t b_hi = *reinterpret_cast<const uint32_t *>(&s_v_T[vc][t_b]);
-                    mma_m16n8k16_bf16(
-                        s_reg[km][vn][0], s_reg[km][vn][1], s_reg[km][vn][2], s_reg[km][vn][3],
-                        a0, a1, a2, a3, b_lo, b_hi
-                    );
-                }
-            }
+        }
+        #pragma unroll
+        for (uint32_t ts = 0u; ts < 64u; ts += 16u) {
+            uint32_t t_bytes = ts * 2u;
+            uint32_t b0_lo, b0_hi, b1_lo, b1_hi;
+            ldmatrix_x4(b0_lo, b0_hi, b1_lo, b1_hi, smem_vT_b + t_bytes);
+            uint32_t a0, a1, a2, a3;
+            ldmatrix_x4(a0, a1, a2, a3, smem_kt_a0 + t_bytes);
+            mma_m16n8k16_bf16(s_reg[0][0][0], s_reg[0][0][1], s_reg[0][0][2], s_reg[0][0][3], a0, a1, a2, a3, b0_lo, b0_hi);
+            mma_m16n8k16_bf16(s_reg[0][1][0], s_reg[0][1][1], s_reg[0][1][2], s_reg[0][1][3], a0, a1, a2, a3, b1_lo, b1_hi);
+            ldmatrix_x4(a0, a1, a2, a3, smem_kt_a1 + t_bytes);
+            mma_m16n8k16_bf16(s_reg[1][0][0], s_reg[1][0][1], s_reg[1][0][2], s_reg[1][0][3], a0, a1, a2, a3, b0_lo, b0_hi);
+            mma_m16n8k16_bf16(s_reg[1][1][0], s_reg[1][1][1], s_reg[1][1][2], s_reg[1][1][3], a0, a1, a2, a3, b1_lo, b1_hi);
         }
 
-        // Refresh BF16 mirror s_S_T[64][136] ONCE for next chunk
+        // Refresh BF16 mirror s_S_T[32][136] ONCE for next chunk
         if (c + 1u < num_chunks) {
             #pragma unroll
             for (uint32_t km = 0u; km < 2u; ++km) {
                 uint32_t kr0 = wk * 32u + km * 16u + grp;
                 uint32_t kr1 = kr0 + 8u;
                 #pragma unroll
-                for (uint32_t vn = 0u; vn < 4u; ++vn) {
-                    uint32_t c0 = wv * 32u + vn * 8u + t4 * 2u;
+                for (uint32_t vn = 0u; vn < 2u; ++vn) {
+                    uint32_t c0 = wv * 16u + vn * 8u + t4 * 2u;
                     s_S_T[c0     ][kr0] = f32_to_bf16(s_reg[km][vn][0]);
                     s_S_T[c0 + 1u][kr0] = f32_to_bf16(s_reg[km][vn][1]);
                     s_S_T[c0     ][kr1] = f32_to_bf16(s_reg[km][vn][2]);
@@ -9890,14 +9888,14 @@ extern "C" __global__ void k_p_gdn_chunk64_recur(
         }
     }
 
-    // Write final FP32 S_tile[128, 64] directly from registers to global state_s (exact [h, k, v] layout!)
+    // Write final FP32 S_tile[128, 32] directly from registers to global state_s (exact [h, k, v] layout!)
     #pragma unroll
     for (uint32_t km = 0u; km < 2u; ++km) {
         uint32_t kr0 = wk * 32u + km * 16u + grp;
         uint32_t kr1 = kr0 + 8u;
         #pragma unroll
-        for (uint32_t vn = 0u; vn < 4u; ++vn) {
-            uint32_t c0 = wv * 32u + vn * 8u + t4 * 2u;
+        for (uint32_t vn = 0u; vn < 2u; ++vn) {
+            uint32_t c0 = wv * 16u + vn * 8u + t4 * 2u;
             *reinterpret_cast<float2 *>(S + kr0 * 128u + v0 + c0) = make_float2(s_reg[km][vn][0], s_reg[km][vn][1]);
             *reinterpret_cast<float2 *>(S + kr1 * 128u + v0 + c0) = make_float2(s_reg[km][vn][2], s_reg[km][vn][3]);
         }
@@ -9980,36 +9978,53 @@ extern "C" __global__ void k_p_gdn_chunk64_out(
     }
     __syncthreads();
 
-    // 2. Lower-triangular P[i, j] = (j <= i) ? exp(G_i - G_j) * (q_i . k_j) : 0 via HMMA (skip upper tiles!)
+    // 2. Lower-triangular P[i, j] = (j <= i) ? exp(G_i - G_j) * (q_i . k_j) : 0 via paired ldmatrix.x4 + HMMA!
     uint32_t wm = warp_id * 16u;
     uint32_t r0 = wm + grp;
     uint32_t r1 = r0 + 8u;
     float gr0 = s_G[r0];
     float gr1 = s_G[r1];
     uint32_t ni_max = (wm >> 3) + 1u;
+    uint32_t a_sub_row = ((lane & 8u) ? 8u : 0u) + (lane & 7u);
+    uint32_t a_sub_col = (lane & 16u) ? 8u : 0u;
+    uint32_t b_sub_row = ((lane & 16u) ? 8u : 0u) + (lane & 7u);
+    uint32_t b_sub_col = (lane & 8u) ? 8u : 0u;
+    uint32_t smem_q_a = smem_u32addr(&s_u.q[wm + a_sub_row][a_sub_col]);
+    uint32_t smem_k_b = smem_u32addr(&s_kv.k[b_sub_row][b_sub_col]);
 
     #pragma unroll 1
-    for (uint32_t ni = 0u; ni <= ni_max; ++ni) {
-        uint32_t cn = ni * 8u;
-        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    for (uint32_t ni = 0u; ni <= ni_max; ni += 2u) {
+        uint32_t cn0 = ni * 8u;
+        uint32_t k_n_off = cn0 * (136u * 2u);
+        float d0_0 = 0.0f, d0_1 = 0.0f, d0_2 = 0.0f, d0_3 = 0.0f;
+        float d1_0 = 0.0f, d1_1 = 0.0f, d1_2 = 0.0f, d1_3 = 0.0f;
         #pragma unroll
         for (uint32_t ks = 0u; ks < 128u; ks += 16u) {
-            uint32_t a0 = *reinterpret_cast<const uint32_t *>(&s_u.q[r0][ks + t4 * 2u]);
-            uint32_t a1 = *reinterpret_cast<const uint32_t *>(&s_u.q[r1][ks + t4 * 2u]);
-            uint32_t a2 = *reinterpret_cast<const uint32_t *>(&s_u.q[r0][ks + 8u + t4 * 2u]);
-            uint32_t a3 = *reinterpret_cast<const uint32_t *>(&s_u.q[r1][ks + 8u + t4 * 2u]);
-            uint32_t b_lo = *reinterpret_cast<const uint32_t *>(&s_kv.k[cn + grp][ks + t4 * 2u]);
-            uint32_t b_hi = *reinterpret_cast<const uint32_t *>(&s_kv.k[cn + grp][ks + 8u + t4 * 2u]);
-            mma_m16n8k16_bf16(d0, d1, d2, d3, a0, a1, a2, a3, b_lo, b_hi);
+            uint32_t k_bytes = ks * 2u;
+            uint32_t a0, a1, a2, a3;
+            uint32_t b0_lo, b0_hi, b1_lo, b1_hi;
+            ldmatrix_x4(a0, a1, a2, a3, smem_q_a + k_bytes);
+            ldmatrix_x4(b0_lo, b0_hi, b1_lo, b1_hi, smem_k_b + k_n_off + k_bytes);
+            mma_m16n8k16_bf16(d0_0, d0_1, d0_2, d0_3, a0, a1, a2, a3, b0_lo, b0_hi);
+            mma_m16n8k16_bf16(d1_0, d1_1, d1_2, d1_3, a0, a1, a2, a3, b1_lo, b1_hi);
         }
-        uint32_t c0 = cn + t4 * 2u;
+        uint32_t c0 = cn0 + t4 * 2u;
         uint32_t c1 = c0 + 1u;
-        uint16_t p00 = (c0 <= r0 && r0 < c_len) ? f32_to_bf16(d0 * __expf(gr0 - s_G[c0])) : 0u;
-        uint16_t p01 = (c1 <= r0 && r0 < c_len) ? f32_to_bf16(d1 * __expf(gr0 - s_G[c1])) : 0u;
-        uint16_t p10 = (c0 <= r1 && r1 < c_len) ? f32_to_bf16(d2 * __expf(gr1 - s_G[c0])) : 0u;
-        uint16_t p11 = (c1 <= r1 && r1 < c_len) ? f32_to_bf16(d3 * __expf(gr1 - s_G[c1])) : 0u;
+        uint16_t p00 = (c0 <= r0 && r0 < c_len) ? f32_to_bf16(d0_0 * __expf(gr0 - s_G[c0])) : 0u;
+        uint16_t p01 = (c1 <= r0 && r0 < c_len) ? f32_to_bf16(d0_1 * __expf(gr0 - s_G[c1])) : 0u;
+        uint16_t p10 = (c0 <= r1 && r1 < c_len) ? f32_to_bf16(d0_2 * __expf(gr1 - s_G[c0])) : 0u;
+        uint16_t p11 = (c1 <= r1 && r1 < c_len) ? f32_to_bf16(d0_3 * __expf(gr1 - s_G[c1])) : 0u;
         *reinterpret_cast<uint32_t *>(&s_P[r0][c0]) = static_cast<uint32_t>(p00) | (static_cast<uint32_t>(p01) << 16);
         *reinterpret_cast<uint32_t *>(&s_P[r1][c0]) = static_cast<uint32_t>(p10) | (static_cast<uint32_t>(p11) << 16);
+
+        uint32_t c2 = c0 + 8u;
+        uint32_t c3 = c2 + 1u;
+        uint16_t q00 = (c2 <= r0 && r0 < c_len) ? f32_to_bf16(d1_0 * __expf(gr0 - s_G[c2])) : 0u;
+        uint16_t q01 = (c3 <= r0 && r0 < c_len) ? f32_to_bf16(d1_1 * __expf(gr0 - s_G[c3])) : 0u;
+        uint16_t q10 = (c2 <= r1 && r1 < c_len) ? f32_to_bf16(d1_2 * __expf(gr1 - s_G[c2])) : 0u;
+        uint16_t q11 = (c3 <= r1 && r1 < c_len) ? f32_to_bf16(d1_3 * __expf(gr1 - s_G[c3])) : 0u;
+        *reinterpret_cast<uint32_t *>(&s_P[r0][c2]) = static_cast<uint32_t>(q00) | (static_cast<uint32_t>(q01) << 16);
+        *reinterpret_cast<uint32_t *>(&s_P[r1][c2]) = static_cast<uint32_t>(q10) | (static_cast<uint32_t>(q11) << 16);
     }
     __syncthreads();
 
@@ -10079,20 +10094,21 @@ extern "C" __global__ void k_p_gdn_chunk64_out(
             acc[ni][2] = s_u.o[lr1][c0     ];
             acc[ni][3] = s_u.o[lr1][c0 + 1u];
         }
+        uint32_t smem_P_a = smem_u32addr(&s_P[r_base + a_sub_row][a_sub_col]);
+        uint32_t smem_vt_b01 = smem_u32addr(&s_kv.vt[ch_base + b_sub_row][b_sub_col]);
+        uint32_t smem_vt_b23 = smem_u32addr(&s_kv.vt[ch_base + 16u + b_sub_row][b_sub_col]);
         for (uint32_t ks = 0u; ks <= r_base; ks += 16u) {
-            uint32_t k_a = ks + t4 * 2u;
-            uint32_t k_b = k_a + 8u;
-            uint32_t a0 = *reinterpret_cast<const uint32_t *>(&s_P[gr_0][k_a]);
-            uint32_t a1 = *reinterpret_cast<const uint32_t *>(&s_P[gr_1][k_a]);
-            uint32_t a2 = *reinterpret_cast<const uint32_t *>(&s_P[gr_0][k_b]);
-            uint32_t a3 = *reinterpret_cast<const uint32_t *>(&s_P[gr_1][k_b]);
-            #pragma unroll
-            for (uint32_t ni = 0u; ni < 4u; ++ni) {
-                uint32_t vc = ch_base + ni * 8u + grp;
-                uint32_t b_lo = *reinterpret_cast<const uint32_t *>(&s_kv.vt[vc][k_a]);
-                uint32_t b_hi = *reinterpret_cast<const uint32_t *>(&s_kv.vt[vc][k_b]);
-                mma_m16n8k16_bf16(acc[ni][0], acc[ni][1], acc[ni][2], acc[ni][3], a0, a1, a2, a3, b_lo, b_hi);
-            }
+            uint32_t k_bytes = ks * 2u;
+            uint32_t a0, a1, a2, a3;
+            uint32_t b0_lo, b0_hi, b1_lo, b1_hi;
+            uint32_t b2_lo, b2_hi, b3_lo, b3_hi;
+            ldmatrix_x4(a0, a1, a2, a3, smem_P_a + k_bytes);
+            ldmatrix_x4(b0_lo, b0_hi, b1_lo, b1_hi, smem_vt_b01 + k_bytes);
+            ldmatrix_x4(b2_lo, b2_hi, b3_lo, b3_hi, smem_vt_b23 + k_bytes);
+            mma_m16n8k16_bf16(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a0, a1, a2, a3, b0_lo, b0_hi);
+            mma_m16n8k16_bf16(acc[1][0], acc[1][1], acc[1][2], acc[1][3], a0, a1, a2, a3, b1_lo, b1_hi);
+            mma_m16n8k16_bf16(acc[2][0], acc[2][1], acc[2][2], acc[2][3], a0, a1, a2, a3, b2_lo, b2_hi);
+            mma_m16n8k16_bf16(acc[3][0], acc[3][1], acc[3][2], acc[3][3], a0, a1, a2, a3, b3_lo, b3_hi);
         }
         #pragma unroll
         for (uint32_t ni = 0u; ni < 4u; ++ni) {
