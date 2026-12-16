@@ -725,6 +725,7 @@ impl Qwen4Engine {
         &mut self,
         hdr: &ModelHeader,
         l: &LayerOffsets,
+        need_i8: bool,
     ) -> Result<(), ExecError> {
         let wb = self.weights_va;
         let sb = self.scratch_va;
@@ -735,13 +736,14 @@ impl Qwen4Engine {
         let gdn_k_heads = hdr.linear_num_k_heads;
         let gdn_v_heads = hdr.linear_num_v_heads;
         let u_out = pf.qsa_gate + (cap as u64) * (gdn_v_heads as u64) * 256;
+        let write_i8 = need_i8 || !self.gdn_nvfp4_enabled;
         self.push_k(
             KernelId::PGdnChunk64Out,
             [gdn_v_heads, cap.div_ceil(64), 1],
             [128, 1, 1],
             &PPGdnChunk64Out {
-                out_i8: pf.attn_mid_i8,
-                out_sc: pf.attn_mid_sc,
+                out_i8: if write_i8 { pf.attn_mid_i8 } else { 0 },
+                out_sc: if write_i8 { pf.attn_mid_sc } else { 0 },
                 out_fp4: if self.gdn_nvfp4_enabled { pf.qkv } else { 0 },
                 qkv: pf.x_norm,
                 z: pf.z_buf,
@@ -794,7 +796,8 @@ impl Qwen4Engine {
         self.record_pf_large_gdn_conv(hdr, l, gi)?;
         self.record_pf_large_gdn_prep(hdr, l)?;
         self.record_pf_large_gdn_recur(hdr, gi)?;
-        self.record_pf_large_gdn_out(hdr, l)?;
+        let need_i8 = lora.is_some_and(|lo| lo.a[4] != 0 && lo.b[4] != 0);
+        self.record_pf_large_gdn_out(hdr, l, need_i8)?;
         self.record_pf_large_gdn_out_proj(hdr, l, lora)
     }
 

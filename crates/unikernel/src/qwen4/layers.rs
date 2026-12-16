@@ -702,9 +702,14 @@ impl Qwen4Engine {
             (lo.a[3], lo.b[3], sb + scratch::B_B_BUF, gdn_v_heads, 0, 0),
         ]);
         let has_in_lora = in_specs.as_ref().is_some_and(|s| Self::has_any_lora(s));
+        let grid_x = if self.gdn_nvfp4_enabled {
+            (gdn_v_heads * 2).div_ceil(4) + (gdn_qkv + gdn_v_dim).div_ceil(16)
+        } else {
+            total_in_rows.div_ceil(4)
+        };
         self.push_k(
             if self.gdn_nvfp4_enabled { KernelId::BGdnInProjNvfp4 } else { KernelId::BGdnInProj },
-            [total_in_rows.div_ceil(4), 1, 1],
+            [grid_x, 1, 1],
             [128, 1, 1],
             &PBGdnInProj {
                 out_qkv: sb + scratch::B_QKV,
@@ -791,7 +796,7 @@ impl Qwen4Engine {
         let has_out_lora = out_specs.as_ref().is_some_and(|s| Self::has_any_lora(s));
         self.push_k(
             if use_nvfp4 { KernelId::BGdnOutProjNvfp4Hc } else { KernelId::BBf16GemmHcCombine },
-            [h / 4, 1, 1],
+            [if use_nvfp4 { h.div_ceil(16) } else { h / 4 }, 1, 1],
             [128, 1, 1],
             &PBBf16GemmHcCombine {
                 res_hc: sb + scratch::B_RES_HC,

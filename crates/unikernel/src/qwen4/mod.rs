@@ -1738,7 +1738,7 @@ impl Qwen4Engine {
         self.record_pf_large_gdn_recur(hdr, 0)?;
         let gdn_recur = self.end_pdl_slice(s)?;
         let s = self.begin_pdl_slice();
-        self.record_pf_large_gdn_out(hdr, l_gdn)?;
+        self.record_pf_large_gdn_out(hdr, l_gdn, false)?;
         let gdn_out = self.end_pdl_slice(s)?;
         let s = self.begin_pdl_slice();
         self.record_pf_large_gdn_out_proj(hdr, l_gdn, None)?;

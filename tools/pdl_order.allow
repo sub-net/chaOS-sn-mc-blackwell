@@ -14,12 +14,6 @@ k_b_hc_up_mix p+24,p+48,p+56,p+60
 # k_b_gdn_in_proj: p+32 = W_qkv, p+40 = W_z (weights), p+88 = batch_ptr, p+96 = H, p+100 = gdn_qkv, p+104 = gdn_v_dim
 k_b_gdn_in_proj p+32,p+40,p+88,p+96,p+100,p+104
 
-# k_b_gdn_in_proj_nvfp4: p+32 = W_qkv, p+40 = W_z (weights), p+88 = batch_ptr, p+96 = H, p+100 = gdn_qkv, p+104 = gdn_v_dim
-k_b_gdn_in_proj_nvfp4 p+32,p+40,p+88,p+96,p+100,p+104
-
-# k_b_gdn_out_proj_nvfp4_hc: p+8 = W (weights), p+40 = K, p+48 = batch_ptr, p+56 = H
-k_b_gdn_out_proj_nvfp4_hc p+8,p+40,p+48,p+56
-
 # k_b_gdn_conv_silu: p+8 = conv_w (weights), p+24 = batch_ptr, p+32 = verify_mode_ptr
 k_b_gdn_conv_silu p+8,p+24,p+32
 
