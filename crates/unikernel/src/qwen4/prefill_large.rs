@@ -699,9 +699,14 @@ impl Qwen4Engine {
         assert!(pf.moe_act_bytes >= wu_half, "pf.moe_act too small for head-major BF16 O_inter");
         let w_out = pf.qsa_gate;
         let u_out = pf.qsa_gate + wu_half;
+        let (recur_kid, recur_grid) = if gdn_v_heads <= 32 {
+            (KernelId::PGdnChunk64Recur, [gdn_v_heads, 4, 1])
+        } else {
+            (KernelId::PGdnChunk64RecurV48, [gdn_v_heads, 3, 1])
+        };
         self.push_k(
-            KernelId::PGdnChunk64Recur,
-            [gdn_v_heads, 4, 1],
+            recur_kid,
+            recur_grid,
             [256, 1, 1],
             &PPGdnChunk64Recur {
                 state_s: self.gdn_s_va + gi * self.gdn_layer_s_bytes,

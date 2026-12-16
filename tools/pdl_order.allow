@@ -40,3 +40,6 @@ k_b_qsa_qk_rope_cache p+56,p+64,p+72,p+84,p+88,p+96,p+104,p+112,p+120
 
 # k_mb_qsa_qk_rope_cache: p+40 = q_norm_w, p+48 = k_norm_w (weights), p+56 = desc (MbBatchDesc)
 k_mb_qsa_qk_rope_cache p+40,p+48,p+56
+
+# k_p_gdn_chunk64_recur_v48: p+48 = batch_ptr (host-uploaded scalar packet)
+k_p_gdn_chunk64_recur_v48 p+48

@@ -145,6 +145,7 @@ KERNEL_NAMES = [
     "k_b_gdn_in_proj_nvfp4",
     "k_b_gdn_out_proj_nvfp4_hc",
     "k_pf_nvfp4_gemm",
+    "k_p_gdn_chunk64_recur_v48",
 ]
 
 

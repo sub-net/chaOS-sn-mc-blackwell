@@ -5,7 +5,7 @@ use core::mem::size_of;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHQ4KERN";
 pub const KERNEL_VERSION: u32 = 1;
-pub const NUM_KERNELS: usize = 120;
+pub const NUM_KERNELS: usize = 121;
 pub const PREFILL_MAX_BATCH: usize = 32;
 pub const MAX_BATCH_SLOTS: usize = 8;
 
@@ -169,6 +169,7 @@ pub enum KernelId {
     BGdnInProjNvfp4 = 117,
     BGdnOutProjNvfp4Hc = 118,
     PfNvfp4Gemm = 119,
+    PGdnChunk64RecurV48 = 120,
 }
 
 impl KernelId {
@@ -266,6 +267,7 @@ impl KernelId {
                 | Self::BGdnInProjNvfp4
                 | Self::BGdnOutProjNvfp4Hc
                 | Self::PfNvfp4Gemm
+                | Self::PGdnChunk64RecurV48
         )
     }
 }
