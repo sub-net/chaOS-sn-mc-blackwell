@@ -219,7 +219,7 @@ impl Qwen4Engine {
         let bp = self.scratch_va + scratch::SCALAR_BATCH;
         self.push_k(
             KernelId::TcI8Gemm,
-            [m.div_ceil(64), cap.div_ceil(64), 1],
+            [m.div_ceil(128), cap.div_ceil(64), 1],
             [256, 1, 1],
             &PTcI8Gemm {
                 out,

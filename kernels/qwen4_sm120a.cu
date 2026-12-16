@@ -525,6 +525,25 @@ __device__ __forceinline__ void ldmatrix_x4_trans(
     );
 }
 
+__device__ __forceinline__ void cp_async_ca_16(
+    uint32_t smem_addr, const void *gmem_ptr, bool pred
+) {
+    uint32_t src_bytes = pred ? 16u : 0u;
+    asm volatile(
+        "cp.async.ca.shared.global.L2::128B [%0], [%1], 16, %2;"
+        :: "r"(smem_addr), "l"(gmem_ptr), "r"(src_bytes)
+    );
+}
+
+__device__ __forceinline__ void cp_async_commit() {
+    asm volatile("cp.async.commit_group;" ::: "memory");
+}
+
+template <int N>
+__device__ __forceinline__ void cp_async_wait_group() {
+    asm volatile("cp.async.wait_group %0;" :: "n"(N) : "memory");
+}
+
 __device__ __forceinline__ float ex2_approx(float x) {
     float r;
     asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
@@ -7511,12 +7530,12 @@ __device__ __forceinline__ float tc_apply_act(float v, uint32_t act_mode) {
 }
 
 // ---------------------------------------------------------------------------
-// 79. IMMA.16832 INT8 Tensor Core GEMM (BM=64, BN=64, BK=64, 8 warps = 256 threads)
-//     Grid: (M.div_ceil(64), B_cap.div_ceil(64), 1), Block: (256, 1, 1)
+// 79. IMMA.16832 INT8 Tensor Core GEMM (BM=128, BN=64, BK=64, 8 warps = 256 threads)
+//     Grid: (M.div_ceil(128), B_cap.div_ceil(64), 1), Block: (256, 1, 1)
 //     Supports sc_block == K (single scale/tok) OR sc_block < K (per-head / per-stream, multiple of 64)
 //     and optional fused hc_combine (adds out * inject[0..3] into res_hc[b, 0..3, m]).
 // ---------------------------------------------------------------------------
-extern "C" __global__ void k_tc_i8_gemm(
+extern "C" __global__ void __launch_bounds__(256, 2) k_tc_i8_gemm(
     float *__restrict__ out,
     float *__restrict__ res_hc,
     const float *__restrict__ inject,
@@ -7533,58 +7552,80 @@ extern "C" __global__ void k_tc_i8_gemm(
 ) {
     pdl_wait();
     uint32_t B = *batch_ptr;
-    uint32_t m0 = blockIdx.x * 64u;
+    uint32_t m0 = blockIdx.x * 128u;
     uint32_t b0 = blockIdx.y * 64u;
     if (m0 >= M || b0 >= B) return;
 
-    // 2-stage double-buffered smem with 80 B padded stride (20 banks, 16B-aligned) -> 0-way conflicts, 1 barrier/K-tile!
-    __shared__ int8_t s_W[2][64][80];
+    // 2-stage cp.async.ca (L1+L2 cached) with 80 B padded stride (20 banks, 16B-aligned) -> 0-way conflicts,
+    // 30.5 KiB smem (2 CTAs/SM = 16 warps/SM, 67 KiB L1/SM), ldmatrix.x4 (4 LDSM for 8 MMAs = 0.5 LDSM/MMA).
+    __shared__ int8_t s_W[2][128][80];
     __shared__ int8_t s_X[2][64][80];
     __shared__ float s_sc[2][64];
 
     uint32_t tid = threadIdx.x;
     uint32_t warp_id = tid >> 5;
     uint32_t lane = tid & 31u;
-    uint32_t wm = (warp_id >> 1) * 16u;
-    uint32_t wn = (warp_id & 1u) * 32u;
+    uint32_t wm = (warp_id >> 1) * 32u;  // 0, 32, 64, 96 (4 M-warps x 32 rows)
+    uint32_t wn = (warp_id & 1u) * 32u;  // 0, 32         (2 N-warps x 32 cols)
     uint32_t grp = lane >> 2;
     uint32_t t4 = lane & 3u;
 
-    uint32_t load_r = tid >> 2;        // 0..63
-    uint32_t load_c = (tid & 3u) * 16u;// 0, 16, 32, 48
-    uint32_t gm = m0 + load_r;
+    uint32_t load_r = tid >> 2;          // 0..63
+    uint32_t load_c = (tid & 3u) * 16u;  // 0, 16, 32, 48
+    uint32_t gm0 = m0 + load_r;
+    uint32_t gm1 = gm0 + 64u;
     uint32_t gb = b0 + load_r;
+    bool valid_m0 = (gm0 < M);
+    bool valid_m1 = (gm1 < M);
+    bool valid_b = (gb < B);
+    const int8_t *w_row0 = valid_m0 ? (W + static_cast<uint64_t>(gm0) * K + load_c) : W;
+    const int8_t *w_row1 = valid_m1 ? (W + static_cast<uint64_t>(gm1) * K + load_c) : W;
+    const int8_t *x_row = valid_b ? (X + static_cast<uint64_t>(gb) * K + load_c) : X;
 
-    int i_acc[4][4];
-    float f_acc[4][4];
+    uint32_t smem_w0_wr = smem_u32addr(&s_W[0][load_r][load_c]);
+    uint32_t smem_w1_wr = smem_u32addr(&s_W[0][load_r + 64u][load_c]);
+    uint32_t smem_x_wr = smem_u32addr(&s_X[0][load_r][load_c]);
+
+    uint32_t a_row = wm + ((lane & 8u) ? 8u : 0u) + (lane & 7u);
+    uint32_t a_col = (lane & 16u) ? 16u : 0u;
+    uint32_t smem_a0_base = smem_u32addr(&s_W[0][a_row][a_col]);
+    uint32_t smem_a1_base = smem_u32addr(&s_W[0][a_row + 16u][a_col]);
+    uint32_t b_row = wn + ((lane & 16u) ? 8u : 0u) + (lane & 7u);
+    uint32_t b_col = (lane & 8u) ? 16u : 0u;
+    uint32_t smem_b01_base = smem_u32addr(&s_X[0][b_row][b_col]);
+    uint32_t smem_b23_base = smem_u32addr(&s_X[0][b_row + 16u][b_col]);
+    constexpr uint32_t W_STAGE_BYTES = 128u * 80u;
+    constexpr uint32_t X_STAGE_BYTES = 64u * 80u;
+
+    int i_acc[2][4][4];
+    float f_acc[2][4][4];
     #pragma unroll
-    for (int ni = 0; ni < 4; ++ni) {
+    for (int mi = 0; mi < 2; ++mi) {
         #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            i_acc[ni][j] = 0;
-            f_acc[ni][j] = 0.0f;
+        for (int ni = 0; ni < 4; ++ni) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                i_acc[mi][ni][j] = 0;
+                f_acc[mi][ni][j] = 0.0f;
+            }
         }
     }
 
     uint32_t n_sc = (sc_block > 0u && sc_block < K) ? (K / sc_block) : 1u;
     bool multi_sc = (n_sc > 1u);
 
-    // Prologue: load tile k0 = 0 into stage 0 + stage initial token scales for multi_sc
+    // Prologue: enqueue stage 0 (k=0) via L1+L2 cached hardware cp.async.ca.
     {
-        uint4 wv = make_uint4(0u, 0u, 0u, 0u);
-        uint4 xv = make_uint4(0u, 0u, 0u, 0u);
-        if (gm < M && load_c < K) {
-            wv = __ldg(reinterpret_cast<const uint4 *>(W + static_cast<uint64_t>(gm) * K + load_c));
-        }
-        if (gb < B && load_c < K) {
-            xv = __ldg(reinterpret_cast<const uint4 *>(X + static_cast<uint64_t>(gb) * K + load_c));
-        }
-        *reinterpret_cast<uint4 *>(&s_W[0][load_r][load_c]) = wv;
-        *reinterpret_cast<uint4 *>(&s_X[0][load_r][load_c]) = xv;
+        bool ok0 = (load_c < K);
+        cp_async_ca_16(smem_w0_wr, w_row0, valid_m0 && ok0);
+        cp_async_ca_16(smem_w1_wr, w_row1, valid_m1 && ok0);
+        cp_async_ca_16(smem_x_wr, x_row, valid_b && ok0);
+        cp_async_commit();
         if (multi_sc && tid < 64u) {
             uint32_t c = b0 + tid;
             s_sc[0][tid] = (c < B) ? __ldg(x_sc + static_cast<uint64_t>(c) * n_sc) : 0.0f;
         }
+        cp_async_wait_group<0>();
     }
     __syncthreads();
 
@@ -7593,31 +7634,38 @@ extern "C" __global__ void k_tc_i8_gemm(
     #pragma unroll 1
     for (uint32_t k0 = 0u; k0 < K; k0 += 64u) {
         uint32_t k_next = k0 + 64u;
-        uint4 wv_next = make_uint4(0u, 0u, 0u, 0u);
-        uint4 xv_next = make_uint4(0u, 0u, 0u, 0u);
+        uint32_t nxt = st ^ 1u;
         if (k_next < K) {
-            if (gm < M && (k_next + load_c) < K) {
-                wv_next = __ldg(reinterpret_cast<const uint4 *>(W + static_cast<uint64_t>(gm) * K + k_next + load_c));
-            }
-            if (gb < B && (k_next + load_c) < K) {
-                xv_next = __ldg(reinterpret_cast<const uint4 *>(X + static_cast<uint64_t>(gb) * K + k_next + load_c));
-            }
+            bool ok_n = (k_next + load_c) < K;
+            uint32_t w_wr_off = nxt * W_STAGE_BYTES;
+            uint32_t x_wr_off = nxt * X_STAGE_BYTES;
+            cp_async_ca_16(smem_w0_wr + w_wr_off, w_row0 + k_next, valid_m0 && ok_n);
+            cp_async_ca_16(smem_w1_wr + w_wr_off, w_row1 + k_next, valid_m1 && ok_n);
+            cp_async_ca_16(smem_x_wr + x_wr_off, x_row + k_next, valid_b && ok_n);
+            cp_async_commit();
         }
 
+        uint32_t w_rd_off = st * W_STAGE_BYTES;
+        uint32_t x_rd_off = st * X_STAGE_BYTES;
         #pragma unroll
         for (uint32_t ks = 0u; ks < 64u; ks += 32u) {
-            uint32_t a0 = *reinterpret_cast<const uint32_t *>(&s_W[st][wm + grp     ][ks + t4 * 4u]);
-            uint32_t a1 = *reinterpret_cast<const uint32_t *>(&s_W[st][wm + grp + 8u][ks + t4 * 4u]);
-            uint32_t a2 = *reinterpret_cast<const uint32_t *>(&s_W[st][wm + grp     ][ks + 16u + t4 * 4u]);
-            uint32_t a3 = *reinterpret_cast<const uint32_t *>(&s_W[st][wm + grp + 8u][ks + 16u + t4 * 4u]);
+            uint32_t b0_lo, b0_hi, b1_lo, b1_hi;
+            uint32_t b2_lo, b2_hi, b3_lo, b3_hi;
+            ldmatrix_x4(b0_lo, b0_hi, b1_lo, b1_hi, smem_b01_base + x_rd_off + ks);
+            ldmatrix_x4(b2_lo, b2_hi, b3_lo, b3_hi, smem_b23_base + x_rd_off + ks);
 
-            #pragma unroll
-            for (uint32_t ni = 0u; ni < 4u; ++ni) {
-                uint32_t nr = wn + ni * 8u + grp;
-                uint32_t b_lo = *reinterpret_cast<const uint32_t *>(&s_X[st][nr][ks + t4 * 4u]);
-                uint32_t b_hi = *reinterpret_cast<const uint32_t *>(&s_X[st][nr][ks + 16u + t4 * 4u]);
-                mma_m16n8k32_s8(i_acc[ni][0], i_acc[ni][1], i_acc[ni][2], i_acc[ni][3], a0, a1, a2, a3, b_lo, b_hi);
-            }
+            uint32_t a0, a1, a2, a3;
+            ldmatrix_x4(a0, a1, a2, a3, smem_a0_base + w_rd_off + ks);
+            mma_m16n8k32_s8(i_acc[0][0][0], i_acc[0][0][1], i_acc[0][0][2], i_acc[0][0][3], a0, a1, a2, a3, b0_lo, b0_hi);
+            mma_m16n8k32_s8(i_acc[0][1][0], i_acc[0][1][1], i_acc[0][1][2], i_acc[0][1][3], a0, a1, a2, a3, b1_lo, b1_hi);
+            mma_m16n8k32_s8(i_acc[0][2][0], i_acc[0][2][1], i_acc[0][2][2], i_acc[0][2][3], a0, a1, a2, a3, b2_lo, b2_hi);
+            mma_m16n8k32_s8(i_acc[0][3][0], i_acc[0][3][1], i_acc[0][3][2], i_acc[0][3][3], a0, a1, a2, a3, b3_lo, b3_hi);
+
+            ldmatrix_x4(a0, a1, a2, a3, smem_a1_base + w_rd_off + ks);
+            mma_m16n8k32_s8(i_acc[1][0][0], i_acc[1][0][1], i_acc[1][0][2], i_acc[1][0][3], a0, a1, a2, a3, b0_lo, b0_hi);
+            mma_m16n8k32_s8(i_acc[1][1][0], i_acc[1][1][1], i_acc[1][1][2], i_acc[1][1][3], a0, a1, a2, a3, b1_lo, b1_hi);
+            mma_m16n8k32_s8(i_acc[1][2][0], i_acc[1][2][1], i_acc[1][2][2], i_acc[1][2][3], a0, a1, a2, a3, b2_lo, b2_hi);
+            mma_m16n8k32_s8(i_acc[1][3][0], i_acc[1][3][1], i_acc[1][3][2], i_acc[1][3][3], a0, a1, a2, a3, b3_lo, b3_hi);
         }
 
         if (multi_sc && ((k_next % sc_block) == 0u || k_next >= K)) {
@@ -7626,11 +7674,14 @@ extern "C" __global__ void k_tc_i8_gemm(
                 uint32_t lc0 = wn + ni * 8u + t4 * 2u;
                 float s0 = s_sc[sc_st][lc0];
                 float s1 = s_sc[sc_st][lc0 + 1u];
-                f_acc[ni][0] = fmaf(static_cast<float>(i_acc[ni][0]), s0, f_acc[ni][0]);
-                f_acc[ni][1] = fmaf(static_cast<float>(i_acc[ni][1]), s1, f_acc[ni][1]);
-                f_acc[ni][2] = fmaf(static_cast<float>(i_acc[ni][2]), s0, f_acc[ni][2]);
-                f_acc[ni][3] = fmaf(static_cast<float>(i_acc[ni][3]), s1, f_acc[ni][3]);
-                i_acc[ni][0] = 0; i_acc[ni][1] = 0; i_acc[ni][2] = 0; i_acc[ni][3] = 0;
+                #pragma unroll
+                for (uint32_t mi = 0u; mi < 2u; ++mi) {
+                    f_acc[mi][ni][0] = fmaf(static_cast<float>(i_acc[mi][ni][0]), s0, f_acc[mi][ni][0]);
+                    f_acc[mi][ni][1] = fmaf(static_cast<float>(i_acc[mi][ni][1]), s1, f_acc[mi][ni][1]);
+                    f_acc[mi][ni][2] = fmaf(static_cast<float>(i_acc[mi][ni][2]), s0, f_acc[mi][ni][2]);
+                    f_acc[mi][ni][3] = fmaf(static_cast<float>(i_acc[mi][ni][3]), s1, f_acc[mi][ni][3]);
+                    i_acc[mi][ni][0] = 0; i_acc[mi][ni][1] = 0; i_acc[mi][ni][2] = 0; i_acc[mi][ni][3] = 0;
+                }
             }
             sc_st ^= 1u;
             if (k_next < K && tid < 64u) {
@@ -7641,77 +7692,94 @@ extern "C" __global__ void k_tc_i8_gemm(
         }
 
         if (k_next < K) {
-            st ^= 1u;
-            *reinterpret_cast<uint4 *>(&s_W[st][load_r][load_c]) = wv_next;
-            *reinterpret_cast<uint4 *>(&s_X[st][load_r][load_c]) = xv_next;
+            cp_async_wait_group<0>();
             __syncthreads();
+            st = nxt;
         }
     }
 
     const float *w_scales = i8_scales(W, static_cast<uint64_t>(M), static_cast<uint64_t>(K));
-    uint32_t r0 = m0 + wm + grp;
-    uint32_t r1 = r0 + 8u;
-    float wsc0 = (r0 < M) ? (__ldg(w_scales + r0) * scale) : 0.0f;
-    float wsc1 = (r1 < M) ? (__ldg(w_scales + r1) * scale) : 0.0f;
+    uint32_t r0_0 = m0 + wm + grp;
+    uint32_t r1_0 = r0_0 + 8u;
+    uint32_t r0_1 = r0_0 + 16u;
+    uint32_t r1_1 = r0_0 + 24u;
+    float wsc0[2], wsc1[2];
+    wsc0[0] = (r0_0 < M) ? (__ldg(w_scales + r0_0) * scale) : 0.0f;
+    wsc1[0] = (r1_0 < M) ? (__ldg(w_scales + r1_0) * scale) : 0.0f;
+    wsc0[1] = (r0_1 < M) ? (__ldg(w_scales + r0_1) * scale) : 0.0f;
+    wsc1[1] = (r1_1 < M) ? (__ldg(w_scales + r1_1) * scale) : 0.0f;
 
     #pragma unroll
     for (uint32_t ni = 0u; ni < 4u; ++ni) {
         uint32_t c0 = b0 + wn + ni * 8u + t4 * 2u;
         uint32_t c1 = c0 + 1u;
-        float v00, v01, v10, v11;
-        if (multi_sc) {
-            v00 = f_acc[ni][0] * wsc0;
-            v01 = f_acc[ni][1] * wsc0;
-            v10 = f_acc[ni][2] * wsc1;
-            v11 = f_acc[ni][3] * wsc1;
-        } else {
-            float sx0 = (c0 < B) ? __ldg(x_sc + c0) : 0.0f;
-            float sx1 = (c1 < B) ? __ldg(x_sc + c1) : 0.0f;
-            v00 = static_cast<float>(i_acc[ni][0]) * sx0 * wsc0;
-            v01 = static_cast<float>(i_acc[ni][1]) * sx1 * wsc0;
-            v10 = static_cast<float>(i_acc[ni][2]) * sx0 * wsc1;
-            v11 = static_cast<float>(i_acc[ni][3]) * sx1 * wsc1;
-        }
+        float sx0 = (!multi_sc && c0 < B) ? __ldg(x_sc + c0) : 1.0f;
+        float sx1 = (!multi_sc && c1 < B) ? __ldg(x_sc + c1) : 1.0f;
+        float j0_0 = 0.0f, j1_0 = 0.0f, j2_0 = 0.0f, j3_0 = 0.0f;
+        float j0_1 = 0.0f, j1_1 = 0.0f, j2_1 = 0.0f, j3_1 = 0.0f;
         if (hc_combine != 0u) {
             if (c0 < B) {
-                float *rh = res_hc + static_cast<uint64_t>(c0) * (M * 4u);
                 const float *inj = inject + static_cast<uint64_t>(c0) * 4u;
-                float j0 = inj[0], j1 = inj[1], j2 = inj[2], j3 = inj[3];
-                if (r0 < M) {
-                    rh[0u * M + r0] += v00 * j0;
-                    rh[1u * M + r0] += v00 * j1;
-                    rh[2u * M + r0] += v00 * j2;
-                    rh[3u * M + r0] += v00 * j3;
-                }
-                if (r1 < M) {
-                    rh[0u * M + r1] += v10 * j0;
-                    rh[1u * M + r1] += v10 * j1;
-                    rh[2u * M + r1] += v10 * j2;
-                    rh[3u * M + r1] += v10 * j3;
-                }
+                j0_0 = inj[0]; j1_0 = inj[1]; j2_0 = inj[2]; j3_0 = inj[3];
             }
             if (c1 < B) {
-                float *rh = res_hc + static_cast<uint64_t>(c1) * (M * 4u);
                 const float *inj = inject + static_cast<uint64_t>(c1) * 4u;
-                float j0 = inj[0], j1 = inj[1], j2 = inj[2], j3 = inj[3];
-                if (r0 < M) {
-                    rh[0u * M + r0] += v01 * j0;
-                    rh[1u * M + r0] += v01 * j1;
-                    rh[2u * M + r0] += v01 * j2;
-                    rh[3u * M + r0] += v01 * j3;
-                }
-                if (r1 < M) {
-                    rh[0u * M + r1] += v11 * j0;
-                    rh[1u * M + r1] += v11 * j1;
-                    rh[2u * M + r1] += v11 * j2;
-                    rh[3u * M + r1] += v11 * j3;
-                }
+                j0_1 = inj[0]; j1_1 = inj[1]; j2_1 = inj[2]; j3_1 = inj[3];
             }
-        } else {
-            if (c0 < B && r0 < M) out[static_cast<uint64_t>(c0) * M + r0] = tc_apply_act(v00, act_mode);
-            if (c1 < B && r0 < M) out[static_cast<uint64_t>(c1) * M + r0] = tc_apply_act(v01, act_mode);
-            if (c0 < B && r1 < M) out[static_cast<uint64_t>(c0) * M + r1] = tc_apply_act(v10, act_mode);
-            if (c1 < B && r1 < M) out[static_cast<uint64_t>(c1) * M + r1] = tc_apply_act(v11, act_mode);
+        }
+        #pragma unroll
+        for (uint32_t mi = 0u; mi < 2u; ++mi) {
+            uint32_t r0 = m0 + wm + mi * 16u + grp;
+            uint32_t r1 = r0 + 8u;
+            float v00, v01, v10, v11;
+            if (multi_sc) {
+                v00 = f_acc[mi][ni][0] * wsc0[mi];
+                v01 = f_acc[mi][ni][1] * wsc0[mi];
+                v10 = f_acc[mi][ni][2] * wsc1[mi];
+                v11 = f_acc[mi][ni][3] * wsc1[mi];
+            } else {
+                v00 = static_cast<float>(i_acc[mi][ni][0]) * sx0 * wsc0[mi];
+                v01 = static_cast<float>(i_acc[mi][ni][1]) * sx1 * wsc0[mi];
+                v10 = static_cast<float>(i_acc[mi][ni][2]) * sx0 * wsc1[mi];
+                v11 = static_cast<float>(i_acc[mi][ni][3]) * sx1 * wsc1[mi];
+            }
+            if (hc_combine != 0u) {
+                if (c0 < B) {
+                    float *rh = res_hc + static_cast<uint64_t>(c0) * (M * 4u);
+                    if (r0 < M) {
+                        rh[0u * M + r0] += v00 * j0_0;
+                        rh[1u * M + r0] += v00 * j1_0;
+                        rh[2u * M + r0] += v00 * j2_0;
+                        rh[3u * M + r0] += v00 * j3_0;
+                    }
+                    if (r1 < M) {
+                        rh[0u * M + r1] += v10 * j0_0;
+                        rh[1u * M + r1] += v10 * j1_0;
+                        rh[2u * M + r1] += v10 * j2_0;
+                        rh[3u * M + r1] += v10 * j3_0;
+                    }
+                }
+                if (c1 < B) {
+                    float *rh = res_hc + static_cast<uint64_t>(c1) * (M * 4u);
+                    if (r0 < M) {
+                        rh[0u * M + r0] += v01 * j0_1;
+                        rh[1u * M + r0] += v01 * j1_1;
+                        rh[2u * M + r0] += v01 * j2_1;
+                        rh[3u * M + r0] += v01 * j3_1;
+                    }
+                    if (r1 < M) {
+                        rh[0u * M + r1] += v11 * j0_1;
+                        rh[1u * M + r1] += v11 * j1_1;
+                        rh[2u * M + r1] += v11 * j2_1;
+                        rh[3u * M + r1] += v11 * j3_1;
+                    }
+                }
+            } else {
+                if (c0 < B && r0 < M) out[static_cast<uint64_t>(c0) * M + r0] = tc_apply_act(v00, act_mode);
+                if (c1 < B && r0 < M) out[static_cast<uint64_t>(c1) * M + r0] = tc_apply_act(v01, act_mode);
+                if (c0 < B && r1 < M) out[static_cast<uint64_t>(c0) * M + r1] = tc_apply_act(v10, act_mode);
+                if (c1 < B && r1 < M) out[static_cast<uint64_t>(c1) * M + r1] = tc_apply_act(v11, act_mode);
+            }
         }
     }
 }
