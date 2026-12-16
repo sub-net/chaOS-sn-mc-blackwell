@@ -875,6 +875,11 @@ pub struct PBGdnInProj {
     pub gdn_qkv: u32,
     pub gdn_v_dim: u32,
     pub gdn_v_heads: u32,
+    pub conv_w: u64,
+    pub conv_state: u64,
+    pub verify_mode_ptr: u64,
+    pub save_conv_in: u64,
+    pub save_qkv: u64,
 }
 
 #[repr(C)]

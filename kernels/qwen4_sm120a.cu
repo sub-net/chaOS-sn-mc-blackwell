@@ -2650,7 +2650,12 @@ extern "C" __global__ void k_b_gdn_in_proj(
     uint32_t H,
     uint32_t gdn_qkv,
     uint32_t gdn_v_dim,
-    uint32_t gdn_v_heads
+    uint32_t gdn_v_heads,
+    const uint16_t *__restrict__ conv_w,
+    float *__restrict__ conv_state,
+    const uint32_t *__restrict__ verify_mode_ptr,
+    float *__restrict__ save_conv_in,
+    float *__restrict__ save_qkv
 ) {
     uint32_t warp_id = threadIdx.x >> 5;
     uint32_t lane = threadIdx.x & 31u;
@@ -2699,6 +2704,23 @@ extern "C" __global__ void k_b_gdn_in_proj(
         }
         pdl_wait();
 
+        bool fuse_conv = (i_row < gdn_qkv) && (conv_w != nullptr);
+        uint32_t verify_mode = 0u;
+        float cs0 = 0.0f, cs1 = 0.0f, cs2 = 0.0f;
+        float cw0 = 0.0f, cw1 = 0.0f, cw2 = 0.0f, cw3 = 0.0f;
+        if (fuse_conv && lane == 0u) {
+            verify_mode = *verify_mode_ptr;
+            const float *st = conv_state + loc_row * 3u;
+            cs0 = st[0];
+            cs1 = st[1];
+            cs2 = st[2];
+            uint2 cw = __ldg(reinterpret_cast<const uint2 *>(conv_w + loc_row * 4u));
+            cw0 = bf16_to_f32(static_cast<uint16_t>(cw.x & 0xFFFFu));
+            cw1 = bf16_to_f32(static_cast<uint16_t>(cw.x >> 16));
+            cw2 = bf16_to_f32(static_cast<uint16_t>(cw.y & 0xFFFFu));
+            cw3 = bf16_to_f32(static_cast<uint16_t>(cw.y >> 16));
+        }
+
         const uint4 *x_vec = reinterpret_cast<const uint4 *>(x_i8);
         if (preload) {
             for (uint32_t b0 = 0u; b0 < B; b0 += 8u) {
@@ -2724,34 +2746,74 @@ extern "C" __global__ void k_b_gdn_in_proj(
                     uint32_t bi = b0 + b;
                     if (bi < B) {
                         float s = warp_sum(acc[b]);
-                        if (lane == 0u) dst_base[static_cast<uint64_t>(bi) * dst_stride + loc_row] = s * wsc;
+                        if (lane == 0u) {
+                            float val = s * wsc;
+                            uint64_t out_idx = static_cast<uint64_t>(bi) * dst_stride + loc_row;
+                            if (fuse_conv) {
+                                float y = cw0 * cs0 + cw1 * cs1 + cw2 * cs2 + cw3 * val;
+                                cs0 = cs1;
+                                cs1 = cs2;
+                                cs2 = val;
+                                float out_v = silu_f32(y);
+                                dst_base[out_idx] = out_v;
+                                if (verify_mode != 0u) {
+                                    save_conv_in[out_idx] = val;
+                                    save_qkv[out_idx] = out_v;
+                                }
+                            } else {
+                                dst_base[out_idx] = val;
+                            }
+                        }
                     }
                 }
             }
-            return;
-        }
-        for (uint32_t b0 = 0u; b0 < B; b0 += 8u) {
-            float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-            for (uint32_t i = lane; i < n_vec16; i += 32u) {
-                uint4 w = ld_weight_v4_evict_first(w_vec + i, evict_pol);
+        } else {
+            for (uint32_t b0 = 0u; b0 < B; b0 += 8u) {
+                float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+                for (uint32_t i = lane; i < n_vec16; i += 32u) {
+                    uint4 w = ld_weight_v4_evict_first(w_vec + i, evict_pol);
+                    #pragma unroll
+                    for (uint32_t b = 0u; b < 8u; ++b) {
+                        uint32_t bi = b0 + b;
+                        if (bi < B) {
+                            uint64_t xoff = static_cast<uint64_t>(bi) * n_vec16 + i;
+                            int d = dot16_i8_dp4a(w, __ldg(x_vec + xoff), 0);
+                            acc[b] = fmaf(static_cast<float>(d), __ldg(x_sc_p16 + xoff), acc[b]);
+                        }
+                    }
+                }
                 #pragma unroll
                 for (uint32_t b = 0u; b < 8u; ++b) {
                     uint32_t bi = b0 + b;
                     if (bi < B) {
-                        uint64_t xoff = static_cast<uint64_t>(bi) * n_vec16 + i;
-                        int d = dot16_i8_dp4a(w, __ldg(x_vec + xoff), 0);
-                        acc[b] = fmaf(static_cast<float>(d), __ldg(x_sc_p16 + xoff), acc[b]);
+                        float s = warp_sum(acc[b]);
+                        if (lane == 0u) {
+                            float val = s * wsc;
+                            uint64_t out_idx = static_cast<uint64_t>(bi) * dst_stride + loc_row;
+                            if (fuse_conv) {
+                                float y = cw0 * cs0 + cw1 * cs1 + cw2 * cs2 + cw3 * val;
+                                cs0 = cs1;
+                                cs1 = cs2;
+                                cs2 = val;
+                                float out_v = silu_f32(y);
+                                dst_base[out_idx] = out_v;
+                                if (verify_mode != 0u) {
+                                    save_conv_in[out_idx] = val;
+                                    save_qkv[out_idx] = out_v;
+                                }
+                            } else {
+                                dst_base[out_idx] = val;
+                            }
+                        }
                     }
                 }
             }
-            #pragma unroll
-            for (uint32_t b = 0u; b < 8u; ++b) {
-                uint32_t bi = b0 + b;
-                if (bi < B) {
-                    float s = warp_sum(acc[b]);
-                    if (lane == 0u) dst_base[static_cast<uint64_t>(bi) * dst_stride + loc_row] = s * wsc;
-                }
-            }
+        }
+        if (fuse_conv && lane == 0u && verify_mode == 0u) {
+            float *st = conv_state + loc_row * 3u;
+            st[0] = cs0;
+            st[1] = cs1;
+            st[2] = cs2;
         }
         return;
     }

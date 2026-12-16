@@ -688,7 +688,8 @@ impl Qwen4Engine {
         hdr: &ModelHeader,
         l: &LayerOffsets,
         lora: Option<&LoopLayerLoraOffsets>,
-    ) -> Result<(), ExecError> {
+        fused_conv: Option<(u64, u64, u64, u64, u64)>,
+    ) -> Result<bool, ExecError> {
         let wb = self.weights_va;
         let sb = self.scratch_va;
         let gdn_qkv = hdr.gdn_qkv_dim();
@@ -702,6 +703,12 @@ impl Qwen4Engine {
             (lo.a[3], lo.b[3], sb + scratch::B_B_BUF, gdn_v_heads, 0, 0),
         ]);
         let has_in_lora = in_specs.as_ref().is_some_and(|s| Self::has_any_lora(s));
+        let (conv_w, conv_state, verify_mode_ptr, save_conv_in, save_qkv, conv_fused) =
+            if !has_in_lora && let Some((cw, cs, vmp, sci, sq)) = fused_conv {
+                (cw, cs, vmp, sci, sq, true)
+            } else {
+                (0, 0, 0, 0, 0, false)
+            };
         self.push_k(
             KernelId::BGdnInProj,
             [total_in_rows.div_ceil(4), 1, 1],
@@ -723,6 +730,11 @@ impl Qwen4Engine {
                 gdn_qkv,
                 gdn_v_dim,
                 gdn_v_heads,
+                conv_w,
+                conv_state,
+                verify_mode_ptr,
+                save_conv_in,
+                save_qkv,
             },
             !has_in_lora,
         )?;
@@ -730,7 +742,7 @@ impl Qwen4Engine {
             self.push_lora_down_multi_r16_at(sb + scratch::LORA_Z, 2048, sb + scratch::B_CUR, 0, hdr.hidden_size, 0, sb + scratch::SCALAR_BATCH, PREFILL_MAX_BATCH as u32, specs, true)?;
             self.push_lora_up_multi_r16_at(sb + scratch::LORA_Z, 2048, sb + scratch::SCALAR_BATCH, PREFILL_MAX_BATCH as u32, specs, true)?;
         }
-        Ok(())
+        Ok(conv_fused)
     }
 
     fn push_b_qsa_qkv_proj(
@@ -829,7 +841,6 @@ impl Qwen4Engine {
         let gdn_k_heads = hdr.linear_num_k_heads;
         let gdn_v_heads = hdr.linear_num_v_heads;
 
-        self.push_b_gdn_in_proj(hdr, l, lora)?;
         let layer_conv_va = self.gdn_conv_va + gdn_idx * self.gdn_layer_conv_bytes;
         let layer_s_va = self.gdn_s_va + gdn_idx * self.gdn_layer_s_bytes;
         let save_layer_qkv_bytes = 16u64 * (gdn_qkv as u64) * 4;
@@ -837,26 +848,34 @@ impl Qwen4Engine {
         let save_conv_in = db + df::GDN_SAVE_CONV_IN + gdn_idx * save_layer_qkv_bytes;
         let save_qkv = db + df::GDN_SAVE_QKV + gdn_idx * save_layer_qkv_bytes;
         let save_ab = db + df::GDN_SAVE_AB + gdn_idx * save_layer_ab_bytes;
-        self.push_k(
-            KernelId::BGdnConvSilu,
-            [gdn_qkv.div_ceil(256), 1, 1],
-            [256, 1, 1],
-            &PBGdnConvSilu {
-                qkv: sb + scratch::B_QKV,
-                conv_w: wb + l.attn[4],
-                conv_state: layer_conv_va,
-                batch_ptr: bp,
-                verify_mode_ptr: vmp,
-                save_conv_in,
-                save_qkv,
-                gdn_qkv,
-                gdn_idx: 0,
-                desc: 0,
-                gdn_k_heads: 0,
-                _pad: 0,
-            },
-            true,
+        let conv_fused = self.push_b_gdn_in_proj(
+            hdr,
+            l,
+            lora,
+            Some((wb + l.attn[4], layer_conv_va, vmp, save_conv_in, save_qkv)),
         )?;
+        if !conv_fused {
+            self.push_k(
+                KernelId::BGdnConvSilu,
+                [gdn_qkv.div_ceil(256), 1, 1],
+                [256, 1, 1],
+                &PBGdnConvSilu {
+                    qkv: sb + scratch::B_QKV,
+                    conv_w: wb + l.attn[4],
+                    conv_state: layer_conv_va,
+                    batch_ptr: bp,
+                    verify_mode_ptr: vmp,
+                    save_conv_in,
+                    save_qkv,
+                    gdn_qkv,
+                    gdn_idx: 0,
+                    desc: 0,
+                    gdn_k_heads: 0,
+                    _pad: 0,
+                },
+                true,
+            )?;
+        }
         self.push_k(
             KernelId::BGdnDeltaRule,
             [gdn_v_heads, 1, 1],
@@ -1161,7 +1180,7 @@ impl Qwen4Engine {
         let gdn_k_heads = hdr.linear_num_k_heads;
         let gdn_v_heads = hdr.linear_num_v_heads;
 
-        self.push_b_gdn_in_proj(hdr, l, lora)?;
+        let _ = self.push_b_gdn_in_proj(hdr, l, lora, None)?;
         let gdn_qkv_stride_mb = (gdn_qkv as u64) * (PREFILL_MAX_BATCH as u64) * 4;
         let gdn_ab_stride_mb = (gdn_v_heads as u64) * 2 * (PREFILL_MAX_BATCH as u64) * 4;
         self.push_k(
