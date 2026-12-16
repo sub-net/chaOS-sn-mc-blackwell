@@ -10303,7 +10303,7 @@ extern "C" __global__ void k_df_pair_scores(
 //     Grid: (1, 1, 1), Block: (32, 1, 1) — bitwise identical to k_df_select_path
 // ---------------------------------------------------------------------------
 extern "C" __global__ void k_df_select_walk(
-    uint32_t *__restrict__ draft_ids,      // [7] U32
+    uint32_t *__restrict__ draft_ids,      // [7] U32 draft IDs + [8..15] F32 softmax confidences
     const float *__restrict__ cand_vals,   // [7, 16] F32
     const uint32_t *__restrict__ cand_ids, // [7, 16] U32
     const float *__restrict__ pair_dots    // [7, 16, 16] F32
@@ -10319,6 +10319,7 @@ extern "C" __global__ void k_df_select_walk(
             sc = cand_vals[d * 16u + lane] + pair_dots[(d * 16u + prev_p) * 16u + lane];
             id = cand_ids[d * 16u + lane];
         }
+        float my_sc = sc;
         #pragma unroll
         for (int off = 8; off > 0; off >>= 1) {
             float osc = __shfl_down_sync(0xFFFFFFFFu, sc, off);
@@ -10330,8 +10331,16 @@ extern "C" __global__ void k_df_select_walk(
                 idx = oidx;
             }
         }
+        float best_sc = __shfl_sync(0xFFFFFFFFu, sc, 0);
+        float ex = (lane < 16u && my_sc > -1e30f) ? __expf(my_sc - best_sc) : 0.0f;
+        #pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+            ex += __shfl_down_sync(0xFFFFFFFFu, ex, off);
+        }
         if (lane == 0u) {
             draft_ids[d] = id;
+            float conf = (ex > 0.0f && best_sc > -1e30f) ? (1.0f / ex) : 0.0f;
+            draft_ids[8u + d] = __float_as_uint(conf);
         }
         prev_p = __shfl_sync(0xFFFFFFFFu, idx, 0);
     }

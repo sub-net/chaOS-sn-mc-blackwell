@@ -739,12 +739,14 @@ fn ipc_poll_loop(
                                 let embed_bytes = eng.embed_bytes();
                                 if let Some(bulk) = shm_bulk_slice(shm, embed_bytes) {
                                     match eng.step_draft(bar0, bar1.as_ref(), arg0, bulk) {
-                                        Ok((draft_ids, gpu_ns)) => {
-                                            let mut out = [0u8; 36];
+                                        Ok((draft_ids, conf_u8, gpu_ns)) => {
+                                            let mut out = [0u8; 44];
                                             for i in 0..7 {
                                                 out[i * 4..i * 4 + 4].copy_from_slice(&draft_ids[i].to_le_bytes());
                                             }
                                             out[28..36].copy_from_slice(&gpu_ns.to_le_bytes());
+                                            out[36..43].copy_from_slice(&conf_u8);
+                                            out[43] = 0xDF;
                                             push_reply(shm, Message::new(MsgType::OutputToken, msg.seq, &out));
                                         }
                                         Err(err) => {

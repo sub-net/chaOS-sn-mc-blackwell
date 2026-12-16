@@ -309,6 +309,53 @@ fn select_b0_prefill_candidate(
     Some((fifo_idx, false))
 }
 
+/// Piecewise-linear acceptance probability `q = cal(j, p)` for DFlash2 draft position `j in 0..7`
+/// across 11 confidence bins `p = i / 10` (calibrated from QEngine `[q4-dfl-adapt]` on Qwen4-35B-A3B).
+const DF2_CONF_CAL: [[f32; 11]; 7] = [
+    [0.050, 0.062, 0.098, 0.188, 0.290, 0.353, 0.445, 0.535, 0.625, 0.804, 0.919],
+    [0.050, 0.060, 0.096, 0.185, 0.252, 0.324, 0.434, 0.532, 0.643, 0.816, 0.935],
+    [0.050, 0.060, 0.069, 0.075, 0.202, 0.367, 0.440, 0.497, 0.641, 0.853, 0.950],
+    [0.050, 0.060, 0.088, 0.162, 0.256, 0.320, 0.422, 0.539, 0.665, 0.842, 0.936],
+    [0.050, 0.060, 0.088, 0.166, 0.260, 0.339, 0.441, 0.539, 0.641, 0.827, 0.953],
+    [0.050, 0.060, 0.088, 0.166, 0.260, 0.339, 0.441, 0.539, 0.641, 0.826, 0.950],
+    [0.050, 0.060, 0.088, 0.166, 0.260, 0.339, 0.441, 0.539, 0.641, 0.828, 0.954],
+];
+
+/// Relative step cost `cost[k]` for verifying `k` drafts (`k = 0`: `decode_one`, `k = 1..=7`: `ver(k+1)`),
+/// matching `gpu02` measured `dec1+df2` (`1.00`) to `ver8+df2` (`1.86-1.91`) on both RTX 5090 and RTX PRO 6000.
+const DF2_STEP_COST_SLOPE: f32 = 0.125;
+
+#[inline]
+fn df2_calibrated_accept(pos: usize, conf: f32) -> f32 {
+    let x = conf.clamp(0.0, 1.0) * 10.0;
+    let i = (x as usize).min(9);
+    let frac = x - (i as f32);
+    let row = &DF2_CONF_CAL[pos.min(6)];
+    row[i] + (row[i + 1] - row[i]) * frac
+}
+
+/// Pick the draft count `k in 0..=max_k` maximizing expected accepted tokens per unit GPU time
+/// `E_k / cost(k)`, where `S_k = prod_{j<k} cal(j, conf[j])` and `E_k = 1 + sum_{m=1..=k} S_m`.
+fn pick_adaptive_df2_k(confs: &[f32; 7], max_k: usize) -> usize {
+    let limit = max_k.min(7);
+    let mut survival = 1.0f32;
+    let mut expected = 1.0f32;
+    let mut best_k = 0usize;
+    let mut best_rate = 1.0f32; // E_0 / cost(0) = 1.0 / 1.0
+    for j in 0..limit {
+        survival *= df2_calibrated_accept(j, confs[j]);
+        expected += survival;
+        let k = j + 1;
+        let cost = 1.0 + DF2_STEP_COST_SLOPE * (k as f32);
+        let rate = expected / cost;
+        if rate > best_rate {
+            best_rate = rate;
+            best_k = k;
+        }
+    }
+    best_k
+}
+
 struct Scheduler {
     model: Arc<MappedModel>,
     client: ShmClient,
@@ -660,27 +707,43 @@ impl Scheduler {
                     )
                 } else {
                     match self.client.draft_dflash2(&self.model, last_tok) {
-                        Ok((df_ids, dt_draft)) => {
-                            let mut draft_15 = [0u32; 15];
-                            draft_15[..7].copy_from_slice(&df_ids);
-                            let mut batch = max_emit_df.clamp(2, 8);
-                            // Zero-cost suffix extension: if SuffixDrafter finds >=2 exact tokens
-                            // continuing after DFlash2's 7th draft token, verify up to 16 tokens in one pass!
-                            if self.host_draft_enabled && batch == 8 && max_emit_16 > 8 {
-                                let mut ctx8 = [0u32; 8];
-                                ctx8[0] = last_tok;
-                                ctx8[1..8].copy_from_slice(&df_ids);
-                                let ext_cap = (max_emit_16 - 8).min(8);
-                                let (ext_k, _) = aj.drafter.propose_after(&ctx8, ext_cap, &mut draft_15[7..7 + ext_cap]);
-                                if ext_k >= 2 {
-                                    batch = 8 + ext_k;
+                        Ok((df_ids, confs, dt_draft)) => {
+                            let max_emit_8 = rem.min(8).min(seq_headroom);
+                            let picked_k = if self.adaptive_df2
+                                && let Some(ref c) = confs
+                            {
+                                pick_adaptive_df2_k(c, max_emit_8.saturating_sub(1))
+                            } else {
+                                max_emit_df.saturating_sub(1).clamp(1, 7)
+                            };
+                            if picked_k == 0 {
+                                self.client
+                                    .decode_one(&self.model, aj.prev2, aj.prev1, last_tok, eos_id)
+                                    .map(|(tok, dt_dec, np2, np1)| {
+                                        (vec![tok], dt_draft.saturating_add(dt_dec), np2, np1)
+                                    })
+                            } else {
+                                let mut draft_15 = [0u32; 15];
+                                draft_15[..7].copy_from_slice(&df_ids);
+                                let mut batch = (picked_k + 1).clamp(2, max_emit_8.max(2));
+                                // Zero-cost suffix extension: if SuffixDrafter finds >=2 exact tokens
+                                // continuing after DFlash2's 7th draft token, verify up to 16 tokens in one pass!
+                                if self.host_draft_enabled && batch == 8 && max_emit_16 > 8 {
+                                    let mut ctx8 = [0u32; 8];
+                                    ctx8[0] = last_tok;
+                                    ctx8[1..8].copy_from_slice(&df_ids);
+                                    let ext_cap = (max_emit_16 - 8).min(8);
+                                    let (ext_k, _) = aj.drafter.propose_after(&ctx8, ext_cap, &mut draft_15[7..7 + ext_cap]);
+                                    if ext_k >= 2 {
+                                        batch = 8 + ext_k;
+                                    }
                                 }
+                                self.client
+                                    .verify_draft_tokens(
+                                        &self.model, aj.prev2, aj.prev1, last_tok, &draft_15, batch, eos_id,
+                                    )
+                                    .map(|(toks, dt_ver, np2, np1)| (toks, dt_draft.saturating_add(dt_ver), np2, np1))
                             }
-                            self.client
-                                .verify_draft_tokens(
-                                    &self.model, aj.prev2, aj.prev1, last_tok, &draft_15, batch, eos_id,
-                                )
-                                .map(|(toks, dt_ver, np2, np1)| (toks, dt_draft.saturating_add(dt_ver), np2, np1))
                         }
                         Err(e) => Err(e),
                     }
@@ -1047,5 +1110,18 @@ mod tests {
         );
         let long_only = [(0, 12_000), (1, 4_000)];
         assert_eq!(select_b0_prefill_candidate(&long_only, 0), Some((0, false)));
+    }
+
+    #[test]
+    fn adaptive_df2_k_tracks_confidence_survival_curve() {
+        // High-confidence code/math: verify full 7 drafts.
+        assert_eq!(pick_adaptive_df2_k(&[0.95; 7], 7), 7);
+        // Very low confidence on first draft: fall back to single-token decode (k = 0).
+        assert_eq!(pick_adaptive_df2_k(&[0.10, 0.90, 0.90, 0.90, 0.90, 0.90, 0.90], 7), 0);
+        // Declining prose confidence: stop mid-block instead of paying full ver8 cost.
+        let mid = pick_adaptive_df2_k(&[0.85, 0.72, 0.55, 0.25, 0.15, 0.10, 0.05], 7);
+        assert!((2..=4).contains(&mid), "expected intermediate k in 2..=4, got {mid}");
+        // Respect max_k cap (e.g., near max_tokens).
+        assert_eq!(pick_adaptive_df2_k(&[0.95; 7], 3), 3);
     }
 }

@@ -942,14 +942,15 @@ impl Qwen4Engine {
         self.rt.upload_vram_dma(bar0, bar1, self.df_va + df::MASK_BF16, &mask_bf16[..emb_bytes])
     }
 
-    /// Draft 7 candidate tokens from `anchor_id` (`anchor_bf16`, `hidden_size * 2` B) at `self.pos`.
+    /// Draft 7 candidate tokens from `anchor_id` (`anchor_bf16`, `hidden_size * 2` B) at `self.pos`,
+    /// returning `(draft_ids[0..7], conf_u8[0..7], gpu_ns)`.
     pub fn step_draft(
         &mut self,
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
         anchor_id: u32,
         anchor_bf16: &[u8],
-    ) -> Result<([u32; 7], u64), ExecError> {
+    ) -> Result<([u32; 7], [u8; 7], u64), ExecError> {
         let hdr = self.header.ok_or(ExecError::MissingStaticInfo)?;
         let emb_bytes = hdr.embed_bytes();
         if !self.graph_ready || !self.df_enabled || anchor_bf16.len() < emb_bytes {
@@ -971,13 +972,21 @@ impl Qwen4Engine {
         self.df_ctx_pending_len = 0;
 
         let dt = self.rt.submit_slices_and_wait(bar0, bar1, &[self.df_draft], 500_000_000)?;
-        let mut raw = [0u8; 28];
+        let mut raw = [0u8; 60];
         self.rt.download_vram_dma(bar0, bar1, self.df_va + df::DRAFT_IDS, &mut raw)?;
         let mut ids = [0u32; 7];
+        let mut confs = [0u8; 7];
         for i in 0..7 {
             ids[i] = u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
+            let c_f32 = f32::from_le_bytes(raw[(8 + i) * 4..(8 + i) * 4 + 4].try_into().unwrap());
+            let q = if c_f32.is_finite() {
+                (c_f32.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+            } else {
+                0
+            };
+            confs[i] = q;
         }
-        Ok((ids, dt))
+        Ok((ids, confs, dt))
     }
 
     /// Verify a block of `batch` tokens (`[anchor, draft_0..draft_{batch-2}]`, `2 <= batch <= 16`),

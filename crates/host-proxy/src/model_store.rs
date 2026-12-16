@@ -1458,12 +1458,13 @@ impl ShmClient {
         Ok((out_toks, dt_verify, np2, np1))
     }
 
-    /// Draft 7 candidate tokens from `anchor` via on-GPU DFlash2 and return `(draft_ids[0..7], dt_draft_ns)`.
+    /// Draft 7 candidate tokens from `anchor` via on-GPU DFlash2 and return
+    /// `(draft_ids[0..7], Option<confs[0..7]>, dt_draft_ns)`.
     pub fn draft_dflash2(
         &mut self,
         model: &MappedModel,
         anchor: u32,
-    ) -> Result<([u32; 7], u64), String> {
+    ) -> Result<([u32; 7], Option<[f32; 7]>, u64), String> {
         let hdr = model.header().expect("validated header");
         let embed_bytes = hdr.embed_bytes();
         {
@@ -1482,7 +1483,16 @@ impl ShmClient {
             *slot = drp.u32_at(i * 4);
         }
         let dt_draft = drp.u64_at(28);
-        Ok((draft_ids, dt_draft))
+        let confs = if drp.len() >= 44 && drp.0[43] == 0xDF {
+            let mut c = [0.0f32; 7];
+            for (i, slot) in c.iter_mut().enumerate() {
+                *slot = (drp.0[36 + i] as f32) * (1.0 / 255.0);
+            }
+            Some(c)
+        } else {
+            None
+        };
+        Ok((draft_ids, confs, dt_draft))
     }
 
     /// Find the longest cached strict prefix of `tokens` with matching `loop_depth` and length <= `max_len`.
