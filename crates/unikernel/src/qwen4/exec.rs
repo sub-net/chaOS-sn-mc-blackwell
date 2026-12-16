@@ -2,6 +2,7 @@
 
 use chaos::gb202::exec::ExecError;
 use chaos::gb202::runtime::GraphSlice;
+use chaos::kprintln;
 use chaos::pci::MmioRegion;
 use inference::format::DF2_NUM_LAYERS;
 use inference::kernels::{
@@ -12,6 +13,26 @@ use inference::kv_pool::{KV_BLOCK_BYTES, KvPoolError};
 use super::{ActiveSlot, PrefixSlot, Qwen4Engine};
 
 impl Qwen4Engine {
+    /// Inspect bit-31 non-finite logit sentinel piggybacked on every GPU token output.
+    #[inline]
+    pub(super) fn sanitize_gpu_tok(&mut self, raw: u32, tag: &str) -> u32 {
+        if (raw & 0x8000_0000) != 0 {
+            self.gpu_fault_count = self.gpu_fault_count.saturating_add(1);
+            if self.gpu_fault_count <= 16 || (self.gpu_fault_count & 0xFF) == 0 {
+                kprintln!(
+                    "[fault] GPU non-finite logit sentinel ({}) pos={} raw=0x{:08x} total={}",
+                    tag,
+                    self.pos,
+                    raw,
+                    self.gpu_fault_count
+                );
+            }
+            raw & 0x7FFF_FFFF
+        } else {
+            raw
+        }
+    }
+
     #[inline]
     pub(super) fn active_decode_body(&self) -> GraphSlice {
         if self.active_use_t1 && self.has_dual_t1 {
@@ -408,7 +429,8 @@ impl Qwen4Engine {
         self.rt.download_vram_dma(bar0, bar1, self.df_va + df::OUT_ARGMAX, &mut raw)?;
         let mut out_toks = [0u32; MAX_BATCH_SLOTS];
         for bi in 0..b {
-            out_toks[bi] = u32::from_le_bytes(raw[bi * 4..bi * 4 + 4].try_into().unwrap());
+            let raw_tok = u32::from_le_bytes(raw[bi * 4..bi * 4 + 4].try_into().unwrap());
+            out_toks[bi] = self.sanitize_gpu_tok(raw_tok, "mb_decode");
             let sid = lane_slots[bi] as usize;
             self.active_slots[sid].pos += 1;
             if sid == 0 {
@@ -486,7 +508,8 @@ impl Qwen4Engine {
                     self.df_va + df::OUT_ARGMAX + ((batch - 1) as u64) * 4,
                     &mut raw,
                 )?;
-                out_tok = u32::from_le_bytes(raw);
+                let raw_tok = u32::from_le_bytes(raw);
+                out_tok = self.sanitize_gpu_tok(raw_tok, "slot_prefill");
             }
             self.active_slots[sid].pos += batch as u32;
             if sid == 0 {
@@ -657,7 +680,8 @@ impl Qwen4Engine {
         for li in 0..l_cnt {
             for t in 0..(k_blk as usize) {
                 let idx = (li * (k_blk as usize) + t) * 4;
-                out_toks[li][t] = u32::from_le_bytes(raw[idx..idx + 4].try_into().unwrap());
+                let raw_tok = u32::from_le_bytes(raw[idx..idx + 4].try_into().unwrap());
+                out_toks[li][t] = self.sanitize_gpu_tok(raw_tok, "mb_verify");
             }
             let mut acc = 1u32;
             while acc < k_blk {
@@ -945,7 +969,8 @@ impl Qwen4Engine {
                 self.scratch_va + scratch::SCALAR_OUT_TOK,
                 &mut tok_bytes,
             )?;
-            out_tok = u32::from_le_bytes(tok_bytes);
+            let raw_tok = u32::from_le_bytes(tok_bytes);
+            out_tok = self.sanitize_gpu_tok(raw_tok, "decode");
         }
         self.active_slots[0].pos = self.pos;
         Ok((out_tok, total_gpu_ns))

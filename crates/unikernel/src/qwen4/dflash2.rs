@@ -1071,7 +1071,8 @@ impl Qwen4Engine {
         self.rt.download_vram_dma(bar0, bar1, self.df_va + df::OUT_ARGMAX, &mut raw)?;
         let mut target_toks = [0u32; 16];
         for i in 0..16 {
-            target_toks[i] = u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
+            let raw_tok = u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
+            target_toks[i] = self.sanitize_gpu_tok(raw_tok, "verify");
         }
 
         let mut accept_len = 1u32;

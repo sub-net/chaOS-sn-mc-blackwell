@@ -309,20 +309,47 @@ __device__ __forceinline__ void e4m3x4_to_f16x4(uint32_t w, uint32_t &lo, uint32
         : "=r"(lo), "=r"(hi) : "r"(w));
 }
 
-// Engine-native NVFP4 K/Q row writer: 128 B packed e2m1x2 + 16 B UE4M3 block-16 scales (144 B/row).
+__device__ __forceinline__ float block16_sum(float v) {
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
+    return v;
+}
+
+// Engine-native NVFP4 K/Q/V row writer: 128 B packed e2m1x2 + 16 B UE4M3 block-16 scales (144 B/row).
+// Runs BitDecoding-FP4 4/6 optimal scale search (amax/6 vs amax/4) per 16-element block to minimize MSE.
 __device__ __forceinline__ void store_kv_nvfp4_k_row(
     uint8_t *__restrict__ row,
     uint32_t d,
     float val
 ) {
     float amax = block16_max(fabsf(val));
-    float sc = fminf(fmaxf(amax * (1.0f / 6.0f), 1.953125e-3f), 448.0f);
-    uint8_t sc_u8 = f32_to_fp8_e4m3(sc) & 0x7Fu;
-    if (sc_u8 == 0x7Fu) sc_u8 = 0x7Eu;
-    if (sc_u8 == 0u) sc_u8 = 1u;
-    float sc_f = __half2float(__low2half(ue4m3x2_to_h2(static_cast<uint16_t>(sc_u8))));
-    float inv_sc = 1.0f / sc_f;
-    float q = val * inv_sc;
+    float sc6_raw = fminf(fmaxf(amax * (1.0f / 6.0f), 1.953125e-3f), 448.0f);
+    uint8_t u6 = f32_to_fp8_e4m3(sc6_raw) & 0x7Fu;
+    if (u6 == 0x7Fu) u6 = 0x7Eu;
+    if (u6 == 0u) u6 = 1u;
+    float sc6 = __half2float(__low2half(ue4m3x2_to_h2(static_cast<uint16_t>(u6))));
+
+    float sc4_raw = fminf(fmaxf(amax * 0.25f, 1.953125e-3f), 448.0f);
+    uint8_t u4 = f32_to_fp8_e4m3(sc4_raw) & 0x7Fu;
+    if (u4 == 0x7Fu) u4 = 0x7Eu;
+    if (u4 == 0u) u4 = 1u;
+    float sc4 = __half2float(__low2half(ue4m3x2_to_h2(static_cast<uint16_t>(u4))));
+
+    float q6 = val * (1.0f / sc6);
+    float dq6 = __low2float(e2m1x2_to_h2(static_cast<uint32_t>(f32x2_to_e2m1x2(q6, 0.0f)))) * sc6;
+    float d6 = val - dq6;
+    float e6 = block16_sum(d6 * d6);
+
+    float q4 = val * (1.0f / sc4);
+    float dq4 = __low2float(e2m1x2_to_h2(static_cast<uint32_t>(f32x2_to_e2m1x2(q4, 0.0f)))) * sc4;
+    float d4 = val - dq4;
+    float e4 = block16_sum(d4 * d4);
+
+    bool use4 = (e4 < e6);
+    uint8_t sc_u8 = use4 ? u4 : u6;
+    float q = use4 ? q4 : q6;
     float q_hi = __shfl_down_sync(0xFFFFFFFFu, q, 1);
     uint32_t b0 = static_cast<uint32_t>(f32x2_to_e2m1x2(q, q_hi));
     uint32_t b1 = __shfl_down_sync(0xFFFFFFFFu, b0, 2);
@@ -1833,6 +1860,7 @@ extern "C" __global__ void k_sample_stage1(
 ) {
     __shared__ float s_val[8];
     __shared__ uint32_t s_id[8];
+    __shared__ uint32_t s_bad[8];
 
     uint32_t tid = threadIdx.x;
     uint32_t stride = gridDim.x * blockDim.x;
@@ -1841,8 +1869,10 @@ extern "C" __global__ void k_sample_stage1(
 
     float best_v = -1e30f;
     uint32_t best_i = 0u;
+    uint32_t bad = 0u;
     for (uint32_t i = blockIdx.x * blockDim.x + tid; i < vocab; i += stride) {
         float v = logits[i];
+        bad |= ((__float_as_uint(v) & 0x7F800000u) == 0x7F800000u);
         if (inv_temp > 0.0f) {
             v = v * inv_temp + gumbel_noise(seed, i);
         }
@@ -1852,6 +1882,7 @@ extern "C" __global__ void k_sample_stage1(
         }
     }
 
+    uint32_t warp_bad = (__any_sync(0xFFFFFFFFu, bad != 0u) != 0) ? 1u : 0u;
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         float ov = __shfl_down_sync(0xFFFFFFFFu, best_v, off);
@@ -1864,19 +1895,22 @@ extern "C" __global__ void k_sample_stage1(
     if ((tid & 31u) == 0u) {
         s_val[tid >> 5] = best_v;
         s_id[tid >> 5] = best_i;
+        s_bad[tid >> 5] = warp_bad;
     }
     __syncthreads();
 
     if (tid == 0u) {
         float bv = -1e30f;
         uint32_t bi = 0u;
+        uint32_t any_bad = 0u;
         for (int w = 0; w < 8; ++w) {
+            any_bad |= s_bad[w];
             if (s_val[w] > bv || (s_val[w] == bv && s_id[w] < bi)) {
                 bv = s_val[w];
                 bi = s_id[w];
             }
         }
-        block_vals[blockIdx.x] = bv;
+        block_vals[blockIdx.x] = (any_bad != 0u) ? __int_as_float(0x7FC00000) : bv;
         block_ids[blockIdx.x] = bi;
     }
 }
@@ -1888,10 +1922,12 @@ extern "C" __global__ void k_sample_stage2(
 ) {
     __shared__ float s_val[8];
     __shared__ uint32_t s_id[8];
+    __shared__ uint32_t s_bad[8];
 
     uint32_t tid = threadIdx.x;
     float best_v = block_vals[tid];
     uint32_t best_i = block_ids[tid];
+    uint32_t warp_bad = (__any_sync(0xFFFFFFFFu, !isfinite(best_v)) != 0) ? 1u : 0u;
 
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -1905,19 +1941,22 @@ extern "C" __global__ void k_sample_stage2(
     if ((tid & 31u) == 0u) {
         s_val[tid >> 5] = best_v;
         s_id[tid >> 5] = best_i;
+        s_bad[tid >> 5] = warp_bad;
     }
     __syncthreads();
 
     if (tid == 0u) {
         float bv = -1e30f;
         uint32_t bi = 0u;
+        uint32_t any_bad = 0u;
         for (int w = 0; w < 8; ++w) {
+            any_bad |= s_bad[w];
             if (s_val[w] > bv || (s_val[w] == bv && s_id[w] < bi)) {
                 bv = s_val[w];
                 bi = s_id[w];
             }
         }
-        out_token[0] = bi;
+        out_token[0] = (any_bad != 0u || !isfinite(bv)) ? (bi | 0x80000000u) : bi;
     }
 }
 
@@ -5873,6 +5912,7 @@ __device__ __forceinline__ void argmax_s1_chunk(
 ) {
     __shared__ float s_bv[8];
     __shared__ uint32_t s_bi[8];
+    __shared__ uint32_t s_bad[8];
 
     uint32_t chunk = blockIdx.x;
     uint32_t tid = threadIdx.x;
@@ -5883,8 +5923,10 @@ __device__ __forceinline__ void argmax_s1_chunk(
 
     float bv = -1e38f;
     uint32_t bi = 0xFFFFFFFFu;
+    uint32_t bad = 0u;
     for (uint32_t i = tid; i < 3880u; i += 256u) {
         float v = __ldg(row + i);
+        bad |= ((__float_as_uint(v) & 0x7F800000u) == 0x7F800000u);
         if (inv_temp > 0.0f) {
             v = v * inv_temp + gumbel_noise(step_seed, col0 + i);
         }
@@ -5893,6 +5935,7 @@ __device__ __forceinline__ void argmax_s1_chunk(
             bi = i;
         }
     }
+    uint32_t warp_bad = (__any_sync(0xFFFFFFFFu, bad != 0u) != 0) ? 1u : 0u;
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
@@ -5905,19 +5948,22 @@ __device__ __forceinline__ void argmax_s1_chunk(
     if (lane == 0u) {
         s_bv[warp_id] = bv;
         s_bi[warp_id] = bi;
+        s_bad[warp_id] = warp_bad;
     }
     __syncthreads();
     if (tid == 0u) {
         float gm = s_bv[0];
         uint32_t gi = s_bi[0];
+        uint32_t any_bad = s_bad[0];
         #pragma unroll
         for (int w = 1; w < 8; ++w) {
+            any_bad |= s_bad[w];
             if (s_bv[w] > gm || (s_bv[w] == gm && s_bi[w] < gi)) {
                 gm = s_bv[w];
                 gi = s_bi[w];
             }
         }
-        part_vals[b * 64u + chunk] = gm;
+        part_vals[b * 64u + chunk] = (any_bad != 0u) ? __int_as_float(0x7FC00000) : gm;
         part_ids[b * 64u + chunk] = col0 + gi;
     }
 }
@@ -5950,12 +5996,14 @@ extern "C" __global__ void k_b_argmax_s2(
     if (b >= *batch_ptr) return;
     __shared__ float s_bv[2];
     __shared__ uint32_t s_bi[2];
+    __shared__ uint32_t s_bad[2];
 
     uint32_t tid = threadIdx.x;
     uint32_t lane = tid & 31u;
     uint32_t warp_id = tid >> 5;
     float bv = part_vals[b * 64u + tid];
     uint32_t bi = part_ids[b * 64u + tid];
+    uint32_t warp_bad = (__any_sync(0xFFFFFFFFu, !isfinite(bv)) != 0) ? 1u : 0u;
 
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -5969,10 +6017,13 @@ extern "C" __global__ void k_b_argmax_s2(
     if (lane == 0u) {
         s_bv[warp_id] = bv;
         s_bi[warp_id] = bi;
+        s_bad[warp_id] = warp_bad;
     }
     __syncthreads();
     if (tid == 0u) {
-        out_argmax[b] = (s_bv[1] > s_bv[0] || (s_bv[1] == s_bv[0] && s_bi[1] < s_bi[0])) ? s_bi[1] : s_bi[0];
+        uint32_t pick = (s_bv[1] > s_bv[0] || (s_bv[1] == s_bv[0] && s_bi[1] < s_bi[0])) ? s_bi[1] : s_bi[0];
+        uint32_t any_bad = s_bad[0] | s_bad[1];
+        out_argmax[b] = (any_bad != 0u) ? (pick | 0x80000000u) : pick;
     }
 }
 
