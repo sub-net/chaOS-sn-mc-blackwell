@@ -871,16 +871,18 @@ pub struct PBGdnInProj {
     pub x_i8: u64,
     pub x_sc: u64,
     pub batch_ptr: u64,
-    pub hidden_size: u32,
-    pub gdn_qkv: u32,
-    pub gdn_v_dim: u32,
-    pub gdn_v_heads: u32,
+    pub dims0: u32, // hidden_size | (gdn_qkv << 16)
+    pub dims1: u32, // gdn_v_dim | (gdn_v_heads << 16)
     pub conv_w: u64,
     pub conv_state: u64,
-    pub verify_mode_ptr: u64,
     pub save_conv_in: u64,
-    pub save_qkv: u64,
 }
+
+const _: () = {
+    assert!(core::mem::size_of::<PBGdnInProj>() <= 128);
+    assert!(scratch::SCALAR_VERIFY_MODE == scratch::SCALAR_BATCH + 4);
+    assert!(df::GDN_SAVE_QKV - df::GDN_SAVE_CONV_IN == 0x0440_0000);
+};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
