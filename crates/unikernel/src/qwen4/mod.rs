@@ -21,8 +21,8 @@ use inference::format::{DF2_NUM_LAYERS, LOOP_MAX_PASSES, ModelHeader};
 use inference::kernels::{
     DF2_DRAFT_VOCAB_N, KernelBundle, KernelId, KernelMeta, MAX_BATCH_SLOTS, MbBatchDesc,
     NUM_KERNELS, PREFILL_MAX_BATCH, PBBf16Gemm, PBI8Gemm, PBInitResHc, PBNvfp4Gemm1W,
-    PBNvfp4Swiglu1W, PBQuantI8, PBf16Matvec, PGdnSSnapFp8, PHcNorm, PI8Matvec, PInitResHc, df,
-    param_bytes, scratch, vis,
+    PBNvfp4Swiglu1W, PBQuantI8, PBf16Matvec, PGdnSSnapFp8, PHcNorm, PI8Matvec, PInitResHc,
+    PRepackLmHead44, df, param_bytes, scratch, vis,
 };
 use inference::kv_pool::{
     KV_BLOCK_BYTES, KV_BLOCK_SHIFT, KV_BLOCK_TOKENS, KV_NVFP4_ROW_BYTES, KvBlockPool, KvPoolConfig,
@@ -264,6 +264,7 @@ pub struct Qwen4Engine {
     df_ring_layer_stride: u64,
     df_enabled: bool,
     df_nvfp4_converted: bool,
+    lm_head_repacked: bool,
     df_ctx_ring_head: usize,
     df_ctx_pending: [(u64, [u8; 4]); 32],
     df_ctx_pending_len: usize,
@@ -399,6 +400,7 @@ impl Qwen4Engine {
             df_ring_layer_stride: 0,
             df_enabled: false,
             df_nvfp4_converted: false,
+            lm_head_repacked: false,
             df_ctx_ring_head: 0,
             df_ctx_pending: [(0, [0; 4]); 32],
             df_ctx_pending_len: 0,
@@ -872,6 +874,7 @@ impl Qwen4Engine {
         self.header = Some(hdr);
         self.df_enabled = hdr.dflash2.present != 0;
         self.df_nvfp4_converted = false;
+        self.lm_head_repacked = false;
         self.df_ctx_ring_head = 0;
         self.loop_depth = active_loop_depth;
         self.graph_ready = false;
@@ -1775,6 +1778,57 @@ impl Qwen4Engine {
         }))
     }
 
+    /// Repack `lm_head` `[vocab, H]` INT8 weights in-place into chunked `4+4` nibble bit-planes
+    /// (`4096`-row chunks of contiguous `[HI4 | LO4]`, `+0 B` VRAM) for provably bit-exact two-stage
+    /// `lm_head` screening (`-50%` DRAM reads on `decode_head`, `verify_head`, and `mb_head`).
+    fn repack_lm_head_44(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        hdr: ModelHeader,
+    ) -> Result<(), ExecError> {
+        let t0 = chaos::time::now_ns();
+        let vocab = hdr.vocab_size;
+        let h = hdr.hidden_size;
+        let base_va = self.weights_va + hdr.lm_head;
+        let tmp_va = self.scratch_va + scratch::QSA_SPLIT_PARTIAL;
+        const CHUNK_ROWS: u32 = 4096;
+        let mut r0 = 0u32;
+        while r0 < vocab {
+            let rows = (vocab - r0).min(CHUNK_ROWS);
+            let chunk_va = base_va + (r0 as u64) * (h as u64);
+            let chunk_bytes = (rows as u64) * (h as u64);
+            self.rt.copy_vram_dma_batch(bar0, bar1, &[(tmp_va, chunk_va, chunk_bytes)])?;
+            self.rt.begin_compute_batch();
+            let rs = self.rt.begin_graph_slice();
+            self.push_k(
+                KernelId::RepackLmHead44,
+                [rows, 1, 1],
+                [256, 1, 1],
+                &PRepackLmHead44 {
+                    dst: chunk_va,
+                    src: tmp_va,
+                    rows,
+                    k: h,
+                },
+                true,
+            )?;
+            let rs_slice = self.rt.end_graph_slice(rs);
+            self.rt.sync_graphs_to_vram(bar0, bar1)?;
+            let _ = self.rt.submit_slices_and_wait(bar0, bar1, &[rs_slice], 500_000_000)?;
+            r0 += rows;
+        }
+        self.lm_head_repacked = true;
+        let dt_us = chaos::time::now_ns().saturating_sub(t0) / 1_000;
+        kprintln!(
+            "[q4]   lm_head 4+4 bit-plane screen repacked ({}x{}) in {}us (+0 B VRAM)",
+            vocab,
+            h,
+            dt_us
+        );
+        Ok(())
+    }
+
     /// Handle `MsgType::ModelFinalize`: pre-record all hardware-chained `sm_120a` graphs into GDDR7.
     pub fn finalize_graph(
         &mut self,
@@ -1800,6 +1854,9 @@ impl Qwen4Engine {
         let df = DfConfig::from_header(hdr);
         if self.df_enabled {
             self.init_df2_vocab_and_nvfp4(bar0, bar1, hdr, df)?;
+        }
+        if !self.lm_head_repacked {
+            self.repack_lm_head_44(bar0, bar1, hdr)?;
         }
 
         self.rt.begin_compute_batch();

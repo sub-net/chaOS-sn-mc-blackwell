@@ -7,10 +7,11 @@ use chaos::pci::MmioRegion;
 use inference::format::{DF2_NUM_LAYERS, ModelHeader};
 use inference::kernels::{
     DF2_BASE_VOCAB_N, DF2_CTX_RING_N, DF2_CTX_RING_OFFSET, DF2_DRAFT_VOCAB_N, DF2_SPEC_VOCAB_N,
-    DF2_SPEC_VOCAB_START, KernelId, MAX_BATCH_SLOTS, PREFILL_MAX_BATCH, PBArgmaxS1, PBArgmaxS2,
+    DF2_SPEC_VOCAB_START, KernelId, MAX_BATCH_SLOTS, PREFILL_MAX_BATCH, PBArgmaxS2,
     PBI8Gemm1WMapped, PDfCheckAccept, PDfConv2PostAdd, PDfConv2PreQuant, PDfInitBlock,
     PDfPairScores, PDfQkRopeRing, PDfRmsNormQuant, PDfSelectWalk, PDfTop16Stage1Mapped,
-    PDfTop16Stage2, PDfWindowGqa, PGdnCommitConvAll, PGdnCommitSAll, PMbDfCheckAccept,
+    PDfTop16Stage2, PDfWindowGqa, PGdnCommitConvAll, PGdnCommitSAll, PLmHeadBpPrep,
+    PLmHeadBpRescore, PLmHeadBpScreen, PMbDfCheckAccept,
     PMbDfInitBlock, PMbDfQkRopeRing, PMbDfSelectPath, PMbDfWindowGqa, PMbGdnCommitConvAll,
     PMbGdnCommitSAll, PMbPleCommitConv, PPleCommitConv, PQuantI8ToNvfp4, df, scratch,
 };
@@ -200,37 +201,62 @@ impl Qwen4Engine {
         )?;
         self.push_b_quant_i8_bp(sb + scratch::B_CUR_I8, sb + scratch::B_CUR_SC, sb + scratch::B_CUR, h, bp, 16, false)?;
         self.push_b_quant_i8_bp(db + df::TAPS_I8, db + df::TAPS_SC, db + df::TAPS, df.taps_dim, bp, 16, true)?;
-        // Launch lm_head alongside DFlash2 `fc` (hides ~60us `fc` completely inside `lm_head`!).
-        self.push_tc_i8(
-            db + df::LOGITS_B8,
-            0,
-            0,
-            wb + hdr.lm_head,
-            sb + scratch::B_CUR_I8,
-            sb + scratch::B_CUR_SC,
-            hdr.vocab_size,
-            h,
-            h,
-            0,
-            0,
-            1.0,
-            PREFILL_MAX_BATCH as u32,
-            false,
-        )?;
-        self.push_b_i8_gemm_bp(db + df::CTX_F32, wb + dfh.fc, db + df::TAPS_I8, db + df::TAPS_SC, df.h, df.taps_dim, 1.0, 0, bp, true)?;
-        // Launch BArgmaxS1 alongside DFlash2 `DfRmsNormQuant`.
+        // Prep 4+4 bit-plane sums + best_lo sentinel alongside DFlash2 `fc` (~1us vs ~60us).
         self.push_k(
-            KernelId::BArgmaxS1,
-            [64, 16, 1],
+            KernelId::LmHeadBpPrep,
+            [16, 1, 1],
             [256, 1, 1],
-            &PBArgmaxS1 {
-                part_vals: db + df::PART_VALS,
-                part_ids: db + df::PART_IDS,
+            &PLmHeadBpPrep {
+                meta: sb + scratch::LM_BP_META,
+                x_i8: sb + scratch::B_CUR_I8,
+                batch_ptr: bp,
+                desc: 0,
+                k: h,
+            },
+            true,
+        )?;
+        // Launch 4+4 bit-plane lm_head screen (reads 50% DRAM) alongside DFlash2 `fc`.
+        self.push_k(
+            KernelId::LmHeadBpScreen,
+            [hdr.vocab_size.div_ceil(64), 1, 1],
+            [128, 1, 1],
+            &PLmHeadBpScreen {
                 logits: db + df::LOGITS_B8,
+                w: wb + hdr.lm_head,
+                x_i8: sb + scratch::B_CUR_I8,
+                x_sc: sb + scratch::B_CUR_SC,
+                meta: sb + scratch::LM_BP_META,
                 batch_ptr: bp,
                 inv_temp_ptr: sb + scratch::SCALAR_INV_TEMP,
                 seed_ptr: sb + scratch::SCALAR_SEED,
                 pos_ptr: sb + scratch::SCALAR_POS,
+                desc: 0,
+                m: hdr.vocab_size,
+                k: h,
+            },
+            false,
+        )?;
+        self.push_b_i8_gemm_bp(db + df::CTX_F32, wb + dfh.fc, db + df::TAPS_I8, db + df::TAPS_SC, df.h, df.taps_dim, 1.0, 0, bp, true)?;
+        // Launch exact rescore (<0.1% surviving rows) alongside DFlash2 `DfRmsNormQuant`.
+        self.push_k(
+            KernelId::LmHeadBpRescore,
+            [64, 16, 1],
+            [256, 1, 1],
+            &PLmHeadBpRescore {
+                part_vals: db + df::PART_VALS,
+                part_ids: db + df::PART_IDS,
+                logits: db + df::LOGITS_B8,
+                w: wb + hdr.lm_head,
+                x_i8: sb + scratch::B_CUR_I8,
+                x_sc: sb + scratch::B_CUR_SC,
+                meta: sb + scratch::LM_BP_META,
+                batch_ptr: bp,
+                inv_temp_ptr: sb + scratch::SCALAR_INV_TEMP,
+                seed_ptr: sb + scratch::SCALAR_SEED,
+                pos_ptr: sb + scratch::SCALAR_POS,
+                desc: 0,
+                m: hdr.vocab_size,
+                k: h,
             },
             false,
         )?;
