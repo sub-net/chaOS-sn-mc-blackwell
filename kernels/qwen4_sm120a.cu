@@ -245,6 +245,39 @@ __device__ __forceinline__ float block16_max(float v) {
     return v;
 }
 
+// Orthonormal 256-point Fast Walsh-Hadamard Transform across a 256-thread CTA (8 warps x 32 lanes).
+// Scale 1/sqrt(256) = 1/16 makes H symmetric and self-inverse: (H*q).(H*k) == q.k identically,
+// while spreading RoPE and sink channel outliers uniformly across all 16 UE4M3 NVFP4 blocks.
+// Uses the caller's existing `s_x[256]` shared buffer with conflict-free 32-way strided loads.
+__device__ __forceinline__ float fwht256_cta(float v, float *s_x, uint32_t d) {
+    uint32_t lane = d & 31u;
+    uint32_t warp = d >> 5;
+    v *= 0.0625f;
+    #pragma unroll
+    for (uint32_t h = 1u; h < 32u; h <<= 1u) {
+        float v2 = __shfl_xor_sync(0xFFFFFFFFu, v, h);
+        v = ((lane & h) == 0u) ? (v + v2) : (v2 - v);
+    }
+    __syncthreads();
+    s_x[d] = v;
+    __syncthreads();
+    float a0 = s_x[lane];
+    float a1 = s_x[32u + lane];
+    float a2 = s_x[64u + lane];
+    float a3 = s_x[96u + lane];
+    float a4 = s_x[128u + lane];
+    float a5 = s_x[160u + lane];
+    float a6 = s_x[192u + lane];
+    float a7 = s_x[224u + lane];
+    float b0 = (warp & 1u) ? (a0 - a1) : (a0 + a1);
+    float b1 = (warp & 1u) ? (a2 - a3) : (a2 + a3);
+    float b2 = (warp & 1u) ? (a4 - a5) : (a4 + a5);
+    float b3 = (warp & 1u) ? (a6 - a7) : (a6 + a7);
+    float c0 = (warp & 2u) ? (b0 - b1) : (b0 + b1);
+    float c1 = (warp & 2u) ? (b2 - b3) : (b2 + b3);
+    return (warp & 4u) ? (c0 - c1) : (c0 + c1);
+}
+
 // NVFP4 paged KV cache layout per (qsa_idx, kv_head) stream (head_dim=256):
 //   K row: [0..128) packed e2m1x2, [128..144) UE4M3 block-16 scales = 144 B/row (native mxf4nvf4 MMA!)
 //   V row: [0..128) packed e2m1x2, [128..160) FP16  block-16 scales = 160 B/row
@@ -1312,6 +1345,7 @@ extern "C" __global__ void k_qsa_qk_rope_cache(
             float x1 = s_x[pair + 32u];
             res = (d < 32u) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
         }
+        res = fwht256_cta(res, s_x, d);
         q_out[h * 256u + d] = res;
     } else {
         uint32_t kh = b - q_heads;
@@ -1346,6 +1380,7 @@ extern "C" __global__ void k_qsa_qk_rope_cache(
         uint64_t blk_base = static_cast<uint64_t>(phys_blk) * KV_BLOCK_BYTES;
         uint64_t k_row_off = static_cast<uint64_t>(pos & KV_BLOCK_MASK) * KV_NVFP4_K_ROW_BYTES;
         uint64_t v_row_off = static_cast<uint64_t>(pos & KV_BLOCK_MASK) * KV_NVFP4_ROW_BYTES;
+        res = fwht256_cta(res, s_x, d);
         store_kv_nvfp4_k_row(kv_pool + blk_base + k_row_off, d, res);
         store_kv_nvfp4_row(kv_pool + blk_base + KV_BLOCK_K_BYTES + v_row_off, d, vv);
     }
@@ -3298,6 +3333,7 @@ extern "C" __global__ void k_b_qsa_qk_rope_cache(
             float x1 = s_x[pair + 32u];
             res = (d < 32u) ? (x0 * rope_c - x1 * rope_s) : (x1 * rope_c + x0 * rope_s);
         }
+        res = fwht256_cta(res, s_x, d);
         q_out[static_cast<uint64_t>(bi) * q_dim + h * 256u + d] = res;
     } else {
         uint32_t kh = b - q_heads;
@@ -3324,6 +3360,7 @@ extern "C" __global__ void k_b_qsa_qk_rope_cache(
             float x1 = s_x[pair + 32u];
             res = (d < 32u) ? (x0 * rope_c - x1 * rope_s) : (x1 * rope_c + x0 * rope_s);
         }
+        res = fwht256_cta(res, s_x, d);
         store_kv_nvfp4_k_row(kv_pool + kv_blk_base + kv_row_off * KV_NVFP4_K_ROW_BYTES, d, res);
         store_kv_nvfp4_row(kv_pool + kv_blk_base + KV_BLOCK_K_BYTES + kv_row_off * KV_NVFP4_ROW_BYTES, d, vv);
     }
@@ -6954,6 +6991,7 @@ extern "C" __global__ void k_mb_qsa_qk_rope_cache(
             float x1 = s_x[pair + 32u];
             res = (d < 32u) ? (x0 * rope_c - x1 * rope_s) : (x1 * rope_c + x0 * rope_s);
         }
+        res = fwht256_cta(res, s_x, d);
         q_out[static_cast<uint64_t>(bi) * q_dim + h * 256u + d] = res;
     } else {
         uint32_t kh = b - q_heads;
@@ -6980,6 +7018,7 @@ extern "C" __global__ void k_mb_qsa_qk_rope_cache(
             float x1 = s_x[pair + 32u];
             res = (d < 32u) ? (x0 * rope_c - x1 * rope_s) : (x1 * rope_c + x0 * rope_s);
         }
+        res = fwht256_cta(res, s_x, d);
         store_kv_nvfp4_k_row(kv_pool + kv_blk_base + kv_row_off * KV_NVFP4_K_ROW_BYTES, d, res);
         store_kv_nvfp4_row(kv_pool + kv_blk_base + KV_BLOCK_K_BYTES + kv_row_off * KV_NVFP4_ROW_BYTES, d, vv);
     }
