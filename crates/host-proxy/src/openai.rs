@@ -430,6 +430,8 @@ fn prepare_chat_job(
         }
     }
 
+    let tool_templates = build_tool_grammar_templates(req.tools.as_deref(), &state.tokenizer);
+
     let meta = ChatMeta {
         req_id,
         created,
@@ -443,6 +445,7 @@ fn prepare_chat_job(
         prompt_tokens,
         vision: vision_payload,
         split_points,
+        tool_templates,
         max_tokens,
         temperature,
         seed,
@@ -787,6 +790,71 @@ pub(crate) fn handle_chat_completions(stream: &mut TcpStream, state: &ServerStat
 
 /// Parse Qwen4 `<tool_call>\n<function=NAME>\n<parameter=K>\nV\n</parameter>\n</function>\n</tool_call>`
 /// blocks into standard OpenAI `tool_calls` objects.
+/// Pre-tokenize Qwen4 XML `<tool_call>` templates for `req.tools` so `SuffixDrafter` (`GaaD`,
+/// arxiv:2611.28349) can merge deterministic out-degree-1 forced tokens into verify rows.
+fn build_tool_grammar_templates(
+    tools: Option<&[Value]>,
+    tokenizer: &crate::tokenizer::Qwen4Tokenizer,
+) -> Vec<Vec<u32>> {
+    let Some(tools) = tools else {
+        return Vec::new();
+    };
+    if tools.is_empty() {
+        return Vec::new();
+    }
+    let mut templates: Vec<Vec<u32>> = Vec::new();
+    for tool in tools.iter().take(32) {
+        let fobj = tool.get("function").unwrap_or(tool);
+        let Some(name) = fobj.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let mut params: Vec<&str> = Vec::new();
+        if let Some(pobj) = fobj.get("parameters") {
+            if let Some(req_arr) = pobj.get("required").and_then(Value::as_array) {
+                for r in req_arr {
+                    if let Some(s) = r.as_str() {
+                        params.push(s);
+                    }
+                }
+            }
+            if let Some(props) = pobj.get("properties").and_then(Value::as_object) {
+                for k in props.keys() {
+                    if !params.contains(&k.as_str()) {
+                        params.push(k.as_str());
+                    }
+                }
+            }
+        }
+        // Opening template: `<tool_call>\n<function=NAME>\n<parameter=FIRST_PARAM>\n` (or `</function>\n</tool_call>` if 0 params).
+        let mut open = vec![TOK_TOOL_CALL_START];
+        if let Some(&p0) = params.first() {
+            tokenizer.encode_ordinary(&format!("\n<function={name}>\n<parameter={p0}>\n"), &mut open);
+        } else {
+            tokenizer.encode_ordinary(&format!("\n<function={name}>\n</function>\n"), &mut open);
+            open.push(TOK_TOOL_CALL_END);
+        }
+        templates.push(open);
+
+        // Parameter-to-parameter transition templates for multi-parameter tools.
+        for pair in params.windows(2) {
+            let mut trans = Vec::new();
+            tokenizer.encode_ordinary(
+                &format!("\n</parameter>\n<parameter={}>\n", pair[1]),
+                &mut trans,
+            );
+            if trans.len() >= 4 {
+                templates.push(trans);
+            }
+        }
+    }
+    // Shared closing template when a parameter ends and the tool call finishes.
+    let mut close = Vec::new();
+    tokenizer.encode_ordinary("\n</parameter>\n</function>\n", &mut close);
+    close.push(TOK_TOOL_CALL_END);
+    templates.push(close);
+    templates
+}
+
 fn parse_qwen4_tool_calls(text: &str) -> (String, Vec<Value>) {
     let mut calls = Vec::new();
     let mut clean = String::new();

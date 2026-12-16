@@ -51,6 +51,7 @@ pub struct ChatJob {
     pub prompt_tokens: Vec<u32>,
     pub vision: Option<PendingVision>,
     pub split_points: Vec<usize>,
+    pub tool_templates: Vec<Vec<u32>>,
     pub max_tokens: u32,
     pub temperature: f32,
     pub seed: u64,
@@ -96,11 +97,34 @@ struct ActiveJob {
     prev1: u32,
     comp_tokens: u32,
     df_ema_acc: f32,
+    solo_pos_acc: [f32; 7],
+    solo_pos_obs: [u32; 7],
     committed_tokens: Vec<u32>,
     drafter: SuffixDrafter,
 }
 
 impl ActiveJob {
+    /// Right-censored `CurveK` (`arxiv:2612.05252`) per-position acceptance update for solo decode.
+    fn observe_solo_curvek(&mut self, verify_batch: usize, accepted: usize) {
+        let n_drafts = verify_batch.saturating_sub(1).min(7);
+        for j in 0..n_drafts {
+            let obs = if j + 1 < accepted {
+                1.0f32
+            } else if j + 1 == accepted {
+                0.0f32
+            } else {
+                break; // right-censored positions >= first rejection
+            };
+            let n = self.solo_pos_obs[j];
+            let alpha = if n < 4 { 0.35 } else { 0.15 };
+            self.solo_pos_acc[j] = if n == 0 {
+                obs
+            } else {
+                (1.0 - alpha) * self.solo_pos_acc[j] + alpha * obs
+            };
+            self.solo_pos_obs[j] = n.saturating_add(1);
+        }
+    }
     /// Commit a speculative round's accepted tokens, emit `JobEvent::Token`s, and return a
     /// finish outcome if the job stopped, hit `max_tokens`/`slot_max_seq`, or aborted.
     #[allow(clippy::too_many_arguments)]
@@ -190,6 +214,7 @@ impl ActiveJob {
 
 fn make_job_drafter(
     prompt_tokens: &[u32],
+    tool_templates: Vec<Vec<u32>>,
     max_tokens: u32,
     digit0: Option<u32>,
     enabled: bool,
@@ -203,6 +228,9 @@ fn make_job_drafter(
     drafter.set_consensus(8);
     if enabled {
         drafter.append(prompt_tokens);
+        if !tool_templates.is_empty() {
+            drafter.set_grammar_templates(tool_templates);
+        }
     }
     drafter
 }
@@ -342,16 +370,30 @@ fn df2_calibrated_accept(pos: usize, conf: f32) -> f32 {
     row[i] + (row[i + 1] - row[i]) * frac
 }
 
-/// Pick the draft count `k in 0..=max_k` maximizing expected accepted tokens per unit GPU time
-/// `E_k / costs[k]`, where `S_k = prod_{j<k} cal(j, conf[j])` and `E_k = 1 + sum_{m=1..=k} S_m`.
-fn pick_adaptive_df2_k_with_costs(confs: &[f32; 7], max_k: usize, costs: &[f32; 8]) -> usize {
+/// Pick draft count `k in 0..=max_k` maximizing `E_k / costs[k]`, blending `DF2_CONF_CAL`
+/// with per-session right-censored empirical `CurveK` (`arxiv:2612.05252`) acceptance rates.
+fn pick_adaptive_df2_k_curvek(
+    confs: &[f32; 7],
+    max_k: usize,
+    costs: &[f32; 8],
+    emp_acc: &[f32; 7],
+    emp_obs: &[u32; 7],
+) -> usize {
     let limit = max_k.min(7);
     let mut survival = 1.0f32;
     let mut expected = 1.0f32;
     let mut best_k = 0usize;
     let mut best_rate = 1.0 / costs[0].max(1e-3);
     for j in 0..limit {
-        survival *= df2_calibrated_accept(j, confs[j]);
+        let p_cal = df2_calibrated_accept(j, confs[j]);
+        let n = emp_obs[j] as f32;
+        let p_eff = if n > 0.0 {
+            let w = (n / (n + 10.0)).min(0.55);
+            (1.0 - w) * p_cal + w * emp_acc[j]
+        } else {
+            p_cal
+        };
+        survival *= p_eff;
         expected += survival;
         let k = j + 1;
         let rate = expected / costs[k].max(1e-3);
@@ -365,7 +407,96 @@ fn pick_adaptive_df2_k_with_costs(confs: &[f32; 7], max_k: usize, costs: &[f32; 
 
 #[cfg(test)]
 fn pick_adaptive_df2_k(confs: &[f32; 7], max_k: usize) -> usize {
-    pick_adaptive_df2_k_with_costs(confs, max_k, &DF2_STEP_COSTS)
+    pick_adaptive_df2_k_curvek(confs, max_k, &DF2_STEP_COSTS, &[0.5; 7], &[0; 7])
+}
+
+/// Online batched throughput-curve estimator (`CurveK`, arxiv:2612.05252) for `Case B` (`B=2..8`).
+/// Estimates right-censored per-position acceptance `pos_accept[0..7]` from verifier depths and
+/// per-`(batch_size, k_blk)` GPU step latency EMA, selecting `k_blk in 1..=max_k` maximizing
+/// `E[accepted(k_blk)] / T_step(B, k_blk)`.
+struct CurveKTracker {
+    pos_accept: [f32; 7],
+    step_us: [[f32; 8]; MAX_BATCH_SLOTS],
+    rounds: u64,
+}
+
+impl CurveKTracker {
+    fn new() -> Self {
+        let mut step_us = [[0.0f32; 8]; MAX_BATCH_SLOTS];
+        for (bi, row) in step_us.iter_mut().enumerate() {
+            let b = (bi + 1) as f32;
+            // Base per-step latency prior grows weakly with B (`~7 ms` at B=1, `~10 ms` at B=8),
+            // scaled by total verify tokens `(1 + 0.14 * B * (k - 1))` until live EMA calibrates.
+            let base = 6800.0 + 380.0 * (b - 1.0);
+            for (ki, cell) in row.iter_mut().enumerate() {
+                let k = (ki + 1) as f32;
+                let draft_overhead = if ki == 0 { 0.0 } else { 700.0 + 90.0 * b };
+                *cell = base * (1.0 + 0.13 * (k - 1.0) * (1.0 + 0.18 * (b - 1.0))) + draft_overhead;
+            }
+        }
+        Self {
+            pos_accept: [0.74, 0.58, 0.45, 0.35, 0.28, 0.22, 0.18],
+            step_us,
+            rounds: 0,
+        }
+    }
+
+    #[inline]
+    fn expected_tokens(&self, k_blk: usize) -> f32 {
+        let mut survival = 1.0f32;
+        let mut expected = 1.0f32;
+        for &p in self.pos_accept.iter().take(k_blk.saturating_sub(1).min(7)) {
+            survival *= p.clamp(0.02, 0.99);
+            expected += survival;
+        }
+        expected
+    }
+
+    fn pick_k_blk(&mut self, l_cnt: usize, max_k_blk: usize) -> usize {
+        let b_idx = l_cnt.saturating_sub(1).min(MAX_BATCH_SLOTS - 1);
+        let cap = max_k_blk.clamp(1, 8);
+        let mut best_k = 1usize;
+        let mut best_rate = 0.0f32;
+        for k in 1..=cap {
+            let rate = self.expected_tokens(k) / self.step_us[b_idx][k - 1].max(100.0);
+            if rate > best_rate {
+                best_rate = rate;
+                best_k = k;
+            }
+        }
+        self.rounds = self.rounds.wrapping_add(1);
+        // Periodic right-censor exploration (+1 every 16 rounds) so higher draft depths stay calibrated.
+        if (self.rounds & 0xF) == 0 && best_k < cap {
+            best_k += 1;
+        }
+        best_k
+    }
+
+    fn observe_step_us(&mut self, l_cnt: usize, k_blk: usize, dt_us: f32) {
+        if dt_us <= 100.0 || k_blk == 0 || k_blk > 8 {
+            return;
+        }
+        let b_idx = l_cnt.saturating_sub(1).min(MAX_BATCH_SLOTS - 1);
+        let slot = &mut self.step_us[b_idx][k_blk - 1];
+        *slot = 0.80 * *slot + 0.20 * dt_us;
+    }
+
+    fn observe_round(&mut self, l_cnt: usize, k_blk: usize, accepted_per_lane: &[usize], dt_us: f32) {
+        self.observe_step_us(l_cnt, k_blk, dt_us);
+        let n_drafts = k_blk.saturating_sub(1).min(7);
+        for &acc in accepted_per_lane {
+            for j in 0..n_drafts {
+                let obs = if j + 1 < acc {
+                    1.0f32
+                } else if j + 1 == acc {
+                    0.0f32
+                } else {
+                    break; // right-censored
+                };
+                self.pos_accept[j] = 0.90 * self.pos_accept[j] + 0.10 * obs;
+            }
+        }
+    }
 }
 
 struct Scheduler {
@@ -379,6 +510,7 @@ struct Scheduler {
     use_dflash2: bool,
     adaptive_df2: bool,
     df2_cost_us: [f32; 8],
+    curvek_mb: CurveKTracker,
     host_draft_enabled: bool,
     free_slots: [bool; MAX_BATCH_SLOTS],
     waiting: VecDeque<ChatJob>,
@@ -424,6 +556,7 @@ impl Scheduler {
             use_dflash2,
             adaptive_df2,
             df2_cost_us,
+            curvek_mb: CurveKTracker::new(),
             host_draft_enabled,
             free_slots,
             waiting: VecDeque::new(),
@@ -572,7 +705,7 @@ impl Scheduler {
         }
     }
 
-    fn admit_solo(&mut self, job: ChatJob, slot_max_seq: usize) {
+    fn admit_solo(&mut self, mut job: ChatJob, slot_max_seq: usize) {
         let pf_res = if let Some(ref pend) = job.vision {
             let mut spans = Vec::with_capacity(pend.images.len());
             let mut vis_err: Option<String> = None;
@@ -630,7 +763,11 @@ impl Scheduler {
                 }
                 let committed = job.prompt_tokens.clone();
                 let drafter = make_job_drafter(
-                    &job.prompt_tokens, job.max_tokens, self.digit0, self.host_draft_enabled,
+                    &job.prompt_tokens,
+                    std::mem::take(&mut job.tool_templates),
+                    job.max_tokens,
+                    self.digit0,
+                    self.host_draft_enabled,
                 );
                 self.active.push(ActiveJob {
                     slot_id: 0,
@@ -641,6 +778,8 @@ impl Scheduler {
                     prev1: pf.prev1,
                     comp_tokens: 1,
                     df_ema_acc: 8.0,
+                    solo_pos_acc: [0.5; 7],
+                    solo_pos_obs: [0; 7],
                     committed_tokens: committed,
                     drafter,
                 });
@@ -687,9 +826,14 @@ impl Scheduler {
         } else {
             Vec::new()
         };
+        let mut job = job;
         let committed = job.prompt_tokens[..start_idx].to_vec();
         let drafter = make_job_drafter(
-            &job.prompt_tokens, job.max_tokens, self.digit0, self.host_draft_enabled,
+            &job.prompt_tokens,
+            std::mem::take(&mut job.tool_templates),
+            job.max_tokens,
+            self.digit0,
+            self.host_draft_enabled,
         );
         self.active.push(ActiveJob {
             slot_id,
@@ -707,6 +851,8 @@ impl Scheduler {
             prev1: p1,
             comp_tokens: 0,
             df_ema_acc: 8.0,
+            solo_pos_acc: [0.5; 7],
+            solo_pos_obs: [0; 7],
             committed_tokens: committed,
             drafter,
         });
@@ -736,8 +882,9 @@ impl Scheduler {
                     (0, DraftSource::None)
                 };
                 let use_host = host_k >= 4
-                    || (host_src == DraftSource::Numeric && host_k >= 2)
+                    || (matches!(host_src, DraftSource::Numeric | DraftSource::Grammar) && host_k >= 2)
                     || (host_k == max_emit_16.saturating_sub(1) && host_k >= 2);
+                let mut df2_verify_batch = 0usize;
                 let step_res = if use_host {
                     self.client.verify_draft_tokens(
                         &self.model, aj.prev2, aj.prev1, last_tok, &host_buf, host_k + 1, eos_id,
@@ -749,10 +896,12 @@ impl Scheduler {
                             let picked_k = if self.adaptive_df2
                                 && let Some(ref c) = confs
                             {
-                                pick_adaptive_df2_k_with_costs(
+                                pick_adaptive_df2_k_curvek(
                                     c,
                                     max_emit_8.saturating_sub(1),
                                     &self.df2_cost_us,
+                                    &aj.solo_pos_acc,
+                                    &aj.solo_pos_obs,
                                 )
                             } else {
                                 max_emit_df.saturating_sub(1).clamp(1, 7)
@@ -773,24 +922,39 @@ impl Scheduler {
                                 let mut draft_15 = [0u32; 15];
                                 draft_15[..7].copy_from_slice(&df_ids);
                                 let mut batch = (picked_k + 1).clamp(2, max_emit_8.max(2));
-                                // Zero-cost suffix extension: if SuffixDrafter finds >=2 exact tokens
-                                // continuing after DFlash2's 7th draft token, verify up to 16 tokens in one pass!
-                                if self.host_draft_enabled && batch == 8 && max_emit_16 > 8 {
-                                    let mut ctx8 = [0u32; 8];
-                                    ctx8[0] = last_tok;
-                                    ctx8[1..8].copy_from_slice(&df_ids);
-                                    let ext_cap = (max_emit_16 - 8).min(8);
-                                    let (ext_k, _) = aj.drafter.propose_after(&ctx8, ext_cap, &mut draft_15[7..7 + ext_cap]);
-                                    if ext_k >= 2 {
-                                        batch = 8 + ext_k;
+                                // GaaD merge (arxiv:2611.28349): append out-degree-1 tool/grammar
+                                // forced tokens onto DFlash2's proposal before target verify.
+                                if self.host_draft_enabled && max_emit_16 > batch {
+                                    let mut ctx = [0u32; 8];
+                                    ctx[0] = last_tok;
+                                    let n_d = batch - 1;
+                                    ctx[1..1 + n_d].copy_from_slice(&df_ids[..n_d]);
+                                    let ext_cap = (max_emit_16 - batch).min(15 - n_d);
+                                    let g_ext = aj.drafter.propose_grammar_after(
+                                        &ctx[..1 + n_d],
+                                        ext_cap,
+                                        &mut draft_15[n_d..n_d + ext_cap],
+                                    );
+                                    if g_ext >= 2 {
+                                        batch += g_ext;
+                                    } else if batch == 8 {
+                                        // Zero-cost suffix extension after full 7-draft DFlash2 row.
+                                        let (ext_k, _) = aj.drafter.propose_after(
+                                            &ctx,
+                                            ext_cap,
+                                            &mut draft_15[7..7 + ext_cap],
+                                        );
+                                        if ext_k >= 2 {
+                                            batch = 8 + ext_k;
+                                        }
                                     }
                                 }
+                                df2_verify_batch = batch;
                                 let res = self.client.verify_draft_tokens(
                                     &self.model, aj.prev2, aj.prev1, last_tok, &draft_15, batch, eos_id,
                                 );
                                 if let Ok((_, dt_ver, _, _)) = &res
-                                    && batch >= 2
-                                    && batch <= 8
+                                    && (2..=8).contains(&batch)
                                 {
                                     let us = (*dt_ver as f32) * 1e-3;
                                     if us > 100.0 {
@@ -813,6 +977,9 @@ impl Scheduler {
                             self.metrics.host_draft_accepted_total.fetch_add(n_toks as u64, Ordering::Relaxed);
                         } else {
                             aj.df_ema_acc = 0.6 * aj.df_ema_acc + 0.4 * (n_toks as f32);
+                            if df2_verify_batch >= 2 {
+                                aj.observe_solo_curvek(df2_verify_batch, n_toks);
+                            }
                         }
                         aj.apply_spec_tokens(last_tok, &toks, np2, np1, dt_ns, self.host_draft_enabled)
                     }
@@ -1039,24 +1206,42 @@ impl Scheduler {
             return;
         }
 
-        let k_blk_try: usize = if selected.len() <= 4 { 8 } else { 4 };
+        let max_k_hw: usize = if selected.len() <= 4 { 8 } else { 4 };
+        let mut max_k_allowed = max_k_hw;
         let can_mb_df2 = self.use_dflash2
             && selected.iter().all(|&idx| {
                 let aj = &self.active[idx];
                 let rem = aj.job.max_tokens.saturating_sub(aj.comp_tokens) as usize;
                 let cur_len = aj.job.prompt_tokens.len() + (aj.comp_tokens as usize);
-                aj.job.vision.is_none() && rem >= 2 && (cur_len + k_blk_try) < aj.slot_max_seq
+                let head = aj.slot_max_seq.saturating_sub(cur_len + 1);
+                max_k_allowed = max_k_allowed.min(rem).min(head);
+                aj.job.vision.is_none() && rem >= 2 && head >= 2
             });
+        let picked_k_blk = if can_mb_df2 && max_k_allowed >= 2 {
+            self.curvek_mb.pick_k_blk(selected.len(), max_k_allowed)
+        } else {
+            1
+        };
 
-        if can_mb_df2 {
+        if can_mb_df2 && picked_k_blk >= 2 {
             let mut df_lanes: Vec<(u32, u32, u32, u32, u32)> = Vec::with_capacity(selected.len());
             for &idx in &selected {
                 let aj = &self.active[idx];
                 let SlotPhase::Decode { last_tok } = aj.phase else { unreachable!() };
                 df_lanes.push((aj.slot_id, aj.prev2, aj.prev1, last_tok, aj.job.eos_id));
             }
-            match self.client.decode_mb_dflash2(&self.model, &df_lanes, step_use_t1) {
+            match self.client.decode_mb_dflash2(&self.model, &df_lanes, picked_k_blk, step_use_t1) {
                 Ok((lane_results, dt_ns)) => {
+                    let mut acc_lens = [0usize; MAX_BATCH_SLOTS];
+                    for (bi, (toks, _, _)) in lane_results.iter().enumerate() {
+                        acc_lens[bi] = toks.len();
+                    }
+                    self.curvek_mb.observe_round(
+                        selected.len(),
+                        picked_k_blk,
+                        &acc_lens[..lane_results.len()],
+                        (dt_ns as f32) * 1e-3,
+                    );
                     let per_lane_ns = dt_ns / (selected.len() as u64).max(1);
                     let mut outcomes = vec![None; self.active.len()];
                     for (bi, &idx) in selected.iter().enumerate() {
@@ -1082,6 +1267,7 @@ impl Scheduler {
 
         match self.client.step_multi_batch(&self.model, &lanes, step_use_t1) {
             Ok((out_toks, dt_ns)) => {
+                self.curvek_mb.observe_step_us(lanes.len(), 1, (dt_ns as f32) * 1e-3);
                 let per_lane_ns = dt_ns / (lanes.len() as u64).max(1);
                 let mut outcomes = vec![None; self.active.len()];
                 for (bi, &idx) in selected.iter().enumerate() {
@@ -1208,5 +1394,25 @@ mod tests {
         assert!((2..=4).contains(&mid), "expected intermediate k in 2..=4, got {mid}");
         // Respect max_k cap (e.g., near max_tokens).
         assert_eq!(pick_adaptive_df2_k(&[0.95; 7], 3), 3);
+    }
+
+    #[test]
+    fn curvek_adapts_mb_k_blk_to_right_censored_acceptance_curve() {
+        let mut ck = CurveKTracker::new();
+        // Low-acceptance prose batch at B=4: rejects at pos 1..2 -> must trim k_blk well below 8.
+        for _ in 0..20 {
+            ck.observe_round(4, 8, &[2, 2, 1, 2], 18_000.0);
+            ck.observe_step_us(4, 3, 10_000.0);
+        }
+        let k_low = ck.pick_k_blk(4, 8);
+        assert!(k_low <= 4, "expected trimmed k_blk <= 4 for low-accept prose, got {k_low}");
+
+        // High-acceptance code batch at B=4: accepts 7..8 -> must expand back to >= 6.
+        for _ in 0..40 {
+            ck.observe_round(4, 8, &[8, 8, 7, 8], 16_000.0);
+            ck.observe_step_us(4, 8, 16_000.0);
+        }
+        let k_high = ck.pick_k_blk(4, 8);
+        assert!(k_high >= 6, "expected wide k_blk >= 6 for high-accept code, got {k_high}");
     }
 }

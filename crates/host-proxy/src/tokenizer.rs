@@ -146,7 +146,7 @@ impl Qwen4Tokenizer {
         })
     }
 
-    fn encode_ordinary(&self, text: &str, out: &mut Vec<u32>) {
+    pub fn encode_ordinary(&self, text: &str, out: &mut Vec<u32>) {
         for chunk in pretokenize_chunks(text) {
             if let Some(&id) = self.encoder.get(chunk.as_bytes()) {
                 out.push(id);

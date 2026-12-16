@@ -2148,13 +2148,15 @@ impl ShmClient {
         &mut self,
         model: &MappedModel,
         lanes: &[(u32, u32, u32, u32, u32)],
+        k_blk: usize,
         use_t1: bool,
     ) -> Result<(Vec<(Vec<u32>, u32, u32)>, u64), String> {
         let l_cnt = lanes.len();
         if l_cnt == 0 || l_cnt > MAX_BATCH_SLOTS {
             return Err(format!("invalid mb_dflash2 lane count {l_cnt}"));
         }
-        let k_blk: usize = if l_cnt <= 4 { 8 } else { 4 };
+        let max_k: usize = if l_cnt <= 4 { 8 } else { 4 };
+        let k_blk = k_blk.clamp(2, max_k);
         let hdr = model.header().expect("validated header");
         let emb_bytes = hdr.embed_bytes();
         let pair_bytes = hdr.pair_bytes();

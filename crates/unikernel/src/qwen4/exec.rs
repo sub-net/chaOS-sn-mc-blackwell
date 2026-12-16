@@ -533,12 +533,13 @@ impl Qwen4Engine {
         let hdr = self.header.ok_or(ExecError::MissingStaticInfo)?;
         let emb_bytes = hdr.embed_bytes();
         let l_cnt = lane_slots.len();
+        let draft_k: u32 = if k_blk <= 4 { 4 } else { 8 };
         if !self.graph_ready
             || !self.df_enabled
             || l_cnt == 0
             || l_cnt > MAX_BATCH_SLOTS
-            || (k_blk != 4 && k_blk != 8)
-            || (l_cnt as u32) * k_blk > PREFILL_MAX_BATCH as u32
+            || !(2..=8).contains(&k_blk)
+            || (l_cnt as u32) * draft_k > PREFILL_MAX_BATCH as u32
             || anchor_ids.len() < l_cnt
             || anchors_bf16.len() < l_cnt * emb_bytes
         {
@@ -546,7 +547,7 @@ impl Qwen4Engine {
         }
         let mut desc = MbBatchDesc {
             batch_size: l_cnt as u32,
-            tokens_per_lane: k_blk,
+            tokens_per_lane: draft_k,
             verify_mode: 0,
             ..Default::default()
         };
@@ -562,7 +563,7 @@ impl Qwen4Engine {
             desc.df_k_ring_base[li] = sl.df_k_ring_va;
             desc.df_v_ring_base[li] = sl.df_v_ring_va;
         }
-        let total_b = (l_cnt as u32) * k_blk;
+        let total_b = (l_cnt as u32) * draft_k;
         for &aid in &anchor_ids[..l_cnt] {
             self.queue_df_ctx_token(aid);
         }
@@ -582,7 +583,7 @@ impl Qwen4Engine {
         self.rt.upload_vram_dma_batch(bar0, bar1, &ops[..n_ops])?;
         self.df_ctx_pending_len = 0;
 
-        let draft_s = if k_blk == 4 { self.mb_df_draft_b4 } else { self.mb_df_draft_b8 };
+        let draft_s = if draft_k == 4 { self.mb_df_draft_b4 } else { self.mb_df_draft_b8 };
         let dt_ns = self.rt.submit_slices_and_wait(bar0, bar1, &[draft_s], 1_000_000_000)?;
 
         let mut raw = [0u8; MAX_BATCH_SLOTS * 8 * 4];
@@ -617,7 +618,7 @@ impl Qwen4Engine {
             || !self.df_enabled
             || l_cnt == 0
             || l_cnt > MAX_BATCH_SLOTS
-            || (k_blk != 4 && k_blk != 8)
+            || !(2..=8).contains(&k_blk)
             || total_b > PREFILL_MAX_BATCH as u32
             || pairs_bytes.len() < (total_b as usize) * pair_sz
         {

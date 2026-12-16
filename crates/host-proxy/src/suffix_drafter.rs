@@ -17,6 +17,7 @@ pub enum DraftSource {
     None,
     Suffix,
     Numeric,
+    Grammar,
 }
 
 #[inline]
@@ -177,6 +178,7 @@ pub struct SuffixDrafter {
     max_match: usize,
     cons_single: usize,
     digit0: Option<u32>,
+    grammar_templates: Vec<Vec<u32>>,
     tokens: Vec<u32>,
     buckets: Vec<[u32; WAYS]>,
     mask: usize,
@@ -201,6 +203,7 @@ impl SuffixDrafter {
             max_match,
             cons_single: 0,
             digit0,
+            grammar_templates: Vec::new(),
             tokens: Vec::with_capacity(capacity_tokens.min(65_536)),
             buckets: vec![[EMPTY_POS; WAYS]; cap],
             mask: cap - 1,
@@ -210,6 +213,13 @@ impl SuffixDrafter {
 
     pub fn set_consensus(&mut self, single_min: usize) {
         self.cons_single = single_min;
+    }
+
+    /// Install deterministic grammar/tool-call token templates (`GaaD`, arxiv:2611.28349).
+    /// When the tail matches one or more templates, proposes only the unambiguous common
+    /// continuation (out-degree 1) so proposals are verified losslessly by the target model.
+    pub fn set_grammar_templates(&mut self, templates: Vec<Vec<u32>>) {
+        self.grammar_templates = templates;
     }
 
     #[cfg(test)]
@@ -660,11 +670,94 @@ impl SuffixDrafter {
             }
         }
 
+        if !self.grammar_templates.is_empty() {
+            let mut gram_buf = [0u32; 32];
+            let gcap = cap.min(gram_buf.len());
+            let ng = self.propose_grammar(gcap, &mut gram_buf[..gcap]);
+            if ng >= 2 && ng >= nl {
+                out[..ng].copy_from_slice(&gram_buf[..ng]);
+                return (ng, DraftSource::Grammar);
+            }
+        }
+
         if nl > 0 {
             (nl, DraftSource::Suffix)
         } else {
             (0, DraftSource::None)
         }
+    }
+
+    /// Out-degree-1 grammar template continuation (`GaaD`, arxiv:2611.28349): finds the longest
+    /// matching tail suffix across installed templates and emits only the tokens on which ALL
+    /// matching templates agree.
+    pub fn propose_grammar(&self, max_k: usize, out: &mut [u32]) -> usize {
+        if max_k == 0 || self.grammar_templates.is_empty() || self.tokens.is_empty() {
+            return 0;
+        }
+        let n = self.tokens.len();
+        let mut best_match = 0usize;
+        let mut matches: [(usize, usize); 32] = [(0, 0); 32];
+        let mut n_matches = 0usize;
+
+        for (ti, tpl) in self.grammar_templates.iter().enumerate() {
+            if tpl.len() < 2 {
+                continue;
+            }
+            let max_m = (tpl.len() - 1).min(n).min(24);
+            for m in (1..=max_m).rev() {
+                if m < best_match {
+                    break;
+                }
+                if m == 1 && tpl[0] < 248_000 {
+                    continue;
+                }
+                if self.tokens[n - m..] == tpl[..m] {
+                    if m > best_match {
+                        best_match = m;
+                        n_matches = 0;
+                    }
+                    if n_matches < matches.len() {
+                        matches[n_matches] = (ti, m);
+                        n_matches += 1;
+                    }
+                    break;
+                }
+            }
+        }
+        if n_matches == 0 {
+            return 0;
+        }
+        let (first_ti, first_pos) = matches[0];
+        let first_tpl = &self.grammar_templates[first_ti];
+        let mut k = 0usize;
+        while k < max_k && first_pos + k < first_tpl.len() {
+            let tok = first_tpl[first_pos + k];
+            let all_agree = matches[1..n_matches].iter().all(|&(ti, pos)| {
+                self.grammar_templates[ti].get(pos + k).copied() == Some(tok)
+            });
+            if !all_agree {
+                break;
+            }
+            out[k] = tok;
+            k += 1;
+        }
+        k
+    }
+
+    /// Out-degree-1 grammar continuation after appending temporary tokens `extra` (used for
+    /// GaaD merge extending a neural DFlash2 draft row before target verify).
+    pub fn propose_grammar_after(&mut self, extra: &[u32], max_k: usize, out: &mut [u32]) -> usize {
+        if self.grammar_templates.is_empty() || max_k == 0 {
+            return 0;
+        }
+        if extra.is_empty() {
+            return self.propose_grammar(max_k, out);
+        }
+        let orig_len = self.tokens.len();
+        self.tokens.extend_from_slice(extra);
+        let k = self.propose_grammar(max_k, out);
+        self.tokens.truncate(orig_len);
+        k
     }
 
     pub fn propose_after(
@@ -888,5 +981,23 @@ mod tests {
         let (k, src) = d.propose(6, &mut out);
         assert_eq!(k, 0);
         assert_eq!(src, DraftSource::None);
+    }
+
+    #[test]
+    fn grammar_templates_emit_only_out_degree_one_forced_tokens() {
+        let mut d = SuffixDrafter::new(3, 64, 512, Some(D0));
+        const TC: u32 = 248_058;
+        let t1 = vec![TC, 10, 20, 30, 40, 50, 60];
+        let t2 = vec![TC, 10, 20, 31, 41, 51, 61];
+        d.set_grammar_templates(vec![t1, t2]);
+
+        d.append(&[TC]);
+        let mut out = [0u32; 16];
+        let (k, src) = d.propose(8, &mut out);
+        assert_eq!(src, DraftSource::Grammar);
+        assert_eq!(&out[..k], &[10, 20]);
+
+        let k2 = d.propose_grammar_after(&[10, 20, 30], 8, &mut out);
+        assert_eq!(&out[..k2], &[40, 50, 60]);
     }
 }
