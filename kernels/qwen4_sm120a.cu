@@ -317,7 +317,37 @@ __device__ __forceinline__ float block16_sum(float v) {
     return v;
 }
 
-// Engine-native NVFP4 K/Q/V row writer: 128 B packed e2m1x2 + 16 B UE4M3 block-16 scales (144 B/row).
+// Fast single-pass NVFP4 row writer (amax/6) for transient prefill Q tiles.
+__device__ __forceinline__ void store_kv_nvfp4_q_fast(
+    uint8_t *__restrict__ row,
+    uint32_t d,
+    float val
+) {
+    float amax = block16_max(fabsf(val));
+    float sc = fminf(fmaxf(amax * (1.0f / 6.0f), 1.953125e-3f), 448.0f);
+    uint8_t sc_u8 = f32_to_fp8_e4m3(sc) & 0x7Fu;
+    if (sc_u8 == 0x7Fu) sc_u8 = 0x7Eu;
+    if (sc_u8 == 0u) sc_u8 = 1u;
+    float sc_f = __half2float(__low2half(ue4m3x2_to_h2(static_cast<uint16_t>(sc_u8))));
+    float q = val * (1.0f / sc_f);
+    float q_hi = __shfl_down_sync(0xFFFFFFFFu, q, 1);
+    uint32_t b0 = static_cast<uint32_t>(f32x2_to_e2m1x2(q, q_hi));
+    uint32_t b1 = __shfl_down_sync(0xFFFFFFFFu, b0, 2);
+    uint32_t b2 = __shfl_down_sync(0xFFFFFFFFu, b0, 4);
+    uint32_t b3 = __shfl_down_sync(0xFFFFFFFFu, b0, 6);
+    if ((d & 7u) == 0u) {
+        *reinterpret_cast<uint32_t *>(row + (d >> 1)) =
+            b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+    uint32_t s0 = static_cast<uint32_t>(sc_u8);
+    uint32_t s1 = __shfl_down_sync(0xFFFFFFFFu, s0, 16);
+    if ((d & 31u) == 0u) {
+        *reinterpret_cast<uint16_t *>(row + 128u + (d >> 4)) =
+            static_cast<uint16_t>(s0 | (s1 << 8));
+    }
+}
+
+// Engine-native NVFP4 K/V row writer: 128 B packed e2m1x2 + 16 B UE4M3 block-16 scales (144 B/row).
 // Runs BitDecoding-FP4 4/6 optimal scale search (amax/6 vs amax/4) per 16-element block to minimize MSE.
 __device__ __forceinline__ void store_kv_nvfp4_k_row(
     uint8_t *__restrict__ row,
@@ -8873,7 +8903,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void k_p_qsa_gqa_prefill(
                 uint32_t h = h_base + (qi - bi * q_per_kv);
                 qv = q[static_cast<uint64_t>(bi) * q_dim + static_cast<uint64_t>(h) * 256u + tid];
             }
-            store_kv_nvfp4_k_row(s_Q + qr * KV_NVFP4_K_ROW_BYTES, tid, qv);
+            store_kv_nvfp4_q_fast(s_Q + qr * KV_NVFP4_K_ROW_BYTES, tid, qv);
         }
     }
     __syncthreads();

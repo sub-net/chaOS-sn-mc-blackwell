@@ -322,9 +322,9 @@ const DF2_CONF_CAL: [[f32; 11]; 7] = [
 ];
 
 /// Concave relative step cost `cost[k]` for verifying `k` drafts (`k = 0`: `decode_one`,
-/// `k = 1..=7`: `ver(k+1)`). Models the fixed `dec1 -> ver2` kernel switch jump (`1.00 -> 1.24`)
-/// and sublinear marginal MoE expert overlap across `ver3..ver8` (`+0.09` down to `+0.05`).
-const DF2_STEP_COSTS: [f32; 8] = [1.00, 1.24, 1.33, 1.41, 1.48, 1.54, 1.60, 1.65];
+/// `k = 1..=7`: `ver(k+1)`). Calibrated to live GB202 `ver8 / dec1 ~= 1.94x` and updated online
+/// via per-batch GPU timing EMA inside [`Scheduler`].
+const DF2_STEP_COSTS: [f32; 8] = [1.00, 1.35, 1.48, 1.59, 1.69, 1.78, 1.86, 1.94];
 
 #[inline]
 fn df2_calibrated_accept(pos: usize, conf: f32) -> f32 {
@@ -336,24 +336,29 @@ fn df2_calibrated_accept(pos: usize, conf: f32) -> f32 {
 }
 
 /// Pick the draft count `k in 0..=max_k` maximizing expected accepted tokens per unit GPU time
-/// `E_k / cost[k]`, where `S_k = prod_{j<k} cal(j, conf[j])` and `E_k = 1 + sum_{m=1..=k} S_m`.
-fn pick_adaptive_df2_k(confs: &[f32; 7], max_k: usize) -> usize {
+/// `E_k / costs[k]`, where `S_k = prod_{j<k} cal(j, conf[j])` and `E_k = 1 + sum_{m=1..=k} S_m`.
+fn pick_adaptive_df2_k_with_costs(confs: &[f32; 7], max_k: usize, costs: &[f32; 8]) -> usize {
     let limit = max_k.min(7);
     let mut survival = 1.0f32;
     let mut expected = 1.0f32;
     let mut best_k = 0usize;
-    let mut best_rate = 1.0 / DF2_STEP_COSTS[0];
+    let mut best_rate = 1.0 / costs[0].max(1e-3);
     for j in 0..limit {
         survival *= df2_calibrated_accept(j, confs[j]);
         expected += survival;
         let k = j + 1;
-        let rate = expected / DF2_STEP_COSTS[k];
+        let rate = expected / costs[k].max(1e-3);
         if rate > best_rate {
             best_rate = rate;
             best_k = k;
         }
     }
     best_k
+}
+
+#[cfg(test)]
+fn pick_adaptive_df2_k(confs: &[f32; 7], max_k: usize) -> usize {
+    pick_adaptive_df2_k_with_costs(confs, max_k, &DF2_STEP_COSTS)
 }
 
 struct Scheduler {
@@ -366,6 +371,7 @@ struct Scheduler {
     extra_slot_max_seq: usize,
     use_dflash2: bool,
     adaptive_df2: bool,
+    df2_cost_us: [f32; 8],
     host_draft_enabled: bool,
     free_slots: [bool; MAX_BATCH_SLOTS],
     waiting: VecDeque<ChatJob>,
@@ -395,6 +401,10 @@ impl Scheduler {
         for s in free_slots.iter_mut().take(max_slots) {
             *s = true;
         }
+        let mut df2_cost_us = [0.0f32; 8];
+        for (k, c) in DF2_STEP_COSTS.iter().enumerate() {
+            df2_cost_us[k] = 6600.0 * c;
+        }
         Self {
             model,
             client,
@@ -405,6 +415,7 @@ impl Scheduler {
             extra_slot_max_seq,
             use_dflash2,
             adaptive_df2,
+            df2_cost_us,
             host_draft_enabled,
             free_slots,
             waiting: VecDeque::new(),
@@ -712,16 +723,26 @@ impl Scheduler {
                             let picked_k = if self.adaptive_df2
                                 && let Some(ref c) = confs
                             {
-                                pick_adaptive_df2_k(c, max_emit_8.saturating_sub(1))
+                                pick_adaptive_df2_k_with_costs(
+                                    c,
+                                    max_emit_8.saturating_sub(1),
+                                    &self.df2_cost_us,
+                                )
                             } else {
                                 max_emit_df.saturating_sub(1).clamp(1, 7)
                             };
                             if picked_k == 0 {
-                                self.client
-                                    .decode_one(&self.model, aj.prev2, aj.prev1, last_tok, eos_id)
-                                    .map(|(tok, dt_dec, np2, np1)| {
-                                        (vec![tok], dt_draft.saturating_add(dt_dec), np2, np1)
-                                    })
+                                let res = self.client
+                                    .decode_one(&self.model, aj.prev2, aj.prev1, last_tok, eos_id);
+                                if let Ok((_, dt_dec, _, _)) = &res {
+                                    let us = (*dt_dec as f32) * 1e-3;
+                                    if us > 100.0 {
+                                        self.df2_cost_us[0] = 0.85 * self.df2_cost_us[0] + 0.15 * us;
+                                    }
+                                }
+                                res.map(|(tok, dt_dec, np2, np1)| {
+                                    (vec![tok], dt_draft.saturating_add(dt_dec), np2, np1)
+                                })
                             } else {
                                 let mut draft_15 = [0u32; 15];
                                 draft_15[..7].copy_from_slice(&df_ids);
@@ -738,11 +759,21 @@ impl Scheduler {
                                         batch = 8 + ext_k;
                                     }
                                 }
-                                self.client
-                                    .verify_draft_tokens(
-                                        &self.model, aj.prev2, aj.prev1, last_tok, &draft_15, batch, eos_id,
-                                    )
-                                    .map(|(toks, dt_ver, np2, np1)| (toks, dt_draft.saturating_add(dt_ver), np2, np1))
+                                let res = self.client.verify_draft_tokens(
+                                    &self.model, aj.prev2, aj.prev1, last_tok, &draft_15, batch, eos_id,
+                                );
+                                if let Ok((_, dt_ver, _, _)) = &res
+                                    && batch >= 2
+                                    && batch <= 8
+                                {
+                                    let us = (*dt_ver as f32) * 1e-3;
+                                    if us > 100.0 {
+                                        let slot = batch - 1;
+                                        self.df2_cost_us[slot] =
+                                            0.85 * self.df2_cost_us[slot] + 0.15 * us;
+                                    }
+                                }
+                                res.map(|(toks, dt_ver, np2, np1)| (toks, dt_draft.saturating_add(dt_ver), np2, np1))
                             }
                         }
                         Err(e) => Err(e),
