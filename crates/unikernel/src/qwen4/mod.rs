@@ -825,7 +825,7 @@ impl Qwen4Engine {
                 / ((n_qsa_t1 as u64) * kv_heads).max(1))
                 * (KV_BLOCK_TOKENS as u64);
             kprintln!(
-                "[q4]   VRAM mapped ({}L/H={}/{}E/K={}): weights={} MiB @ {:#x} | GDN({} slots)={} MiB | PagedKV({} streams, blk=64)={} MiB ({} blks, ~{}K tok full / ~{}K T1, meta={} KiB) | DF2={} MiB | PfCap={} ({} MiB) | BatchSlots={} ({}K) | PrefixCache={} ({}K COW) ({} MiB free) (df2={} loop_T={}/{} vis={})",
+                "[q4]   VRAM mapped ({}L/H={}/{}E/K={}): weights={} MiB @ {:#x} | GDN({} slots)={} MiB | PagedKV({} streams, blk=64)={} MiB ({} blks, ~{}K tok full / ~{}K T1, meta={} KiB) | DF2={} MiB | PfCap={} ({} MiB) | BatchSlots={} ({}K) | PrefixCache={} ({}K COW) ({} MiB free, 512M={}pg) (df2={} loop_T={}/{} vis={})",
                 hdr.num_layers,
                 hdr.hidden_size,
                 hdr.num_experts,
@@ -848,6 +848,7 @@ impl Qwen4Engine {
                 allocated_slots,
                 max_seq / 1024,
                 self.rt.free_vram_bytes() / (1024 * 1024),
+                self.rt.mapped_512m_pages(),
                 hdr.dflash2.present != 0,
                 active_loop_depth,
                 max_supported_passes,
