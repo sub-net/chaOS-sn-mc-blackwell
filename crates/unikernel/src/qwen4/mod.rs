@@ -1785,7 +1785,7 @@ impl Qwen4Engine {
         &mut self,
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
-        hdr: ModelHeader,
+        hdr: &ModelHeader,
     ) -> Result<(), ExecError> {
         let t0 = chaos::time::now_ns();
         let vocab = hdr.vocab_size;
