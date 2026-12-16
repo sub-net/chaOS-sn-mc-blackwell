@@ -7,7 +7,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use inference::kernels::MAX_BATCH_SLOTS;
 
@@ -441,9 +441,22 @@ impl Scheduler {
             self.waiting.retain(|j| !j.cancelled.load(Ordering::Relaxed));
 
             if self.active.is_empty() && self.waiting.is_empty() {
-                match job_rx.recv() {
-                    Ok(j) => self.waiting.push_back(j),
-                    Err(_) => break,
+                if self.client.host_cache_enabled() {
+                    match job_rx.recv_timeout(Duration::from_secs(2)) {
+                        Ok(j) => self.waiting.push_back(j),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if self.client.maybe_park_one_idle_prefix() {
+                                self.sync_host_cache_metrics();
+                            }
+                            continue;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                } else {
+                    match job_rx.recv() {
+                        Ok(j) => self.waiting.push_back(j),
+                        Err(_) => break,
+                    }
                 }
             }
             while let Ok(j) = job_rx.try_recv() {
@@ -596,6 +609,7 @@ impl Scheduler {
         };
         match pf_res {
             Ok(pf) => {
+                self.sync_host_cache_metrics();
                 if !emit_prefill_first_token(
                     &job, slot_max_seq, pf.first_tok, pf.prefill_gpu_ns,
                     pf.cached_tokens, pf.restore_ns,
@@ -629,15 +643,16 @@ impl Scheduler {
 
     fn admit_concurrent(&mut self, job: ChatJob, slot_id: u32, slot_max_seq: usize) {
         let mut restored = None;
-        if let Some((cid, hlen, hp2, hp1)) =
-            self.client.find_prefix_match(&job.prompt_tokens, job.loop_depth, slot_max_seq)
+        if let Some((cid, hlen, hp2, hp1, promote_ns)) =
+            self.client.find_or_promote_prefix_match(&job.prompt_tokens, job.loop_depth, slot_max_seq)
             && let Ok((rpos, dma_ns)) = self.client.restore_prefix_to_slot(
                 slot_id, cid, job.temperature, job.seed, job.loop_depth,
             )
             && rpos == hlen
         {
-            restored = Some((hlen, hp2, hp1, dma_ns));
+            restored = Some((hlen, hp2, hp1, dma_ns.saturating_add(promote_ns)));
         }
+        self.sync_host_cache_metrics();
         let (start_idx, p2, p1, cached, r_ns) = match restored {
             Some((hlen, hp2, hp1, dma_ns)) => (hlen, hp2, hp1, hlen, dma_ns),
             None => {
@@ -1078,6 +1093,15 @@ impl Scheduler {
                 true
             }
         });
+        self.sync_host_cache_metrics();
+    }
+
+    fn sync_host_cache_metrics(&self) {
+        let (entries, bytes, parks, reloads) = self.client.host_cache_stats();
+        self.metrics.host_prefix_entries.store(entries, Ordering::Relaxed);
+        self.metrics.host_prefix_bytes.store(bytes, Ordering::Relaxed);
+        self.metrics.host_prefix_parks_total.store(parks, Ordering::Relaxed);
+        self.metrics.host_prefix_reloads_total.store(reloads, Ordering::Relaxed);
     }
 
     fn fail_lanes(&mut self, selected: &[usize], err: String) {

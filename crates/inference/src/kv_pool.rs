@@ -604,6 +604,124 @@ impl KvBlockPool {
         let freed = self.release_prefix_slot(cid);
         Some((cid, freed))
     }
+
+    /// Return `(n_blks, streams)` for a valid committed prefix slot `cid`.
+    #[inline]
+    pub fn prefix_info(&self, cid: usize) -> Option<(usize, usize)> {
+        if !self.is_initialized() || cid >= self.cfg.num_prefix_slots || !self.prefix_valid[cid] {
+            return None;
+        }
+        let n_blks = self.prefix_blocks[cid];
+        let streams = self.prefix_streams[cid];
+        if n_blks == 0 || streams == 0 {
+            None
+        } else {
+            Some((n_blks, streams))
+        }
+    }
+
+    /// Return `(n_blks, streams)` for prefix slot `cid` even while an import is in flight
+    /// (`prefix_valid[cid] == false`).
+    #[inline]
+    pub fn prefix_alloc_info(&self, cid: usize) -> Option<(usize, usize)> {
+        if !self.is_initialized() || cid >= self.cfg.num_prefix_slots {
+            return None;
+        }
+        let n_blks = self.prefix_blocks[cid];
+        let streams = self.prefix_streams[cid];
+        if n_blks == 0 || streams == 0 {
+            None
+        } else {
+            Some((n_blks, streams))
+        }
+    }
+
+    /// Return the physical KV block index stored for `(cid, stream, blk)` or `KV_INVALID_BLOCK`.
+    #[inline]
+    pub fn prefix_block(&self, cid: usize, stream: usize, blk: usize) -> u32 {
+        if !self.is_initialized()
+            || cid >= self.cfg.num_prefix_slots
+            || stream >= self.prefix_streams[cid]
+            || blk >= self.prefix_blocks[cid]
+        {
+            return KV_INVALID_BLOCK;
+        }
+        self.get_prefix(cid, stream, blk)
+    }
+
+    /// Transactionally allocate fresh physical KV blocks into prefix slot `cid` for host-RAM
+    /// prefix import (`pos` tokens across `streams`).
+    ///
+    /// Leaves `cid` completely untouched on `Err(KvPoolError::OutOfBlocks)`. On success,
+    /// `prefix_valid[cid]` stays `false` until [`Self::commit_prefix_import`] is called so an
+    /// aborted import can never be restored and its blocks are reclaimed on any future release.
+    pub fn allocate_prefix_fresh(
+        &mut self,
+        cid: usize,
+        pos: u32,
+        streams: usize,
+    ) -> Result<usize, KvPoolError> {
+        if !self.is_initialized()
+            || cid >= self.cfg.num_prefix_slots
+            || pos == 0
+            || streams == 0
+            || streams > self.cfg.total_streams
+        {
+            return Err(KvPoolError::OutOfRange);
+        }
+        let n_blks = (pos as usize).div_ceil(KV_BLOCK_TOKENS as usize);
+        if n_blks > self.cfg.max_blocks {
+            return Err(KvPoolError::OutOfRange);
+        }
+        let needed = n_blks.checked_mul(streams).ok_or(KvPoolError::OutOfRange)?;
+
+        // Count physical blocks currently held exclusively by `cid` (refcount == 1) that
+        // `release_prefix_slot(cid)` will immediately return to the free stack.
+        let mut reclaimable = 0usize;
+        let old_streams = self.prefix_streams[cid];
+        let old_blks = self.prefix_blocks[cid];
+        for s in 0..old_streams {
+            for b in 0..old_blks {
+                let cur = self.get_prefix(cid, s, b);
+                if cur != KV_INVALID_BLOCK && self.refcount(cur) == 1 {
+                    reclaimable += 1;
+                }
+            }
+        }
+        if needed > self.free_top.saturating_add(reclaimable) {
+            return Err(KvPoolError::OutOfBlocks);
+        }
+
+        self.release_prefix_slot(cid);
+        for s in 0..streams {
+            for b in 0..n_blks {
+                let blk = self.pop_free();
+                self.set_prefix(cid, s, b, blk);
+            }
+        }
+        self.prefix_blocks[cid] = n_blks;
+        self.prefix_streams[cid] = streams;
+        self.prefix_valid[cid] = false;
+        self.prefix_lru[cid] = 0;
+        self.prefix_hits[cid] = 0;
+        Ok(n_blks)
+    }
+
+    /// Mark an in-flight host-RAM prefix import in slot `cid` valid and restorable.
+    pub fn commit_prefix_import(&mut self, cid: usize) -> bool {
+        if !self.is_initialized()
+            || cid >= self.cfg.num_prefix_slots
+            || self.prefix_blocks[cid] == 0
+            || self.prefix_streams[cid] == 0
+        {
+            return false;
+        }
+        self.lru_clock = self.lru_clock.wrapping_add(1);
+        self.prefix_valid[cid] = true;
+        self.prefix_lru[cid] = self.lru_clock;
+        self.prefix_hits[cid] = 0;
+        true
+    }
 }
 
 #[cfg(test)]
@@ -803,5 +921,42 @@ mod tests {
         // Compute-aware eviction must evict shallow cid=1 before deep cid=0.
         assert_eq!(pool.evict_lru_prefix(), Some((1, 2)));
         assert_eq!(pool.evict_lru_prefix(), Some((0, 8)));
+    }
+
+    #[test]
+    fn allocate_prefix_fresh_is_transactional_and_commits_for_restore() {
+        let cfg = KvPoolConfig {
+            total_phys_blocks: 8,
+            num_active_slots: 2,
+            num_prefix_slots: 2,
+            total_streams: 2,
+            max_blocks: 4,
+        };
+        let (_buf, mut pool) = make_pool(cfg);
+
+        // Seed cid=0 with 2 blocks * 2 streams = 4 blocks, leaving 4 free.
+        pool.ensure_writable(0, 0, 128, 2, |_, _| {}).unwrap();
+        pool.save_prefix(0, 0, 128, 2).unwrap();
+        pool.release_active_slot(0);
+        assert_eq!(pool.free_blocks(), 4);
+
+        // Requesting 10 blocks (> 4 free + 4 reclaimable in cid=0) must fail without losing cid=0.
+        assert_eq!(pool.allocate_prefix_fresh(0, 256, 2), Ok(4)); // 4*2 = 8 == 4 free + 4 reclaimable
+        assert_eq!(pool.free_blocks(), 0);
+        // Not valid until committed: restore must fail, prefix_alloc_info reports (4, 2).
+        assert_eq!(pool.prefix_info(0), None);
+        assert_eq!(pool.prefix_alloc_info(0), Some((4, 2)));
+        assert_eq!(pool.restore_prefix(0, 0), Err(KvPoolError::OutOfRange));
+        assert_ne!(pool.prefix_block(0, 1, 3), KV_INVALID_BLOCK);
+
+        // Commit makes it valid and restorable into active slot 0.
+        assert!(pool.commit_prefix_import(0));
+        assert_eq!(pool.prefix_info(0), Some((4, 2)));
+        assert_eq!(pool.restore_prefix(0, 0), Ok((4, 2)));
+
+        // Active slot 0 now shares cid=0's 8 blocks (refcount=2 -> reclaimable=0),
+        // so trying to re-import into cid=0 must return OutOfBlocks and keep cid=0 intact.
+        assert_eq!(pool.allocate_prefix_fresh(0, 64, 2), Err(KvPoolError::OutOfBlocks));
+        assert_eq!(pool.prefix_info(0), Some((4, 2)));
     }
 }

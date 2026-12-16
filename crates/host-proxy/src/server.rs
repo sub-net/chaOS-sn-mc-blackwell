@@ -49,6 +49,10 @@ pub struct ProxyMetrics {
     pub host_draft_rounds_total: AtomicU64,
     pub host_draft_accepted_total: AtomicU64,
     pub last_decode_tps_milli: AtomicU64,
+    pub host_prefix_entries: AtomicU64,
+    pub host_prefix_bytes: AtomicU64,
+    pub host_prefix_parks_total: AtomicU64,
+    pub host_prefix_reloads_total: AtomicU64,
 }
 
 pub(crate) struct ActiveRequestGuard<'a>(&'a AtomicU64);
@@ -169,6 +173,10 @@ fn format_prometheus_metrics(state: &ServerState) -> String {
         ("chaos_blackwell_dflash2_accepted_tokens_total", "counter", "Total tokens accepted via DFlash2 speculative decoding.", load(&pm.spec_accepted_tokens_total)),
         ("chaos_blackwell_host_draft_rounds_total", "counter", "Total host-side suffix/numeric speculative draft rounds.", load(&pm.host_draft_rounds_total)),
         ("chaos_blackwell_host_draft_accepted_total", "counter", "Total tokens accepted via host-side speculative drafting.", load(&pm.host_draft_accepted_total)),
+        ("chaos_blackwell_host_prefix_entries", "gauge", "Number of KV prefix checkpoints parked in host DDR5 RAM.", load(&pm.host_prefix_entries)),
+        ("chaos_blackwell_host_prefix_bytes", "gauge", "Host DDR5 RAM bytes used by parked KV prefix checkpoints.", load(&pm.host_prefix_bytes)),
+        ("chaos_blackwell_host_prefix_parks_total", "counter", "Total KV prefix checkpoints exported from GDDR7 to host DDR5 RAM.", load(&pm.host_prefix_parks_total)),
+        ("chaos_blackwell_host_prefix_reloads_total", "counter", "Total KV prefix checkpoints reloaded from host DDR5 RAM into GDDR7.", load(&pm.host_prefix_reloads_total)),
     ];
     for &(name, kind, help, val) in int_metrics {
         emit(name, kind, help, format_args!("{val}"));

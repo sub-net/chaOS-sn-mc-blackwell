@@ -38,6 +38,11 @@ pub const STEP_MODE_SET_MROPE: u32 = 16;
 pub const STEP_MODE_VIS_UPLOAD: u32 = 17;
 pub const STEP_MODE_VIS_STAGE: u32 = 18;
 pub const STEP_MODE_VIS_EXEC: u32 = 19;
+pub const STEP_MODE_CACHE_EXPORT_META: u32 = 20;
+pub const STEP_MODE_CACHE_EXPORT_CHUNK: u32 = 21;
+pub const STEP_MODE_CACHE_IMPORT_BEGIN: u32 = 22;
+pub const STEP_MODE_CACHE_IMPORT_CHUNK: u32 = 23;
+pub const STEP_MODE_CACHE_EVICT: u32 = 24;
 
 /// Canonical kernel indices matching `tools/build_kernels.py` `KERNEL_NAMES`.
 #[repr(usize)]

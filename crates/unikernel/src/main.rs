@@ -874,6 +874,135 @@ fn ipc_poll_loop(
                                 out[24..28].copy_from_slice(&aux_max_seq.to_le_bytes());
                                 push_reply(shm, Message::new(MsgType::ModelAck, msg.seq, &out));
                             }
+                            inference::kernels::STEP_MODE_CACHE_EXPORT_META => {
+                                match eng.export_prefix_meta(arg0) {
+                                    Ok((saved_pos, use_t1, total_bytes)) => {
+                                        let mut out = [0u8; 16];
+                                        out[0..4].copy_from_slice(&saved_pos.to_le_bytes());
+                                        out[4..8].copy_from_slice(&u32::from(use_t1).to_le_bytes());
+                                        out[8..16].copy_from_slice(&total_bytes.to_le_bytes());
+                                        push_reply(shm, Message::new(MsgType::ModelAck, msg.seq, &out));
+                                    }
+                                    Err(err) => {
+                                        kprintln!("[q4]   CacheExportMeta slot={} failed: {:?}", arg0, err);
+                                        send_error(shm, msg.seq, 33);
+                                    }
+                                }
+                            }
+                            inference::kernels::STEP_MODE_CACHE_EXPORT_CHUNK => {
+                                if p.len() < 20 {
+                                    send_error(shm, msg.seq, 34);
+                                } else {
+                                    let byte_offset = u64::from_le_bytes(p[8..16].try_into().unwrap());
+                                    let chunk_len = u32::from_le_bytes(p[16..20].try_into().unwrap()) as usize;
+                                    let Some(dst_buf) = shm_bulk_slice_mut(shm, chunk_len) else {
+                                        send_error(shm, msg.seq, 34);
+                                        continue;
+                                    };
+                                    match eng.export_prefix_chunk(
+                                        bar0,
+                                        bar1.as_ref(),
+                                        arg0,
+                                        byte_offset,
+                                        dst_buf,
+                                    ) {
+                                        Ok((written, dma_ns)) => {
+                                            let mut out = [0u8; 12];
+                                            out[0..4].copy_from_slice(&written.to_le_bytes());
+                                            out[4..12].copy_from_slice(&dma_ns.to_le_bytes());
+                                            push_reply(shm, Message::new(MsgType::ModelAck, msg.seq, &out));
+                                        }
+                                        Err(err) => {
+                                            kprintln!(
+                                                "[q4]   CacheExportChunk slot={} off={} len={} failed: {:?}",
+                                                arg0,
+                                                byte_offset,
+                                                chunk_len,
+                                                err
+                                            );
+                                            send_error(shm, msg.seq, 35);
+                                        }
+                                    }
+                                }
+                            }
+                            inference::kernels::STEP_MODE_CACHE_IMPORT_BEGIN => {
+                                if p.len() < 16 {
+                                    send_error(shm, msg.seq, 36);
+                                } else {
+                                    let saved_pos = u32::from_le_bytes(p[8..12].try_into().unwrap());
+                                    let use_t1 = u32::from_le_bytes(p[12..16].try_into().unwrap()) != 0;
+                                    match eng.import_prefix_begin(arg0, saved_pos, use_t1) {
+                                        Ok((total_bytes, evicted_mask)) => {
+                                            let mut out = [0u8; 12];
+                                            out[0..8].copy_from_slice(&total_bytes.to_le_bytes());
+                                            out[8..12].copy_from_slice(&evicted_mask.to_le_bytes());
+                                            push_reply(shm, Message::new(MsgType::ModelAck, msg.seq, &out));
+                                        }
+                                        Err(err) => {
+                                            kprintln!(
+                                                "[q4]   CacheImportBegin slot={} pos={} failed: {:?}",
+                                                arg0,
+                                                saved_pos,
+                                                err
+                                            );
+                                            send_error(shm, msg.seq, 37);
+                                        }
+                                    }
+                                }
+                            }
+                            inference::kernels::STEP_MODE_CACHE_IMPORT_CHUNK => {
+                                if p.len() < 24 {
+                                    send_error(shm, msg.seq, 38);
+                                } else {
+                                    let byte_offset = u64::from_le_bytes(p[8..16].try_into().unwrap());
+                                    let chunk_len = u32::from_le_bytes(p[16..20].try_into().unwrap()) as usize;
+                                    let is_final = u32::from_le_bytes(p[20..24].try_into().unwrap()) != 0;
+                                    let Some(src_buf) = shm_bulk_slice(shm, chunk_len) else {
+                                        send_error(shm, msg.seq, 38);
+                                        continue;
+                                    };
+                                    match eng.import_prefix_chunk(
+                                        bar0,
+                                        bar1.as_ref(),
+                                        arg0,
+                                        byte_offset,
+                                        src_buf,
+                                        is_final,
+                                    ) {
+                                        Ok((written, dma_ns)) => {
+                                            let mut out = [0u8; 12];
+                                            out[0..4].copy_from_slice(&written.to_le_bytes());
+                                            out[4..12].copy_from_slice(&dma_ns.to_le_bytes());
+                                            push_reply(shm, Message::new(MsgType::ModelAck, msg.seq, &out));
+                                        }
+                                        Err(err) => {
+                                            kprintln!(
+                                                "[q4]   CacheImportChunk slot={} off={} len={} final={} failed: {:?}",
+                                                arg0,
+                                                byte_offset,
+                                                chunk_len,
+                                                is_final,
+                                                err
+                                            );
+                                            send_error(shm, msg.seq, 39);
+                                        }
+                                    }
+                                }
+                            }
+                            inference::kernels::STEP_MODE_CACHE_EVICT => {
+                                match eng.evict_prefix_slot(arg0) {
+                                    Ok(freed) => {
+                                        push_reply(
+                                            shm,
+                                            Message::new(MsgType::ModelAck, msg.seq, &freed.to_le_bytes()),
+                                        );
+                                    }
+                                    Err(err) => {
+                                        kprintln!("[q4]   CacheEvict slot={} failed: {:?}", arg0, err);
+                                        send_error(shm, msg.seq, 40);
+                                    }
+                                }
+                            }
                             inference::kernels::STEP_MODE_SLOT_RESET => {
                                 let temp = if p.len() >= 12 {
                                     f32::from_le_bytes(p[8..12].try_into().unwrap())

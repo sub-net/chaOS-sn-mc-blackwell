@@ -8,7 +8,7 @@ use inference::format::DF2_NUM_LAYERS;
 use inference::kernels::{
     GdnSnapDesc, MAX_BATCH_SLOTS, MbBatchDesc, PREFILL_MAX_BATCH, df, param_bytes, scratch,
 };
-use inference::kv_pool::{KV_BLOCK_BYTES, KvPoolError};
+use inference::kv_pool::{KV_BLOCK_BYTES, KV_BLOCK_TOKENS, KV_INVALID_BLOCK, KvPoolError};
 
 use super::{ActiveSlot, PrefixSlot, Qwen4Engine};
 
@@ -815,6 +815,410 @@ impl Qwen4Engine {
         req_loop_depth: u32,
     ) -> Result<(u32, u64), ExecError> {
         self.restore_prefix_to_slot(bar0, bar1, 0, slot_id, temp, seed, req_loop_depth)
+    }
+
+    /// Compute the 6 fixed non-KV VRAM state regions for a prefix slot (`gdn_s` FP8, `gdn_s` FP32
+    /// row scales, `gdn_conv`, `ple_conv`, `df_k_ring`, `df_v_ring`) and their exact byte sum.
+    fn prefix_state_regions(&self, cslot: PrefixSlot, use_t1: bool) -> ([(u64, u64); 6], u64) {
+        let n_gdn = if use_t1 { self.n_gdn_t1 } else { self.n_gdn_total } as u64;
+        let rows_per_layer = self.gdn_layer_s_bytes / (128 * 4);
+        let max_rows = (self.n_gdn_total as u64) * rows_per_layer;
+        let n_rows = n_gdn * rows_per_layer;
+        let df_ring_len = if self.df_enabled {
+            (DF2_NUM_LAYERS as u64) * self.df_ring_layer_stride
+        } else {
+            0
+        };
+        let regions = [
+            (cslot.gdn_s_va, n_rows * 128),
+            (cslot.gdn_s_va + max_rows * 128, n_rows * 4),
+            (cslot.gdn_conv_va, n_gdn * self.gdn_layer_conv_bytes),
+            (cslot.ple_conv_va, self.ple_conv_bytes),
+            (cslot.df_k_ring_va, df_ring_len),
+            (cslot.df_v_ring_va, df_ring_len),
+        ];
+        let mut total = 0u64;
+        for &(_, len) in &regions {
+            total += len;
+        }
+        (regions, total)
+    }
+
+    /// Gather (export) or scatter (import) one `<= 8 MiB` byte range `[byte_offset .. byte_offset + len)`
+    /// of a prefix slot's serialized state+KV stream using `stage_va` (`df::GDN_SAVE_CONV_IN`)
+    /// so scattered `18 KiB` KV blocks transfer over PCIe Gen5 as a single contiguous CE DMA.
+    #[allow(clippy::too_many_arguments)]
+    fn copy_prefix_stream_with_stage(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        idx: usize,
+        regions: &[(u64, u64); 6],
+        state_bytes: u64,
+        n_streams: usize,
+        n_blks: usize,
+        byte_offset: u64,
+        chunk_len: u64,
+        stage_va: u64,
+        export: bool,
+    ) -> Result<(), ExecError> {
+        let byte_end = byte_offset + chunk_len;
+        let mut ops = [(0u64, 0u64, 0u64); 512];
+        let mut n_ops = 0usize;
+
+        let flush_ops = |rt: &mut chaos::gb202::runtime::Gb202Runtime,
+                         ops: &[(u64, u64, u64)],
+                         n: &mut usize|
+         -> Result<(), ExecError> {
+            if *n > 0 {
+                rt.copy_vram_dma_batch(bar0, bar1, &ops[..*n])?;
+                *n = 0;
+            }
+            Ok(())
+        };
+
+        let mut push_op = |rt: &mut chaos::gb202::runtime::Gb202Runtime,
+                           stage_off: u64,
+                           vram_va: u64,
+                           seg_len: u64|
+         -> Result<(), ExecError> {
+            if seg_len == 0 {
+                return Ok(());
+            }
+            let (dst, src) = if export {
+                (stage_va + stage_off, vram_va)
+            } else {
+                (vram_va, stage_va + stage_off)
+            };
+            if n_ops > 0 {
+                let prev = &mut ops[n_ops - 1];
+                if prev.0 + prev.2 == dst && prev.1 + prev.2 == src {
+                    prev.2 += seg_len;
+                    return Ok(());
+                }
+            }
+            if n_ops == ops.len() {
+                flush_ops(rt, &ops, &mut n_ops)?;
+            }
+            ops[n_ops] = (dst, src, seg_len);
+            n_ops += 1;
+            Ok(())
+        };
+
+        // 1. State regions [0 .. state_bytes).
+        let mut cursor = 0u64;
+        for &(va, len) in regions {
+            if len == 0 {
+                continue;
+            }
+            let r_end = cursor + len;
+            let ov_s = cursor.max(byte_offset);
+            let ov_e = r_end.min(byte_end);
+            if ov_s < ov_e {
+                push_op(
+                    &mut self.rt,
+                    ov_s - byte_offset,
+                    va + (ov_s - cursor),
+                    ov_e - ov_s,
+                )?;
+            }
+            cursor = r_end;
+        }
+
+        // 2. Paged KV blocks [state_bytes .. state_bytes + kv_bytes).
+        let kv_bytes = (n_streams as u64) * (n_blks as u64) * KV_BLOCK_BYTES;
+        let kv_ov_s = byte_offset.max(state_bytes);
+        let kv_ov_e = byte_end.min(state_bytes + kv_bytes);
+        if kv_ov_s < kv_ov_e {
+            let rel_s = kv_ov_s - state_bytes;
+            let rel_e = kv_ov_e - state_bytes;
+            let first_flat = (rel_s / KV_BLOCK_BYTES) as usize;
+            let last_flat = ((rel_e - 1) / KV_BLOCK_BYTES) as usize;
+            let kv_pool_va = self.kv_pool_va;
+            for flat in first_flat..=last_flat {
+                let stream = flat / n_blks;
+                let blk = flat % n_blks;
+                let phys = self.kv_pool.prefix_block(idx, stream, blk);
+                if phys == KV_INVALID_BLOCK {
+                    return Err(ExecError::MissingStaticInfo);
+                }
+                let blk_lo = (flat as u64) * KV_BLOCK_BYTES;
+                let s_in_blk = rel_s.saturating_sub(blk_lo);
+                let e_in_blk = (rel_e - blk_lo).min(KV_BLOCK_BYTES);
+                let seg_len = e_in_blk - s_in_blk;
+                let vram_va = kv_pool_va + (phys as u64) * KV_BLOCK_BYTES + s_in_blk;
+                let stage_off = (state_bytes + blk_lo + s_in_blk) - byte_offset;
+                push_op(&mut self.rt, stage_off, vram_va, seg_len)?;
+            }
+        }
+        flush_ops(&mut self.rt, &ops, &mut n_ops)
+    }
+
+    /// Return `(saved_pos, use_t1, total_bytes)` for a valid GDDR7 prefix cache slot so the host
+    /// proxy can stream it into DDR5 RAM via [`Self::export_prefix_chunk`].
+    pub fn export_prefix_meta(&self, slot_id: u32) -> Result<(u32, bool, u64), ExecError> {
+        let idx = slot_id as usize;
+        if !self.graph_ready || idx >= self.num_prefix_slots {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let cslot = self.prefix_slots[idx];
+        if !cslot.valid || cslot.saved_pos == 0 {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let expected_streams = self.active_kv_streams(cslot.use_t1);
+        let expected_blks = (cslot.saved_pos as usize).div_ceil(KV_BLOCK_TOKENS as usize);
+        match self.kv_pool.prefix_info(idx) {
+            Some((b, s)) if b == expected_blks && s == expected_streams => {}
+            _ => return Err(ExecError::MissingStaticInfo),
+        }
+        let (_, state_bytes) = self.prefix_state_regions(cslot, cslot.use_t1);
+        let kv_bytes = (expected_streams as u64) * (expected_blks as u64) * KV_BLOCK_BYTES;
+        Ok((cslot.saved_pos, cslot.use_t1, state_bytes + kv_bytes))
+    }
+
+    /// Export one chunk `[byte_offset .. byte_offset + dst_buf.len())` of a valid GDDR7 prefix
+    /// slot into `dst_buf` (in ivshmem bulk space).
+    pub fn export_prefix_chunk(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot_id: u32,
+        byte_offset: u64,
+        dst_buf: &mut [u8],
+    ) -> Result<(u32, u64), ExecError> {
+        let idx = slot_id as usize;
+        let (saved_pos, use_t1, total_bytes) = self.export_prefix_meta(slot_id)?;
+        let chunk_len = dst_buf.len() as u64;
+        if chunk_len == 0
+            || chunk_len > 8 * 1024 * 1024
+            || byte_offset.checked_add(chunk_len).is_none_or(|e| e > total_bytes)
+        {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let cslot = self.prefix_slots[idx];
+        let (regions, state_bytes) = self.prefix_state_regions(cslot, use_t1);
+        let n_streams = self.active_kv_streams(use_t1);
+        let n_blks = (saved_pos as usize).div_ceil(KV_BLOCK_TOKENS as usize);
+
+        let t0 = chaos::time::now_ns();
+        if self.df_va != 0 {
+            let stage_va = self.df_va + df::GDN_SAVE_CONV_IN;
+            self.copy_prefix_stream_with_stage(
+                bar0,
+                bar1,
+                idx,
+                &regions,
+                state_bytes,
+                n_streams,
+                n_blks,
+                byte_offset,
+                chunk_len,
+                stage_va,
+                true,
+            )?;
+            self.rt.download_vram_dma(bar0, bar1, stage_va, dst_buf)?;
+        } else {
+            // Fallback when DFlash2 staging arena is absent: download segments directly.
+            let byte_end = byte_offset + chunk_len;
+            let mut cursor = 0u64;
+            for &(va, len) in &regions {
+                if len == 0 {
+                    continue;
+                }
+                let ov_s = cursor.max(byte_offset);
+                let ov_e = (cursor + len).min(byte_end);
+                if ov_s < ov_e {
+                    let lo = (ov_s - byte_offset) as usize;
+                    let hi = (ov_e - byte_offset) as usize;
+                    self.rt.download_vram_dma(bar0, bar1, va + (ov_s - cursor), &mut dst_buf[lo..hi])?;
+                }
+                cursor += len;
+            }
+            let kv_bytes = (n_streams as u64) * (n_blks as u64) * KV_BLOCK_BYTES;
+            let kv_ov_s = byte_offset.max(state_bytes);
+            let kv_ov_e = byte_end.min(state_bytes + kv_bytes);
+            if kv_ov_s < kv_ov_e {
+                let rel_s = kv_ov_s - state_bytes;
+                let rel_e = kv_ov_e - state_bytes;
+                let first_flat = (rel_s / KV_BLOCK_BYTES) as usize;
+                let last_flat = ((rel_e - 1) / KV_BLOCK_BYTES) as usize;
+                for flat in first_flat..=last_flat {
+                    let phys = self.kv_pool.prefix_block(idx, flat / n_blks, flat % n_blks);
+                    if phys == KV_INVALID_BLOCK {
+                        return Err(ExecError::MissingStaticInfo);
+                    }
+                    let blk_lo = (flat as u64) * KV_BLOCK_BYTES;
+                    let s_in_blk = rel_s.saturating_sub(blk_lo);
+                    let e_in_blk = (rel_e - blk_lo).min(KV_BLOCK_BYTES);
+                    let lo = ((state_bytes + blk_lo + s_in_blk) - byte_offset) as usize;
+                    let hi = lo + (e_in_blk - s_in_blk) as usize;
+                    let vram_va = self.kv_pool_va + (phys as u64) * KV_BLOCK_BYTES + s_in_blk;
+                    self.rt.download_vram_dma(bar0, bar1, vram_va, &mut dst_buf[lo..hi])?;
+                }
+            }
+        }
+        let dt_ns = chaos::time::now_ns().saturating_sub(t0);
+        Ok((dst_buf.len() as u32, dt_ns))
+    }
+
+    /// Reserve fresh GDDR7 KV blocks in `slot_id` for importing a host-RAM parked prefix.
+    /// Returns `(total_bytes, evicted_mask)` where `evicted_mask` lists any other prefix slots
+    /// evicted from `kv_pool` to satisfy the allocation.
+    pub fn import_prefix_begin(
+        &mut self,
+        slot_id: u32,
+        saved_pos: u32,
+        use_t1: bool,
+    ) -> Result<(u64, u32), ExecError> {
+        let idx = slot_id as usize;
+        if !self.graph_ready
+            || idx >= self.num_prefix_slots
+            || saved_pos == 0
+            || saved_pos > self.prefix_max_seq
+        {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let streams = self.active_kv_streams(use_t1);
+        let mut evicted_mask = 0u32;
+        let n_blks = loop {
+            match self.kv_pool.allocate_prefix_fresh(idx, saved_pos, streams) {
+                Ok(nb) => break nb,
+                Err(KvPoolError::OutOfBlocks) => {
+                    if let Some((evicted_cid, _)) = self.kv_pool.evict_lru_prefix() {
+                        if evicted_cid < self.prefix_slots.len() {
+                            self.prefix_slots[evicted_cid].valid = false;
+                            self.prefix_slots[evicted_cid].saved_pos = 0;
+                        }
+                        if evicted_cid != idx && evicted_cid < 32 {
+                            evicted_mask |= 1u32 << evicted_cid;
+                        }
+                        continue;
+                    }
+                    return Err(ExecError::DmaOutOfMemory);
+                }
+                Err(_) => return Err(ExecError::MissingStaticInfo),
+            }
+        };
+        self.prefix_slots[idx].saved_pos = saved_pos;
+        self.prefix_slots[idx].use_t1 = use_t1;
+        self.prefix_slots[idx].valid = false;
+        let (_, state_bytes) = self.prefix_state_regions(self.prefix_slots[idx], use_t1);
+        let kv_bytes = (streams as u64) * (n_blks as u64) * KV_BLOCK_BYTES;
+        Ok((state_bytes + kv_bytes, evicted_mask))
+    }
+
+    /// Upload one chunk `[byte_offset .. byte_offset + src_buf.len())` of a host-RAM parked
+    /// prefix into `slot_id`. Marks the slot valid and restorable when `is_final` is true.
+    pub fn import_prefix_chunk(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot_id: u32,
+        byte_offset: u64,
+        src_buf: &[u8],
+        is_final: bool,
+    ) -> Result<(u32, u64), ExecError> {
+        let idx = slot_id as usize;
+        if !self.graph_ready || idx >= self.num_prefix_slots {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let cslot = self.prefix_slots[idx];
+        if cslot.valid || cslot.saved_pos == 0 {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let n_streams = self.active_kv_streams(cslot.use_t1);
+        let n_blks = (cslot.saved_pos as usize).div_ceil(KV_BLOCK_TOKENS as usize);
+        match self.kv_pool.prefix_alloc_info(idx) {
+            Some((b, s)) if b == n_blks && s == n_streams => {}
+            _ => return Err(ExecError::MissingStaticInfo),
+        }
+        let (regions, state_bytes) = self.prefix_state_regions(cslot, cslot.use_t1);
+        let kv_bytes = (n_streams as u64) * (n_blks as u64) * KV_BLOCK_BYTES;
+        let total_bytes = state_bytes + kv_bytes;
+        let chunk_len = src_buf.len() as u64;
+        if chunk_len == 0
+            || chunk_len > 8 * 1024 * 1024
+            || byte_offset.checked_add(chunk_len).is_none_or(|e| e > total_bytes)
+            || (is_final && byte_offset + chunk_len != total_bytes)
+        {
+            return Err(ExecError::MissingStaticInfo);
+        }
+
+        let t0 = chaos::time::now_ns();
+        if self.df_va != 0 {
+            let stage_va = self.df_va + df::GDN_SAVE_CONV_IN;
+            self.rt.upload_vram_dma(bar0, bar1, stage_va, src_buf)?;
+            self.copy_prefix_stream_with_stage(
+                bar0,
+                bar1,
+                idx,
+                &regions,
+                state_bytes,
+                n_streams,
+                n_blks,
+                byte_offset,
+                chunk_len,
+                stage_va,
+                false,
+            )?;
+        } else {
+            let byte_end = byte_offset + chunk_len;
+            let mut cursor = 0u64;
+            for &(va, len) in &regions {
+                if len == 0 {
+                    continue;
+                }
+                let ov_s = cursor.max(byte_offset);
+                let ov_e = (cursor + len).min(byte_end);
+                if ov_s < ov_e {
+                    let lo = (ov_s - byte_offset) as usize;
+                    let hi = (ov_e - byte_offset) as usize;
+                    self.rt.upload_vram_dma(bar0, bar1, va + (ov_s - cursor), &src_buf[lo..hi])?;
+                }
+                cursor += len;
+            }
+            let kv_ov_s = byte_offset.max(state_bytes);
+            let kv_ov_e = byte_end.min(state_bytes + kv_bytes);
+            if kv_ov_s < kv_ov_e {
+                let rel_s = kv_ov_s - state_bytes;
+                let rel_e = kv_ov_e - state_bytes;
+                let first_flat = (rel_s / KV_BLOCK_BYTES) as usize;
+                let last_flat = ((rel_e - 1) / KV_BLOCK_BYTES) as usize;
+                for flat in first_flat..=last_flat {
+                    let phys = self.kv_pool.prefix_block(idx, flat / n_blks, flat % n_blks);
+                    if phys == KV_INVALID_BLOCK {
+                        return Err(ExecError::MissingStaticInfo);
+                    }
+                    let blk_lo = (flat as u64) * KV_BLOCK_BYTES;
+                    let s_in_blk = rel_s.saturating_sub(blk_lo);
+                    let e_in_blk = (rel_e - blk_lo).min(KV_BLOCK_BYTES);
+                    let lo = ((state_bytes + blk_lo + s_in_blk) - byte_offset) as usize;
+                    let hi = lo + (e_in_blk - s_in_blk) as usize;
+                    let vram_va = self.kv_pool_va + (phys as u64) * KV_BLOCK_BYTES + s_in_blk;
+                    self.rt.upload_vram_dma(bar0, bar1, vram_va, &src_buf[lo..hi])?;
+                }
+            }
+        }
+        if is_final {
+            if !self.kv_pool.commit_prefix_import(idx) {
+                return Err(ExecError::MissingStaticInfo);
+            }
+            self.prefix_slots[idx].valid = true;
+        }
+        let dt_ns = chaos::time::now_ns().saturating_sub(t0);
+        Ok((src_buf.len() as u32, dt_ns))
+    }
+
+    /// Release all GDDR7 KV blocks held by prefix slot `slot_id` and mark it empty.
+    pub fn evict_prefix_slot(&mut self, slot_id: u32) -> Result<u32, ExecError> {
+        let idx = slot_id as usize;
+        if !self.graph_ready || idx >= self.num_prefix_slots {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let freed = self.kv_pool.release_prefix_slot(idx);
+        self.prefix_slots[idx].valid = false;
+        self.prefix_slots[idx].saved_pos = 0;
+        Ok(freed)
     }
 
     /// Execute one or more tokens from the bulk `(embed_bf16[2*H B], ple_bf16[2*H B])` array.
