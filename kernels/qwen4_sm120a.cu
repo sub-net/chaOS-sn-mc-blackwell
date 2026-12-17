@@ -8968,7 +8968,7 @@ extern "C" __global__ __launch_bounds__(128, 3) void k_p_moe_nvfp4_gate_up(
             uint32_t x[2][128][16];  // 16 KiB: 2-stage double-buffered, XOR-swizzled
             uint32_t xs[2][128][2];  // 2 KiB: 2-stage double-buffered scales
         } pipe;
-        float g[64][65];             // 16.64 KiB: epilogue only (disjoint lifetime)
+        float g[64][68];             // 17.4 KiB: row-major [tok][col] 16B-aligned epilogue (disjoint lifetime)
     } smem;
     __shared__ uint32_t s_pairs[128]; // 512 B
 
@@ -9026,27 +9026,22 @@ extern "C" __global__ __launch_bounds__(128, 3) void k_p_moe_nvfp4_gate_up(
             cp_async_commit();
         }
 
-        if ((tid_lin & 3u) == 0u) {
-            uint32_t lr = tid_lin >> 2;
-            uint32_t x_rb = (H >> 1) + (H >> 4);
-            uint32_t x_s_base = H >> 1;
-            uint32_t u_lim = (sub > 64u) ? 4u : 2u;
-            for (uint32_t u = 0u; u < u_lim; ++u) {
-                uint32_t sr = u * 32u + lr;
-                if (sr < sub) {
-                    uint32_t b_tok = s_pairs[sr] >> 4;
-                    uint2 sc = __ldg(reinterpret_cast<const uint2 *>(x_fp4 + static_cast<uint64_t>(b_tok * x_rb) + x_s_base));
-                    smem.pipe.xs[0][sr][0] = sc.x;
-                    smem.pipe.xs[0][sr][1] = sc.y;
-                } else {
-                    smem.pipe.xs[0][sr][0] = 0u;
-                    smem.pipe.xs[0][sr][1] = 0u;
-                }
-            }
-        }
         uint4 gv0 = ld_weight_v4_evict_first(gate_base + static_cast<uint64_t>(w0_off + tid * 16u), evict_pol);
         uint4 gv1 = ld_weight_v4_evict_first(gate_base + static_cast<uint64_t>(w0_off + (H << 2) + tid * 16u), evict_pol);
         uint2 gsc = ld_scale_v2_evict_first(gate_base + static_cast<uint64_t>(scales_off + (w0_off >> 3) + ((tid & 1u) ? (H >> 1) : 0u)), evict_pol);
+        {
+            uint32_t x_rb = (H >> 1) + (H >> 4);
+            uint32_t x_s_base = H >> 1;
+            if (tid_lin < sub) {
+                uint32_t b_tok = s_pairs[tid_lin] >> 4;
+                uint2 sc = __ldg(reinterpret_cast<const uint2 *>(x_fp4 + static_cast<uint64_t>(b_tok * x_rb) + x_s_base));
+                smem.pipe.xs[0][tid_lin][0] = sc.x;
+                smem.pipe.xs[0][tid_lin][1] = sc.y;
+            } else {
+                smem.pipe.xs[0][tid_lin][0] = 0u;
+                smem.pipe.xs[0][tid_lin][1] = 0u;
+            }
+        }
         cp_async_wait_group<0>();
         __syncthreads();
 
@@ -9188,27 +9183,20 @@ extern "C" __global__ __launch_bounds__(128, 3) void k_p_moe_nvfp4_gate_up(
             }
 
             if (has_next) {
-                if ((tid_lin & 3u) == 0u) {
-                    uint32_t lr = tid_lin >> 2;
-                    uint32_t x_rb = (H >> 1) + (H >> 4);
-                    uint32_t s_off = (H >> 1) + (iter + 1u) * 8u;
-                    uint32_t u_lim = (sub > 64u) ? 4u : 2u;
-                    for (uint32_t u = 0u; u < u_lim; ++u) {
-                        uint32_t sr = u * 32u + lr;
-                        if (sr < sub) {
-                            uint32_t b_tok = s_pairs[sr] >> 4;
-                            uint2 sc = __ldg(reinterpret_cast<const uint2 *>(x_fp4 + static_cast<uint64_t>(b_tok * x_rb) + s_off));
-                            smem.pipe.xs[nxt][sr][0] = sc.x;
-                            smem.pipe.xs[nxt][sr][1] = sc.y;
-                        } else {
-                            smem.pipe.xs[nxt][sr][0] = 0u;
-                            smem.pipe.xs[nxt][sr][1] = 0u;
-                        }
-                    }
-                }
                 uint32_t next_w = w0_off + (iter + 1u) * 64u + tid * 16u;
                 gv1 = ld_weight_v4_evict_first(gate_base + static_cast<uint64_t>(next_w + (H << 2)), evict_pol);
                 gsc = ld_scale_v2_evict_first(gate_base + static_cast<uint64_t>(scales_off + (w0_off >> 3) + ((tid & 1u) ? (H >> 1) : 0u) + (iter + 1u) * 8u), evict_pol);
+                uint32_t x_rb = (H >> 1) + (H >> 4);
+                uint32_t s_off = (H >> 1) + (iter + 1u) * 8u;
+                if (tid_lin < sub) {
+                    uint32_t b_tok = s_pairs[tid_lin] >> 4;
+                    uint2 sc = __ldg(reinterpret_cast<const uint2 *>(x_fp4 + static_cast<uint64_t>(b_tok * x_rb) + s_off));
+                    smem.pipe.xs[nxt][tid_lin][0] = sc.x;
+                    smem.pipe.xs[nxt][tid_lin][1] = sc.y;
+                } else {
+                    smem.pipe.xs[nxt][tid_lin][0] = 0u;
+                    smem.pipe.xs[nxt][tid_lin][1] = 0u;
+                }
                 cp_async_wait_group<0>();
                 __syncthreads();
             }
@@ -9242,48 +9230,51 @@ extern "C" __global__ __launch_bounds__(128, 3) void k_p_moe_nvfp4_gate_up(
                 float u2 = (half == 0u) ? u_acc0[nt][2] : u_acc1[nt][2];
                 float u3 = (half == 0u) ? u_acc0[nt][3] : u_acc1[nt][3];
                 if (t0 < sub_h) {
-                    smem.g[lr0][t0] = silu_f32(g0 * gs2) * (u0 * us_q);
-                    smem.g[lr1][t0] = silu_f32(g2 * gs2) * (u2 * us_q);
+                    smem.g[t0][lr0] = silu_f32(g0 * gs2) * (u0 * us_q);
+                    smem.g[t0][lr1] = silu_f32(g2 * gs2) * (u2 * us_q);
                 }
                 if (t1 < sub_h) {
-                    smem.g[lr0][t1] = silu_f32(g1 * gs2) * (u1 * us_q);
-                    smem.g[lr1][t1] = silu_f32(g3 * gs2) * (u3 * us_q);
+                    smem.g[t1][lr0] = silu_f32(g1 * gs2) * (u1 * us_q);
+                    smem.g[t1][lr1] = silu_f32(g3 * gs2) * (u3 * us_q);
                 }
             }
             __syncthreads();
 
-            uint32_t total_blks = sub_h * 4u;
-            for (uint32_t idx = tid_lin; idx < total_blks; idx += 128u) {
-                uint32_t t = idx >> 2;
-                uint32_t blk16 = idx & 3u;
-                uint32_t r_start = blk16 * 16u;
-                float vals[16];
-                float am16 = 0.0f;
-                #pragma unroll
-                for (uint32_t j = 0u; j < 16u; ++j) {
-                    float v = smem.g[r_start + j][t];
-                    vals[j] = v;
-                    am16 = fmaxf(am16, fabsf(v));
-                }
-                float sc = fminf(fmaxf(am16 * (1.0f / 6.0f), 0.001953125f), 448.0f);
+            // 4-lane parallel float4 LDS.128 NVFP4 epilogue + coalesced uint32_t 4-scale store
+            uint32_t t_warp_lim = (sub_h + 7u) & ~7u;
+            uint32_t blk16 = (tid_lin >> 2) & 3u;
+            uint32_t sub4 = tid_lin & 3u;
+            for (uint32_t t = (tid_lin >> 4); t < t_warp_lim; t += 8u) {
+                bool valid_t = (t < sub_h);
+                float4 v4 = valid_t ? *reinterpret_cast<const float4 *>(&smem.g[t][blk16 * 16u + sub4 * 4u])
+                                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                float am = fmaxf(fmaxf(fabsf(v4.x), fabsf(v4.y)), fmaxf(fabsf(v4.z), fabsf(v4.w)));
+                am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, 1));
+                am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, 2));
+                float sc = fminf(fmaxf(am * (1.0f / 6.0f), 0.001953125f), 448.0f);
                 uint8_t s_fp8 = f32_to_fp8_e4m3(sc);
                 float sc_q = fp8_e4m3_to_f32(s_fp8);
-                float inv_q = (am16 > 0.0f && sc_q > 0.0f) ? (1.0f / sc_q) : 0.0f;
-                uint32_t pk_lo =
-                    static_cast<uint32_t>(f32x2_to_e2m1x2(vals[0] * inv_q, vals[1] * inv_q))
-                  | (static_cast<uint32_t>(f32x2_to_e2m1x2(vals[2] * inv_q, vals[3] * inv_q)) << 8)
-                  | (static_cast<uint32_t>(f32x2_to_e2m1x2(vals[4] * inv_q, vals[5] * inv_q)) << 16)
-                  | (static_cast<uint32_t>(f32x2_to_e2m1x2(vals[6] * inv_q, vals[7] * inv_q)) << 24);
-                uint32_t pk_hi =
-                    static_cast<uint32_t>(f32x2_to_e2m1x2(vals[8] * inv_q, vals[9] * inv_q))
-                  | (static_cast<uint32_t>(f32x2_to_e2m1x2(vals[10] * inv_q, vals[11] * inv_q)) << 8)
-                  | (static_cast<uint32_t>(f32x2_to_e2m1x2(vals[12] * inv_q, vals[13] * inv_q)) << 16)
-                  | (static_cast<uint32_t>(f32x2_to_e2m1x2(vals[14] * inv_q, vals[15] * inv_q)) << 24);
-                uint32_t pk = s_pairs[t_base + t];
-                uint64_t p_tok = static_cast<uint64_t>(pk >> 4) * top_k + (pk & 15u);
-                uint8_t *dst_row = act_fp4 + p_tok * act_row_bytes;
-                *reinterpret_cast<uint2 *>(dst_row + blockIdx.x * 32u + blk16 * 8u) = make_uint2(pk_lo, pk_hi);
-                dst_row[(moe_inter >> 1) + blockIdx.x * 4u + blk16] = s_fp8;
+                float inv_q = (am > 0.0f && sc_q > 0.0f) ? (1.0f / sc_q) : 0.0f;
+                uint32_t b0 = static_cast<uint32_t>(f32x2_to_e2m1x2(v4.x * inv_q, v4.y * inv_q));
+                uint32_t b1 = static_cast<uint32_t>(f32x2_to_e2m1x2(v4.z * inv_q, v4.w * inv_q));
+                uint32_t pair0 = b0 | (b1 << 8);
+                uint32_t pair1 = __shfl_xor_sync(0xFFFFFFFFu, pair0, 1);
+                uint32_t w32 = pair0 | (pair1 << 16);
+                uint32_t w32_hi = __shfl_xor_sync(0xFFFFFFFFu, w32, 2);
+                uint32_t s_u32 = static_cast<uint32_t>(s_fp8);
+                uint32_t s_p1 = __shfl_xor_sync(0xFFFFFFFFu, s_u32, 4);
+                uint32_t s_pair = s_u32 | (s_p1 << 8);
+                uint32_t s_hi = __shfl_xor_sync(0xFFFFFFFFu, s_pair, 8);
+                uint32_t s_all4 = s_pair | (s_hi << 16);
+                if (valid_t && sub4 == 0u) {
+                    uint32_t pk = s_pairs[t_base + t];
+                    uint64_t p_tok = static_cast<uint64_t>(pk >> 4) * top_k + (pk & 15u);
+                    uint8_t *dst_row = act_fp4 + p_tok * act_row_bytes;
+                    *reinterpret_cast<uint2 *>(dst_row + blockIdx.x * 32u + blk16 * 8u) = make_uint2(w32, w32_hi);
+                    if (blk16 == 0u) {
+                        *reinterpret_cast<uint32_t *>(dst_row + (moe_inter >> 1) + blockIdx.x * 4u) = s_all4;
+                    }
+                }
             }
             __syncthreads();
         }
@@ -9545,14 +9536,20 @@ extern "C" __global__ void k_p_moe_add_hc(
 
     uint64_t off = static_cast<uint64_t>(bi) * H + row;
     float total = moe_acc[off];
+    float sh = sh_out[off];
+    float sh_s = sh_scalar[bi];
+    float4 inj = *reinterpret_cast<const float4 *>(inject + static_cast<uint64_t>(bi) * 4u);
+    float *rh = res_hc + static_cast<uint64_t>(bi) * (H * 4u) + row;
+    float r0 = rh[0u * H];
+    float r1 = rh[1u * H];
+    float r2 = rh[2u * H];
+    float r3 = rh[3u * H];
     moe_acc[off] = 0.0f;
-    float b = total + sh_out[off] * sh_scalar[bi];
-    float *rh = res_hc + static_cast<uint64_t>(bi) * (H * 4u);
-    const float *inj = inject + static_cast<uint64_t>(bi) * 4u;
-    rh[0u * H + row] += b * inj[0];
-    rh[1u * H + row] += b * inj[1];
-    rh[2u * H + row] += b * inj[2];
-    rh[3u * H + row] += b * inj[3];
+    float b = fmaf(sh, sh_s, total);
+    rh[0u * H] = fmaf(b, inj.x, r0);
+    rh[1u * H] = fmaf(b, inj.y, r1);
+    rh[2u * H] = fmaf(b, inj.z, r2);
+    rh[3u * H] = fmaf(b, inj.w, r3);
 }
 
 // ---------------------------------------------------------------------------
@@ -13689,21 +13686,22 @@ extern "C" __global__ void k_tc_lora_up_add_r16(
             float *rh = out + static_cast<uint64_t>(c) * (N * 4u) + gm;
             if (full4) {
                 float4 r0 = *reinterpret_cast<const float4 *>(rh + 0u * N);
+                float4 r1 = *reinterpret_cast<const float4 *>(rh + 1u * N);
+                float4 r2 = *reinterpret_cast<const float4 *>(rh + 2u * N);
+                float4 r3 = *reinterpret_cast<const float4 *>(rh + 3u * N);
+
                 r0.x = fmaf(v4.x, inj.x, r0.x); r0.y = fmaf(v4.y, inj.x, r0.y);
                 r0.z = fmaf(v4.z, inj.x, r0.z); r0.w = fmaf(v4.w, inj.x, r0.w);
                 *reinterpret_cast<float4 *>(rh + 0u * N) = r0;
 
-                float4 r1 = *reinterpret_cast<const float4 *>(rh + 1u * N);
                 r1.x = fmaf(v4.x, inj.y, r1.x); r1.y = fmaf(v4.y, inj.y, r1.y);
                 r1.z = fmaf(v4.z, inj.y, r1.z); r1.w = fmaf(v4.w, inj.y, r1.w);
                 *reinterpret_cast<float4 *>(rh + 1u * N) = r1;
 
-                float4 r2 = *reinterpret_cast<const float4 *>(rh + 2u * N);
                 r2.x = fmaf(v4.x, inj.z, r2.x); r2.y = fmaf(v4.y, inj.z, r2.y);
                 r2.z = fmaf(v4.z, inj.z, r2.z); r2.w = fmaf(v4.w, inj.z, r2.w);
                 *reinterpret_cast<float4 *>(rh + 2u * N) = r2;
 
-                float4 r3 = *reinterpret_cast<const float4 *>(rh + 3u * N);
                 r3.x = fmaf(v4.x, inj.w, r3.x); r3.y = fmaf(v4.y, inj.w, r3.y);
                 r3.z = fmaf(v4.z, inj.w, r3.z); r3.w = fmaf(v4.w, inj.w, r3.w);
                 *reinterpret_cast<float4 *>(rh + 3u * N) = r3;
