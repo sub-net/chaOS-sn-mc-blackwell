@@ -22,7 +22,7 @@ use inference::ipc::{
     STEP_MODE_SLOT_CACHE_RESTORE, STEP_MODE_SLOT_PREFILL, STEP_MODE_SLOT_RESET, STEP_MODE_VIS_EXEC,
     STEP_MODE_VIS_STAGE, STEP_MODE_VIS_UPLOAD,
 };
-use inference::nemochonk::MODEL_MAGIC as NEMOCHONK_MODEL_MAGIC;
+use inference::nemochonk::{MODEL_MAGIC as NEMOCHONK_MODEL_MAGIC, NemoChonkHeader};
 use inference::qwen4::format::{
     DF2_NUM_LAYERS, DF2_RING_CAP, DF2_WINDOW, ModelHeader, build_ple_lut, ple_lookup_bf16_bytes,
 };
@@ -187,6 +187,10 @@ pub struct MappedModel {
     engine_kind: EngineKind,
     has_ple: bool,
     spec_draft_len: usize,
+    header_len: usize,
+    hidden_size: usize,
+    vram_file_off: u64,
+    vram_total_bytes: u64,
     ple_lut: [u16; 256],
     embed_bytes: usize,
     pair_bytes: usize,
@@ -229,6 +233,10 @@ impl MappedModel {
             engine_kind: EngineKind::Qwen4,
             has_ple: false,
             spec_draft_len: 0,
+            header_len: 0,
+            hidden_size: 0,
+            vram_file_off: 0,
+            vram_total_bytes: 0,
             ple_lut: [0u16; 256],
             embed_bytes: 0,
             pair_bytes: 0,
@@ -236,32 +244,91 @@ impl MappedModel {
             embed_off: 0,
         };
         if len >= 8 && m.as_bytes()[0..8] == NEMOCHONK_MODEL_MAGIC {
-            return Err(format!(
-                "{} is a CHNC4MX4 NemoChonk model; Phase 2 loader lands next",
-                path.display()
-            ));
-        }
-        let (ple_scale, emb_off, emb_len, ple_off, ple_len, eb, pb, vs, has_ple, spec_draft_len) =
-            match m.header() {
+            let (emb_off, emb_len, vram_off, vram_len, hs, eb, vs) = match m.nc_header() {
                 Some(h) => (
-                    h.ple_weight_scale,
-                    h.embed_tokens_file_off as usize,
-                    (h.vocab_size as usize).saturating_mul(h.embed_bytes()),
-                    h.ple_table_file_off as usize,
-                    (h.ple_table_rows as usize).saturating_mul(h.ple_head_dim()),
+                    h.embed_file_off as usize,
+                    h.embed_total_bytes as usize,
+                    h.vram_file_off,
+                    h.vram_total_bytes,
+                    h.hidden_size as usize,
                     h.embed_bytes(),
-                    h.pair_bytes(),
                     h.vocab_size as usize,
-                    h.ple_table_rows > 0,
-                    if h.dflash2.present != 0 { 7 } else { 0 },
                 ),
                 None => {
                     return Err(format!(
-                        "{} does not contain a valid CHQ4NVF4 or CHNC4MX4 ModelHeader",
+                        "{} does not contain a valid CHNC4MX4 NemoChonkHeader",
                         path.display()
                     ));
                 }
             };
+            if emb_off.saturating_add(emb_len) > len
+                || (vram_off as usize).saturating_add(vram_len as usize) > len
+            {
+                return Err(format!(
+                    "{} is truncated: file len={} < Region A/B end",
+                    path.display(),
+                    len
+                ));
+            }
+            m.engine_kind = EngineKind::NemoChonk;
+            m.has_ple = false;
+            m.spec_draft_len = 0;
+            m.header_len = NemoChonkHeader::SIZE;
+            m.hidden_size = hs;
+            m.vram_file_off = vram_off;
+            m.vram_total_bytes = vram_len;
+            m.embed_bytes = eb;
+            m.pair_bytes = eb;
+            m.vocab_size = vs;
+            m.embed_off = emb_off;
+            if emb_len > 0 {
+                unsafe {
+                    libc::madvise(
+                        m.ptr.add(emb_off) as *mut libc::c_void,
+                        emb_len,
+                        libc::MADV_WILLNEED,
+                    );
+                }
+            }
+            return Ok(m);
+        }
+        let (
+            ple_scale,
+            emb_off,
+            emb_len,
+            ple_off,
+            ple_len,
+            eb,
+            pb,
+            vs,
+            has_ple,
+            spec_draft_len,
+            hidden_size,
+            vram_file_off,
+            vram_total_bytes,
+        ) = match m.header() {
+            Some(h) => (
+                h.ple_weight_scale,
+                h.embed_tokens_file_off as usize,
+                (h.vocab_size as usize).saturating_mul(h.embed_bytes()),
+                h.ple_table_file_off as usize,
+                (h.ple_table_rows as usize).saturating_mul(h.ple_head_dim()),
+                h.embed_bytes(),
+                h.pair_bytes(),
+                h.vocab_size as usize,
+                h.ple_table_rows > 0,
+                if h.dflash2.present != 0 { 7 } else { 0 },
+                h.hidden_size as usize,
+                h.vram_file_off,
+                h.vram_total_bytes,
+            ),
+            None => {
+                return Err(format!(
+                    "{} does not contain a valid CHQ4NVF4 or CHNC4MX4 ModelHeader",
+                    path.display()
+                ));
+            }
+        };
         if emb_off.saturating_add(emb_len) > len || ple_off.saturating_add(ple_len) > len {
             return Err(format!(
                 "{} is truncated: file len={} < embed/ple table end",
@@ -271,6 +338,10 @@ impl MappedModel {
         }
         m.has_ple = has_ple;
         m.spec_draft_len = spec_draft_len;
+        m.header_len = size_of::<ModelHeader>();
+        m.hidden_size = hidden_size;
+        m.vram_file_off = vram_file_off;
+        m.vram_total_bytes = vram_total_bytes;
         m.ple_lut = build_ple_lut(ple_scale);
         m.embed_bytes = eb;
         m.pair_bytes = pb;
@@ -326,34 +397,59 @@ impl MappedModel {
         ModelHeader::from_bytes(self.as_bytes())
     }
 
+    #[inline]
+    pub fn nc_header(&self) -> Option<&NemoChonkHeader> {
+        NemoChonkHeader::from_bytes(self.as_bytes())
+    }
+
+    #[inline]
+    pub const fn header_len(&self) -> usize {
+        self.header_len
+    }
+
+    #[inline]
+    pub const fn hidden_size(&self) -> usize {
+        self.hidden_size
+    }
+
+    #[inline]
+    pub const fn vram_file_off(&self) -> u64 {
+        self.vram_file_off
+    }
+
+    #[inline]
+    pub const fn vram_total_bytes(&self) -> u64 {
+        self.vram_total_bytes
+    }
+
     /// Evict Region A (GDDR7 backbone) from the Linux page cache via `posix_fadvise`
     /// (not `madvise(MADV_DONTNEED)`, which only zaps PTEs on `MAP_SHARED`), then warm
     /// `embed_tokens` + `ple_table` if sufficient host RAM is available.
     pub fn release_backbone_page_cache(&self) {
+        let off = self.vram_file_off;
+        let len = self.vram_total_bytes;
+        if (off as usize).saturating_add(len as usize) <= self.len {
+            unsafe {
+                libc::posix_fadvise(
+                    self.file.as_raw_fd(),
+                    off as libc::off_t,
+                    len as libc::off_t,
+                    libc::POSIX_FADV_DONTNEED,
+                );
+            }
+        }
+        let emb_off = self.embed_off;
+        let emb_len = self.vocab_size.saturating_mul(self.embed_bytes);
+        if emb_len > 0 && emb_off.saturating_add(emb_len) <= self.len {
+            unsafe {
+                libc::madvise(
+                    self.ptr.add(emb_off) as *mut libc::c_void,
+                    emb_len,
+                    libc::MADV_WILLNEED,
+                );
+            }
+        }
         if let Some(hdr) = self.header() {
-            let off = hdr.vram_file_off;
-            let len = hdr.vram_total_bytes;
-            if (off as usize).saturating_add(len as usize) <= self.len {
-                unsafe {
-                    libc::posix_fadvise(
-                        self.file.as_raw_fd(),
-                        off as libc::off_t,
-                        len as libc::off_t,
-                        libc::POSIX_FADV_DONTNEED,
-                    );
-                }
-            }
-            let emb_off = hdr.embed_tokens_file_off as usize;
-            let emb_len = (hdr.vocab_size as usize).saturating_mul(hdr.embed_bytes());
-            if emb_len > 0 && emb_off.saturating_add(emb_len) <= self.len {
-                unsafe {
-                    libc::madvise(
-                        self.ptr.add(emb_off) as *mut libc::c_void,
-                        emb_len,
-                        libc::MADV_WILLNEED,
-                    );
-                }
-            }
             let ple_off = hdr.ple_table_file_off as usize;
             let ple_len = (hdr.ple_table_rows as usize).saturating_mul(hdr.ple_head_dim());
             if ple_len > 0
@@ -453,18 +549,20 @@ impl MappedModel {
         out_embed[0..self.embed_bytes].copy_from_slice(&bytes[emb_off..emb_off + self.embed_bytes]);
     }
 
-    /// Build the `(embed_bf16[H*2 B], ple_bf16[H*2 B])` pair for one token.
+    /// Build the `(embed_bf16, optional ple_bf16)` input row for one token.
     #[inline]
     pub fn fill_token_pair(&self, prev2: u32, prev1: u32, cur_tok: u32, out_pair: &mut [u8]) {
         let bytes = self.as_bytes();
-        let hdr = self.header().expect("validated header");
         let eb = self.embed_bytes;
         let pb = self.pair_bytes;
         let tok = (cur_tok as usize).min(self.vocab_size - 1);
         let emb_off = self.embed_off + tok * eb;
         out_pair[0..eb].copy_from_slice(&bytes[emb_off..emb_off + eb]);
 
-        if self.has_ple && pb > eb {
+        if self.has_ple
+            && pb > eb
+            && let Some(hdr) = self.header()
+        {
             ple_lookup_bf16_bytes(
                 hdr,
                 bytes,
@@ -910,8 +1008,10 @@ impl ShmClient {
             ));
         }
         let bytes = model.as_bytes();
-        let hdr = model.header().ok_or("invalid ModelHeader")?;
-        let hdr_len = size_of::<ModelHeader>();
+        let hdr_len = model.header_len();
+        if hdr_len == 0 {
+            return Err("invalid model header".into());
+        }
         let want_vision: u32 = if vision_safetensors.is_some() { 1 } else { 0 };
 
         // 1. ModelInit
@@ -929,8 +1029,8 @@ impl ShmClient {
             const ASYNC_CHUNK: usize = 7 * 1024 * 1024;
             let use_async = self.len >= BULK_OFFSET + 2 * ASYNC_CHUNK;
             let chunk_cap = if use_async { ASYNC_CHUNK } else { BULK_CHUNK_MAX };
-            let vram_off_file = hdr.vram_file_off;
-            let total = hdr.vram_total_bytes as usize;
+            let vram_off_file = model.vram_file_off();
+            let total = model.vram_total_bytes() as usize;
             model.advise_region_a_sequential(vram_off_file, total as u64);
             let mut off = 0usize;
             let mut chunk_idx = 0usize;
@@ -985,7 +1085,7 @@ impl ShmClient {
             if let Some(vpath) = vision_safetensors {
                 let backend = VisionBackend::from_engine(model.engine_kind())
                     .ok_or_else(|| format!("vision not yet enabled for {}", model.engine_kind().as_str()))?;
-                let vblob = backend.pack_weights_bf16(vpath, hdr.hidden_size as usize)?;
+                let vblob = backend.pack_weights_bf16(vpath, model.hidden_size())?;
                 let tv = Instant::now();
                 let vtotal = vblob.len();
                 let mut voff = 0usize;
@@ -1008,37 +1108,41 @@ impl ShmClient {
             }
         }
 
-        // 3. Finalize pre-recorded 40-layer QMD compute graph
+        // 3. Finalize pre-recorded QMD compute graph
         let fin = self.rpc(MsgType::ModelFinalize, &[], Duration::from_secs(30))?;
         let n_qmds = ReplySlice(fin.payload_slice()).u32_or(0, 0);
-        if hdr.dflash2.present != 0 {
-            let mask_id = hdr.dflash2.mask_token_id;
-            let eb = hdr.embed_bytes();
-            {
-                let bulk = self.bulk_mut(eb);
-                model.fill_embed_only(mask_id, bulk);
+        let mut has_df2 = false;
+        let mut effective_loop = 1u32;
+        if let Some(hdr) = model.header() {
+            if hdr.dflash2.present != 0 {
+                has_df2 = true;
+                let mask_id = hdr.dflash2.mask_token_id;
+                let eb = hdr.embed_bytes();
+                {
+                    let bulk = self.bulk_mut(eb);
+                    model.fill_embed_only(mask_id, bulk);
+                }
+                let mut mp = PayloadWriter::new();
+                mp.u32(mask_id).u32(STEP_MODE_DF_MASK_INIT);
+                let _ = self.rpc(MsgType::TokenStep, mp.as_slice(), Duration::from_secs(10))?;
             }
-            let mut mp = PayloadWriter::new();
-            mp.u32(mask_id).u32(STEP_MODE_DF_MASK_INIT);
-            let _ = self.rpc(MsgType::TokenStep, mp.as_slice(), Duration::from_secs(10))?;
+            if hdr.loop_adapter.present != 0 {
+                effective_loop = if loop_depth == 0 {
+                    hdr.loop_adapter.num_passes
+                } else {
+                    loop_depth.clamp(1, hdr.loop_adapter.num_passes)
+                };
+            }
         }
-        let effective_loop = if hdr.loop_adapter.present != 0 {
-            if loop_depth == 0 {
-                hdr.loop_adapter.num_passes
-            } else {
-                loop_depth.clamp(1, hdr.loop_adapter.num_passes)
-            }
-        } else {
-            1
-        };
         let (cache_slots, eff_max_seq, kv_tok_bytes) =
             self.query_cache_info().unwrap_or((0, max_seq_len, 512));
         self.apply_env_clock_offsets();
         eprintln!(
-            "[load] READY in {:.2}s ({} pre-recorded sm_120a QMDs, dflash2={}, loop_T={}, prefix_slots={}, max_seq={}, kv_row={}B, pf_cap={})",
+            "[load] READY ({}) in {:.2}s ({} pre-recorded sm_120a QMDs, dflash2={}, loop_T={}, prefix_slots={}, max_seq={}, kv_row={}B, pf_cap={})",
+            model.engine_kind().as_str(),
             t0.elapsed().as_secs_f64(),
             n_qmds,
-            hdr.dflash2.present != 0,
+            has_df2,
             effective_loop,
             cache_slots,
             eff_max_seq,

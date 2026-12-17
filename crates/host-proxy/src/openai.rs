@@ -15,7 +15,8 @@ use crate::server::{
     ActiveRequestGuard, ServerState, peer_disconnected, unix_ts, write_error, write_json_response,
 };
 use crate::tokenizer::{
-    ChatDialect, ChatPart, StreamDecoder, TOK_TOOL_CALL_END, TOK_TOOL_CALL_START, Tokenizer,
+    ChatDialect, ChatPart, StreamDecoder, TEKKEN_ARGS, TEKKEN_TOOL_CALLS, TOK_TOOL_CALL_END,
+    TOK_TOOL_CALL_START, Tokenizer,
 };
 
 static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
@@ -66,7 +67,7 @@ enum RawPart {
     ImageUrl { url: String, low_detail: bool },
 }
 
-fn append_assistant_tool_calls(tool_calls: &[Value], out: &mut Vec<RawPart>) {
+fn append_assistant_tool_calls(dialect: ChatDialect, tool_calls: &[Value], out: &mut Vec<RawPart>) {
     for tc in tool_calls {
         let Some(func) = tc.get("function") else {
             continue;
@@ -81,31 +82,41 @@ fn append_assistant_tool_calls(tool_calls: &[Value], out: &mut Vec<RawPart>) {
             Some(v) => v.clone(),
             None => Value::Object(serde_json::Map::new()),
         };
-        let mut body = String::new();
-        body.push_str("\n<function=");
-        body.push_str(name);
-        body.push_str(">\n");
-        if let Value::Object(map) = args_val {
-            for (k, v) in map {
-                body.push_str("<parameter=");
-                body.push_str(&k);
+        match dialect {
+            ChatDialect::MistralV7 => {
+                out.push(RawPart::Special(TEKKEN_TOOL_CALLS));
+                out.push(RawPart::Text(name.to_string()));
+                out.push(RawPart::Special(TEKKEN_ARGS));
+                out.push(RawPart::Text(args_val.to_string()));
+            }
+            ChatDialect::Qwen4 => {
+                let mut body = String::new();
+                body.push_str("\n<function=");
+                body.push_str(name);
                 body.push_str(">\n");
-                match v {
-                    Value::String(s) => body.push_str(&s),
-                    other => body.push_str(&other.to_string()),
+                if let Value::Object(map) = args_val {
+                    for (k, v) in map {
+                        body.push_str("<parameter=");
+                        body.push_str(&k);
+                        body.push_str(">\n");
+                        match v {
+                            Value::String(s) => body.push_str(&s),
+                            other => body.push_str(&other.to_string()),
+                        }
+                        body.push_str("\n</parameter>\n");
+                    }
                 }
-                body.push_str("\n</parameter>\n");
+                body.push_str("</function>\n");
+                out.push(RawPart::Special(TOK_TOOL_CALL_START));
+                out.push(RawPart::Text(body));
+                out.push(RawPart::Special(TOK_TOOL_CALL_END));
+                out.push(RawPart::Text("\n".to_string()));
             }
         }
-        body.push_str("</function>\n");
-        out.push(RawPart::Special(TOK_TOOL_CALL_START));
-        out.push(RawPart::Text(body));
-        out.push(RawPart::Special(TOK_TOOL_CALL_END));
-        out.push(RawPart::Text("\n".to_string()));
     }
 }
 
-fn extract_content_parts(m: &ChatMessage) -> Result<Vec<RawPart>, String> {
+fn extract_content_parts(dialect: ChatDialect, m: &ChatMessage) -> Result<Vec<RawPart>, String> {
     let mut parts = match &m.content {
         Value::String(s) => vec![RawPart::Text(s.clone())],
         Value::Array(arr) => {
@@ -145,7 +156,7 @@ fn extract_content_parts(m: &ChatMessage) -> Result<Vec<RawPart>, String> {
     if let Some(ref tcs) = m.tool_calls
         && !tcs.is_empty()
     {
-        append_assistant_tool_calls(tcs, &mut parts);
+        append_assistant_tool_calls(dialect, tcs, &mut parts);
     }
     Ok(parts)
 }
@@ -295,9 +306,10 @@ fn prepare_chat_job(
         .map(|ts| ts.iter().map(|t| t.to_string()).collect())
         .unwrap_or_default();
 
+    let dialect = state.tokenizer.dialect();
     let mut raw_msgs: Vec<(String, Vec<RawPart>)> = Vec::with_capacity(req.messages.len());
     for m in &req.messages {
-        let parts = extract_content_parts(m).map_err(|e| ("400 Bad Request", e))?;
+        let parts = extract_content_parts(dialect, m).map_err(|e| ("400 Bad Request", e))?;
         raw_msgs.push((m.role.clone(), parts));
     }
     let has_images = raw_msgs
@@ -497,7 +509,7 @@ fn run_completion_stream(
     let mut cache_restore_ms = 0.0f64;
     let mut decode_t0 = Instant::now();
 
-    let mut in_think = prep.enable_thinking;
+    let mut in_think = state.tokenizer.starts_in_think(prep.enable_thinking);
     let mut in_tool_call = false;
     let mut tool_call_buf = String::new();
     let mut streamed_tool_calls = 0usize;
@@ -725,7 +737,10 @@ fn finalize_completion_response(
         let mut sse = SseChunkWriter::new(stream, &prep.req_id, prep.created, &prep.model_id);
         sse.send_final(final_finish, prep.include_usage.then_some(usage_json));
     } else {
-        let (clean_content, tool_calls) = parse_qwen4_tool_calls(&out.full_content);
+        let (clean_content, tool_calls) = match state.tokenizer.dialect() {
+            ChatDialect::Qwen4 => parse_qwen4_tool_calls(&out.full_content),
+            ChatDialect::MistralV7 => parse_mistral_tool_calls(&out.full_content),
+        };
         let final_finish = if !tool_calls.is_empty() && out.finish_reason == "stop" {
             "tool_calls"
         } else {
@@ -918,6 +933,48 @@ fn parse_qwen4_tool_calls(text: &str) -> (String, Vec<Value>) {
                     }
                 }));
                 idx += 1;
+            }
+        }
+    }
+    clean.push_str(rest);
+    (clean.trim().to_string(), calls)
+}
+
+/// Parse Mistral 5 Tekken v15 `[TOOL_CALLS]name[ARGS]{...}` blocks into OpenAI `tool_calls`.
+fn parse_mistral_tool_calls(text: &str) -> (String, Vec<Value>) {
+    let mut calls = Vec::new();
+    let mut clean = String::new();
+    let mut rest = text;
+    let mut idx = 0usize;
+
+    while let Some(start) = rest.find("[TOOL_CALLS]") {
+        clean.push_str(&rest[..start]);
+        let after = &rest[start + "[TOOL_CALLS]".len()..];
+        let Some(args_pos) = after.find("[ARGS]") else {
+            clean.push_str(&rest[start..]);
+            return (clean.trim().to_string(), calls);
+        };
+        let fn_name = after[..args_pos].trim();
+        let after_args = &after[args_pos + "[ARGS]".len()..];
+        // Parse the single JSON object immediately following `[ARGS]`.
+        let mut de = serde_json::Deserializer::from_str(after_args).into_iter::<Value>();
+        match de.next() {
+            Some(Ok(val)) => {
+                let consumed = de.byte_offset();
+                calls.push(json!({
+                    "id": format!("call_chaos_{idx}"),
+                    "type": "function",
+                    "function": {
+                        "name": fn_name,
+                        "arguments": val.to_string(),
+                    }
+                }));
+                idx += 1;
+                rest = &after_args[consumed..];
+            }
+            _ => {
+                clean.push_str(&rest[start..]);
+                return (clean.trim().to_string(), calls);
             }
         }
     }

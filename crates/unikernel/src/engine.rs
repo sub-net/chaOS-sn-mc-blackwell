@@ -70,7 +70,7 @@ impl ActiveEngine {
     pub fn embed_bytes(&self) -> usize {
         match self {
             Self::Qwen4(e) => e.embed_bytes(),
-            Self::NemoChonk(_) => 0,
+            Self::NemoChonk(e) => e.embed_bytes(),
         }
     }
 
@@ -78,7 +78,7 @@ impl ActiveEngine {
     pub fn pair_bytes(&self) -> usize {
         match self {
             Self::Qwen4(e) => e.pair_bytes(),
-            Self::NemoChonk(_) => 0,
+            Self::NemoChonk(e) => e.pair_bytes(),
         }
     }
 
@@ -101,7 +101,7 @@ impl ActiveEngine {
     pub fn cache_info(&self) -> (u32, u32, u32, u32, u32, u32, u32) {
         match self {
             Self::Qwen4(e) => e.cache_info(),
-            Self::NemoChonk(_) => (0, DEFAULT_MAX_SEQ_LEN, 0, DEFAULT_MAX_SEQ_LEN, 1, 0, 0),
+            Self::NemoChonk(e) => e.cache_info(),
         }
     }
 
@@ -126,7 +126,15 @@ impl ActiveEngine {
                 requested_loop_depth,
                 want_vision,
             ),
-            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+            Self::NemoChonk(e) => e.init_model(
+                bar0,
+                bar1,
+                dma,
+                hdr_bytes,
+                requested_max_seq,
+                requested_loop_depth,
+                want_vision,
+            ),
         }
     }
 
@@ -139,7 +147,7 @@ impl ActiveEngine {
     ) -> Result<(), ExecError> {
         match self {
             Self::Qwen4(e) => e.upload_weight_chunk(bar0, bar1, vram_off, bytes),
-            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+            Self::NemoChonk(e) => e.upload_weight_chunk(bar0, bar1, vram_off, bytes),
         }
     }
 
@@ -153,7 +161,7 @@ impl ActiveEngine {
     ) -> Result<(), ExecError> {
         match self {
             Self::Qwen4(e) => e.upload_weight_chunk_async(bar0, bar1, slot, vram_off, bytes),
-            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+            Self::NemoChonk(e) => e.upload_weight_chunk_async(bar0, bar1, slot, vram_off, bytes),
         }
     }
 
@@ -164,7 +172,7 @@ impl ActiveEngine {
     ) -> Result<usize, ExecError> {
         match self {
             Self::Qwen4(e) => e.finalize_graph(bar0, bar1),
-            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+            Self::NemoChonk(e) => e.finalize_graph(bar0, bar1),
         }
     }
 
@@ -178,7 +186,7 @@ impl ActiveEngine {
     ) -> Result<(), ExecError> {
         match self {
             Self::Qwen4(e) => e.reset_session(bar0, bar1, temp, seed, req_loop_depth),
-            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+            Self::NemoChonk(e) => e.reset_session(bar0, bar1, temp, seed, req_loop_depth),
         }
     }
 
@@ -230,7 +238,9 @@ impl ActiveEngine {
     ) -> Result<(u32, u64), ExecError> {
         match self {
             Self::Qwen4(e) => e.save_prefix_slot_from_active(bar0, bar1, slot_id, active_slot_id),
-            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+            Self::NemoChonk(e) => {
+                e.save_prefix_slot_from_active(bar0, bar1, slot_id, active_slot_id)
+            }
         }
     }
 
@@ -245,7 +255,9 @@ impl ActiveEngine {
     ) -> Result<(u32, u64), ExecError> {
         match self {
             Self::Qwen4(e) => e.restore_prefix_slot(bar0, bar1, slot_id, temp, seed, req_loop_depth),
-            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+            Self::NemoChonk(e) => {
+                e.restore_prefix_slot(bar0, bar1, slot_id, temp, seed, req_loop_depth)
+            }
         }
     }
 
@@ -303,7 +315,7 @@ impl ActiveEngine {
     pub fn evict_prefix_slot(&mut self, slot_id: u32) -> Result<u32, ExecError> {
         match self {
             Self::Qwen4(e) => e.evict_prefix_slot(slot_id),
-            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+            Self::NemoChonk(e) => e.evict_prefix_slot(slot_id),
         }
     }
 
@@ -350,6 +362,9 @@ impl ActiveEngine {
     ) -> Result<(), ExecError> {
         match self {
             Self::Qwen4(e) => e.reset_active_slot(bar0, bar1, slot_id, temp, seed, req_loop_depth),
+            Self::NemoChonk(e) if slot_id == 0 => {
+                e.reset_session(bar0, bar1, temp, seed, req_loop_depth)
+            }
             Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
         }
     }
@@ -375,6 +390,9 @@ impl ActiveEngine {
                 seed,
                 req_loop_depth,
             ),
+            Self::NemoChonk(e) if active_slot_id == 0 => {
+                e.restore_prefix_slot(bar0, bar1, cache_slot_id, temp, seed, req_loop_depth)
+            }
             Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
         }
     }
@@ -405,6 +423,9 @@ impl ActiveEngine {
         match self {
             Self::Qwen4(e) => {
                 e.step_slot_prefill(bar0, bar1, slot_id, pairs_bytes, token_count, want_sample)
+            }
+            Self::NemoChonk(e) if slot_id == 0 => {
+                e.step_tokens(bar0, bar1, pairs_bytes, token_count, want_sample)
             }
             Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
         }
@@ -465,7 +486,7 @@ impl ActiveEngine {
     ) -> Result<(), ExecError> {
         match self {
             Self::Qwen4(e) => e.stage_pf_pairs(bar0, bar1, tok_off, tok_count, pairs_bytes),
-            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+            Self::NemoChonk(e) => e.stage_pf_pairs(bar0, bar1, tok_off, tok_count, pairs_bytes),
         }
     }
 
@@ -479,7 +500,7 @@ impl ActiveEngine {
     ) -> Result<u64, ExecError> {
         match self {
             Self::Qwen4(e) => e.exec_pf_large(bar0, bar1, tok_count, skip_df_commit, slot_id),
-            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+            Self::NemoChonk(e) => e.exec_pf_large(bar0, bar1, tok_count, skip_df_commit, slot_id),
         }
     }
 
@@ -547,7 +568,7 @@ impl ActiveEngine {
     ) -> Result<(u32, u64), ExecError> {
         match self {
             Self::Qwen4(e) => e.step_tokens(bar0, bar1, pairs_bytes, token_count, want_sample),
-            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+            Self::NemoChonk(e) => e.step_tokens(bar0, bar1, pairs_bytes, token_count, want_sample),
         }
     }
 

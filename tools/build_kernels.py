@@ -153,8 +153,32 @@ QWEN4_KERNEL_NAMES = [
     "k_df_hidraft_xfer",
 ]
 
-# Phase 2 NemoChonk kernel table (populated alongside `kernels/nemochonk_sm120a.cu`).
-NEMOCHONK_KERNEL_NAMES: list[str] = []
+# Canonical NemoChonk kernel order — MUST match `NcKernelId` in `crates/inference/src/nemochonk.rs`.
+NEMOCHONK_KERNEL_NAMES: list[str] = [
+    "k_nc_init_wide",
+    "k_nc_wide_read_norm",
+    "k_nc_wide_write",
+    "k_nc_bf16_matvec",
+    "k_nc_bf16_gemm",
+    "k_nc_clamped_relu2",
+    "k_nc_gdp_conv_silu",
+    "k_nc_gdp_recur",
+    "k_nc_gdp_gated_norm",
+    "k_nc_layernorm",
+    "k_nc_dsa_store_fp8",
+    "k_nc_dsa_index_score",
+    "k_nc_dsa_topk2048",
+    "k_nc_dsa_mqa_attn",
+    "k_nc_moe_router_topk10",
+    "k_nc_moe_group_csr",
+    "k_nc_moe_mxfp4_up_decode",
+    "k_nc_moe_mxfp4_down_mix_decode",
+    "k_nc_moe_mxfp4_up_batch",
+    "k_nc_moe_mxfp4_down_batch",
+    "k_nc_moe_mix_norm_batch",
+    "k_nc_lm_head_sample1",
+    "k_nc_lm_head_sample2",
+]
 
 KERNEL_NAMES = QWEN4_KERNEL_NAMES
 
