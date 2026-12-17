@@ -19,6 +19,13 @@ QEMU_PID=""
 cleanup() {
     if [[ -n "$QEMU_PID" ]] && kill -0 "$QEMU_PID" 2>/dev/null; then
         kill "$QEMU_PID" 2>/dev/null || true
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            kill -0 "$QEMU_PID" 2>/dev/null || break
+            sleep 0.2
+        done
+        if kill -0 "$QEMU_PID" 2>/dev/null; then
+            kill -9 "$QEMU_PID" 2>/dev/null || true
+        fi
         wait "$QEMU_PID" 2>/dev/null || true
     fi
     rm -rf "$WORK_DIR" "$SHM_PATH"
@@ -69,8 +76,8 @@ if ! kill -0 "$QEMU_PID" 2>/dev/null; then
 fi
 
 echo "[4/4] Running host-proxy ping-pong over $SHM_PATH..."
-"$HOST_PROXY" ping --shm "$SHM_PATH" --count 5 --timeout-ms 15000
-"$HOST_PROXY" shutdown --shm "$SHM_PATH" --timeout-ms 5000
+timeout --kill-after=5s 30s "$HOST_PROXY" ping --shm "$SHM_PATH" --count 5 --timeout-ms 15000
+timeout --kill-after=5s 15s "$HOST_PROXY" shutdown --shm "$SHM_PATH" --timeout-ms 5000
 
 sleep 0.2
 echo "--- COM1 serial log ---"

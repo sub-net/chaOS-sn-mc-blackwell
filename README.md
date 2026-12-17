@@ -4,36 +4,38 @@ Bare-metal Ring-0 Rust LLM and vision inference engine for **Qwen4-35B-A3B NVFP4
 
 No Linux guest OS. No NVIDIA kernel module inside the VM. No CUDA runtime. No Python at serving time.
 
-## Measured Blackwell Performance (`v0.9.42`)
+## Measured Blackwell Performance (`v0.9.43`)
 
 ### 1. NVIDIA RTX 5090 (`32 GiB`, `450 W` TGP cap): `Qwen4-35B-A3B` (`40L / 2048H / 256E / K=8` + `DFlash2 Turbo` + `Looped T=3`)
 
 Single RTX 5090 via PCIe VFIO passthrough (`10,880` SKED hardware-chained `sm_120a` QMDs with QMD v5.0 PDL latches, `CWD_MEMBAR_TASK_CHASING`, `PROGRAM_PREFETCH`, and `c[0x0]` `PREFETCH_PRE`; `124` zero-spill kernels with strict PDL SASS auditing; PagedKV `~783K` token full pool / `~1,410K` T1 across `8` batch slots and `16` COW prefix slots; `PfCap=2048`; Ring-0 ViT vision; live Ring-0 GSP-RM telemetry and Prometheus `/metrics`; exact math `347*829=287663`, `77.1K` cold/warm 5-needle recall `5/5`, concurrent `B=4` `4/4`, and `0` post-boot faults):
 
-| Workload | `v0.9.0` | **`v0.9.42` (Live)** | Gain / Notes |
+| Workload | `v0.9.0` | **`v0.9.43` (Live)** | Gain / Notes |
 | --- | ---: | ---: | --- |
-| TC Prefill `B=2048` Chunk | `9,925 tok/s` (`206.3 ms`) | **`13,681 tok/s` (`149.7 ms`)** | **`+37.8%` (`-56.6 ms`)**, first sub-150 ms prefill |
-| GPU Profile `pf16` / `ver8` (`T=3`) | `24.92` / `14.17 ms` | **`19.99`** / **`12.60 ms`** | **`-19.8%` `pf16` / `-11.1%` `ver8`** (`dec1`: `6.15 ms`, `162 tok/s`) |
-| GPU Profile `T=1` Dual (`dec1` / `ver8`) | `3.84` / `7.87 ms` | **`3.59`** / **`7.19 ms`** | **`278 tok/s`** raw `T=1` decode (`-8.6%` `ver8`) |
-| DFlash2 Draft / Commit Tail | `920` / `197 us` | **`489`** / **`138 us`** | **`-46.8%` draft / `-29.9%` commit** |
+| TC Prefill `B=2048` Chunk | `9,925 tok/s` (`206.3 ms`) | **`13,758 tok/s` (`148.9 ms`)** | **`+38.6%` (`-57.4 ms`)**, sub-150 ms prefill |
+| GPU Profile `pf16` / `ver8` (`T=3`) | `24.92` / `14.17 ms` | **`18.60`** / **`11.14 ms`** | **`-25.4%` `pf16` / `-21.4%` `ver8`** (`dec1`: `6.14 ms`, `162 tok/s`) |
+| GPU Profile `T=1` Dual (`dec1` / `ver8`) | `3.84` / `7.87 ms` | **`3.60`** / **`6.32 ms`** | **`277 tok/s`** raw `T=1` decode (**`-19.7%` `ver8`**) |
+| DFlash2 Draft / Commit Tail | `920` / `197 us` | **`488`** / **`137 us`** | **`-47.0%` draft / `-30.5%` commit** |
 | Ring-0 ViT (`512x512`, `1024 -> 256 tok`) | N/A | **`18.8 ms`** | Bare-metal GB202 vision encoder (`vis=true`) |
-| `77.1K` Context 5-Needle Recall | N/A | **`5/5` (`13.14 s` cold / `0.19 s` warm)** | Exact math `287663`, concurrent `B=4` `4/4`, `0` faults |
+| `77.1K` Context 5-Needle Recall | N/A | **`5/5` (`13.22 s` cold / `0.34 s` warm)** | Exact math `287663`, concurrent `B=4` `4/4`, `0` faults |
 
 ### 2. NVIDIA RTX PRO 6000 (`96 GiB`, `450 W` TGP cap): `Qwen3.8-Flash-Next` (`48L / 2560H / 512E / K=10` + `DFlash2 Turbo` + `Looped T=2` + `r=16` LoRA)
 
 Single RTX PRO 6000 via PCIe VFIO passthrough running side-by-side with the RTX 5090 in a dual-GPU pure Ring-0 host (`11,878` SKED-chained `sm_120a` QMDs, `124` zero-spill kernels, PagedKV `~2,379K` token full pool / `~3,172K` T1 with `524K` max sequence length across `8` batch slots and `16` COW prefix slots, `PfCap=4096`, `24` `r=16` LoRA layers, `108` load-time NVFP4 GDN projections, Ring-0 ViT vision, live Ring-0 GSP-RM telemetry and `/metrics`, `0` post-boot faults):
 
-| Workload | `v0.9.0` | **`v0.9.42` (Live)** | Gain / Notes |
+| Workload | `v0.9.0` | **`v0.9.43` (Live)** | Gain / Notes |
 | --- | ---: | ---: | --- |
-| TC Prefill `B=4096` Chunk | `5,494 tok/s` (`745.5 ms`) | **`9,578 tok/s` (`427.6 ms`)** | **`+74.3%` (`-317.9 ms`)** (`9,536 tok/s` at `67.8 C` warm die) |
-| `pf_large 1L` MoE / GDN Recur | `>2,800` / `>650 us` | **`1,999`** / **`253 us`** | First sub-2 ms 1L MoE (`512E/K=10`), `-37.2%` GDN recur |
-| GPU Profile `T=2` (`dec1` / `pf16` / `ver8`) | N/A (`T=1` only) | **`8.24`** / **`26.80`** / **`17.55 ms`** | `121 tok/s` raw `T=2` decode with 24 `r=16` LoRA layers |
-| GPU Profile `T=1` Dual (`dec1` / `ver8`) | `6.5+` / `13.06 ms` | **`5.87`** / **`12.79 ms`** | **`170 tok/s`** raw `T=1` decode |
-| DFlash2 Draft / Commit Tail | `1,240` / `210 us` | **`628`** / **`192 us`** | **`-49.4%` draft** (`25` projections rounded INT8->NVFP4) |
-| Ring-0 ViT (`512x512`, `1024 -> 256 tok`) | N/A | **`17.4 ms`** | Bare-metal GB202 vision encoder (`vis=true`) |
-| `77.1K` Context 5-Needle Recall | N/A | **`5/5` (`15.74 s` cold / `0.36 s` warm)** | Exact math `287663`, concurrent `B=4` `4/4`, `0` faults |
+| TC Prefill `B=4096` Chunk | `5,494 tok/s` (`745.5 ms`) | **`9,690 tok/s` (`422.7 ms`)** | **`+76.4%` (`-322.8 ms`)** |
+| `pf_large 1L` MoE / GDN Recur | `>2,800` / `>650 us` | **`1,937`** / **`252 us`** | Sub-2 ms 1L MoE (`512E/K=10`), `-37.2%` GDN recur |
+| GPU Profile `T=2` (`dec1` / `pf16` / `ver8`) | N/A (`T=1` only) | **`8.22`** / **`24.21`** / **`14.81 ms`** | `121 tok/s` raw `T=2` decode (`-15.6%` `ver8` in `v0.9.43`) |
+| GPU Profile `T=1` Dual (`dec1` / `ver8`) | `6.5+` / `13.06 ms` | **`5.87`** / **`10.65 ms`** | **`170 tok/s`** raw `T=1` decode (**`-18.5%` `ver8`**) |
+| DFlash2 Draft / Commit Tail | `1,240` / `210 us` | **`634`** / **`192 us`** | **`-48.9%` draft** (`25` projections rounded INT8->NVFP4) |
+| Ring-0 ViT (`512x512`, `1024 -> 256 tok`) | N/A | **`17.3 ms`** | Bare-metal GB202 vision encoder (`vis=true`) |
+| `77.1K` Context 5-Needle Recall | N/A | **`5/5` (`15.54 s` cold / `0.31 s` warm)** | Exact math `287663`, concurrent `B=4` `4/4`, `0` faults |
 
 ### Native `sm_120a` Blackwell Optimizations (`124` Zero-Spill Kernels)
+
+- **512-Thread Parallel MoE CSR Scan (`v0.9.43`):** Replace the 4 serial `tid==0` expert loops in `k_p_moe_group_csr` (`39` regs, `-14.9%` SASS) with a 2-barrier warp-shuffle bit-packed prefix sum and parallel 3-tier LPT tile emit, cutting `ver8` by **`-11.6%` (`-1.46 ms`)** on RTX 5090 and **`-15.6%` (`-2.74 ms`)** on RTX PRO 6000 (`pf16` `-7.0%` / `-9.7%`).
 
 - **Zero-Conversion `cp.async` GDN Recurrence and 3-CTA/SM GDN Out (`v0.9.37`, `v0.9.41`):** Factor `exp(g)` into the FP32 `O_inter` epilogue and `exp(g_last - g)` into `s_v_T` to eliminate `16,384` BF16 conversions per 64-token chunk (`>1M` per head at `B=4096`) and stream `W`, `Q`, and `K` via `cp_async_ca_16` (`-39.1%` on RTX 5090 with 3-barrier ping-pong, `-37.2%` on RTX PRO 6000). Shrink `k_p_gdn_chunk64_out` smem to `33.3 KiB` (`3` CTAs/SM, `-50.5%` on PRO 6000) and remove transpose passes from `k_p_gdn_chunk64_prep` (`-21.6%`).
 - **128-Thread MoE NVFP4 Scales, 4-Lane `LDS.128` Epilogue, and `BK=64` BF16 GEMM (`v0.9.39` to `v0.9.42`):** Replace divergent 4-iteration serial scale loads in `k_p_moe_nvfp4_{gate_up,down_acc}` with 1-step 128-thread parallel loads and a 4-lane `float4` `LDS.128` epilogue with coalesced `uint32_t` scale stores (cutting `pf_large 1L moe` below `2 ms` on PRO 6000). Issue all 4 `res_hc` stream loads upfront for 4x HBM3e MLP across `k_pf_nvfp4_gemm`, `k_tc_i8_gemm`, `k_tc_lora_up_add_r16`, and `k_p_moe_add_hc`, and widen `k_tc_bf16_gemm` to `BK=64` (`50%` fewer CTA barriers).

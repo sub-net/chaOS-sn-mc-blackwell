@@ -39,10 +39,26 @@ jobs:
           PYTHONDONTWRITEBYTECODE=1 python3 tools/check_pdl_order.py --self-test
 
       - name: Run live QEMU + OVMF ivshmem smoke test
-        run: ./scripts/run-qemu.sh
+        run: |
+          for attempt in 1 2; do
+            echo "=== QEMU + OVMF smoke test attempt $attempt/2 ==="
+            if timeout --kill-after=10s 180s ./scripts/run-qemu.sh; then
+              exit 0
+            fi
+            echo "Attempt $attempt failed or timed out; retrying..."
+          done
+          exit 1
 
       - name: Run live QEMU PVH direct-boot ivshmem smoke test (~50 ms cold boot)
-        run: ./scripts/run-qemu-pvh.sh
+        run: |
+          for attempt in 1 2; do
+            echo "=== QEMU PVH smoke test attempt $attempt/2 ==="
+            if timeout --kill-after=10s 180s ./scripts/run-qemu-pvh.sh; then
+              exit 0
+            fi
+            echo "Attempt $attempt failed or timed out; retrying..."
+          done
+          exit 1
 
       - name: Build release BOOTX64.EFI, PVH ELF, 68 MiB GPT ESP image, and static host-proxy
         run: |

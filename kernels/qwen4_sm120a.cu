@@ -8944,8 +8944,13 @@ extern "C" __global__ void k_p_moe_group_csr(
     pdl_wait();
     __shared__ uint32_t s_cnt[512];
     __shared__ uint32_t s_cur[512];
+    __shared__ uint32_t s_wsum_c[16];
+    __shared__ uint32_t s_wsum_p[16];
+    __shared__ uint32_t s_tot_p;
 
     uint32_t tid = threadIdx.x;
+    uint32_t warp = tid >> 5;
+    uint32_t lane = tid & 31u;
     uint32_t B = *batch_ptr;
     uint32_t total = B * top_k;
 
@@ -8958,51 +8963,90 @@ extern "C" __global__ void k_p_moe_group_csr(
     }
     __syncthreads();
 
-    if (tid == 0u) {
-        uint32_t run = 0u;
-        for (uint32_t e = 0u; e < num_experts; ++e) {
-            s_cur[e] = run;
-            run += s_cnt[e];
+    // 512-thread parallel prefix-sum (token offsets + bit-packed 3-tier LPT tile counts)
+    // and parallel tile emission across all active experts (replaces 4 x 512 serial tid==0 loops).
+    uint32_t c = (tid < num_experts) ? s_cnt[tid] : 0u;
+    uint32_t n_full = c >> 7;
+    uint32_t rem = c & 127u;
+    uint32_t n0 = n_full + ((rem > 64u) ? 1u : 0u);
+    uint32_t n1 = (rem > 32u && rem <= 64u) ? 1u : 0u;
+    uint32_t n2 = (rem > 0u && rem <= 32u) ? 1u : 0u;
+    uint32_t np = n0 | (n1 << 11) | (n2 << 21);
+
+    uint32_t xc = c;
+    uint32_t xp = np;
+    #pragma unroll
+    for (uint32_t off = 1u; off < 32u; off <<= 1) {
+        uint32_t uc = __shfl_up_sync(0xFFFFFFFFu, xc, off);
+        uint32_t up = __shfl_up_sync(0xFFFFFFFFu, xp, off);
+        if (lane >= off) {
+            xc += uc;
+            xp += up;
         }
-        // LPT 3-tier tile emission: heavy (>64 tok) first, medium (33..64) second, light (1..32) last
-        // so long tiles launch in early waves and tail waves have minimal straggler overhang.
-        uint32_t n_tiles = 0u;
-        for (uint32_t e = 0u; e < num_experts; ++e) {
-            uint32_t c = s_cnt[e];
-            uint32_t off = s_cur[e];
-            uint32_t n_full = c >> 7;
-            for (uint32_t f = 0u; f < n_full; ++f) {
-                exp_offsets[n_tiles] = off;
-                active_ids[n_tiles] = (e << 16) | 128u;
-                n_tiles += 1u;
-                off += 128u;
-            }
-            uint32_t rem = c & 127u;
-            if (rem > 64u) {
-                exp_offsets[n_tiles] = off;
-                active_ids[n_tiles] = (e << 16) | rem;
-                n_tiles += 1u;
-            }
-        }
-        for (uint32_t e = 0u; e < num_experts; ++e) {
-            uint32_t c = s_cnt[e];
-            uint32_t rem = c & 127u;
-            if (rem > 32u && rem <= 64u) {
-                exp_offsets[n_tiles] = s_cur[e] + (c & ~127u);
-                active_ids[n_tiles] = (e << 16) | rem;
-                n_tiles += 1u;
-            }
-        }
-        for (uint32_t e = 0u; e < num_experts; ++e) {
-            uint32_t c = s_cnt[e];
-            uint32_t rem = c & 127u;
-            if (rem > 0u && rem <= 32u) {
-                exp_offsets[n_tiles] = s_cur[e] + (c & ~127u);
-                active_ids[n_tiles] = (e << 16) | rem;
-                n_tiles += 1u;
+    }
+    if (lane == 31u) {
+        s_wsum_c[warp] = xc;
+        s_wsum_p[warp] = xp;
+    }
+    __syncthreads();
+
+    if (warp == 0u) {
+        uint32_t wc_v = (lane < 16u) ? s_wsum_c[lane] : 0u;
+        uint32_t wp_v = (lane < 16u) ? s_wsum_p[lane] : 0u;
+        uint32_t wc = wc_v;
+        uint32_t wp = wp_v;
+        #pragma unroll
+        for (uint32_t off = 1u; off < 16u; off <<= 1) {
+            uint32_t uc = __shfl_up_sync(0xFFFFFFFFu, wc, off);
+            uint32_t up = __shfl_up_sync(0xFFFFFFFFu, wp, off);
+            if (lane >= off) {
+                wc += uc;
+                wp += up;
             }
         }
-        *active_cnt = n_tiles;
+        if (lane < 16u) {
+            s_wsum_c[lane] = wc - wc_v;
+            s_wsum_p[lane] = wp - wp_v;
+        }
+        if (lane == 15u) {
+            s_tot_p = wp;
+        }
+    }
+    __syncthreads();
+
+    if (tid < num_experts) {
+        uint32_t base_cur = (xc - c) + s_wsum_c[warp];
+        s_cur[tid] = base_cur;
+        uint32_t base_p = (xp - np) + s_wsum_p[warp];
+        uint32_t tot_p = s_tot_p;
+        uint32_t tot0 = tot_p & 0x7FFu;
+        uint32_t tot1 = (tot_p >> 11) & 0x3FFu;
+        uint32_t tot2 = (tot_p >> 21) & 0x3FFu;
+        if (tid == 0u) {
+            *active_cnt = tot0 + tot1 + tot2;
+        }
+        uint32_t t0 = base_p & 0x7FFu;
+        uint32_t off = base_cur;
+        for (uint32_t f = 0u; f < n_full; ++f) {
+            exp_offsets[t0] = off;
+            active_ids[t0] = (tid << 16) | 128u;
+            t0 += 1u;
+            off += 128u;
+        }
+        if (rem > 64u) {
+            exp_offsets[t0] = off;
+            active_ids[t0] = (tid << 16) | rem;
+        }
+        if (n1 != 0u) {
+            uint32_t t1 = tot0 + ((base_p >> 11) & 0x3FFu);
+            exp_offsets[t1] = base_cur + (c & ~127u);
+            active_ids[t1] = (tid << 16) | rem;
+        }
+        if (n2 != 0u) {
+            uint32_t t2 = tot0 + tot1 + ((base_p >> 21) & 0x3FFu);
+            exp_offsets[t2] = base_cur + (c & ~127u);
+            active_ids[t2] = (tid << 16) | rem;
+        }
     }
     __syncthreads();
 
