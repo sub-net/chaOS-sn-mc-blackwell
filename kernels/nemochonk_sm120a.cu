@@ -1362,13 +1362,13 @@ extern "C" __global__ void __launch_bounds__(512, 2) k_nc_dsa_mqa_splitk(
         __syncthreads();
     }
 
-    float* dst = split_out + (((size_t)r * n_splits + sp) * 16u + head) * 258u;
+    float* dst = split_out + (((size_t)r * n_splits + sp) * 16u + head) * 260u;
     if (lane == 0u) {
         dst[0] = m_i;
         dst[1] = l_i;
     }
-    *reinterpret_cast<float4*>(dst + 2u + lane * 4u) = make_float4(o0x, o0y, o0z, o0w);
-    *reinterpret_cast<float4*>(dst + 130u + lane * 4u) = make_float4(o1x, o1y, o1z, o1w);
+    *reinterpret_cast<float4*>(dst + 4u + lane * 4u) = make_float4(o0x, o0y, o0z, o0w);
+    *reinterpret_cast<float4*>(dst + 132u + lane * 4u) = make_float4(o1x, o1y, o1z, o1w);
 }
 
 // ---------------------------------------------------------------------------
@@ -1393,7 +1393,7 @@ extern "C" __global__ void k_nc_dsa_mqa_reduce(
     __shared__ float s_inv_l;
 
     if (d < n_splits) {
-        const float* sp = split_in + (((size_t)r * n_splits + d) * 16u + head) * 258u;
+        const float* sp = split_in + (((size_t)r * n_splits + d) * 16u + head) * 260u;
         s_m[d] = sp[0];
         s_l[d] = sp[1];
     }
@@ -1413,8 +1413,8 @@ extern "C" __global__ void k_nc_dsa_mqa_reduce(
     for (uint32_t sp = 0; sp < n_splits; ++sp) {
         const float w = s_w[sp];
         if (w > 0.0f) {
-            const float* sp_ptr = split_in + (((size_t)r * n_splits + sp) * 16u + head) * 258u;
-            acc = fmaf(w, sp_ptr[2u + d], acc);
+            const float* sp_ptr = split_in + (((size_t)r * n_splits + sp) * 16u + head) * 260u;
+            acc = fmaf(w, sp_ptr[4u + d], acc);
         }
     }
     y_out[((size_t)r * 16u + head) * 256u + d] = acc * s_inv_l;
