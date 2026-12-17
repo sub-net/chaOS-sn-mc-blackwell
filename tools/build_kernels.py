@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Compile clean-room Qwen4 sm_120a CUDA kernels into a Ring-0 chaOS kernel bundle.
+"""Compile clean-room sm_120a CUDA kernels into a Ring-0 chaOS kernel bundle.
 
-Produces `qwen4_kernels.bin` (magic `CHQ4KERN`) containing aligned SASS `.text.*`
-blobs + exact register counts, static shared-memory bytes, and barrier counts
-parsed directly from the `nvcc -arch=sm_120a -cubin` ELF64 output.
+Produces `qwen4_kernels.bin` (magic `CHQ4KERN`) or `nemochonk_kernels.bin`
+(magic `CHNCKERN`) containing aligned SASS `.text.*` blobs + exact register
+counts, static shared-memory bytes, and barrier counts parsed directly from the
+`nvcc -arch=sm_120a -cubin` ELF64 output.
 
 Usage:
     python3 build_kernels.py --src kernels/qwen4_sm120a.cu --out qwen4_kernels.bin
+    python3 build_kernels.py --target nemochonk --src kernels/nemochonk_sm120a.cu --out nemochonk_kernels.bin
 """
 
 import argparse
@@ -23,8 +25,8 @@ import check_pdl_order
 MAGIC = b"CHQ4KERN"
 VERSION = 1
 
-# Canonical kernel order — MUST match `KernelId` enum in `crates/inference/src/kernels.rs`.
-KERNEL_NAMES = [
+# Canonical Qwen4 kernel order — MUST match `KernelId` enum in `crates/inference/src/qwen4/kernels.rs`.
+QWEN4_KERNEL_NAMES = [
     "k_init_res_hc",
     "k_bf16_to_f32",
     "k_hc_norm",
@@ -151,6 +153,26 @@ KERNEL_NAMES = [
     "k_df_hidraft_xfer",
 ]
 
+# Phase 2 NemoChonk kernel table (populated alongside `kernels/nemochonk_sm120a.cu`).
+NEMOCHONK_KERNEL_NAMES: list[str] = []
+
+KERNEL_NAMES = QWEN4_KERNEL_NAMES
+
+TARGETS = {
+    "qwen4": {
+        "magic": b"CHQ4KERN",
+        "version": 1,
+        "kernels": QWEN4_KERNEL_NAMES,
+        "cubin": "qwen4.cubin",
+    },
+    "nemochonk": {
+        "magic": b"CHNCKERN",
+        "version": 1,
+        "kernels": NEMOCHONK_KERNEL_NAMES,
+        "cubin": "nemochonk.cubin",
+    },
+}
+
 
 def parse_elf64_sections(elf: bytes) -> dict[str, tuple[int, int, int, int]]:
     """Return {section_name: (sh_offset, sh_size, sh_info, sh_flags)}."""
@@ -172,7 +194,9 @@ def parse_elf64_sections(elf: bytes) -> dict[str, tuple[int, int, int, int]]:
     return out
 
 
-def inspect_metadata(ptxas_log: str, cuobjdump: str, cubin_path: str) -> tuple[dict[str, dict], str]:
+def inspect_metadata(
+    ptxas_log: str, cuobjdump: str, cubin_path: str, kernel_names: list[str]
+) -> tuple[dict[str, dict], str]:
     """Parse ptxas -v output + cuobjdump -sass to verify zero relocations/calls/cmem."""
     sass_out = subprocess.check_output(
         [cuobjdump, "-sass", cubin_path], text=True, stderr=subprocess.STDOUT
@@ -180,7 +204,7 @@ def inspect_metadata(ptxas_log: str, cuobjdump: str, cubin_path: str) -> tuple[d
 
     meta: dict[str, dict] = {
         k: {"regs": 0, "smem": 0, "barriers": 0, "stack": 0, "has_call": False, "bad_cmem": []}
-        for k in KERNEL_NAMES
+        for k in kernel_names
     }
 
     # Check global gmem usage (must be 0 bytes so no ELF relocations are needed)
@@ -226,6 +250,7 @@ def inspect_metadata(ptxas_log: str, cuobjdump: str, cubin_path: str) -> tuple[d
 def main() -> None:
     default_pdl_allow = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pdl_order.allow")
     ap = argparse.ArgumentParser()
+    ap.add_argument("--target", choices=sorted(TARGETS.keys()), default="qwen4")
     ap.add_argument("--src", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--nvcc", default="/usr/local/cuda-13.5/bin/nvcc")
@@ -250,9 +275,15 @@ def main() -> None:
     )
     args = ap.parse_args()
     strict_pdl = (args.pdl_allow is not None) if args.strict_pdl is None else args.strict_pdl
+    tcfg = TARGETS[args.target]
+    magic: bytes = tcfg["magic"]
+    version: int = tcfg["version"]
+    kernel_names: list[str] = tcfg["kernels"]
+    if not kernel_names:
+        raise RuntimeError(f"Target '{args.target}' has no kernel table yet")
 
     with tempfile.TemporaryDirectory() as td:
-        cubin = os.path.join(td, "qwen4.cubin")
+        cubin = os.path.join(td, tcfg["cubin"])
         cmd = [
             args.nvcc,
             "-arch=sm_120a",
@@ -274,7 +305,12 @@ def main() -> None:
 
         elf = open(cubin, "rb").read()
         sections = parse_elf64_sections(elf)
-        meta, sass_out = inspect_metadata((proc.stdout or "") + "\n" + (proc.stderr or ""), args.cuobjdump, cubin)
+        meta, sass_out = inspect_metadata(
+            (proc.stdout or "") + "\n" + (proc.stderr or ""),
+            args.cuobjdump,
+            cubin,
+            kernel_names,
+        )
 
         pdl_findings = check_pdl_order.scan_sass_text(sass_out)
         pdl_ok, pdl_violations = check_pdl_order.audit_sass_text(
@@ -303,16 +339,16 @@ def main() -> None:
             print("[pdl-audit] OK: 0 pre-wait LDG*.CONSTANT loads before ACQBULK")
 
         # Header layout (256-byte aligned blobs):
-        #   magic[8] = "CHQ4KERN"
+        #   magic[8] = target magic ("CHQ4KERN" / "CHNCKERN")
         #   version: u32 = 1
-        #   count: u32 = len(KERNEL_NAMES)
+        #   count: u32 = len(kernel_names)
         #   entries[count]: (code_offset: u32, code_size: u32, regs: u16, barriers: u8, pad: u8, smem_bytes: u32) = 16 B each
-        hdr_size = 16 + len(KERNEL_NAMES) * 16
+        hdr_size = 16 + len(kernel_names) * 16
         code_cursor = (hdr_size + 255) & ~255
         entries = []
         blobs = []
 
-        for name in KERNEL_NAMES:
+        for name in kernel_names:
             sec_name = f".text.{name}"
             if sec_name not in sections:
                 raise RuntimeError(f"Missing section {sec_name} in cubin!")
@@ -345,7 +381,7 @@ def main() -> None:
             code_cursor = (code_cursor + len(code) + 255) & ~255
 
         buf = bytearray(code_cursor)
-        struct.pack_into("<8sII", buf, 0, MAGIC, VERSION, len(KERNEL_NAMES))
+        struct.pack_into("<8sII", buf, 0, magic, version, len(kernel_names))
         for i, (off, sz, regs, bar, smem) in enumerate(entries):
             struct.pack_into("<IIHBxI", buf, 16 + i * 16, off, sz, regs, bar, smem)
         for off, code in blobs:
@@ -353,7 +389,7 @@ def main() -> None:
 
         with open(args.out, "wb") as f:
             f.write(buf)
-        print(f"[build] WROTE {args.out} ({len(buf)} bytes, {len(KERNEL_NAMES)} kernels)")
+        print(f"[build] WROTE {args.out} ({len(buf)} bytes, {len(kernel_names)} kernels, target={args.target})")
 
 
 if __name__ == "__main__":

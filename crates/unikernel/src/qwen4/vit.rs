@@ -3,7 +3,7 @@
 use chaos::gb202::exec::ExecError;
 use chaos::gb202::runtime::GraphSlice;
 use chaos::pci::MmioRegion;
-use inference::kernels::{
+use inference::qwen4::kernels::{
     KernelId, PVitBf16ToF32, PVitF32ToBf16, PVitFlashAttn, PVitLayerNorm, PVitPosAdd, PVitTcGemm,
     vis,
 };

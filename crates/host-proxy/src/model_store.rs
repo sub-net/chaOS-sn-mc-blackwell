@@ -11,19 +11,22 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use chaos_ipc::{BULK_CHUNK_MAX, BULK_OFFSET, Message, MsgType, ShmLayout};
-use inference::format::{DF2_NUM_LAYERS, DF2_RING_CAP, DF2_WINDOW, ModelHeader, build_ple_lut, ple_lookup_bf16_bytes};
-use inference::kernels::{
-    MAX_BATCH_SLOTS, PREFILL_MAX_BATCH, STEP_MODE_CACHE_EVICT, STEP_MODE_CACHE_EXPORT_CHUNK,
-    STEP_MODE_CACHE_EXPORT_META, STEP_MODE_CACHE_IMPORT_BEGIN, STEP_MODE_CACHE_IMPORT_CHUNK,
-    STEP_MODE_CACHE_INFO, STEP_MODE_CACHE_RESTORE, STEP_MODE_CACHE_SAVE, STEP_MODE_DF_DRAFT,
-    STEP_MODE_DF_MASK_INIT, STEP_MODE_DF_VERIFY, STEP_MODE_HIDRAFT_EXPORT,
-    STEP_MODE_HIDRAFT_INSTALL, STEP_MODE_MB_DF_DRAFT, STEP_MODE_MB_DF_VERIFY, STEP_MODE_MB_STEP,
-    STEP_MODE_PF_EXEC, STEP_MODE_PF_STAGE, STEP_MODE_PREFILL, STEP_MODE_SAMPLE,
-    STEP_MODE_SET_CLK_OFFSETS, STEP_MODE_SET_MROPE, STEP_MODE_SLOT_CACHE_RESTORE,
-    STEP_MODE_SLOT_PREFILL, STEP_MODE_SLOT_RESET, STEP_MODE_VIS_EXEC, STEP_MODE_VIS_STAGE,
-    STEP_MODE_VIS_UPLOAD,
+use inference::ipc::{
+    EngineKind, MAX_BATCH_SLOTS, PREFILL_MAX_BATCH, STEP_MODE_CACHE_EVICT,
+    STEP_MODE_CACHE_EXPORT_CHUNK, STEP_MODE_CACHE_EXPORT_META, STEP_MODE_CACHE_IMPORT_BEGIN,
+    STEP_MODE_CACHE_IMPORT_CHUNK, STEP_MODE_CACHE_INFO, STEP_MODE_CACHE_RESTORE,
+    STEP_MODE_CACHE_SAVE, STEP_MODE_DF_DRAFT, STEP_MODE_DF_MASK_INIT, STEP_MODE_DF_VERIFY,
+    STEP_MODE_HIDRAFT_EXPORT, STEP_MODE_HIDRAFT_INSTALL, STEP_MODE_MB_DF_DRAFT,
+    STEP_MODE_MB_DF_VERIFY, STEP_MODE_MB_STEP, STEP_MODE_PF_EXEC, STEP_MODE_PF_STAGE,
+    STEP_MODE_PREFILL, STEP_MODE_SAMPLE, STEP_MODE_SET_CLK_OFFSETS, STEP_MODE_SET_MROPE,
+    STEP_MODE_SLOT_CACHE_RESTORE, STEP_MODE_SLOT_PREFILL, STEP_MODE_SLOT_RESET, STEP_MODE_VIS_EXEC,
+    STEP_MODE_VIS_STAGE, STEP_MODE_VIS_UPLOAD,
 };
-use crate::vision::{PreprocessedImage, pack_vision_weights_bf16};
+use inference::nemochonk::MODEL_MAGIC as NEMOCHONK_MODEL_MAGIC;
+use inference::qwen4::format::{
+    DF2_NUM_LAYERS, DF2_RING_CAP, DF2_WINDOW, ModelHeader, build_ple_lut, ple_lookup_bf16_bytes,
+};
+use crate::vision::{PreprocessedImage, VisionBackend};
 
 /// Advance rolling 2-token PLE n-gram context `(prev2, prev1)` across one token.
 #[inline]
@@ -181,6 +184,9 @@ pub struct MappedModel {
     file: File,
     ptr: *const u8,
     len: usize,
+    engine_kind: EngineKind,
+    has_ple: bool,
+    spec_draft_len: usize,
     ple_lut: [u16; 256],
     embed_bytes: usize,
     pair_bytes: usize,
@@ -220,30 +226,42 @@ impl MappedModel {
             file: f,
             ptr: ptr as *const u8,
             len,
+            engine_kind: EngineKind::Qwen4,
+            has_ple: false,
+            spec_draft_len: 0,
             ple_lut: [0u16; 256],
             embed_bytes: 0,
             pair_bytes: 0,
             vocab_size: 0,
             embed_off: 0,
         };
-        let (ple_scale, emb_off, emb_len, ple_off, ple_len, eb, pb, vs) = match m.header() {
-            Some(h) => (
-                h.ple_weight_scale,
-                h.embed_tokens_file_off as usize,
-                (h.vocab_size as usize).saturating_mul(h.embed_bytes()),
-                h.ple_table_file_off as usize,
-                (h.ple_table_rows as usize).saturating_mul(h.ple_head_dim()),
-                h.embed_bytes(),
-                h.pair_bytes(),
-                h.vocab_size as usize,
-            ),
-            None => {
-                return Err(format!(
-                    "{} does not contain a valid CHQ4NVF4 ModelHeader",
-                    path.display()
-                ));
-            }
-        };
+        if len >= 8 && m.as_bytes()[0..8] == NEMOCHONK_MODEL_MAGIC {
+            return Err(format!(
+                "{} is a CHNC4MX4 NemoChonk model; Phase 2 loader lands next",
+                path.display()
+            ));
+        }
+        let (ple_scale, emb_off, emb_len, ple_off, ple_len, eb, pb, vs, has_ple, spec_draft_len) =
+            match m.header() {
+                Some(h) => (
+                    h.ple_weight_scale,
+                    h.embed_tokens_file_off as usize,
+                    (h.vocab_size as usize).saturating_mul(h.embed_bytes()),
+                    h.ple_table_file_off as usize,
+                    (h.ple_table_rows as usize).saturating_mul(h.ple_head_dim()),
+                    h.embed_bytes(),
+                    h.pair_bytes(),
+                    h.vocab_size as usize,
+                    h.ple_table_rows > 0,
+                    if h.dflash2.present != 0 { 7 } else { 0 },
+                ),
+                None => {
+                    return Err(format!(
+                        "{} does not contain a valid CHQ4NVF4 or CHNC4MX4 ModelHeader",
+                        path.display()
+                    ));
+                }
+            };
         if emb_off.saturating_add(emb_len) > len || ple_off.saturating_add(ple_len) > len {
             return Err(format!(
                 "{} is truncated: file len={} < embed/ple table end",
@@ -251,6 +269,8 @@ impl MappedModel {
                 len
             ));
         }
+        m.has_ple = has_ple;
+        m.spec_draft_len = spec_draft_len;
         m.ple_lut = build_ple_lut(ple_scale);
         m.embed_bytes = eb;
         m.pair_bytes = pb;
@@ -385,6 +405,21 @@ impl MappedModel {
     }
 
     #[inline]
+    pub const fn engine_kind(&self) -> EngineKind {
+        self.engine_kind
+    }
+
+    #[inline]
+    pub const fn has_ple(&self) -> bool {
+        self.has_ple
+    }
+
+    #[inline]
+    pub const fn spec_draft_len(&self) -> usize {
+        self.spec_draft_len
+    }
+
+    #[inline]
     pub fn has_dflash2(&self) -> bool {
         self.header().is_some_and(|h| h.dflash2.present != 0)
     }
@@ -429,15 +464,17 @@ impl MappedModel {
         let emb_off = self.embed_off + tok * eb;
         out_pair[0..eb].copy_from_slice(&bytes[emb_off..emb_off + eb]);
 
-        ple_lookup_bf16_bytes(
-            hdr,
-            bytes,
-            &self.ple_lut,
-            prev2,
-            prev1,
-            cur_tok,
-            &mut out_pair[eb..pb],
-        );
+        if self.has_ple && pb > eb {
+            ple_lookup_bf16_bytes(
+                hdr,
+                bytes,
+                &self.ple_lut,
+                prev2,
+                prev1,
+                cur_tok,
+                &mut out_pair[eb..pb],
+            );
+        }
     }
 
     /// Fill multiple `(embed_bf16, ple_bf16)` pairs. Runs inline for small batches (`<= 16`, e.g.
@@ -630,6 +667,7 @@ pub struct ShmClient {
     active_slots_cap: usize,
     aux_slot_max_seq: usize,
     pf_cap: usize,
+    guest_engine: Option<EngineKind>,
 }
 
 // SAFETY: Synchronized externally (owned by the GPU scheduler thread in `serve`).
@@ -682,6 +720,7 @@ impl ShmClient {
             active_slots_cap: 1,
             aux_slot_max_seq: 32_768,
             pf_cap: 0,
+            guest_engine: None,
         })
     }
 
@@ -772,6 +811,7 @@ impl ShmClient {
         let active_slots = rp.u32_or(16, 1) as usize;
         let pf_cap = rp.u32_or(20, 0) as usize;
         let aux_max_seq = rp.u32_or(24, max_seq.min(32_768)) as usize;
+        self.guest_engine = EngineKind::from_u32(rp.u32_or(28, 0));
         self.prefix_slots = vec![None; slots];
         self.prefix_clock = 0;
         self.host_prefix_cache.clear();
@@ -859,6 +899,16 @@ impl ShmClient {
         vision_safetensors: Option<&Path>,
     ) -> Result<u32, String> {
         let t0 = Instant::now();
+        if let Ok(_) = self.query_cache_info()
+            && let Some(guest_eng) = self.guest_engine
+            && guest_eng != model.engine_kind()
+        {
+            return Err(format!(
+                "engine mismatch: guest booted {} kernels, but --model-bin is {}",
+                guest_eng.as_str(),
+                model.engine_kind().as_str()
+            ));
+        }
         let bytes = model.as_bytes();
         let hdr = model.header().ok_or("invalid ModelHeader")?;
         let hdr_len = size_of::<ModelHeader>();
@@ -931,9 +981,11 @@ impl ShmClient {
             // Release Linux page cache for Region A immediately so host RAM stays minimal!
             model.release_backbone_page_cache();
 
-            // 2b. Optional Ring-0 Qwen4-VL ViT BF16 weights (`~852-857 MiB`), streamed and freed immediately.
+            // 2b. Optional Ring-0 ViT BF16 weights, streamed and freed immediately.
             if let Some(vpath) = vision_safetensors {
-                let vblob = pack_vision_weights_bf16(vpath, hdr.hidden_size as usize)?;
+                let backend = VisionBackend::from_engine(model.engine_kind())
+                    .ok_or_else(|| format!("vision not yet enabled for {}", model.engine_kind().as_str()))?;
+                let vblob = backend.pack_weights_bf16(vpath, hdr.hidden_size as usize)?;
                 let tv = Instant::now();
                 let vtotal = vblob.len();
                 let mut voff = 0usize;

@@ -16,8 +16,9 @@ use std::time::Instant;
 use image::imageops::FilterType;
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageReader, RgbImage};
-use inference::format::f32_to_bf16;
-use inference::kernels::vis;
+use inference::ipc::EngineKind;
+use inference::qwen4::format::f32_to_bf16;
+use inference::qwen4::kernels::vis;
 use serde_json::Value;
 
 use crate::tokenizer::base64_decode;
@@ -26,6 +27,46 @@ pub const VIT_PATCH: usize = 16;
 pub const VIT_MERGE: usize = 2;
 pub const DEFAULT_VISION_MIN_PIXELS: usize = 65_536; // 256 * 256 -> 64 vision tokens
 pub const DEFAULT_VISION_MAX_PIXELS: usize = 1_048_576; // 1024 * 1024 -> 1024 vision tokens (4096 patches)
+
+/// Multi-engine vision preprocessing and weight-packing dispatch.
+/// Phase 1: Qwen4-VL (`Qwen3VLVisionModel`); Phase 3 adds Pixtral-1540.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisionBackend {
+    Qwen4Vl,
+}
+
+impl VisionBackend {
+    #[inline]
+    pub fn from_engine(kind: EngineKind) -> Option<Self> {
+        match kind {
+            EngineKind::Qwen4 => Some(Self::Qwen4Vl),
+            EngineKind::NemoChonk => None,
+        }
+    }
+
+    #[inline]
+    pub const fn uses_mrope(self) -> bool {
+        match self {
+            Self::Qwen4Vl => true,
+        }
+    }
+
+    pub fn preprocess_image_url(
+        self,
+        url: &str,
+        max_pixels: usize,
+    ) -> Result<PreprocessedImage, String> {
+        match self {
+            Self::Qwen4Vl => preprocess_image_url(url, max_pixels),
+        }
+    }
+
+    pub fn pack_weights_bf16(self, path: &Path, out_hidden: usize) -> Result<Vec<u8>, String> {
+        match self {
+            Self::Qwen4Vl => pack_vision_weights_bf16(path, out_hidden),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct PreprocessedImage {

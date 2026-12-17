@@ -4,12 +4,12 @@ use chaos::gb202::exec::ExecError;
 use chaos::gb202::runtime::GraphSlice;
 use chaos::kprintln;
 use chaos::pci::MmioRegion;
-use inference::format::{DF2_NUM_LAYERS, DF2_RING_CAP};
-use inference::kernels::{
-    GdnSnapDesc, HiDraftXferDesc, HiDraftXferEntry, MAX_BATCH_SLOTS, MbBatchDesc,
-    PREFILL_MAX_BATCH, df, param_bytes, scratch,
+use inference::ipc::{MAX_BATCH_SLOTS, PREFILL_MAX_BATCH};
+use inference::qwen4::format::{DF2_NUM_LAYERS, DF2_RING_CAP};
+use inference::qwen4::kernels::{
+    GdnSnapDesc, HiDraftXferDesc, HiDraftXferEntry, MbBatchDesc, df, param_bytes, scratch,
 };
-use inference::kv_pool::{KV_BLOCK_BYTES, KV_BLOCK_TOKENS, KV_INVALID_BLOCK, KvPoolError};
+use inference::qwen4::kv_pool::{KV_BLOCK_BYTES, KV_BLOCK_TOKENS, KV_INVALID_BLOCK, KvPoolError};
 
 use super::{ActiveSlot, PrefixSlot, Qwen4Engine};
 

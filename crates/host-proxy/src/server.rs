@@ -20,7 +20,8 @@ use crate::model_store::MappedModel;
 use crate::openai::handle_chat_completions;
 use crate::scheduler::ChatJob;
 pub use crate::scheduler::spawn_gpu_scheduler;
-use crate::tokenizer::Qwen4Tokenizer;
+use crate::tokenizer::Tokenizer;
+use crate::vision::VisionBackend;
 
 const MAX_HTTP_BODY_BYTES: usize = 32 * 1024 * 1024;
 
@@ -79,8 +80,9 @@ pub struct ServerState {
     pub batch_slots: usize,
     pub model: Arc<MappedModel>,
     pub vision_enabled: bool,
+    pub vision_backend: Option<VisionBackend>,
     pub vision_max_pixels: usize,
-    pub tokenizer: Qwen4Tokenizer,
+    pub tokenizer: Tokenizer,
     pub job_tx: mpsc::Sender<ChatJob>,
     pub shm: Arc<MappedShm>,
     pub metrics: Arc<ProxyMetrics>,

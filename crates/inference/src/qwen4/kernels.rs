@@ -3,11 +3,12 @@
 
 use core::mem::size_of;
 
+pub use crate::bundle::KernelMeta;
+use crate::ipc::MAX_BATCH_SLOTS;
+
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHQ4KERN";
 pub const KERNEL_VERSION: u32 = 1;
 pub const NUM_KERNELS: usize = 124;
-pub const PREFILL_MAX_BATCH: usize = 32;
-pub const MAX_BATCH_SLOTS: usize = 8;
 
 /// DFlash2 draft-vocabulary head mapping (`64 chunks x 657 cols = 42,048` rows).
 pub const DF2_DRAFT_VOCAB_N: usize = 42_048;
@@ -16,36 +17,6 @@ pub const DF2_SPEC_VOCAB_START: u32 = 248_044;
 pub const DF2_SPEC_VOCAB_N: usize = 64;
 pub const DF2_CTX_RING_OFFSET: usize = DF2_BASE_VOCAB_N + DF2_SPEC_VOCAB_N; // 41,024
 pub const DF2_CTX_RING_N: usize = DF2_DRAFT_VOCAB_N - DF2_CTX_RING_OFFSET;   // 1,024
-
-/// `MsgType::TokenStep` mode flags (carried in `payload[4..8]`).
-pub const STEP_MODE_PREFILL: u32 = 0;
-pub const STEP_MODE_SAMPLE: u32 = 1;
-pub const STEP_MODE_DF_MASK_INIT: u32 = 2;
-pub const STEP_MODE_DF_DRAFT: u32 = 3;
-pub const STEP_MODE_DF_VERIFY: u32 = 4;
-pub const STEP_MODE_CACHE_SAVE: u32 = 5;
-pub const STEP_MODE_CACHE_RESTORE: u32 = 6;
-pub const STEP_MODE_CACHE_INFO: u32 = 7;
-pub const STEP_MODE_SLOT_RESET: u32 = 8;
-pub const STEP_MODE_SLOT_CACHE_RESTORE: u32 = 9;
-pub const STEP_MODE_MB_STEP: u32 = 10;
-pub const STEP_MODE_MB_DF_DRAFT: u32 = 11;
-pub const STEP_MODE_MB_DF_VERIFY: u32 = 12;
-pub const STEP_MODE_SLOT_PREFILL: u32 = 13;
-pub const STEP_MODE_PF_STAGE: u32 = 14;
-pub const STEP_MODE_PF_EXEC: u32 = 15;
-pub const STEP_MODE_SET_MROPE: u32 = 16;
-pub const STEP_MODE_VIS_UPLOAD: u32 = 17;
-pub const STEP_MODE_VIS_STAGE: u32 = 18;
-pub const STEP_MODE_VIS_EXEC: u32 = 19;
-pub const STEP_MODE_CACHE_EXPORT_META: u32 = 20;
-pub const STEP_MODE_CACHE_EXPORT_CHUNK: u32 = 21;
-pub const STEP_MODE_CACHE_IMPORT_BEGIN: u32 = 22;
-pub const STEP_MODE_CACHE_IMPORT_CHUNK: u32 = 23;
-pub const STEP_MODE_CACHE_EVICT: u32 = 24;
-pub const STEP_MODE_SET_CLK_OFFSETS: u32 = 25;
-pub const STEP_MODE_HIDRAFT_EXPORT: u32 = 26;
-pub const STEP_MODE_HIDRAFT_INSTALL: u32 = 27;
 
 /// Canonical kernel indices matching `tools/build_kernels.py` `KERNEL_NAMES`.
 #[repr(usize)]
@@ -277,58 +248,12 @@ impl KernelId {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct KernelMeta {
-    pub code_offset: u32,
-    pub code_size: u32,
-    pub regs: u16,
-    pub barriers: u8,
-    pub smem_bytes: u32,
-}
-
 /// Parsed `CHQ4KERN` bundle referencing raw SASS code inside `-initrd`.
-#[derive(Debug, Clone, Copy)]
-pub struct KernelBundle<'a> {
-    pub raw: &'a [u8],
-    pub entries: [KernelMeta; NUM_KERNELS],
-}
+pub type KernelBundle<'a> = crate::bundle::KernelBundle<'a, NUM_KERNELS>;
 
-impl<'a> KernelBundle<'a> {
-    pub fn parse(raw: &'a [u8]) -> Option<Self> {
-        let hdr_len = 16 + NUM_KERNELS * 16;
-        if raw.len() < hdr_len {
-            return None;
-        }
-        if raw[0..8] != KERNEL_MAGIC {
-            return None;
-        }
-        let ver = u32::from_le_bytes(raw[8..12].try_into().ok()?);
-        let cnt = u32::from_le_bytes(raw[12..16].try_into().ok()?);
-        if ver != KERNEL_VERSION || cnt as usize != NUM_KERNELS {
-            return None;
-        }
-        let mut entries = [KernelMeta::default(); NUM_KERNELS];
-        for (i, slot) in entries.iter_mut().enumerate() {
-            let o = 16 + i * 16;
-            let code_offset = u32::from_le_bytes(raw[o..o + 4].try_into().ok()?);
-            let code_size = u32::from_le_bytes(raw[o + 4..o + 8].try_into().ok()?);
-            let regs = u16::from_le_bytes(raw[o + 8..o + 10].try_into().ok()?);
-            let barriers = raw[o + 10];
-            let smem_bytes = u32::from_le_bytes(raw[o + 12..o + 16].try_into().ok()?);
-            let end = (code_offset as usize).checked_add(code_size as usize)?;
-            if end > raw.len() || (code_offset & 0xF) != 0 {
-                return None;
-            }
-            *slot = KernelMeta {
-                code_offset,
-                code_size,
-                regs,
-                barriers,
-                smem_bytes,
-            };
-        }
-        Some(Self { raw, entries })
-    }
+#[inline]
+pub fn parse_kernel_bundle(raw: &[u8]) -> Option<KernelBundle<'_>> {
+    crate::bundle::KernelBundle::parse(raw, &KERNEL_MAGIC, KERNEL_VERSION)
 }
 
 /// Fixed offsets inside the single 48 MiB GDDR7 activation scratch arena.

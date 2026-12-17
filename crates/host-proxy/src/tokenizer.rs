@@ -5,6 +5,8 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
+use inference::ipc::EngineKind;
+
 pub const TOK_ENDOFTEXT: u32 = 248_044;
 pub const TOK_IM_START: u32 = 248_045;
 pub const TOK_IM_END: u32 = 248_046;
@@ -313,6 +315,113 @@ impl Qwen4Tokenizer {
             tokens.push(TOK_THINK_END);
         }
         (tokens, image_starts)
+    }
+}
+
+/// Chat prompt/response dialect for the active model family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatDialect {
+    Qwen4,
+}
+
+/// Multi-engine tokenizer facade (Phase 1: Qwen4 tiktoken; Phase 2 adds Tekken v6).
+pub enum Tokenizer {
+    Qwen4(Qwen4Tokenizer),
+}
+
+const QWEN4_STOP_TOKENS: &[u32] = &[TOK_IM_END, TOK_ENDOFTEXT];
+
+impl Tokenizer {
+    pub fn from_path(engine: EngineKind, path: &Path) -> Result<Self, String> {
+        match engine {
+            EngineKind::Qwen4 => Ok(Self::Qwen4(Qwen4Tokenizer::from_tiktoken_file(path)?)),
+            EngineKind::NemoChonk => Err(format!(
+                "Tekken v6 tokenizer ({}) lands in Phase 2",
+                path.display()
+            )),
+        }
+    }
+
+    #[inline]
+    pub const fn dialect(&self) -> ChatDialect {
+        match self {
+            Self::Qwen4(_) => ChatDialect::Qwen4,
+        }
+    }
+
+    #[inline]
+    pub const fn eos_token_id(&self) -> u32 {
+        match self {
+            Self::Qwen4(_) => TOK_ENDOFTEXT,
+        }
+    }
+
+    #[inline]
+    pub const fn turn_boundary_token_id(&self) -> u32 {
+        match self {
+            Self::Qwen4(_) => TOK_IM_START,
+        }
+    }
+
+    #[inline]
+    pub const fn think_start_token_id(&self) -> Option<u32> {
+        match self {
+            Self::Qwen4(_) => Some(TOK_THINK_START),
+        }
+    }
+
+    #[inline]
+    pub const fn think_end_token_id(&self) -> Option<u32> {
+        match self {
+            Self::Qwen4(_) => Some(TOK_THINK_END),
+        }
+    }
+
+    #[inline]
+    pub const fn stop_token_ids(&self) -> &'static [u32] {
+        match self {
+            Self::Qwen4(_) => QWEN4_STOP_TOKENS,
+        }
+    }
+
+    #[inline]
+    pub fn is_stop_token(&self, id: u32) -> bool {
+        match self {
+            Self::Qwen4(t) => t.is_stop_token(id),
+        }
+    }
+
+    #[inline]
+    pub fn token_bytes(&self, id: u32) -> &[u8] {
+        match self {
+            Self::Qwen4(t) => t.token_bytes(id),
+        }
+    }
+
+    #[inline]
+    pub fn encode_ordinary(&self, text: &str, out: &mut Vec<u32>) {
+        match self {
+            Self::Qwen4(t) => t.encode_ordinary(text, out),
+        }
+    }
+
+    #[inline]
+    pub fn digit0_token_id(&self) -> Option<u32> {
+        match self {
+            Self::Qwen4(t) => t.digit0_token_id(),
+        }
+    }
+
+    pub fn encode_chat(
+        &self,
+        messages: &[(String, Vec<ChatPart>)],
+        enable_thinking: bool,
+        _reasoning_effort: Option<&str>,
+        tools_json: &[String],
+    ) -> (Vec<u32>, Vec<usize>) {
+        match self {
+            Self::Qwen4(t) => t.encode_chat(messages, enable_thinking, tools_json),
+        }
     }
 }
 

@@ -24,8 +24,8 @@ use chaos_ipc::{GuestState, HostState, MIN_SHM_SIZE, Message, MsgType, ShmLayout
 
 use crate::model_store::{MappedModel, ShmClient};
 use crate::server::{ProxyMetrics, ServerState, run_http_server};
-use crate::tokenizer::{Qwen4Tokenizer, StreamDecoder, TOK_ENDOFTEXT};
-use crate::vision::DEFAULT_VISION_MAX_PIXELS;
+use crate::tokenizer::{StreamDecoder, Tokenizer};
+use crate::vision::{DEFAULT_VISION_MAX_PIXELS, VisionBackend};
 
 const DEFAULT_SHM_PATH: &str = "/dev/shm/chaos-blackwell-ipc";
 const DEFAULT_LISTEN: &str = "[::]:8004";
@@ -456,7 +456,7 @@ fn cmd_shutdown(shm: &ShmLayout, timeout: Duration) -> ExitCode {
 
 fn cmd_generate(
     cfg: &CliArgs,
-    tokenizer: &Qwen4Tokenizer,
+    tokenizer: &Tokenizer,
     model: &MappedModel,
     client: &mut ShmClient,
 ) -> ExitCode {
@@ -466,13 +466,14 @@ fn cmd_generate(
             vec![tokenizer::ChatPart::Text(cfg.prompt.clone())],
         )],
         cfg.enable_thinking,
+        None,
         &[],
     );
     eprintln!("[gen]  prompt tokens ({}): {:?}", toks.len(), toks);
     let eos_id = model
         .header()
         .map(|h| h.ple_eos_token_id)
-        .unwrap_or(TOK_ENDOFTEXT);
+        .unwrap_or_else(|| tokenizer.eos_token_id());
     if let Err(e) = client.reset_session(cfg.temp, 42, cfg.loop_depth) {
         eprintln!("reset failed: {e}");
         return ExitCode::FAILURE;
@@ -581,20 +582,6 @@ fn main() -> ExitCode {
                 .store(HostState::Ready as u32, Ordering::Release);
             let vram_mib = shm.header.gpu_vram_bytes.load(Ordering::Acquire) / (1024 * 1024);
 
-            let t_tok = Instant::now();
-            let tokenizer = match Qwen4Tokenizer::from_tiktoken_file(tpath) {
-                Ok(t) => t,
-                Err(e) => {
-                    eprintln!("tokenizer load failed: {e}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            eprintln!(
-                "[tok]  loaded {} in {:.2}s",
-                tpath.display(),
-                t_tok.elapsed().as_secs_f64()
-            );
-
             let model = match MappedModel::open(mpath) {
                 Ok(m) => m,
                 Err(e) => {
@@ -602,6 +589,22 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+
+            let t_tok = Instant::now();
+            let tokenizer = match Tokenizer::from_path(model.engine_kind(), tpath) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("tokenizer load failed: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            eprintln!(
+                "[tok]  loaded {} ({}) in {:.2}s",
+                tpath.display(),
+                model.engine_kind().as_str(),
+                t_tok.elapsed().as_secs_f64()
+            );
+
             let mut client = match ShmClient::new(mapped.ptr, mapped.len) {
                 Ok(c) => c,
                 Err(e) => {
@@ -625,7 +628,8 @@ fn main() -> ExitCode {
             }
 
             if cfg.cmd == "serve" {
-                let vision_enabled = cfg.vision_safetensors.is_some();
+                let vision_backend = VisionBackend::from_engine(model.engine_kind());
+                let vision_enabled = cfg.vision_safetensors.is_some() && vision_backend.is_some();
                 let prefix_slots = client.prefix_slot_count();
                 let max_seq_len = client.max_seq_len();
                 let batch_slots = client.active_slot_count();
@@ -647,6 +651,7 @@ fn main() -> ExitCode {
                     batch_slots,
                     model,
                     vision_enabled,
+                    vision_backend,
                     vision_max_pixels: cfg.vision_max_pixels,
                     tokenizer,
                     job_tx,

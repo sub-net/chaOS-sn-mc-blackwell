@@ -13,7 +13,7 @@
 //! with `u16` refcounts, and active-slot writes trigger copy-on-write (COW) only on
 //! shared tail blocks (`refcount > 1`).
 
-use crate::kernels::MAX_BATCH_SLOTS;
+use crate::ipc::MAX_BATCH_SLOTS;
 
 /// Logical tokens stored in one physical KV block (multiple of both 16 and 32).
 pub const KV_BLOCK_TOKENS: u32 = 64;

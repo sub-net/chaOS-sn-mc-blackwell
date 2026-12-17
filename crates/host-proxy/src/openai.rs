@@ -15,10 +15,8 @@ use crate::server::{
     ActiveRequestGuard, ServerState, peer_disconnected, unix_ts, write_error, write_json_response,
 };
 use crate::tokenizer::{
-    ChatPart, StreamDecoder, TOK_ENDOFTEXT, TOK_IM_START, TOK_THINK_END, TOK_THINK_START,
-    TOK_TOOL_CALL_END, TOK_TOOL_CALL_START,
+    ChatDialect, ChatPart, StreamDecoder, TOK_TOOL_CALL_END, TOK_TOOL_CALL_START, Tokenizer,
 };
-use crate::vision::preprocess_image_url;
 
 static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -306,7 +304,7 @@ fn prepare_chat_job(
         .iter()
         .any(|(_, parts)| parts.iter().any(|p| matches!(p, RawPart::ImageUrl { .. })));
 
-    if has_images && !state.vision_enabled {
+    if has_images && (!state.vision_enabled || state.vision_backend.is_none()) {
         return Err((
             "400 Bad Request",
             "vision encoder is not enabled on this endpoint".into(),
@@ -327,7 +325,10 @@ fn prepare_chat_job(
                     } else {
                         state.vision_max_pixels
                     };
-                    let prep = preprocess_image_url(&url, cap).map_err(|e| {
+                    let backend = state.vision_backend.ok_or_else(|| {
+                        ("400 Bad Request", "vision encoder is not enabled on this endpoint".into())
+                    })?;
+                    let prep = backend.preprocess_image_url(&url, cap).map_err(|e| {
                         ("400 Bad Request", format!("image preprocess failed: {e}"))
                     })?;
                     let n_tok = prep.num_tokens;
@@ -339,10 +340,12 @@ fn prepare_chat_job(
         chat_msgs.push((role, out_parts));
     }
 
-    let (prompt_tokens, starts) =
-        state
-            .tokenizer
-            .encode_chat(&chat_msgs, enable_thinking, &tools_json);
+    let (prompt_tokens, starts) = state.tokenizer.encode_chat(
+        &chat_msgs,
+        enable_thinking,
+        req.reasoning_effort.as_deref(),
+        &tools_json,
+    );
     let vision_payload = if prep_imgs.is_empty() {
         None
     } else {
@@ -354,7 +357,11 @@ fn prepare_chat_job(
             grids.push((start_idx, llm_h, llm_w));
             images.push((start_idx, prep));
         }
-        let (pos_thw, rope_delta) = build_mrope_positions(prompt_tokens.len(), &grids);
+        let (pos_thw, rope_delta) = if state.vision_backend.is_some_and(|b| b.uses_mrope()) {
+            build_mrope_positions(prompt_tokens.len(), &grids)
+        } else {
+            (Vec::new(), 0)
+        };
         Some(PendingVision {
             images,
             pos_thw,
@@ -410,13 +417,14 @@ fn prepare_chat_job(
         .model
         .header()
         .map(|h| h.ple_eos_token_id)
-        .unwrap_or(TOK_ENDOFTEXT);
+        .unwrap_or_else(|| state.tokenizer.eos_token_id());
 
     // Identify semantic message boundaries (system+tools end + before last user turn) so shared prefixes cache cleanly.
+    let turn_tok = state.tokenizer.turn_boundary_token_id();
     let im_starts: Vec<usize> = prompt_tokens
         .iter()
         .enumerate()
-        .filter_map(|(idx, &t)| if t == TOK_IM_START { Some(idx) } else { None })
+        .filter_map(|(idx, &t)| if t == turn_tok { Some(idx) } else { None })
         .collect();
     let mut split_points: Vec<usize> = Vec::new();
     if im_starts.len() >= 2 && im_starts[1] >= 64 {
@@ -451,6 +459,7 @@ fn prepare_chat_job(
         seed,
         loop_depth: req_loop_depth,
         eos_id,
+        stop_tokens: state.tokenizer.stop_token_ids(),
         created_at: Instant::now(),
         cancelled,
         tx,
@@ -561,9 +570,9 @@ fn run_completion_stream(
                 spec_accepted += spec_acc_inc;
                 comp_tokens += 1;
 
-                if cur_tok == TOK_THINK_END {
+                if state.tokenizer.think_end_token_id() == Some(cur_tok) {
                     in_think = false;
-                } else if cur_tok == TOK_THINK_START {
+                } else if state.tokenizer.think_start_token_id() == Some(cur_tok) {
                     in_think = true;
                 } else {
                     let bytes = state.tokenizer.token_bytes(cur_tok);
@@ -794,8 +803,11 @@ pub(crate) fn handle_chat_completions(stream: &mut TcpStream, state: &ServerStat
 /// arxiv:2611.28349) can merge deterministic out-degree-1 forced tokens into verify rows.
 fn build_tool_grammar_templates(
     tools: Option<&[Value]>,
-    tokenizer: &crate::tokenizer::Qwen4Tokenizer,
+    tokenizer: &Tokenizer,
 ) -> Vec<Vec<u32>> {
+    if tokenizer.dialect() != ChatDialect::Qwen4 {
+        return Vec::new();
+    }
     let Some(tools) = tools else {
         return Vec::new();
     };

@@ -1,0 +1,560 @@
+//! Model-agnostic Ring-0 inference engine dispatch for [`crate::BlackwellModule`].
+
+use chaos::dma::DmaAllocator;
+use chaos::gb202::exec::ExecError;
+use chaos::gb202::runtime::BlackwellRuntime;
+use chaos::pci::MmioRegion;
+use inference::ipc::{EngineKind, MAX_BATCH_SLOTS};
+use inference::qwen4::kernels::HiDraftXferEntry;
+
+use crate::nemochonk::NemoChonkEngine;
+use crate::qwen4::Qwen4Engine;
+
+pub const DEFAULT_MAX_SEQ_LEN: u32 = crate::qwen4::DEFAULT_MAX_SEQ_LEN;
+
+#[allow(clippy::large_enum_variant)]
+pub enum ActiveEngine {
+    Qwen4(Qwen4Engine),
+    NemoChonk(NemoChonkEngine),
+}
+
+impl ActiveEngine {
+    pub fn new(
+        kind: EngineKind,
+        rt: BlackwellRuntime,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        kernel_bundle_bytes: &[u8],
+    ) -> Result<Self, ExecError> {
+        match kind {
+            EngineKind::Qwen4 => Ok(Self::Qwen4(Qwen4Engine::new(
+                rt,
+                bar0,
+                bar1,
+                kernel_bundle_bytes,
+            )?)),
+            EngineKind::NemoChonk => Ok(Self::NemoChonk(NemoChonkEngine::new(
+                rt,
+                bar0,
+                bar1,
+                kernel_bundle_bytes,
+            )?)),
+        }
+    }
+
+    #[inline]
+    pub const fn kind(&self) -> EngineKind {
+        match self {
+            Self::Qwen4(_) => EngineKind::Qwen4,
+            Self::NemoChonk(_) => EngineKind::NemoChonk,
+        }
+    }
+
+    #[inline]
+    pub fn runtime(&self) -> &BlackwellRuntime {
+        match self {
+            Self::Qwen4(e) => &e.rt,
+            Self::NemoChonk(e) => &e.rt,
+        }
+    }
+
+    #[inline]
+    pub fn runtime_mut(&mut self) -> &mut BlackwellRuntime {
+        match self {
+            Self::Qwen4(e) => &mut e.rt,
+            Self::NemoChonk(e) => &mut e.rt,
+        }
+    }
+
+    #[inline]
+    pub fn embed_bytes(&self) -> usize {
+        match self {
+            Self::Qwen4(e) => e.embed_bytes(),
+            Self::NemoChonk(_) => 0,
+        }
+    }
+
+    #[inline]
+    pub fn pair_bytes(&self) -> usize {
+        match self {
+            Self::Qwen4(e) => e.pair_bytes(),
+            Self::NemoChonk(_) => 0,
+        }
+    }
+
+    #[inline]
+    pub fn vis_out_hidden(&self) -> usize {
+        match self {
+            Self::Qwen4(e) => e.vis_out_hidden(),
+            Self::NemoChonk(_) => 0,
+        }
+    }
+
+    #[inline]
+    pub fn hidraft_page_bytes(&self) -> usize {
+        match self {
+            Self::Qwen4(e) => e.hidraft_page_bytes(),
+            Self::NemoChonk(_) => 0,
+        }
+    }
+
+    pub fn cache_info(&self) -> (u32, u32, u32, u32, u32, u32, u32) {
+        match self {
+            Self::Qwen4(e) => e.cache_info(),
+            Self::NemoChonk(_) => (0, DEFAULT_MAX_SEQ_LEN, 0, DEFAULT_MAX_SEQ_LEN, 1, 0, 0),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn init_model(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        dma: &mut DmaAllocator,
+        hdr_bytes: &[u8],
+        requested_max_seq: u32,
+        requested_loop_depth: u32,
+        want_vision: bool,
+    ) -> Result<(), ExecError> {
+        match self {
+            Self::Qwen4(e) => e.init_model(
+                bar0,
+                bar1,
+                dma,
+                hdr_bytes,
+                requested_max_seq,
+                requested_loop_depth,
+                want_vision,
+            ),
+            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
+    pub fn upload_weight_chunk(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        vram_off: u64,
+        bytes: &[u8],
+    ) -> Result<(), ExecError> {
+        match self {
+            Self::Qwen4(e) => e.upload_weight_chunk(bar0, bar1, vram_off, bytes),
+            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
+    pub fn upload_weight_chunk_async(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot: usize,
+        vram_off: u64,
+        bytes: &[u8],
+    ) -> Result<(), ExecError> {
+        match self {
+            Self::Qwen4(e) => e.upload_weight_chunk_async(bar0, bar1, slot, vram_off, bytes),
+            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
+    pub fn finalize_graph(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+    ) -> Result<usize, ExecError> {
+        match self {
+            Self::Qwen4(e) => e.finalize_graph(bar0, bar1),
+            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
+    pub fn reset_session(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        temp: f32,
+        seed: u64,
+        req_loop_depth: u32,
+    ) -> Result<(), ExecError> {
+        match self {
+            Self::Qwen4(e) => e.reset_session(bar0, bar1, temp, seed, req_loop_depth),
+            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
+    pub fn set_df_mask(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        mask_bf16: &[u8],
+    ) -> Result<(), ExecError> {
+        match self {
+            Self::Qwen4(e) => e.set_df_mask(bar0, bar1, mask_bf16),
+            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
+    pub fn step_draft(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        anchor_id: u32,
+        anchor_bf16: &[u8],
+    ) -> Result<([u32; 7], [u8; 7], u64), ExecError> {
+        match self {
+            Self::Qwen4(e) => e.step_draft(bar0, bar1, anchor_id, anchor_bf16),
+            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
+    pub fn step_verify(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        pairs_bytes: &[u8],
+        batch: u32,
+        draft_ids: &[u32; 15],
+    ) -> Result<(u32, [u32; 16], [u32; 26], u64), ExecError> {
+        match self {
+            Self::Qwen4(e) => e.step_verify(bar0, bar1, pairs_bytes, batch, draft_ids),
+            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
+    pub fn save_prefix_slot_from_active(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot_id: u32,
+        active_slot_id: u32,
+    ) -> Result<(u32, u64), ExecError> {
+        match self {
+            Self::Qwen4(e) => e.save_prefix_slot_from_active(bar0, bar1, slot_id, active_slot_id),
+            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
+    pub fn restore_prefix_slot(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot_id: u32,
+        temp: f32,
+        seed: u64,
+        req_loop_depth: u32,
+    ) -> Result<(u32, u64), ExecError> {
+        match self {
+            Self::Qwen4(e) => e.restore_prefix_slot(bar0, bar1, slot_id, temp, seed, req_loop_depth),
+            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
+    pub fn export_prefix_meta(&self, slot_id: u32) -> Result<(u32, bool, u64), ExecError> {
+        match self {
+            Self::Qwen4(e) => e.export_prefix_meta(slot_id),
+            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
+    pub fn export_prefix_chunk(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot_id: u32,
+        byte_offset: u64,
+        dst_buf: &mut [u8],
+    ) -> Result<(u32, u64), ExecError> {
+        match self {
+            Self::Qwen4(e) => e.export_prefix_chunk(bar0, bar1, slot_id, byte_offset, dst_buf),
+            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
+    pub fn import_prefix_begin(
+        &mut self,
+        slot_id: u32,
+        saved_pos: u32,
+        use_t1: bool,
+    ) -> Result<(u64, u32), ExecError> {
+        match self {
+            Self::Qwen4(e) => e.import_prefix_begin(slot_id, saved_pos, use_t1),
+            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn import_prefix_chunk(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot_id: u32,
+        byte_offset: u64,
+        src_buf: &[u8],
+        is_final: bool,
+    ) -> Result<(u32, u64), ExecError> {
+        match self {
+            Self::Qwen4(e) => {
+                e.import_prefix_chunk(bar0, bar1, slot_id, byte_offset, src_buf, is_final)
+            }
+            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
+    pub fn evict_prefix_slot(&mut self, slot_id: u32) -> Result<u32, ExecError> {
+        match self {
+            Self::Qwen4(e) => e.evict_prefix_slot(slot_id),
+            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn hidraft_export_pages(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot_id: u32,
+        start_page: u32,
+        num_pages: u32,
+        dst_buf: &mut [u8],
+    ) -> Result<(u32, u64), ExecError> {
+        match self {
+            Self::Qwen4(e) => {
+                e.hidraft_export_pages(bar0, bar1, slot_id, start_page, num_pages, dst_buf)
+            }
+            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
+    pub fn hidraft_install_pages(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot_id: u32,
+        entries_in: &[HiDraftXferEntry],
+        page_data: &[u8],
+    ) -> Result<u64, ExecError> {
+        match self {
+            Self::Qwen4(e) => e.hidraft_install_pages(bar0, bar1, slot_id, entries_in, page_data),
+            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
+    pub fn reset_active_slot(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot_id: u32,
+        temp: f32,
+        seed: u64,
+        req_loop_depth: u32,
+    ) -> Result<(), ExecError> {
+        match self {
+            Self::Qwen4(e) => e.reset_active_slot(bar0, bar1, slot_id, temp, seed, req_loop_depth),
+            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore_prefix_to_slot(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        active_slot_id: u32,
+        cache_slot_id: u32,
+        temp: f32,
+        seed: u64,
+        req_loop_depth: u32,
+    ) -> Result<(u32, u64), ExecError> {
+        match self {
+            Self::Qwen4(e) => e.restore_prefix_to_slot(
+                bar0,
+                bar1,
+                active_slot_id,
+                cache_slot_id,
+                temp,
+                seed,
+                req_loop_depth,
+            ),
+            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
+    pub fn step_multi_batch(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        pairs_bytes: &[u8],
+        lane_slots: &[u32],
+        use_t1: bool,
+    ) -> Result<([u32; MAX_BATCH_SLOTS], u64), ExecError> {
+        match self {
+            Self::Qwen4(e) => e.step_multi_batch(bar0, bar1, pairs_bytes, lane_slots, use_t1),
+            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
+    pub fn step_slot_prefill(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot_id: u32,
+        pairs_bytes: &[u8],
+        token_count: u32,
+        want_sample: bool,
+    ) -> Result<(u32, u64), ExecError> {
+        match self {
+            Self::Qwen4(e) => {
+                e.step_slot_prefill(bar0, bar1, slot_id, pairs_bytes, token_count, want_sample)
+            }
+            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_mb_df_draft(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        lane_slots: &[u32],
+        anchor_ids: &[u32],
+        anchors_bf16: &[u8],
+        k_blk: u32,
+    ) -> Result<([[u32; 7]; MAX_BATCH_SLOTS], u64), ExecError> {
+        match self {
+            Self::Qwen4(e) => {
+                e.step_mb_df_draft(bar0, bar1, lane_slots, anchor_ids, anchors_bf16, k_blk)
+            }
+            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_mb_df_verify(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        lane_slots: &[u32],
+        pairs_bytes: &[u8],
+        draft_ids: &[[u32; 7]; MAX_BATCH_SLOTS],
+        k_blk: u32,
+        use_t1: bool,
+    ) -> Result<
+        (
+            [u32; MAX_BATCH_SLOTS],
+            [[u32; 8]; MAX_BATCH_SLOTS],
+            [[u32; 26]; MAX_BATCH_SLOTS],
+            u64,
+        ),
+        ExecError,
+    > {
+        match self {
+            Self::Qwen4(e) => {
+                e.step_mb_df_verify(bar0, bar1, lane_slots, pairs_bytes, draft_ids, k_blk, use_t1)
+            }
+            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
+    pub fn stage_pf_pairs(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        tok_off: u32,
+        tok_count: u32,
+        pairs_bytes: &[u8],
+    ) -> Result<(), ExecError> {
+        match self {
+            Self::Qwen4(e) => e.stage_pf_pairs(bar0, bar1, tok_off, tok_count, pairs_bytes),
+            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
+    pub fn exec_pf_large(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        tok_count: u32,
+        skip_df_commit: bool,
+        slot_id: u32,
+    ) -> Result<u64, ExecError> {
+        match self {
+            Self::Qwen4(e) => e.exec_pf_large(bar0, bar1, tok_count, skip_df_commit, slot_id),
+            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
+    pub fn set_mrope(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot_id: u32,
+        rope_delta: i32,
+        pos_thw_bytes: &[u8],
+    ) -> Result<(), ExecError> {
+        match self {
+            Self::Qwen4(e) => e.set_mrope(bar0, bar1, slot_id, rope_delta, pos_thw_bytes),
+            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
+    pub fn upload_vis_weight_chunk(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        vram_off: u64,
+        data: &[u8],
+    ) -> Result<(), ExecError> {
+        match self {
+            Self::Qwen4(e) => e.upload_vis_weight_chunk(bar0, bar1, vram_off, data),
+            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
+    pub fn stage_vis_patches(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        byte_off: u32,
+        data: &[u8],
+    ) -> Result<(), ExecError> {
+        match self {
+            Self::Qwen4(e) => e.stage_vis_patches(bar0, bar1, byte_off, data),
+            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
+    pub fn exec_vis_encode(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        grid_h: u32,
+        grid_w: u32,
+        out_buf: &mut [u8],
+    ) -> Result<(u32, u64), ExecError> {
+        match self {
+            Self::Qwen4(e) => e.exec_vis_encode(bar0, bar1, grid_h, grid_w, out_buf),
+            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
+    pub fn step_tokens(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        pairs_bytes: &[u8],
+        token_count: u32,
+        want_sample: bool,
+    ) -> Result<(u32, u64), ExecError> {
+        match self {
+            Self::Qwen4(e) => e.step_tokens(bar0, bar1, pairs_bytes, token_count, want_sample),
+            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
+    pub fn shutdown(self, bar0: &MmioRegion, session: &mut chaos::gb202::gsp::GspSession) {
+        match self {
+            Self::Qwen4(e) => e.shutdown(bar0, session),
+            Self::NemoChonk(e) => e.shutdown(bar0, session),
+        }
+    }
+}

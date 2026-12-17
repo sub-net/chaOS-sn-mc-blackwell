@@ -4,15 +4,16 @@ use chaos::gb202::exec::ExecError;
 use chaos::gb202::runtime::GraphSlice;
 use chaos::kprintln;
 use chaos::pci::MmioRegion;
-use inference::format::{DF2_NUM_LAYERS, ModelHeader};
-use inference::kernels::{
+use inference::ipc::{MAX_BATCH_SLOTS, PREFILL_MAX_BATCH};
+use inference::qwen4::format::{DF2_NUM_LAYERS, ModelHeader};
+use inference::qwen4::kernels::{
     DF2_BASE_VOCAB_N, DF2_CTX_RING_N, DF2_CTX_RING_OFFSET, DF2_DRAFT_VOCAB_N, DF2_SPEC_VOCAB_N,
-    DF2_SPEC_VOCAB_START, KernelId, MAX_BATCH_SLOTS, PREFILL_MAX_BATCH, PBArgmaxS1, PBArgmaxS2,
-    PBI8Gemm1WMapped, PDfCheckAccept, PDfConv2PostAdd, PDfConv2PreQuant, PDfInitBlock,
-    PDfPairScores, PDfQkRopeRing, PDfRmsNormQuant, PDfSelectWalk, PDfTop16Stage1Mapped,
-    PDfTop16Stage2, PDfWindowGqa, PGdnCommitConvAll, PGdnCommitSAll, PMbDfCheckAccept,
-    PMbDfInitBlock, PMbDfQkRopeRing, PMbDfSelectPath, PMbDfWindowGqa, PMbGdnCommitConvAll,
-    PMbGdnCommitSAll, PMbPleCommitConv, PPleCommitConv, PQuantI8ToNvfp4, df, scratch,
+    DF2_SPEC_VOCAB_START, KernelId, PBArgmaxS1, PBArgmaxS2, PBI8Gemm1WMapped, PDfCheckAccept,
+    PDfConv2PostAdd, PDfConv2PreQuant, PDfInitBlock, PDfPairScores, PDfQkRopeRing, PDfRmsNormQuant,
+    PDfSelectWalk, PDfTop16Stage1Mapped, PDfTop16Stage2, PDfWindowGqa, PGdnCommitConvAll,
+    PGdnCommitSAll, PMbDfCheckAccept, PMbDfInitBlock, PMbDfQkRopeRing, PMbDfSelectPath,
+    PMbDfWindowGqa, PMbGdnCommitConvAll, PMbGdnCommitSAll, PMbPleCommitConv, PPleCommitConv,
+    PQuantI8ToNvfp4, df, scratch,
 };
 
 use super::{DF_ROW_IDS_BUF, Qwen4Engine, ln_f32};
@@ -47,7 +48,7 @@ impl DfConfig {
         let taps_dim = h * 5;
         let rope_theta = if dfh.rope_theta > 1.0 { dfh.rope_theta } else { 10_000_000.0 };
         let rope_inv_step = ln_f32(rope_theta) / (hd as f32);
-        let is_causal = if (dfh.flags & inference::format::DF2_FLAG_NON_CAUSAL) == 0 { 1 } else { 0 };
+        let is_causal = if (dfh.flags & inference::qwen4::format::DF2_FLAG_NON_CAUSAL) == 0 { 1 } else { 0 };
         let kv_buf_stride = (PREFILL_MAX_BATCH as u64) * (kv_dim as u64) * 4;
         Self {
             h,

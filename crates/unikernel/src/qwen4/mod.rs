@@ -17,14 +17,15 @@ use chaos::gb202::exec::ExecError;
 use chaos::gb202::runtime::{BlackwellRuntime, GraphSlice, MAX_BATCH_QMDS};
 use chaos::kprintln;
 use chaos::pci::MmioRegion;
-use inference::format::{DF2_NUM_LAYERS, LOOP_MAX_PASSES, ModelHeader};
-use inference::kernels::{
-    DF2_DRAFT_VOCAB_N, KernelBundle, KernelId, KernelMeta, MAX_BATCH_SLOTS, MbBatchDesc,
-    NUM_KERNELS, PREFILL_MAX_BATCH, PBBf16Gemm, PBI8Gemm, PBInitResHc, PBNvfp4Gemm1W,
-    PBNvfp4Swiglu1W, PBQuantI8, PBf16Matvec, PDfHiDraftXfer, PGdnSSnapFp8, PHcNorm, PI8Matvec,
-    PInitResHc, PQuantI8ToNvfp4, df, param_bytes, scratch, vis,
+use inference::ipc::{MAX_BATCH_SLOTS, PREFILL_MAX_BATCH};
+use inference::qwen4::format::{DF2_NUM_LAYERS, LOOP_MAX_PASSES, ModelHeader};
+use inference::qwen4::kernels::{
+    DF2_DRAFT_VOCAB_N, KernelId, KernelMeta, MbBatchDesc, NUM_KERNELS, PBBf16Gemm, PBI8Gemm,
+    PBInitResHc, PBNvfp4Gemm1W, PBNvfp4Swiglu1W, PBQuantI8, PBf16Matvec, PDfHiDraftXfer,
+    PGdnSSnapFp8, PHcNorm, PI8Matvec, PInitResHc, PQuantI8ToNvfp4, df, param_bytes,
+    parse_kernel_bundle, scratch, vis,
 };
-use inference::kv_pool::{
+use inference::qwen4::kv_pool::{
     KV_BLOCK_BYTES, KV_BLOCK_SHIFT, KV_BLOCK_TOKENS, KV_NVFP4_ROW_BYTES, KvBlockPool, KvPoolConfig,
     KvPoolLayout,
 };
@@ -347,7 +348,7 @@ impl Qwen4Engine {
         bar1: Option<&MmioRegion>,
         kernel_bundle_bytes: &[u8],
     ) -> Result<Self, ExecError> {
-        let bundle = KernelBundle::parse(kernel_bundle_bytes).ok_or(ExecError::MissingStaticInfo)?;
+        let bundle = parse_kernel_bundle(kernel_bundle_bytes).ok_or(ExecError::MissingStaticInfo)?;
         // Extra 4 KiB guard page after shader bundle prevents instruction-prefetch MMU faults.
         let code_alloc_sz = (((kernel_bundle_bytes.len() as u64) + 0xFFF) & !0xFFF) + 0x1000;
         let (_code_pa, code_va) = rt.alloc_vram_mapped_deferred(bar0, code_alloc_sz, 0x1000)?;

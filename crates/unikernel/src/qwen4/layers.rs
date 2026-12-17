@@ -2,17 +2,20 @@
 
 use chaos::gb202::exec::ExecError;
 use chaos::gb202::runtime::GraphSlice;
-use inference::format::{LOOP_MAX_LORA_SLOTS, LayerOffsets, LoopLayerLoraOffsets, ModelHeader};
-use inference::kernels::{
-    KernelId, MAX_BATCH_SLOTS, PREFILL_MAX_BATCH, PBArgmaxS2, PBBf16GemmHcCombine, PBGdnConvSilu,
-    PBGdnDeltaRule, PBGdnInProj, PBHcDownInject, PBHcNorm, PBHcUpMix, PBInitResHc,
-    PBMoeNvfp4DownHc, PBMoeNvfp4GateUp, PBMoeRouterTopk8, PPMoeAddHc, PPMoeGroupCsr,
-    PBPleFused, PBQsaGqaPrefill, PBQsaQkRopeCache, PBQsaQkvProj, PBSharedGateUpSilu, PBTapCopy,
-    PBf16MatvecHcCombine, PBf16ToF32, PGdnConvSilu, PGdnDeltaRule, PGdnInProj, PHcDownInject,
-    PHcNorm, PHcUpMix, PHiDraftTopk24, PInitResHc, PLoopCopyHc, PLoopEntryFinish, PLoopEntryPrep,
-    PLoopMixerFinish, PLoopMixerStage1, PLoopMixerStage2, PLoraDownR16, PLoraUpAddR16, PMbArgmaxS1, PMbGdnConvSilu,
-    PMbGdnDeltaRule, PMbPleFused, PMbQsaGqaDecode, PMbQsaQkRopeCache, PMoeNvfp4DownHc,
-    PMoeNvfp4GateUp, PMoeRouterTopk8, PPleFused, PQsaGqaDecode, PQsaHiDraftScore, PQsaQkRopeCache,
+use inference::ipc::{MAX_BATCH_SLOTS, PREFILL_MAX_BATCH};
+use inference::qwen4::format::{
+    LOOP_MAX_LORA_SLOTS, LayerOffsets, LoopLayerLoraOffsets, ModelHeader,
+};
+use inference::qwen4::kernels::{
+    KernelId, PBArgmaxS2, PBBf16GemmHcCombine, PBGdnConvSilu, PBGdnDeltaRule, PBGdnInProj,
+    PBHcDownInject, PBHcNorm, PBHcUpMix, PBInitResHc, PBMoeNvfp4DownHc, PBMoeNvfp4GateUp,
+    PBMoeRouterTopk8, PBPleFused, PBQsaGqaPrefill, PBQsaQkRopeCache, PBQsaQkvProj,
+    PBSharedGateUpSilu, PBTapCopy, PBf16MatvecHcCombine, PBf16ToF32, PGdnConvSilu, PGdnDeltaRule,
+    PGdnInProj, PHcDownInject, PHcNorm, PHcUpMix, PHiDraftTopk24, PInitResHc, PLoopCopyHc,
+    PLoopEntryFinish, PLoopEntryPrep, PLoopMixerFinish, PLoopMixerStage1, PLoopMixerStage2,
+    PLoraDownR16, PLoraUpAddR16, PMbArgmaxS1, PMbGdnConvSilu, PMbGdnDeltaRule, PMbPleFused,
+    PMbQsaGqaDecode, PMbQsaQkRopeCache, PMoeNvfp4DownHc, PMoeNvfp4GateUp, PMoeRouterTopk8,
+    PPMoeAddHc, PPMoeGroupCsr, PPleFused, PQsaGqaDecode, PQsaHiDraftScore, PQsaQkRopeCache,
     PQsaQkvProj, PSampleStage1, PSampleStage2, PSharedGateUpSilu, df, scratch,
 };
 
@@ -1619,7 +1622,7 @@ impl Qwen4Engine {
         batch_ptr: u64,
         max_b: u32,
     ) -> Result<(), ExecError> {
-        let tap_hc_mean = (hdr.dflash2.flags & inference::format::DF2_FLAG_TAP_HC_MEAN) != 0;
+        let tap_hc_mean = (hdr.dflash2.flags & inference::qwen4::format::DF2_FLAG_TAP_HC_MEAN) != 0;
         if self.df_enabled
             && is_final_pass
             && tap_hc_mean == post_mlp

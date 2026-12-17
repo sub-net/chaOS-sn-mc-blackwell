@@ -7,7 +7,12 @@
 //! ESP file staging, `ivshmem-plain` IPC, and the optional `gpu-gb202` driver
 //! (`ipv6` is disabled at compile time for a zero-network attack surface).
 
+mod engine;
+mod nemochonk;
 mod qwen4;
+
+use engine::ActiveEngine;
+use inference::ipc::EngineKind;
 
 use chaos::gb202::firmware::{Elf64View, FmcAuth};
 use chaos::gb202::fsp;
@@ -98,12 +103,14 @@ fn load_nvidia_firmware(
     None
 }
 
-fn load_qwen4_kernels(ctx: &BootContext) -> Option<&'static [u8]> {
+fn load_engine_kernels(ctx: &BootContext) -> Option<(EngineKind, &'static [u8])> {
     #[cfg(feature = "pvh")]
-    if let Some(archive) = ctx.initrd
-        && let Some(bundle) = find_tar_entry(archive, "qwen4_kernels.bin")
-    {
-        return Some(bundle);
+    if let Some(archive) = ctx.initrd {
+        for kind in [EngineKind::NemoChonk, EngineKind::Qwen4] {
+            if let Some(bundle) = find_tar_entry(archive, kind.kernel_tar_name()) {
+                return Some((kind, bundle));
+            }
+        }
     }
     let _ = ctx;
     None
@@ -150,7 +157,7 @@ impl Module for BlackwellModule {
         let mut gsp_state = GspState::Skipped;
         let mut gpu_vram_bytes = 0u64;
         let mut active_gsp: Option<(GspSession, MmioRegion, Option<MmioRegion>)> = None;
-        let mut qwen4_engine: Option<qwen4::Qwen4Engine> = None;
+        let mut active_engine: Option<ActiveEngine> = None;
 
         let probed_gpu: Option<ProbedGpu> = if let (Some(ecam), Some(dev)) = (ctx.ecam, nvidia_dev)
         {
@@ -208,7 +215,7 @@ impl Module for BlackwellModule {
                                 }
                                 unsafe { MmioRegion::new(b1.addr as usize, 0x20_0000) }
                             });
-                            if let Some(kb) = load_qwen4_kernels(ctx) {
+                            if let Some((kind, kb)) = load_engine_kernels(ctx) {
                                 let mut rsink = ctx.log_writer();
                                 match BlackwellRuntime::init(
                                     &bar0,
@@ -219,18 +226,23 @@ impl Module for BlackwellModule {
                                     &mut rsink,
                                 ) {
                                     Ok(rt) => {
-                                        match qwen4::Qwen4Engine::new(
+                                        match ActiveEngine::new(
+                                            kind,
                                             rt,
                                             &bar0,
                                             bar1_region.as_ref(),
                                             kb,
                                         ) {
-                                            Ok(eng) => qwen4_engine = Some(eng),
+                                            Ok(eng) => active_engine = Some(eng),
                                             Err(err) => {
                                                 let mut lsink = ctx.log_writer();
                                                 s.log_rm.drain_to(&mut lsink);
                                                 s.log_intr.drain_to(&mut lsink);
-                                                kprintln!("[q4]   engine init failed: {:?}", err)
+                                                kprintln!(
+                                                    "[eng]  {} engine init failed: {:?}",
+                                                    kind.as_str(),
+                                                    err
+                                                )
                                             }
                                         }
                                     }
@@ -315,7 +327,7 @@ impl Module for BlackwellModule {
         shm.set_guest_state(GuestState::Ready);
         kprintln!("[ipc]  ShmLayout initialized (READY). Entering poll loop.");
 
-        ipc_poll_loop(shm, &mut ctx.dma, active_gsp, qwen4_engine)
+        ipc_poll_loop(shm, &mut ctx.dma, active_gsp, active_engine)
     }
 }
 
@@ -511,11 +523,11 @@ fn shm_bulk_slice_mut(shm: &ShmLayout, len: usize) -> Option<&'static mut [u8]> 
 fn refresh_gpu_telemetry(
     shm: &ShmLayout,
     active_gsp: &mut Option<(GspSession, MmioRegion, Option<MmioRegion>)>,
-    qwen4_engine: Option<&qwen4::Qwen4Engine>,
+    active_engine: Option<&ActiveEngine>,
     log_reading: bool,
 ) {
-    if let (Some(eng), Some((session, bar0, _))) = (qwen4_engine, active_gsp.as_mut()) {
-        let t = eng.rt.query_telemetry(bar0, session);
+    if let (Some(eng), Some((session, bar0, _))) = (active_engine, active_gsp.as_mut()) {
+        let t = eng.runtime().query_telemetry(bar0, session);
         if t.is_fresh() {
             shm.record_gpu_telemetry(ShmGpuTelemetry {
                 temp_mc: t.temp_mc,
@@ -562,10 +574,10 @@ fn ipc_poll_loop(
     shm: &ShmLayout,
     dma: &mut chaos::dma::DmaAllocator,
     mut active_gsp: Option<(GspSession, MmioRegion, Option<MmioRegion>)>,
-    mut qwen4_engine: Option<qwen4::Qwen4Engine>,
+    mut active_engine: Option<ActiveEngine>,
 ) -> ! {
     const TELEM_INTERVAL_NS: u64 = 2_000_000_000;
-    refresh_gpu_telemetry(shm, &mut active_gsp, qwen4_engine.as_ref(), true);
+    refresh_gpu_telemetry(shm, &mut active_gsp, active_engine.as_ref(), true);
     let mut last_telem_ns: u64 = chaos::time::now_ns();
     let mut idle_spins: u32 = 0;
     loop {
@@ -593,7 +605,7 @@ fn ipc_poll_loop(
                     let max_seq = if p.len() >= 8 {
                         u32::from_le_bytes(p[4..8].try_into().unwrap())
                     } else {
-                        qwen4::DEFAULT_MAX_SEQ_LEN
+                        engine::DEFAULT_MAX_SEQ_LEN
                     };
                     let loop_depth = if p.len() >= 12 {
                         u32::from_le_bytes(p[8..12].try_into().unwrap())
@@ -603,7 +615,7 @@ fn ipc_poll_loop(
                     let want_vision = p.len() >= 16
                         && u32::from_le_bytes(p[12..16].try_into().unwrap()) != 0;
                     if let (Some(eng), Some((_, bar0, bar1)), Some(bulk)) = (
-                        qwen4_engine.as_mut(),
+                        active_engine.as_mut(),
                         active_gsp.as_ref(),
                         shm_bulk_slice(shm, hdr_len),
                     ) {
@@ -624,7 +636,7 @@ fn ipc_poll_loop(
                     let p = msg.payload_slice();
                     if p.len() >= 12
                         && let (Some(eng), Some((_, bar0, bar1))) =
-                            (qwen4_engine.as_mut(), active_gsp.as_ref())
+                            (active_engine.as_mut(), active_gsp.as_ref())
                     {
                         let vram_off = u64::from_le_bytes(p[0..8].try_into().unwrap());
                         let len = u32::from_le_bytes(p[8..12].try_into().unwrap()) as usize;
@@ -665,7 +677,7 @@ fn ipc_poll_loop(
                 }
                 MsgType::ModelFinalize => {
                     let finalized = if let (Some(eng), Some((_, bar0, bar1))) =
-                        (qwen4_engine.as_mut(), active_gsp.as_ref())
+                        (active_engine.as_mut(), active_gsp.as_ref())
                     {
                         match eng.finalize_graph(bar0, bar1.as_ref()) {
                             Ok(n_qmds) => {
@@ -690,7 +702,7 @@ fn ipc_poll_loop(
                         false
                     };
                     if finalized {
-                        refresh_gpu_telemetry(shm, &mut active_gsp, qwen4_engine.as_ref(), true);
+                        refresh_gpu_telemetry(shm, &mut active_gsp, active_engine.as_ref(), true);
                         last_telem_ns = chaos::time::now_ns();
                     }
                 }
@@ -712,7 +724,7 @@ fn ipc_poll_loop(
                         0
                     };
                     if let (Some(eng), Some((_, bar0, bar1))) =
-                        (qwen4_engine.as_mut(), active_gsp.as_ref())
+                        (active_engine.as_mut(), active_gsp.as_ref())
                     {
                         match eng.reset_session(bar0, bar1.as_ref(), temp, seed, req_loop_depth) {
                             Ok(()) => {
@@ -731,12 +743,12 @@ fn ipc_poll_loop(
                     let p = msg.payload_slice();
                     if p.len() >= 8
                         && let (Some(eng), Some((session, bar0, bar1))) =
-                            (qwen4_engine.as_mut(), active_gsp.as_mut())
+                            (active_engine.as_mut(), active_gsp.as_mut())
                     {
                         let arg0 = u32::from_le_bytes(p[0..4].try_into().unwrap());
                         let mode = u32::from_le_bytes(p[4..8].try_into().unwrap());
                         match mode {
-                            inference::kernels::STEP_MODE_DF_MASK_INIT => {
+                            inference::ipc::STEP_MODE_DF_MASK_INIT => {
                                 let embed_bytes = eng.embed_bytes();
                                 if let Some(bulk) = shm_bulk_slice(shm, embed_bytes) {
                                     match eng.set_df_mask(bar0, bar1.as_ref(), bulk) {
@@ -747,7 +759,7 @@ fn ipc_poll_loop(
                                     send_error(shm, msg.seq, 14);
                                 }
                             }
-                            inference::kernels::STEP_MODE_DF_DRAFT => {
+                            inference::ipc::STEP_MODE_DF_DRAFT => {
                                 let embed_bytes = eng.embed_bytes();
                                 if let Some(bulk) = shm_bulk_slice(shm, embed_bytes) {
                                     match eng.step_draft(bar0, bar1.as_ref(), arg0, bulk) {
@@ -770,7 +782,7 @@ fn ipc_poll_loop(
                                     send_error(shm, msg.seq, 16);
                                 }
                             }
-                            inference::kernels::STEP_MODE_DF_VERIFY => {
+                            inference::ipc::STEP_MODE_DF_VERIFY => {
                                 let byte_len = (arg0 as usize).saturating_mul(eng.pair_bytes());
                                 if let Some(bulk) = shm_bulk_slice(shm, byte_len.saturating_add(60)) {
                                     let mut draft_ids = [0u32; 15];
@@ -795,7 +807,7 @@ fn ipc_poll_loop(
                                             push_reply(shm, Message::new(MsgType::OutputToken, msg.seq, &out));
                                         }
                                         Err(err) => {
-                                            let (gg, gp, pb, qm) = eng.rt.debug_gr_state(bar0);
+                                            let (gg, gp, pb, qm) = eng.runtime().debug_gr_state(bar0);
                                             kprintln!(
                                                 "[q4]   DfVerify failed: {:?} (GP_GET={} GP_PUT={} pb={}B qmds={})",
                                                 err, gg, gp, pb, qm
@@ -810,7 +822,7 @@ fn ipc_poll_loop(
                                     send_error(shm, msg.seq, 18);
                                 }
                             }
-                            inference::kernels::STEP_MODE_CACHE_SAVE => {
+                            inference::ipc::STEP_MODE_CACHE_SAVE => {
                                 let active_slot = if p.len() >= 12 {
                                     u32::from_le_bytes(p[8..12].try_into().unwrap())
                                 } else {
@@ -829,7 +841,7 @@ fn ipc_poll_loop(
                                     }
                                 }
                             }
-                            inference::kernels::STEP_MODE_CACHE_RESTORE => {
+                            inference::ipc::STEP_MODE_CACHE_RESTORE => {
                                 let temp = if p.len() >= 12 {
                                     f32::from_le_bytes(p[8..12].try_into().unwrap())
                                 } else {
@@ -865,10 +877,10 @@ fn ipc_poll_loop(
                                     }
                                 }
                             }
-                            inference::kernels::STEP_MODE_CACHE_INFO => {
+                            inference::ipc::STEP_MODE_CACHE_INFO => {
                                 let (slots, max_seq, kv_tok_bytes, prefix_max_seq, active_slots, pf_cap, aux_max_seq) =
                                     eng.cache_info();
-                                let mut out = [0u8; 28];
+                                let mut out = [0u8; 32];
                                 out[0..4].copy_from_slice(&slots.to_le_bytes());
                                 out[4..8].copy_from_slice(&max_seq.to_le_bytes());
                                 out[8..12].copy_from_slice(&kv_tok_bytes.to_le_bytes());
@@ -876,9 +888,10 @@ fn ipc_poll_loop(
                                 out[16..20].copy_from_slice(&active_slots.to_le_bytes());
                                 out[20..24].copy_from_slice(&pf_cap.to_le_bytes());
                                 out[24..28].copy_from_slice(&aux_max_seq.to_le_bytes());
+                                out[28..32].copy_from_slice(&(eng.kind() as u32).to_le_bytes());
                                 push_reply(shm, Message::new(MsgType::ModelAck, msg.seq, &out));
                             }
-                            inference::kernels::STEP_MODE_CACHE_EXPORT_META => {
+                            inference::ipc::STEP_MODE_CACHE_EXPORT_META => {
                                 match eng.export_prefix_meta(arg0) {
                                     Ok((saved_pos, use_t1, total_bytes)) => {
                                         let mut out = [0u8; 16];
@@ -893,7 +906,7 @@ fn ipc_poll_loop(
                                     }
                                 }
                             }
-                            inference::kernels::STEP_MODE_CACHE_EXPORT_CHUNK => {
+                            inference::ipc::STEP_MODE_CACHE_EXPORT_CHUNK => {
                                 if p.len() < 20 {
                                     send_error(shm, msg.seq, 34);
                                 } else {
@@ -929,7 +942,7 @@ fn ipc_poll_loop(
                                     }
                                 }
                             }
-                            inference::kernels::STEP_MODE_CACHE_IMPORT_BEGIN => {
+                            inference::ipc::STEP_MODE_CACHE_IMPORT_BEGIN => {
                                 if p.len() < 16 {
                                     send_error(shm, msg.seq, 36);
                                 } else {
@@ -954,7 +967,7 @@ fn ipc_poll_loop(
                                     }
                                 }
                             }
-                            inference::kernels::STEP_MODE_CACHE_IMPORT_CHUNK => {
+                            inference::ipc::STEP_MODE_CACHE_IMPORT_CHUNK => {
                                 if p.len() < 24 {
                                     send_error(shm, msg.seq, 38);
                                 } else {
@@ -993,7 +1006,7 @@ fn ipc_poll_loop(
                                     }
                                 }
                             }
-                            inference::kernels::STEP_MODE_CACHE_EVICT => {
+                            inference::ipc::STEP_MODE_CACHE_EVICT => {
                                 match eng.evict_prefix_slot(arg0) {
                                     Ok(freed) => {
                                         push_reply(
@@ -1007,7 +1020,7 @@ fn ipc_poll_loop(
                                     }
                                 }
                             }
-                            inference::kernels::STEP_MODE_SET_CLK_OFFSETS => {
+                            inference::ipc::STEP_MODE_SET_CLK_OFFSETS => {
                                 let gpc_mhz = arg0 as i32;
                                 let mem_eff_mhz = if p.len() >= 12 {
                                     i32::from_le_bytes(p[8..12].try_into().unwrap())
@@ -1019,7 +1032,7 @@ fn ipc_poll_loop(
                                 } else {
                                     true
                                 };
-                                let r = eng.rt.apply_clock_offsets(
+                                let r = eng.runtime_mut().apply_clock_offsets(
                                     bar0,
                                     session,
                                     gpc_mhz,
@@ -1051,7 +1064,7 @@ fn ipc_poll_loop(
                                 out[28..32].copy_from_slice(&(r.mclk_max_khz as u32).to_le_bytes());
                                 push_reply(shm, Message::new(MsgType::ModelAck, msg.seq, &out));
                             }
-                            inference::kernels::STEP_MODE_HIDRAFT_EXPORT => {
+                            inference::ipc::STEP_MODE_HIDRAFT_EXPORT => {
                                 if p.len() < 16 {
                                     send_error(shm, msg.seq, 41);
                                 } else {
@@ -1086,7 +1099,7 @@ fn ipc_poll_loop(
                                     }
                                 }
                             }
-                            inference::kernels::STEP_MODE_HIDRAFT_INSTALL => {
+                            inference::ipc::STEP_MODE_HIDRAFT_INSTALL => {
                                 if p.len() < 12 {
                                     send_error(shm, msg.seq, 43);
                                 } else {
@@ -1102,10 +1115,10 @@ fn ipc_poll_loop(
                                         send_error(shm, msg.seq, 43);
                                         continue;
                                     };
-                                    let mut entries = [inference::kernels::HiDraftXferEntry::default(); 32];
+                                    let mut entries = [inference::qwen4::kernels::HiDraftXferEntry::default(); 32];
                                     for i in 0..num_pages {
                                         let o = i * 16;
-                                        entries[i] = inference::kernels::HiDraftXferEntry {
+                                        entries[i] = inference::qwen4::kernels::HiDraftXferEntry {
                                             orig_page: u32::from_le_bytes(src_buf[o..o + 4].try_into().unwrap()),
                                             dst_vpage: u32::from_le_bytes(src_buf[o + 4..o + 8].try_into().unwrap()),
                                             ring_page: u32::from_le_bytes(src_buf[o + 8..o + 12].try_into().unwrap()),
@@ -1135,7 +1148,7 @@ fn ipc_poll_loop(
                                     }
                                 }
                             }
-                            inference::kernels::STEP_MODE_SLOT_RESET => {
+                            inference::ipc::STEP_MODE_SLOT_RESET => {
                                 let temp = if p.len() >= 12 {
                                     f32::from_le_bytes(p[8..12].try_into().unwrap())
                                 } else {
@@ -1166,7 +1179,7 @@ fn ipc_poll_loop(
                                     }
                                 }
                             }
-                            inference::kernels::STEP_MODE_SLOT_CACHE_RESTORE => {
+                            inference::ipc::STEP_MODE_SLOT_CACHE_RESTORE => {
                                 let cache_slot = if p.len() >= 12 {
                                     u32::from_le_bytes(p[8..12].try_into().unwrap())
                                 } else {
@@ -1208,17 +1221,17 @@ fn ipc_poll_loop(
                                     }
                                 }
                             }
-                            inference::kernels::STEP_MODE_MB_STEP => {
+                            inference::ipc::STEP_MODE_MB_STEP => {
                                 let b = arg0 as usize;
                                 let use_t1 = p.len() >= 12
                                     && u32::from_le_bytes(p[8..12].try_into().unwrap()) == 1;
                                 if b >= 1
-                                    && b <= inference::kernels::MAX_BATCH_SLOTS
+                                    && b <= inference::ipc::MAX_BATCH_SLOTS
                                     && p.len() >= 12 + b * 4
                                     && let Some(bulk) =
                                         shm_bulk_slice(shm, b.saturating_mul(eng.pair_bytes()))
                                 {
-                                    let mut slots = [0u32; inference::kernels::MAX_BATCH_SLOTS];
+                                    let mut slots = [0u32; inference::ipc::MAX_BATCH_SLOTS];
                                     for bi in 0..b {
                                         slots[bi] = u32::from_le_bytes(
                                             p[12 + bi * 4..16 + bi * 4].try_into().unwrap(),
@@ -1232,12 +1245,12 @@ fn ipc_poll_loop(
                                         use_t1,
                                     ) {
                                         Ok((toks, gpu_ns)) => {
-                                            let mut out = [0u8; inference::kernels::MAX_BATCH_SLOTS * 4 + 8];
-                                            for bi in 0..inference::kernels::MAX_BATCH_SLOTS {
+                                            let mut out = [0u8; inference::ipc::MAX_BATCH_SLOTS * 4 + 8];
+                                            for bi in 0..inference::ipc::MAX_BATCH_SLOTS {
                                                 out[bi * 4..bi * 4 + 4]
                                                     .copy_from_slice(&toks[bi].to_le_bytes());
                                             }
-                                            let g_off = inference::kernels::MAX_BATCH_SLOTS * 4;
+                                            let g_off = inference::ipc::MAX_BATCH_SLOTS * 4;
                                             out[g_off..g_off + 8].copy_from_slice(&gpu_ns.to_le_bytes());
                                             push_reply(
                                                 shm,
@@ -1245,7 +1258,7 @@ fn ipc_poll_loop(
                                             );
                                         }
                                         Err(err) => {
-                                            let (gg, gp, pb, qm) = eng.rt.debug_gr_state(bar0);
+                                            let (gg, gp, pb, qm) = eng.runtime().debug_gr_state(bar0);
                                             kprintln!(
                                                 "[q4]   MbStep b={} failed: {:?} (GP_GET={} GP_PUT={} pb={}B qmds={})",
                                                 b, err, gg, gp, pb, qm
@@ -1260,7 +1273,7 @@ fn ipc_poll_loop(
                                     send_error(shm, msg.seq, 24);
                                 }
                             }
-                            inference::kernels::STEP_MODE_SLOT_PREFILL => {
+                            inference::ipc::STEP_MODE_SLOT_PREFILL => {
                                 let tok_count = arg0;
                                 let slot_id = if p.len() >= 12 {
                                     u32::from_le_bytes(p[8..12].try_into().unwrap())
@@ -1295,24 +1308,24 @@ fn ipc_poll_loop(
                                     send_error(shm, msg.seq, 26);
                                 }
                             }
-                            inference::kernels::STEP_MODE_MB_DF_DRAFT => {
+                            inference::ipc::STEP_MODE_MB_DF_DRAFT => {
                                 let l_cnt = arg0 as usize;
                                 let emb_total = l_cnt.checked_mul(eng.embed_bytes());
-                                let anc_bytes = inference::kernels::MAX_BATCH_SLOTS * 4;
+                                let anc_bytes = inference::ipc::MAX_BATCH_SLOTS * 4;
                                 if l_cnt >= 1
-                                    && l_cnt <= inference::kernels::MAX_BATCH_SLOTS
+                                    && l_cnt <= inference::ipc::MAX_BATCH_SLOTS
                                     && p.len() >= 20
                                     && let Some(emb_len) = emb_total
                                     && let Some(in_len) = emb_len.checked_add(anc_bytes)
                                 {
                                     let k_blk = u32::from_le_bytes(p[8..12].try_into().unwrap());
                                     let packed_slots = u64::from_le_bytes(p[12..20].try_into().unwrap());
-                                    let mut slots = [0u32; inference::kernels::MAX_BATCH_SLOTS];
+                                    let mut slots = [0u32; inference::ipc::MAX_BATCH_SLOTS];
                                     for li in 0..l_cnt {
                                         slots[li] = ((packed_slots >> (li * 8)) & 0xFF) as u32;
                                     }
                                     let step_res = if let Some(bulk) = shm_bulk_slice(shm, in_len) {
-                                        let mut anchors = [0u32; inference::kernels::MAX_BATCH_SLOTS];
+                                        let mut anchors = [0u32; inference::ipc::MAX_BATCH_SLOTS];
                                         for li in 0..l_cnt {
                                             let ao = emb_len + li * 4;
                                             anchors[li] = u32::from_le_bytes(
@@ -1332,9 +1345,9 @@ fn ipc_poll_loop(
                                     };
                                     match step_res {
                                         Some(Ok((draft_ids, gpu_ns))) => {
-                                            let obulk_len = inference::kernels::MAX_BATCH_SLOTS * 7 * 4;
+                                            let obulk_len = inference::ipc::MAX_BATCH_SLOTS * 7 * 4;
                                             if let Some(obulk) = shm_bulk_slice_mut(shm, obulk_len) {
-                                                for li in 0..inference::kernels::MAX_BATCH_SLOTS {
+                                                for li in 0..inference::ipc::MAX_BATCH_SLOTS {
                                                     for d in 0..7 {
                                                         let o = (li * 7 + d) * 4;
                                                         obulk[o..o + 4].copy_from_slice(&draft_ids[li][d].to_le_bytes());
@@ -1360,20 +1373,20 @@ fn ipc_poll_loop(
                                     send_error(shm, msg.seq, 29);
                                 }
                             }
-                            inference::kernels::STEP_MODE_MB_DF_VERIFY => {
+                            inference::ipc::STEP_MODE_MB_DF_VERIFY => {
                                 let l_cnt = arg0 as usize;
                                 if l_cnt >= 1
-                                    && l_cnt <= inference::kernels::MAX_BATCH_SLOTS
+                                    && l_cnt <= inference::ipc::MAX_BATCH_SLOTS
                                     && p.len() >= 24
                                 {
                                     let k_blk = u32::from_le_bytes(p[8..12].try_into().unwrap());
                                     let packed_slots = u64::from_le_bytes(p[12..20].try_into().unwrap());
                                     let use_t1 = u32::from_le_bytes(p[20..24].try_into().unwrap()) == 1;
-                                    let mut slots = [0u32; inference::kernels::MAX_BATCH_SLOTS];
+                                    let mut slots = [0u32; inference::ipc::MAX_BATCH_SLOTS];
                                     for li in 0..l_cnt {
                                         slots[li] = ((packed_slots >> (li * 8)) & 0xFF) as u32;
                                     }
-                                    let dids_len = inference::kernels::MAX_BATCH_SLOTS * 7 * 4;
+                                    let dids_len = inference::ipc::MAX_BATCH_SLOTS * 7 * 4;
                                     let checked_lens = if (2..=8).contains(&k_blk) {
                                         l_cnt
                                             .checked_mul(k_blk as usize)
@@ -1385,8 +1398,8 @@ fn ipc_poll_loop(
                                     let step_res = if let Some((pairs_len, tot_len)) = checked_lens
                                         && let Some(bulk) = shm_bulk_slice(shm, tot_len)
                                     {
-                                        let mut draft_ids = [[0u32; 7]; inference::kernels::MAX_BATCH_SLOTS];
-                                        for li in 0..inference::kernels::MAX_BATCH_SLOTS {
+                                        let mut draft_ids = [[0u32; 7]; inference::ipc::MAX_BATCH_SLOTS];
+                                        for li in 0..inference::ipc::MAX_BATCH_SLOTS {
                                             for d in 0..7 {
                                                 let o = pairs_len + (li * 7 + d) * 4;
                                                 draft_ids[li][d] = u32::from_le_bytes(bulk[o..o + 4].try_into().unwrap());
@@ -1406,11 +1419,11 @@ fn ipc_poll_loop(
                                     };
                                     match step_res {
                                         Some(Ok((acc_lens, out_toks, hidraft_sels, gpu_ns))) => {
-                                            let toks_len = inference::kernels::MAX_BATCH_SLOTS * 8 * 4;
-                                            let hd_len = inference::kernels::MAX_BATCH_SLOTS * 26 * 4;
+                                            let toks_len = inference::ipc::MAX_BATCH_SLOTS * 8 * 4;
+                                            let hd_len = inference::ipc::MAX_BATCH_SLOTS * 26 * 4;
                                             let obulk_len = toks_len + hd_len;
                                             if let Some(obulk) = shm_bulk_slice_mut(shm, obulk_len) {
-                                                for li in 0..inference::kernels::MAX_BATCH_SLOTS {
+                                                for li in 0..inference::ipc::MAX_BATCH_SLOTS {
                                                     for t in 0..8 {
                                                         let o = (li * 8 + t) * 4;
                                                         obulk[o..o + 4].copy_from_slice(&out_toks[li][t].to_le_bytes());
@@ -1420,11 +1433,11 @@ fn ipc_poll_loop(
                                                         obulk[o..o + 4].copy_from_slice(&hidraft_sels[li][i].to_le_bytes());
                                                     }
                                                 }
-                                                let mut out = [0u8; inference::kernels::MAX_BATCH_SLOTS * 4 + 8];
-                                                for li in 0..inference::kernels::MAX_BATCH_SLOTS {
+                                                let mut out = [0u8; inference::ipc::MAX_BATCH_SLOTS * 4 + 8];
+                                                for li in 0..inference::ipc::MAX_BATCH_SLOTS {
                                                     out[li * 4..li * 4 + 4].copy_from_slice(&acc_lens[li].to_le_bytes());
                                                 }
-                                                let g_off = inference::kernels::MAX_BATCH_SLOTS * 4;
+                                                let g_off = inference::ipc::MAX_BATCH_SLOTS * 4;
                                                 out[g_off..g_off + 8].copy_from_slice(&gpu_ns.to_le_bytes());
                                                 push_reply(shm, Message::new(MsgType::OutputToken, msg.seq, &out));
                                             } else {
@@ -1432,7 +1445,7 @@ fn ipc_poll_loop(
                                             }
                                         }
                                         Some(Err(err)) => {
-                                            let (gg, gp, pb, qm) = eng.rt.debug_gr_state(bar0);
+                                            let (gg, gp, pb, qm) = eng.runtime().debug_gr_state(bar0);
                                             kprintln!(
                                                 "[q4]   MbDfVerify l={} k={} failed: {:?} (GP_GET={} GP_PUT={} pb={}B qmds={})",
                                                 l_cnt, k_blk, err, gg, gp, pb, qm
@@ -1447,7 +1460,7 @@ fn ipc_poll_loop(
                                     send_error(shm, msg.seq, 33);
                                 }
                             }
-                            inference::kernels::STEP_MODE_PF_STAGE => {
+                            inference::ipc::STEP_MODE_PF_STAGE => {
                                 let tok_count = arg0;
                                 let tok_off = if p.len() >= 12 {
                                     u32::from_le_bytes(p[8..12].try_into().unwrap())
@@ -1479,7 +1492,7 @@ fn ipc_poll_loop(
                                     send_error(shm, msg.seq, 35);
                                 }
                             }
-                            inference::kernels::STEP_MODE_PF_EXEC => {
+                            inference::ipc::STEP_MODE_PF_EXEC => {
                                 let tok_count = arg0;
                                 let skip_df = p.len() >= 12
                                     && (u32::from_le_bytes(p[8..12].try_into().unwrap()) & 1) != 0;
@@ -1496,7 +1509,7 @@ fn ipc_poll_loop(
                                         );
                                     }
                                     Err(err) => {
-                                        let (gg, gp, pb, qm) = eng.rt.debug_gr_state(bar0);
+                                        let (gg, gp, pb, qm) = eng.runtime().debug_gr_state(bar0);
                                         kprintln!(
                                             "[q4]   PfExec n={} failed: {:?} (GP_GET={} GP_PUT={} pb={}B qmds={})",
                                             tok_count, err, gg, gp, pb, qm
@@ -1508,7 +1521,7 @@ fn ipc_poll_loop(
                                     }
                                 }
                             }
-                            inference::kernels::STEP_MODE_SET_MROPE => {
+                            inference::ipc::STEP_MODE_SET_MROPE => {
                                 let count = arg0 as usize;
                                 let rope_delta = if p.len() >= 12 {
                                     i32::from_le_bytes(p[8..12].try_into().unwrap())
@@ -1552,7 +1565,7 @@ fn ipc_poll_loop(
                                     send_error(shm, msg.seq, 38);
                                 }
                             }
-                            inference::kernels::STEP_MODE_VIS_UPLOAD => {
+                            inference::ipc::STEP_MODE_VIS_UPLOAD => {
                                 let len = arg0 as usize;
                                 let vram_off = if p.len() >= 16 {
                                     u64::from_le_bytes(p[8..16].try_into().unwrap())
@@ -1584,7 +1597,7 @@ fn ipc_poll_loop(
                                     send_error(shm, msg.seq, 40);
                                 }
                             }
-                            inference::kernels::STEP_MODE_VIS_STAGE => {
+                            inference::ipc::STEP_MODE_VIS_STAGE => {
                                 let len = arg0 as usize;
                                 let byte_off = if p.len() >= 12 {
                                     u32::from_le_bytes(p[8..12].try_into().unwrap())
@@ -1616,7 +1629,7 @@ fn ipc_poll_loop(
                                     send_error(shm, msg.seq, 42);
                                 }
                             }
-                            inference::kernels::STEP_MODE_VIS_EXEC => {
+                            inference::ipc::STEP_MODE_VIS_EXEC => {
                                 let grid_h = arg0;
                                 let grid_w = if p.len() >= 12 {
                                     u32::from_le_bytes(p[8..12].try_into().unwrap())
@@ -1655,10 +1668,10 @@ fn ipc_poll_loop(
                                     send_error(shm, msg.seq, 44);
                                 }
                             }
-                            inference::kernels::STEP_MODE_PREFILL
-                            | inference::kernels::STEP_MODE_SAMPLE => {
+                            inference::ipc::STEP_MODE_PREFILL
+                            | inference::ipc::STEP_MODE_SAMPLE => {
                                 let tok_count = arg0;
-                                let want_sample = mode == inference::kernels::STEP_MODE_SAMPLE;
+                                let want_sample = mode == inference::ipc::STEP_MODE_SAMPLE;
                                 let byte_len =
                                     (tok_count as usize).saturating_mul(eng.pair_bytes());
                                 if let Some(bulk) = shm_bulk_slice(shm, byte_len) {
@@ -1675,7 +1688,7 @@ fn ipc_poll_loop(
                                             push_reply(shm, Message::new(kind, msg.seq, &out));
                                         }
                                         Err(err) => {
-                                            let (gg, gp, pb, qm) = eng.rt.debug_gr_state(bar0);
+                                            let (gg, gp, pb, qm) = eng.runtime().debug_gr_state(bar0);
                                             kprintln!(
                                                 "[q4]   TokenStep failed: {:?} (GP_GET={} GP_PUT={} pb={}B qmds={})",
                                                 err, gg, gp, pb, qm
@@ -1702,7 +1715,7 @@ fn ipc_poll_loop(
                 MsgType::Shutdown => {
                     kprintln!("[ipc]  rx Shutdown seq={} -> halting guest", msg.seq);
                     if let Some((ref mut session, ref bar0, _)) = active_gsp {
-                        if let Some(eng) = qwen4_engine.take() {
+                        if let Some(eng) = active_engine.take() {
                             kprintln!("[rt]   freeing BlackwellRuntime channels...");
                             eng.shutdown(bar0, session);
                         }
@@ -1725,7 +1738,7 @@ fn ipc_poll_loop(
             if (idle_spins >= 50_000 && elapsed_ns >= TELEM_INTERVAL_NS)
                 || elapsed_ns >= 10_000_000_000
             {
-                refresh_gpu_telemetry(shm, &mut active_gsp, qwen4_engine.as_ref(), false);
+                refresh_gpu_telemetry(shm, &mut active_gsp, active_engine.as_ref(), false);
                 last_telem_ns = chaos::time::now_ns();
             }
             if idle_spins < 2_000_000 {

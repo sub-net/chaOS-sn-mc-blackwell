@@ -3,8 +3,8 @@
 use chaos::gb202::exec::ExecError;
 use chaos::gb202::runtime::GraphSlice;
 use chaos::pci::MmioRegion;
-use inference::format::{DF2_NUM_LAYERS, LayerOffsets, LoopLayerLoraOffsets, ModelHeader};
-use inference::kernels::{
+use inference::qwen4::format::{DF2_NUM_LAYERS, LayerOffsets, LoopLayerLoraOffsets, ModelHeader};
+use inference::qwen4::kernels::{
     KernelId, MbBatchDesc, PBGdnConvSilu, PBHcNorm, PBInitResHc, PBMoeRouterTopk8, PBQsaQkRopeCache,
     PDfQkRopeRing, PDfRmsNormQuant, PDfSwigluQuant, PLoopEntryFinish, PLoopEntryPrep,
     PLoopMixerFinish, PMbPleFused, PPGdnChunk64Out, PPGdnChunk64Prep, PPGdnChunk64Recur,

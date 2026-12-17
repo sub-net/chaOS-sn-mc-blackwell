@@ -9,23 +9,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use inference::kernels::MAX_BATCH_SLOTS;
+use inference::ipc::MAX_BATCH_SLOTS;
 
 use crate::model_store::{MappedModel, ShmClient, VisionPayload, VisionSpan, advance_ple};
 use crate::server::ProxyMetrics;
 use crate::suffix_drafter::{DraftSource, SuffixDrafter};
-use crate::tokenizer::{TOK_ENDOFTEXT, TOK_IM_END};
 use crate::vision::PreprocessedImage;
 
 pub struct PendingVision {
     pub images: Vec<(usize, PreprocessedImage)>,
     pub pos_thw: Vec<[u32; 3]>,
     pub rope_delta: i32,
-}
-
-#[inline]
-fn is_stop_tok(tok: u32) -> bool {
-    tok == TOK_ENDOFTEXT || tok == TOK_IM_END
 }
 
 pub enum JobEvent {
@@ -57,6 +51,7 @@ pub struct ChatJob {
     pub seed: u64,
     pub loop_depth: u32,
     pub eos_id: u32,
+    pub stop_tokens: &'static [u32],
     pub created_at: Instant,
     pub cancelled: Arc<AtomicBool>,
     pub tx: mpsc::Sender<JobEvent>,
@@ -149,7 +144,7 @@ impl ActiveJob {
             }
         }
         for (ti, &t) in toks.iter().enumerate() {
-            if is_stop_tok(t) {
+            if self.job.stop_tokens.contains(&t) {
                 return Some(FinishOutcome::new("stop", ti + 1 == n_toks));
             }
             self.comp_tokens += 1;
@@ -189,7 +184,7 @@ impl ActiveJob {
         if host_draft_enabled {
             self.drafter.append(&[cur_tok]);
         }
-        if is_stop_tok(next_tok) {
+        if self.job.stop_tokens.contains(&next_tok) {
             return Some(FinishOutcome::new("stop", true));
         }
         self.comp_tokens += 1;
@@ -252,7 +247,7 @@ fn emit_prefill_first_token(
         cached_tokens,
         cache_restore_ms: (restore_ns as f64) * 1e-6,
     });
-    if is_stop_tok(first_tok) {
+    if job.stop_tokens.contains(&first_tok) {
         let _ = job.tx.send(JobEvent::Done { finish_reason: "stop" });
         return false;
     }
@@ -508,6 +503,8 @@ struct Scheduler {
     slot0_max_seq: usize,
     extra_slot_max_seq: usize,
     use_dflash2: bool,
+    spec_draft_len: usize,
+    has_ple: bool,
     adaptive_df2: bool,
     df2_cost_us: [f32; 8],
     curvek_mb: CurveKTracker,
@@ -533,6 +530,8 @@ impl Scheduler {
         let slot0_max_seq = client.max_seq_len() as usize;
         let extra_slot_max_seq = slot0_max_seq.min(client.aux_slot_max_seq());
         let use_dflash2 = model.has_dflash2();
+        let spec_draft_len = model.spec_draft_len();
+        let has_ple = model.has_ple();
         let adaptive_df2 = use_dflash2;
         let host_draft_enabled = std::env::var("CHAOS_HOST_DRAFT")
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
@@ -554,6 +553,8 @@ impl Scheduler {
             slot0_max_seq,
             extra_slot_max_seq,
             use_dflash2,
+            spec_draft_len,
+            has_ple,
             adaptive_df2,
             df2_cost_us,
             curvek_mb: CurveKTracker::new(),
@@ -865,13 +866,18 @@ impl Scheduler {
             let rem = (aj.job.max_tokens.saturating_sub(aj.comp_tokens)) as usize;
             let eos_id = aj.job.eos_id;
 
-            if self.use_dflash2 && rem >= 2 && (aj.committed_tokens.len() + 8) < aj.slot_max_seq {
+            let max_spec_batch = self.spec_draft_len.saturating_add(1);
+            if self.use_dflash2
+                && self.spec_draft_len > 0
+                && rem >= 2
+                && (aj.committed_tokens.len() + max_spec_batch) < aj.slot_max_seq
+            {
                 let seq_headroom = aj.slot_max_seq.saturating_sub(aj.committed_tokens.len() + 1);
                 let max_emit_df = if self.adaptive_df2 {
-                    let cap = if aj.df_ema_acc < 3.6 { 5 } else if aj.df_ema_acc < 5.2 { 6 } else { 8 };
-                    rem.min(cap).min(seq_headroom)
+                    let cap = if aj.df_ema_acc < 3.6 { 5 } else if aj.df_ema_acc < 5.2 { 6 } else { max_spec_batch };
+                    rem.min(cap).min(max_spec_batch).min(seq_headroom)
                 } else {
-                    rem.min(8).min(seq_headroom)
+                    rem.min(max_spec_batch).min(seq_headroom)
                 };
                 let max_emit_16 = rem.min(16).min(seq_headroom);
                 let mut host_buf = [0u32; 15];
@@ -1046,7 +1052,7 @@ impl Scheduler {
             if pf_cap >= 96 && tc_avail >= 96 {
                 let want_hidraft = self.use_dflash2
                     && self.client.hidraft_enabled()
-                    && plen >= inference::format::DF2_WINDOW as usize;
+                    && plen >= inference::qwen4::format::DF2_WINDOW as usize;
                 let tc_chunk = b0_tc_chunk_cap(
                     pf_cap,
                     next_idx,
@@ -1054,13 +1060,13 @@ impl Scheduler {
                     self.last_b0_over_budget,
                 );
                 let tc_chunk = if want_hidraft {
-                    tc_chunk.min(inference::format::DF2_WINDOW as usize)
+                    tc_chunk.min(inference::qwen4::format::DF2_WINDOW as usize)
                 } else {
                     tc_chunk
                 };
                 let end = next_idx + tc_avail.min(tc_chunk);
                 let skip_df = !want_hidraft
-                    && target_end.saturating_sub(end) > inference::format::DF2_WINDOW as usize;
+                    && target_end.saturating_sub(end) > inference::qwen4::format::DF2_WINDOW as usize;
                 match self.client.step_slot_pf_large(
                     &self.model,
                     aj.slot_id,
@@ -1282,7 +1288,11 @@ impl Scheduler {
                 for (bi, &idx) in selected.iter().enumerate() {
                     let cur_tok = lanes[bi].3;
                     let aj = &mut self.active[idx];
-                    let (np2, np1) = advance_ple(aj.prev1, cur_tok, aj.job.eos_id);
+                    let (np2, np1) = if self.has_ple {
+                        advance_ple(aj.prev1, cur_tok, aj.job.eos_id)
+                    } else {
+                        (aj.prev1, cur_tok)
+                    };
                     outcomes[idx] = aj.apply_single_token(
                         cur_tok, out_toks[bi], np2, np1, per_lane_ns, self.host_draft_enabled,
                     );
