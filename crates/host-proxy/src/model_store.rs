@@ -418,6 +418,16 @@ impl MappedModel {
     }
 
     #[inline]
+    pub const fn embed_bytes(&self) -> usize {
+        self.embed_bytes
+    }
+
+    #[inline]
+    pub const fn pair_bytes(&self) -> usize {
+        self.pair_bytes
+    }
+
+    #[inline]
     pub const fn vram_total_bytes(&self) -> u64 {
         self.vram_total_bytes
     }
@@ -617,9 +627,8 @@ impl MappedModel {
         if spans.is_empty() {
             return;
         }
-        let hdr = self.header().expect("validated header");
-        let eb = hdr.embed_bytes();
-        let pb = hdr.pair_bytes();
+        let eb = self.embed_bytes;
+        let pb = self.pair_bytes;
         for (k, _) in triples.iter().enumerate() {
             let tok_idx = base_idx + k;
             for sp in spans {
@@ -1329,7 +1338,7 @@ impl ShmClient {
         let (mut i, mut prev2, mut prev1, restore_ns, cached_tokens) =
             self.restore_or_reset_slot0(candidate, eos_id, temperature, seed, loop_depth)?;
 
-        let pair_bytes = model.header().expect("validated header").pair_bytes();
+        let pair_bytes = model.pair_bytes();
         let batch_max = BULK_CHUNK_MAX / pair_bytes;
         let use_t1 = loop_depth == 1 || !model.has_loop_adapter();
         let prefill_end = tokens.len().saturating_sub(1);
@@ -1531,7 +1540,7 @@ impl ShmClient {
         want_hidraft: bool,
         cancel: &AtomicBool,
     ) -> Result<(u32, u64, u32, u32), String> {
-        let pair_bytes = model.header().expect("validated header").pair_bytes();
+        let pair_bytes = model.pair_bytes();
         let batch_max = BULK_CHUNK_MAX / pair_bytes; // full 8 MiB bulk buffer
         let mut total_gpu_ns = 0u64;
         let mut sampled = 0u32;
@@ -1753,7 +1762,7 @@ impl ShmClient {
         if tokens.is_empty() {
             return Err("empty prompt".into());
         }
-        let pair_bytes = model.header().expect("validated header").pair_bytes();
+        let pair_bytes = model.pair_bytes();
         let batch_max = (4 * 1024 * 1024) / pair_bytes; // <= 4 MiB (< 8 MiB bulk buffer)
         let mut prev2 = eos_id;
         let mut prev1 = eos_id;
@@ -1800,7 +1809,7 @@ impl ShmClient {
         cur_tok: u32,
         eos_id: u32,
     ) -> Result<(u32, u64, u32, u32), String> {
-        let pair_bytes = model.header().expect("validated header").pair_bytes();
+        let pair_bytes = model.pair_bytes();
         {
             let bulk = self.bulk_mut(pair_bytes);
             model.fill_token_pair(prev2, prev1, cur_tok, bulk);
@@ -1837,7 +1846,7 @@ impl ShmClient {
         eos_id: u32,
     ) -> Result<(Vec<u32>, u64, u32, u32), String> {
         let batch = batch.clamp(2, 16);
-        let pair_bytes = model.header().expect("validated header").pair_bytes();
+        let pair_bytes = model.pair_bytes();
 
         // Build (embed, ple) pairs for [anchor, draft_ids[0..batch-1]] and record rolling PLE history
         let mut hist_after = [(eos_id, eos_id); 16];
@@ -1900,8 +1909,7 @@ impl ShmClient {
         model: &MappedModel,
         anchor: u32,
     ) -> Result<([u32; 7], Option<[f32; 7]>, u64), String> {
-        let hdr = model.header().expect("validated header");
-        let embed_bytes = hdr.embed_bytes();
+        let embed_bytes = model.embed_bytes();
         {
             let bulk = self.bulk_mut(embed_bytes);
             model.fill_embed_only(anchor, bulk);
@@ -2347,7 +2355,7 @@ impl ShmClient {
         if b == 0 || b > MAX_BATCH_SLOTS {
             return Err(format!("invalid multi-batch size {b}"));
         }
-        let pair_bytes = model.header().expect("validated header").pair_bytes();
+        let pair_bytes = model.pair_bytes();
         {
             let bulk = self.bulk_mut(b * pair_bytes);
             for (bi, &(_sid, p2, p1, cur)) in lanes.iter().enumerate() {
@@ -2410,7 +2418,7 @@ impl ShmClient {
         mut prev1: u32,
         skip_df: bool,
     ) -> Result<(u64, u32, u32), String> {
-        let pair_bytes = model.header().expect("validated header").pair_bytes();
+        let pair_bytes = model.pair_bytes();
         let batch_max = BULK_CHUNK_MAX / pair_bytes;
         let chunk = tokens.len();
         let mut staged = 0usize;
@@ -2460,7 +2468,7 @@ impl ShmClient {
         mut prev1: u32,
         want_sample_last: bool,
     ) -> Result<(u32, u64, u32, u32), String> {
-        let pair_bytes = model.header().expect("validated header").pair_bytes();
+        let pair_bytes = model.pair_bytes();
         let batch_max = (4 * 1024 * 1024) / pair_bytes;
         let mut total_gpu_ns = 0u64;
         let mut sampled = 0u32;
@@ -2511,9 +2519,8 @@ impl ShmClient {
         }
         let max_k: usize = if l_cnt <= 4 { 8 } else { 4 };
         let k_blk = k_blk.clamp(2, max_k);
-        let hdr = model.header().expect("validated header");
-        let emb_bytes = hdr.embed_bytes();
-        let pair_bytes = hdr.pair_bytes();
+        let emb_bytes = model.embed_bytes();
+        let pair_bytes = model.pair_bytes();
 
         // 1. Batched DFlash2 draft across all L lanes (embeddings + anchors[MAX_BATCH_SLOTS] in bulk)
         let emb_total = l_cnt * emb_bytes;

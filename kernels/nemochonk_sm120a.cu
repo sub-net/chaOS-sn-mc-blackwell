@@ -260,8 +260,8 @@ extern "C" __global__ void __launch_bounds__(128, 3) k_nc_bf16_gemm(
     const uint32_t n0 = blockIdx.x * 64u;
     if (m0 >= B || n0 >= n_out) return;
 
-    __shared__ uint16_t sm_a[32][36]; // padded to avoid bank conflicts
-    __shared__ uint16_t sm_b[64][36];
+    __shared__ __align__(16) uint16_t sm_a[32][40]; // 80 B/row: 16B-aligned + bank-conflict-free
+    __shared__ __align__(16) uint16_t sm_b[64][40];
 
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
