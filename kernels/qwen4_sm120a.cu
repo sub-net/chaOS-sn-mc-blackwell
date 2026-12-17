@@ -8420,9 +8420,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_tc_i8_gemm(
             st = (st == 2u) ? 0u : (st + 1u);
         }
     }
-    // Wait for all warps to finish reading smem.pipe before reusing the union for smem.out
-    __syncthreads();
-
+    // Preload row scales before __syncthreads() to hide HBM3e latency behind the barrier
     const float *w_scales = i8_scales(W, static_cast<uint64_t>(M), static_cast<uint64_t>(K));
     uint32_t r0_0 = m0 + wm + grp;
     uint32_t r1_0 = r0_0 + 8u;
@@ -8433,6 +8431,9 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_tc_i8_gemm(
     wsc1[0] = (r1_0 < M) ? (__ldg(w_scales + r1_0) * scale) : 0.0f;
     wsc0[1] = (r0_1 < M) ? (__ldg(w_scales + r0_1) * scale) : 0.0f;
     wsc1[1] = (r1_1 < M) ? (__ldg(w_scales + r1_1) * scale) : 0.0f;
+
+    // Wait for all warps to finish reading smem.pipe before reusing the union for smem.out
+    __syncthreads();
 
     #pragma unroll
     for (uint32_t ni = 0u; ni < 4u; ++ni) {
@@ -10683,11 +10684,12 @@ extern "C" __global__ void k_p_gdn_chunk64_recur(
     uint32_t b_sub_row = ((lane & 16u) ? 8u : 0u) + (lane & 7u);
     uint32_t b_sub_col = (lane & 8u) ? 8u : 0u;
     uint32_t smem_buf0_a = smem_u32addr(&s_buf[0][wk * 16u + a_sub_row][a_sub_col]);
-    uint32_t smem_buf1_a = smem_u32addr(&s_buf[1][wk * 16u + a_sub_row][a_sub_col]);
     uint32_t smem_ST_b01 = smem_u32addr(&s_S_T[wv * 16u + b_sub_row][b_sub_col]);
     uint32_t smem_k_a0   = smem_u32addr(&s_buf[0][b_sub_row][wk * 32u + b_sub_col]);
     uint32_t smem_k_a1   = smem_u32addr(&s_buf[0][b_sub_row][wk * 32u + 16u + b_sub_col]);
     uint32_t smem_vT_b01 = smem_u32addr(&s_v_T[wv * 16u + b_sub_row][b_sub_col]);
+    constexpr uint32_t BUF_BYTES = 64u * 136u * 2u;
+    constexpr float LOG2E = 1.4426950408889634f;
 
     const uint16_t *q_hm = qkv_hm + static_cast<uint64_t>(kh) * B * 128u;
     const uint16_t *k_hm = qkv_hm + static_cast<uint64_t>(gdn_k_heads + kh) * B * 128u;
@@ -10718,36 +10720,55 @@ extern "C" __global__ void k_p_gdn_chunk64_recur(
             s_S_T[c0 + 1u][kr1] = f32_to_bf16(f1.y);
         }
     }
+
+    // Prologue: async cp.async W[0] -> s_buf[0] + s_expQ/s_expK[0] (overlapped with initial barrier)
+    if (num_chunks > 0u) {
+        uint32_t c0_len = (B < 64u) ? B : 64u;
+        #pragma unroll
+        for (uint32_t u = 0u; u < 4u; ++u) {
+            uint32_t idx = u * 256u + tid;
+            uint32_t row = idx >> 4;
+            uint32_t col8 = idx & 15u;
+            bool valid = (row < c0_len);
+            const uint16_t *src_w = valid ? (w_hm + static_cast<uint64_t>(row) * 128u + col8 * 8u) : w_hm;
+            cp_async_ca_16(smem_u32addr(&s_buf[0][row][col8 * 8u]), src_w, valid);
+        }
+        cp_async_commit();
+        if (tid < 64u) {
+            float g_last0 = g_hm[c0_len - 1u];
+            float gv = (tid < c0_len) ? g_hm[tid] : 0.0f;
+            s_expQ[tid] = (tid < c0_len) ? ex2_approx(gv * LOG2E) : 0.0f;
+            s_expK[tid] = (tid < c0_len) ? ex2_approx((g_last0 - gv) * LOG2E) : 0.0f;
+        }
+        cp_async_wait_group<0>();
+    }
     __syncthreads();
 
+    // Ping-pong 3-barrier zero-conversion cp.async recurrence:
+    //   s_buf[p] holds W[c] then K[c]; s_buf[q] holds Q[c] then W[c+1] (100% overlapped with HMMAs).
+    //   exp(G) factored into O_inter epilogue; exp(g_last-G) factored into s_v_T (0 BF16 scale loops!).
     #pragma unroll 1
     for (uint32_t c = 0u; c < num_chunks; ++c) {
         uint32_t b0 = c * 64u;
         uint32_t c_len = (B - b0 < 64u) ? (B - b0) : 64u;
-        float g_last = g_hm[b0 + c_len - 1u];
-        float dec_last = __expf(g_last);
+        float dec_last = ex2_approx(g_hm[b0 + c_len - 1u] * LOG2E);
+        uint32_t p = c & 1u;
+        uint32_t q = p ^ 1u;
+        uint32_t p_off = p * BUF_BYTES;
+        uint32_t q_off = q * BUF_BYTES;
 
-        // Step A: Async cp.async load of W[c_len, 128] into s_buf[0] overlapped with s_expQ/s_expK
+        // Step 1: Issue async cp.async Q[c] -> s_buf[q] overlapped with W[c] @ S_tile HMMA + V_new
         #pragma unroll
         for (uint32_t u = 0u; u < 4u; ++u) {
             uint32_t idx = u * 256u + tid;
             uint32_t row = idx >> 4;
             uint32_t col8 = idx & 15u;
             bool valid = (row < c_len);
-            const uint16_t *src_w = valid ? (w_hm + static_cast<uint64_t>(b0 + row) * 128u + col8 * 8u) : w_hm;
-            cp_async_ca_16(smem_u32addr(&s_buf[0][row][col8 * 8u]), src_w, valid);
+            const uint16_t *src_q = valid ? (q_hm + static_cast<uint64_t>(b0 + row) * 128u + col8 * 8u) : q_hm;
+            cp_async_ca_16(smem_u32addr(&s_buf[q][row][col8 * 8u]), src_q, valid);
         }
         cp_async_commit();
 
-        if (tid < 64u) {
-            float gv = (tid < c_len) ? g_hm[b0 + tid] : 0.0f;
-            s_expQ[tid] = (tid < c_len) ? __expf(gv) : 0.0f;
-            s_expK[tid] = (tid < c_len) ? __expf(g_last - gv) : 0.0f;
-        }
-        cp_async_wait_group<0>();
-        __syncthreads(); // Barrier 1: s_buf[0] (W), s_expQ, s_expK ready
-
-        // Compute d[2][4] = W @ S_tile via ldmatrix.x4
         float d[2][4];
         d[0][0] = 0.0f; d[0][1] = 0.0f; d[0][2] = 0.0f; d[0][3] = 0.0f;
         d[1][0] = 0.0f; d[1][1] = 0.0f; d[1][2] = 0.0f; d[1][3] = 0.0f;
@@ -10756,26 +10777,27 @@ extern "C" __global__ void k_p_gdn_chunk64_recur(
             uint32_t k_bytes = ks * 2u;
             uint32_t a0, a1, a2, a3;
             uint32_t b0_lo, b0_hi, b1_lo, b1_hi;
-            ldmatrix_x4(a0, a1, a2, a3, smem_buf0_a + k_bytes);
+            ldmatrix_x4(a0, a1, a2, a3, smem_buf0_a + p_off + k_bytes);
             ldmatrix_x4(b0_lo, b0_hi, b1_lo, b1_hi, smem_ST_b01 + k_bytes);
             mma_m16n8k16_bf16(d[0][0], d[0][1], d[0][2], d[0][3], a0, a1, a2, a3, b0_lo, b0_hi);
             mma_m16n8k16_bf16(d[1][0], d[1][1], d[1][2], d[1][3], a0, a1, a2, a3, b1_lo, b1_hi);
         }
 
-        // Direct V_new = U - W @ S -> u_hm AND s_v_T (no smem round-trip, no barrier!)
+        // Direct V_new = U - W @ S -> unscaled u_hm AND exp(g_last - G)-scaled s_v_T
+        float ek0 = (r0 < c_len) ? s_expK[r0] : 0.0f;
+        float ek1 = (r1 < c_len) ? s_expK[r1] : 0.0f;
         #pragma unroll
         for (uint32_t ni = 0u; ni < 2u; ++ni) {
             uint32_t c0 = wv * 16u + ni * 8u + t4 * 2u;
             if (r0 < c_len) {
                 uint32_t *u0_p = reinterpret_cast<uint32_t *>(u_hm + static_cast<uint64_t>(b0 + r0) * 128u + v0 + c0);
                 uint32_t u0_pair = *u0_p;
-                uint32_t v0_pk = pack_f32x2_bf16(
-                    bf16_to_f32(static_cast<uint16_t>(u0_pair & 0xFFFFu)) - d[ni][0],
-                    bf16_to_f32(static_cast<uint16_t>(u0_pair >> 16)) - d[ni][1]
-                );
-                *u0_p = v0_pk;
-                s_v_T[c0     ][r0] = static_cast<uint16_t>(v0_pk & 0xFFFFu);
-                s_v_T[c0 + 1u][r0] = static_cast<uint16_t>(v0_pk >> 16);
+                float v00 = bf16_to_f32(static_cast<uint16_t>(u0_pair & 0xFFFFu)) - d[ni][0];
+                float v01 = bf16_to_f32(static_cast<uint16_t>(u0_pair >> 16)) - d[ni][1];
+                *u0_p = pack_f32x2_bf16(v00, v01);
+                uint32_t vs0 = pack_f32x2_bf16(v00 * ek0, v01 * ek0);
+                s_v_T[c0     ][r0] = static_cast<uint16_t>(vs0 & 0xFFFFu);
+                s_v_T[c0 + 1u][r0] = static_cast<uint16_t>(vs0 >> 16);
             } else {
                 s_v_T[c0     ][r0] = 0u;
                 s_v_T[c0 + 1u][r0] = 0u;
@@ -10783,43 +10805,32 @@ extern "C" __global__ void k_p_gdn_chunk64_recur(
             if (r1 < c_len) {
                 uint32_t *u1_p = reinterpret_cast<uint32_t *>(u_hm + static_cast<uint64_t>(b0 + r1) * 128u + v0 + c0);
                 uint32_t u1_pair = *u1_p;
-                uint32_t v1_pk = pack_f32x2_bf16(
-                    bf16_to_f32(static_cast<uint16_t>(u1_pair & 0xFFFFu)) - d[ni][2],
-                    bf16_to_f32(static_cast<uint16_t>(u1_pair >> 16)) - d[ni][3]
-                );
-                *u1_p = v1_pk;
-                s_v_T[c0     ][r1] = static_cast<uint16_t>(v1_pk & 0xFFFFu);
-                s_v_T[c0 + 1u][r1] = static_cast<uint16_t>(v1_pk >> 16);
+                float v10 = bf16_to_f32(static_cast<uint16_t>(u1_pair & 0xFFFFu)) - d[ni][2];
+                float v11 = bf16_to_f32(static_cast<uint16_t>(u1_pair >> 16)) - d[ni][3];
+                *u1_p = pack_f32x2_bf16(v10, v11);
+                uint32_t vs1 = pack_f32x2_bf16(v10 * ek1, v11 * ek1);
+                s_v_T[c0     ][r1] = static_cast<uint16_t>(vs1 & 0xFFFFu);
+                s_v_T[c0 + 1u][r1] = static_cast<uint16_t>(vs1 >> 16);
             } else {
                 s_v_T[c0     ][r1] = 0u;
                 s_v_T[c0 + 1u][r1] = 0u;
             }
         }
+        cp_async_wait_group<0>();
+        __syncthreads(); // Barrier 1/3: s_buf[q] (Q[c]) & s_v_T ready; s_buf[p] & s_expK free
 
-        // Step B: Coalesced uint4 load of Q_norm, scale by s_expQ -> s_buf[1] (disjoint from s_buf[0]!)
+        // Step 2: Issue async cp.async K[c] -> s_buf[p] overlapped with Q[c] @ S_tile HMMA + O_inter
         #pragma unroll
         for (uint32_t u = 0u; u < 4u; ++u) {
             uint32_t idx = u * 256u + tid;
             uint32_t row = idx >> 4;
             uint32_t col8 = idx & 15u;
-            uint4 qout = make_uint4(0u, 0u, 0u, 0u);
-            if (row < c_len) {
-                uint4 qv = *reinterpret_cast<const uint4 *>(q_hm + static_cast<uint64_t>(b0 + row) * 128u + col8 * 8u);
-                float sc = s_expQ[row];
-                qout.x = pack_f32x2_bf16(bf16_to_f32(static_cast<uint16_t>(qv.x & 0xFFFFu)) * sc,
-                                         bf16_to_f32(static_cast<uint16_t>(qv.x >> 16)) * sc);
-                qout.y = pack_f32x2_bf16(bf16_to_f32(static_cast<uint16_t>(qv.y & 0xFFFFu)) * sc,
-                                         bf16_to_f32(static_cast<uint16_t>(qv.y >> 16)) * sc);
-                qout.z = pack_f32x2_bf16(bf16_to_f32(static_cast<uint16_t>(qv.z & 0xFFFFu)) * sc,
-                                         bf16_to_f32(static_cast<uint16_t>(qv.z >> 16)) * sc);
-                qout.w = pack_f32x2_bf16(bf16_to_f32(static_cast<uint16_t>(qv.w & 0xFFFFu)) * sc,
-                                         bf16_to_f32(static_cast<uint16_t>(qv.w >> 16)) * sc);
-            }
-            *reinterpret_cast<uint4 *>(&s_buf[1][row][col8 * 8u]) = qout;
+            bool valid = (row < c_len);
+            const uint16_t *src_k = valid ? (k_hm + static_cast<uint64_t>(b0 + row) * 128u + col8 * 8u) : k_hm;
+            cp_async_ca_16(smem_u32addr(&s_buf[p][row][col8 * 8u]), src_k, valid);
         }
-        __syncthreads(); // Barrier 2: s_buf[1] (Q_dec) & s_v_T ready; all reads of s_buf[0] done
+        cp_async_commit();
 
-        // Compute O_inter = (exp(G) Q_norm) @ S_tile via ldmatrix.x4
         d[0][0] = 0.0f; d[0][1] = 0.0f; d[0][2] = 0.0f; d[0][3] = 0.0f;
         d[1][0] = 0.0f; d[1][1] = 0.0f; d[1][2] = 0.0f; d[1][3] = 0.0f;
         #pragma unroll
@@ -10827,50 +10838,54 @@ extern "C" __global__ void k_p_gdn_chunk64_recur(
             uint32_t k_bytes = ks * 2u;
             uint32_t a0, a1, a2, a3;
             uint32_t b0_lo, b0_hi, b1_lo, b1_hi;
-            ldmatrix_x4(a0, a1, a2, a3, smem_buf1_a + k_bytes);
+            ldmatrix_x4(a0, a1, a2, a3, smem_buf0_a + q_off + k_bytes);
             ldmatrix_x4(b0_lo, b0_hi, b1_lo, b1_hi, smem_ST_b01 + k_bytes);
             mma_m16n8k16_bf16(d[0][0], d[0][1], d[0][2], d[0][3], a0, a1, a2, a3, b0_lo, b0_hi);
             mma_m16n8k16_bf16(d[1][0], d[1][1], d[1][2], d[1][3], a0, a1, a2, a3, b1_lo, b1_hi);
         }
 
-        // Direct store of O_inter -> o_hm (no smem round-trip, no barrier!)
+        // Direct store of O_inter = exp(G) * (Q @ S) -> o_hm
+        float eq0 = (r0 < c_len) ? s_expQ[r0] : 0.0f;
+        float eq1 = (r1 < c_len) ? s_expQ[r1] : 0.0f;
         #pragma unroll
         for (uint32_t ni = 0u; ni < 2u; ++ni) {
             uint32_t c0 = wv * 16u + ni * 8u + t4 * 2u;
             if (r0 < c_len) {
                 *reinterpret_cast<uint32_t *>(o_hm + static_cast<uint64_t>(b0 + r0) * 128u + v0 + c0) =
-                    pack_f32x2_bf16(d[ni][0], d[ni][1]);
+                    pack_f32x2_bf16(d[ni][0] * eq0, d[ni][1] * eq0);
             }
             if (r1 < c_len) {
                 *reinterpret_cast<uint32_t *>(o_hm + static_cast<uint64_t>(b0 + r1) * 128u + v0 + c0) =
-                    pack_f32x2_bf16(d[ni][2], d[ni][3]);
+                    pack_f32x2_bf16(d[ni][2] * eq1, d[ni][3] * eq1);
+            }
+        }
+        cp_async_wait_group<0>();
+        __syncthreads(); // Barrier 2/3: s_buf[p] (K[c]) ready; s_buf[q], s_S_T, s_expQ free
+
+        // Step 3: Issue async cp.async W[c+1] -> s_buf[q] + s_expQ/s_expK[c+1] overlapped with K[c]^T @ s_v_T
+        bool has_next = (c + 1u < num_chunks);
+        if (has_next) {
+            uint32_t nb0 = b0 + 64u;
+            uint32_t nc_len = (B - nb0 < 64u) ? (B - nb0) : 64u;
+            #pragma unroll
+            for (uint32_t u = 0u; u < 4u; ++u) {
+                uint32_t idx = u * 256u + tid;
+                uint32_t row = idx >> 4;
+                uint32_t col8 = idx & 15u;
+                bool valid = (row < nc_len);
+                const uint16_t *src_w = valid ? (w_hm + static_cast<uint64_t>(nb0 + row) * 128u + col8 * 8u) : w_hm;
+                cp_async_ca_16(smem_u32addr(&s_buf[q][row][col8 * 8u]), src_w, valid);
+            }
+            cp_async_commit();
+            if (tid < 64u) {
+                float ng_last = g_hm[nb0 + nc_len - 1u];
+                float gv = (tid < nc_len) ? g_hm[nb0 + tid] : 0.0f;
+                s_expQ[tid] = (tid < nc_len) ? ex2_approx(gv * LOG2E) : 0.0f;
+                s_expK[tid] = (tid < nc_len) ? ex2_approx((ng_last - gv) * LOG2E) : 0.0f;
             }
         }
 
-        // Step C: Coalesced uint4 load of K_norm, scale by s_expK -> non-transposed s_buf[0] (read via ldmatrix_x4_trans!)
-        #pragma unroll
-        for (uint32_t u = 0u; u < 4u; ++u) {
-            uint32_t idx = u * 256u + tid;
-            uint32_t row = idx >> 4;
-            uint32_t col8 = idx & 15u;
-            uint4 kout = make_uint4(0u, 0u, 0u, 0u);
-            if (row < c_len) {
-                uint4 kv = *reinterpret_cast<const uint4 *>(k_hm + static_cast<uint64_t>(b0 + row) * 128u + col8 * 8u);
-                float sc = s_expK[row];
-                kout.x = pack_f32x2_bf16(bf16_to_f32(static_cast<uint16_t>(kv.x & 0xFFFFu)) * sc,
-                                         bf16_to_f32(static_cast<uint16_t>(kv.x >> 16)) * sc);
-                kout.y = pack_f32x2_bf16(bf16_to_f32(static_cast<uint16_t>(kv.y & 0xFFFFu)) * sc,
-                                         bf16_to_f32(static_cast<uint16_t>(kv.y >> 16)) * sc);
-                kout.z = pack_f32x2_bf16(bf16_to_f32(static_cast<uint16_t>(kv.z & 0xFFFFu)) * sc,
-                                         bf16_to_f32(static_cast<uint16_t>(kv.z >> 16)) * sc);
-                kout.w = pack_f32x2_bf16(bf16_to_f32(static_cast<uint16_t>(kv.w & 0xFFFFu)) * sc,
-                                         bf16_to_f32(static_cast<uint16_t>(kv.w >> 16)) * sc);
-            }
-            *reinterpret_cast<uint4 *>(&s_buf[0][row][col8 * 8u]) = kout;
-        }
-        __syncthreads(); // Barrier 3: s_buf[0] (K_dec) ready; all reads of s_S_T done
-
-        // Update FP32 register S_tile = exp(g_last) * S_tile + K_dec^T @ V_new via ldmatrix_x4_trans + ldmatrix_x4
+        // Update FP32 register S_tile = exp(g_last) * S_tile + K^T @ (exp(g_last - G) * V_new)
         #pragma unroll
         for (uint32_t km = 0u; km < 2u; ++km) {
             #pragma unroll
@@ -10884,7 +10899,7 @@ extern "C" __global__ void k_p_gdn_chunk64_recur(
         #pragma unroll
         for (uint32_t ts = 0u; ts < 64u; ts += 16u) {
             uint32_t t_bytes = ts * 2u;
-            uint32_t k_row_bytes = ts * 136u * 2u;
+            uint32_t k_row_bytes = p_off + ts * 136u * 2u;
             uint32_t b0_lo, b0_hi, b1_lo, b1_hi;
             ldmatrix_x4(b0_lo, b0_hi, b1_lo, b1_hi, smem_vT_b01 + t_bytes);
             uint32_t a0, a1, a2, a3;
@@ -10897,7 +10912,7 @@ extern "C" __global__ void k_p_gdn_chunk64_recur(
         }
 
         // Refresh BF16 mirror s_S_T[32][136] ONCE for next chunk
-        if (c + 1u < num_chunks) {
+        if (has_next) {
             #pragma unroll
             for (uint32_t km = 0u; km < 2u; ++km) {
                 uint32_t kr0 = wk * 32u + km * 16u + grp;
@@ -10911,7 +10926,8 @@ extern "C" __global__ void k_p_gdn_chunk64_recur(
                     s_S_T[c0 + 1u][kr1] = f32_to_bf16(s_reg[km][vn][3]);
                 }
             }
-            __syncthreads(); // Barrier 4: s_S_T ready; all reads of s_buf[0] & s_v_T done
+            cp_async_wait_group<0>();
+            __syncthreads(); // Barrier 3/3: s_buf[q] (W[c+1]), s_expQ/K[c+1], s_S_T ready; s_buf[p] & s_v_T free
         }
     }
 
@@ -14717,23 +14733,17 @@ extern "C" __global__ void k_p_gdn_chunk64_recur_v48(
             }
         }
     }
-    __syncthreads();
-
-    #pragma unroll 1
-    for (uint32_t c = 0u; c < num_chunks; ++c) {
-        uint32_t b0 = c * 64u;
-        uint32_t c_len = (B - b0 < 64u) ? (B - b0) : 64u;
-        float g_last = g_hm[b0 + c_len - 1u];
-        float dec_last = __expf(g_last);
-
-        // Step A: Async cp.async overlap of W[c_len, 128] -> s_buf AND U[c_len, 48] -> s_uo + s_expQ/s_expK
+    // Prologue: async cp.async W[0] -> s_buf, U[0] -> s_uo, and s_expQ/s_expK[0]
+    constexpr float LOG2E = 1.4426950408889634f;
+    if (num_chunks > 0u) {
+        uint32_t c0_len = (B < 64u) ? B : 64u;
         #pragma unroll
         for (uint32_t u = 0u; u < 4u; ++u) {
             uint32_t idx = u * 256u + tid;
             uint32_t row = idx >> 4;
             uint32_t col8 = idx & 15u;
-            bool valid = (row < c_len);
-            const uint16_t *src_w = valid ? (w_hm + static_cast<uint64_t>(b0 + row) * 128u + col8 * 8u) : w_hm;
+            bool valid = (row < c0_len);
+            const uint16_t *src_w = valid ? (w_hm + static_cast<uint64_t>(row) * 128u + col8 * 8u) : w_hm;
             cp_async_ca_16(smem_u32addr(&s_buf[row][col8 * 8u]), src_w, valid);
         }
         #pragma unroll
@@ -14743,20 +14753,27 @@ extern "C" __global__ void k_p_gdn_chunk64_recur_v48(
                 uint32_t row = (idx * 10923u) >> 16;
                 uint32_t col8 = idx - row * 6u;
                 uint32_t vc = v0 + col8 * 8u;
-                bool valid = (row < c_len && vc < 128u);
-                const uint16_t *src_u = valid ? (u_hm + static_cast<uint64_t>(b0 + row) * 128u + vc) : u_hm;
+                bool valid = (row < c0_len && vc < 128u);
+                const uint16_t *src_u = valid ? (u_hm + static_cast<uint64_t>(row) * 128u + vc) : u_hm;
                 cp_async_ca_16(smem_u32addr(&s_uo[row][col8 * 8u]), src_u, valid);
             }
         }
         cp_async_commit();
-
         if (tid < 64u) {
-            float gv = (tid < c_len) ? g_hm[b0 + tid] : 0.0f;
-            s_expQ[tid] = (tid < c_len) ? __expf(gv) : 0.0f;
-            s_expK[tid] = (tid < c_len) ? __expf(g_last - gv) : 0.0f;
+            float g_last0 = g_hm[c0_len - 1u];
+            float gv = (tid < c0_len) ? g_hm[tid] : 0.0f;
+            s_expQ[tid] = (tid < c0_len) ? ex2_approx(gv * LOG2E) : 0.0f;
+            s_expK[tid] = (tid < c0_len) ? ex2_approx((g_last0 - gv) * LOG2E) : 0.0f;
         }
         cp_async_wait_group<0>();
-        __syncthreads(); // Barrier 1: s_buf (W), s_uo (U), s_expQ, s_expK ready
+    }
+    __syncthreads();
+
+    #pragma unroll 1
+    for (uint32_t c = 0u; c < num_chunks; ++c) {
+        uint32_t b0 = c * 64u;
+        uint32_t c_len = (B - b0 < 64u) ? (B - b0) : 64u;
+        float dec_last = ex2_approx(g_hm[b0 + c_len - 1u] * LOG2E);
 
         // Compute d[3][4] = W @ S_tile via ldmatrix.x4 + ldmatrix.x2
         float d[3][4];
@@ -14777,33 +14794,33 @@ extern "C" __global__ void k_p_gdn_chunk64_recur_v48(
             mma_m16n8k16_bf16(d[2][0], d[2][1], d[2][2], d[2][3], a0, a1, a2, a3, b2_lo, b2_hi);
         }
 
-        // V_new = U - W @ S -> update s_uo in place AND transpose into s_v_T[48][72]
+        // V_new = U - W @ S -> unscaled s_uo AND exp(g_last - G)-scaled s_v_T[48][72]
+        float ek0 = (r0 < c_len) ? s_expK[r0] : 0.0f;
+        float ek1 = (r1 < c_len) ? s_expK[r1] : 0.0f;
         #pragma unroll
         for (uint32_t ni = 0u; ni < 3u; ++ni) {
             uint32_t c0 = wv * 24u + ni * 8u + t4 * 2u;
             bool in_v = (v0 + c0 < 128u);
             if (r0 < c_len && in_v) {
                 uint32_t u0_pair = *reinterpret_cast<const uint32_t *>(&s_uo[r0][c0]);
-                uint32_t v0_pk = pack_f32x2_bf16(
-                    bf16_to_f32(static_cast<uint16_t>(u0_pair & 0xFFFFu)) - d[ni][0],
-                    bf16_to_f32(static_cast<uint16_t>(u0_pair >> 16)) - d[ni][1]
-                );
-                *reinterpret_cast<uint32_t *>(&s_uo[r0][c0]) = v0_pk;
-                s_v_T[c0     ][r0] = static_cast<uint16_t>(v0_pk & 0xFFFFu);
-                s_v_T[c0 + 1u][r0] = static_cast<uint16_t>(v0_pk >> 16);
+                float v00 = bf16_to_f32(static_cast<uint16_t>(u0_pair & 0xFFFFu)) - d[ni][0];
+                float v01 = bf16_to_f32(static_cast<uint16_t>(u0_pair >> 16)) - d[ni][1];
+                *reinterpret_cast<uint32_t *>(&s_uo[r0][c0]) = pack_f32x2_bf16(v00, v01);
+                uint32_t vs0 = pack_f32x2_bf16(v00 * ek0, v01 * ek0);
+                s_v_T[c0     ][r0] = static_cast<uint16_t>(vs0 & 0xFFFFu);
+                s_v_T[c0 + 1u][r0] = static_cast<uint16_t>(vs0 >> 16);
             } else {
                 s_v_T[c0     ][r0] = 0u;
                 s_v_T[c0 + 1u][r0] = 0u;
             }
             if (r1 < c_len && in_v) {
                 uint32_t u1_pair = *reinterpret_cast<const uint32_t *>(&s_uo[r1][c0]);
-                uint32_t v1_pk = pack_f32x2_bf16(
-                    bf16_to_f32(static_cast<uint16_t>(u1_pair & 0xFFFFu)) - d[ni][2],
-                    bf16_to_f32(static_cast<uint16_t>(u1_pair >> 16)) - d[ni][3]
-                );
-                *reinterpret_cast<uint32_t *>(&s_uo[r1][c0]) = v1_pk;
-                s_v_T[c0     ][r1] = static_cast<uint16_t>(v1_pk & 0xFFFFu);
-                s_v_T[c0 + 1u][r1] = static_cast<uint16_t>(v1_pk >> 16);
+                float v10 = bf16_to_f32(static_cast<uint16_t>(u1_pair & 0xFFFFu)) - d[ni][2];
+                float v11 = bf16_to_f32(static_cast<uint16_t>(u1_pair >> 16)) - d[ni][3];
+                *reinterpret_cast<uint32_t *>(&s_uo[r1][c0]) = pack_f32x2_bf16(v10, v11);
+                uint32_t vs1 = pack_f32x2_bf16(v10 * ek1, v11 * ek1);
+                s_v_T[c0     ][r1] = static_cast<uint16_t>(vs1 & 0xFFFFu);
+                s_v_T[c0 + 1u][r1] = static_cast<uint16_t>(vs1 >> 16);
             } else {
                 s_v_T[c0     ][r1] = 0u;
                 s_v_T[c0 + 1u][r1] = 0u;
@@ -14811,7 +14828,17 @@ extern "C" __global__ void k_p_gdn_chunk64_recur_v48(
         }
         __syncthreads(); // Barrier 2: s_uo (V_new) & s_v_T ready; all reads of s_buf (W) done
 
-        // Coalesced uint4 STG.128 of V_new from s_uo -> u_hm + Step B load of Q_dec -> s_buf (overlapped!)
+        // Step B: Pure cp.async Q -> s_buf (0 conversions!) overlapped with coalesced STG.128 V_new -> u_hm
+        #pragma unroll
+        for (uint32_t u = 0u; u < 4u; ++u) {
+            uint32_t idx = u * 256u + tid;
+            uint32_t row = idx >> 4;
+            uint32_t col8 = idx & 15u;
+            bool valid = (row < c_len);
+            const uint16_t *src_q = valid ? (q_hm + static_cast<uint64_t>(b0 + row) * 128u + col8 * 8u) : q_hm;
+            cp_async_ca_16(smem_u32addr(&s_buf[row][col8 * 8u]), src_q, valid);
+        }
+        cp_async_commit();
         #pragma unroll
         for (uint32_t u = 0u; u < 2u; ++u) {
             uint32_t idx = u * 256u + tid;
@@ -14825,29 +14852,10 @@ extern "C" __global__ void k_p_gdn_chunk64_recur_v48(
                 }
             }
         }
-        #pragma unroll
-        for (uint32_t u = 0u; u < 4u; ++u) {
-            uint32_t idx = u * 256u + tid;
-            uint32_t row = idx >> 4;
-            uint32_t col8 = idx & 15u;
-            uint4 qout = make_uint4(0u, 0u, 0u, 0u);
-            if (row < c_len) {
-                uint4 qv = *reinterpret_cast<const uint4 *>(q_hm + static_cast<uint64_t>(b0 + row) * 128u + col8 * 8u);
-                float sc = s_expQ[row];
-                qout.x = pack_f32x2_bf16(bf16_to_f32(static_cast<uint16_t>(qv.x & 0xFFFFu)) * sc,
-                                         bf16_to_f32(static_cast<uint16_t>(qv.x >> 16)) * sc);
-                qout.y = pack_f32x2_bf16(bf16_to_f32(static_cast<uint16_t>(qv.y & 0xFFFFu)) * sc,
-                                         bf16_to_f32(static_cast<uint16_t>(qv.y >> 16)) * sc);
-                qout.z = pack_f32x2_bf16(bf16_to_f32(static_cast<uint16_t>(qv.z & 0xFFFFu)) * sc,
-                                         bf16_to_f32(static_cast<uint16_t>(qv.z >> 16)) * sc);
-                qout.w = pack_f32x2_bf16(bf16_to_f32(static_cast<uint16_t>(qv.w & 0xFFFFu)) * sc,
-                                         bf16_to_f32(static_cast<uint16_t>(qv.w >> 16)) * sc);
-            }
-            *reinterpret_cast<uint4 *>(&s_buf[row][col8 * 8u]) = qout;
-        }
-        __syncthreads(); // Barrier 3: s_buf (Q_dec) ready; all reads of s_uo done
+        cp_async_wait_group<0>();
+        __syncthreads(); // Barrier 3: s_buf (Q) ready; all reads of s_uo done
 
-        // Compute O_inter = (exp(G) Q_norm) @ S_tile via ldmatrix.x4 + ldmatrix.x2 -> stage in s_uo
+        // Compute O_inter = exp(G) * (Q_norm @ S_tile) via ldmatrix.x4 + ldmatrix.x2 -> stage in s_uo
         #pragma unroll
         for (uint32_t ni = 0u; ni < 3u; ++ni) {
             d[ni][0] = 0.0f; d[ni][1] = 0.0f; d[ni][2] = 0.0f; d[ni][3] = 0.0f;
@@ -14864,15 +14872,27 @@ extern "C" __global__ void k_p_gdn_chunk64_recur_v48(
             mma_m16n8k16_bf16(d[1][0], d[1][1], d[1][2], d[1][3], a0, a1, a2, a3, b1_lo, b1_hi);
             mma_m16n8k16_bf16(d[2][0], d[2][1], d[2][2], d[2][3], a0, a1, a2, a3, b2_lo, b2_hi);
         }
+        float eq0 = (r0 < c_len) ? s_expQ[r0] : 0.0f;
+        float eq1 = (r1 < c_len) ? s_expQ[r1] : 0.0f;
         #pragma unroll
         for (uint32_t ni = 0u; ni < 3u; ++ni) {
             uint32_t c0 = wv * 24u + ni * 8u + t4 * 2u;
-            *reinterpret_cast<uint32_t *>(&s_uo[r0][c0]) = pack_f32x2_bf16(d[ni][0], d[ni][1]);
-            *reinterpret_cast<uint32_t *>(&s_uo[r1][c0]) = pack_f32x2_bf16(d[ni][2], d[ni][3]);
+            *reinterpret_cast<uint32_t *>(&s_uo[r0][c0]) = pack_f32x2_bf16(d[ni][0] * eq0, d[ni][1] * eq0);
+            *reinterpret_cast<uint32_t *>(&s_uo[r1][c0]) = pack_f32x2_bf16(d[ni][2] * eq1, d[ni][3] * eq1);
         }
-        __syncthreads(); // Barrier 4: s_uo (O_inter) ready; all reads of s_buf (Q_dec) & s_S_T done
+        __syncthreads(); // Barrier 4: s_uo (O_inter) ready; all reads of s_buf (Q), s_S_T, s_expQ done
 
-        // Coalesced uint4 STG.128 of O_inter from s_uo -> o_hm + Step C load of non-transposed K_dec -> s_buf
+        // Step C: Pure cp.async K -> s_buf (0 conversions!) overlapped with coalesced STG.128 O_inter -> o_hm
+        #pragma unroll
+        for (uint32_t u = 0u; u < 4u; ++u) {
+            uint32_t idx = u * 256u + tid;
+            uint32_t row = idx >> 4;
+            uint32_t col8 = idx & 15u;
+            bool valid = (row < c_len);
+            const uint16_t *src_k = valid ? (k_hm + static_cast<uint64_t>(b0 + row) * 128u + col8 * 8u) : k_hm;
+            cp_async_ca_16(smem_u32addr(&s_buf[row][col8 * 8u]), src_k, valid);
+        }
+        cp_async_commit();
         #pragma unroll
         for (uint32_t u = 0u; u < 2u; ++u) {
             uint32_t idx = u * 256u + tid;
@@ -14886,29 +14906,36 @@ extern "C" __global__ void k_p_gdn_chunk64_recur_v48(
                 }
             }
         }
-        #pragma unroll
-        for (uint32_t u = 0u; u < 4u; ++u) {
-            uint32_t idx = u * 256u + tid;
-            uint32_t row = idx >> 4;
-            uint32_t col8 = idx & 15u;
-            uint4 kout = make_uint4(0u, 0u, 0u, 0u);
-            if (row < c_len) {
-                uint4 kv = *reinterpret_cast<const uint4 *>(k_hm + static_cast<uint64_t>(b0 + row) * 128u + col8 * 8u);
-                float sc = s_expK[row];
-                kout.x = pack_f32x2_bf16(bf16_to_f32(static_cast<uint16_t>(kv.x & 0xFFFFu)) * sc,
-                                         bf16_to_f32(static_cast<uint16_t>(kv.x >> 16)) * sc);
-                kout.y = pack_f32x2_bf16(bf16_to_f32(static_cast<uint16_t>(kv.y & 0xFFFFu)) * sc,
-                                         bf16_to_f32(static_cast<uint16_t>(kv.y >> 16)) * sc);
-                kout.z = pack_f32x2_bf16(bf16_to_f32(static_cast<uint16_t>(kv.z & 0xFFFFu)) * sc,
-                                         bf16_to_f32(static_cast<uint16_t>(kv.z >> 16)) * sc);
-                kout.w = pack_f32x2_bf16(bf16_to_f32(static_cast<uint16_t>(kv.w & 0xFFFFu)) * sc,
-                                         bf16_to_f32(static_cast<uint16_t>(kv.w >> 16)) * sc);
-            }
-            *reinterpret_cast<uint4 *>(&s_buf[row][col8 * 8u]) = kout;
-        }
-        __syncthreads(); // Barrier 5: s_buf (K_dec) ready; all reads of s_uo done
+        cp_async_wait_group<0>();
+        __syncthreads(); // Barrier 5: s_buf (K) ready; all reads of s_uo done
 
-        // Update FP32 register S_tile = exp(g_last) * S_tile + K_dec^T @ V_new via ldmatrix_x4_trans
+        // Overlap next-chunk U[c+1] -> s_uo cp.async + s_expQ/s_expK[c+1] with K^T @ s_v_T HMMA!
+        bool has_next = (c + 1u < num_chunks);
+        uint32_t nb0 = b0 + 64u;
+        uint32_t nc_len = has_next ? ((B - nb0 < 64u) ? (B - nb0) : 64u) : 0u;
+        if (has_next) {
+            #pragma unroll
+            for (uint32_t u = 0u; u < 2u; ++u) {
+                uint32_t idx = u * 256u + tid;
+                if (idx < 384u) {
+                    uint32_t row = (idx * 10923u) >> 16;
+                    uint32_t col8 = idx - row * 6u;
+                    uint32_t vc = v0 + col8 * 8u;
+                    bool valid = (row < nc_len && vc < 128u);
+                    const uint16_t *src_u = valid ? (u_hm + static_cast<uint64_t>(nb0 + row) * 128u + vc) : u_hm;
+                    cp_async_ca_16(smem_u32addr(&s_uo[row][col8 * 8u]), src_u, valid);
+                }
+            }
+            cp_async_commit();
+            if (tid < 64u) {
+                float ng_last = g_hm[nb0 + nc_len - 1u];
+                float gv = (tid < nc_len) ? g_hm[nb0 + tid] : 0.0f;
+                s_expQ[tid] = (tid < nc_len) ? ex2_approx(gv * LOG2E) : 0.0f;
+                s_expK[tid] = (tid < nc_len) ? ex2_approx((ng_last - gv) * LOG2E) : 0.0f;
+            }
+        }
+
+        // Update FP32 register S_tile = exp(g_last) * S_tile + K^T @ (exp(g_last - G) * V_new)
         #pragma unroll
         for (uint32_t km = 0u; km < 2u; ++km) {
             #pragma unroll
@@ -14937,8 +14964,8 @@ extern "C" __global__ void k_p_gdn_chunk64_recur_v48(
             mma_m16n8k16_bf16(s_reg[1][2][0], s_reg[1][2][1], s_reg[1][2][2], s_reg[1][2][3], a0, a1, a2, a3, b2_lo, b2_hi);
         }
 
-        // Refresh BF16 mirror s_S_T[48][136] ONCE for next chunk
-        if (c + 1u < num_chunks) {
+        // Refresh BF16 mirror s_S_T[48][136] ONCE and stage W[c+1] -> s_buf for next chunk
+        if (has_next) {
             #pragma unroll
             for (uint32_t km = 0u; km < 2u; ++km) {
                 uint32_t kr0 = wk * 32u + km * 16u + grp;
@@ -14952,7 +14979,19 @@ extern "C" __global__ void k_p_gdn_chunk64_recur_v48(
                     s_S_T[c0 + 1u][kr1] = f32_to_bf16(s_reg[km][vn][3]);
                 }
             }
-            __syncthreads(); // Barrier 6: s_S_T ready; all reads of s_buf & s_v_T done
+            __syncthreads(); // Barrier 6: s_S_T & s_expQ/K[c+1] ready; all reads of s_buf (K) & s_v_T done
+            #pragma unroll
+            for (uint32_t u = 0u; u < 4u; ++u) {
+                uint32_t idx = u * 256u + tid;
+                uint32_t row = idx >> 4;
+                uint32_t col8 = idx & 15u;
+                bool valid = (row < nc_len);
+                const uint16_t *src_w = valid ? (w_hm + static_cast<uint64_t>(nb0 + row) * 128u + col8 * 8u) : w_hm;
+                cp_async_ca_16(smem_u32addr(&s_buf[row][col8 * 8u]), src_w, valid);
+            }
+            cp_async_commit();
+            cp_async_wait_group<0>(); // Wait for both U[c+1] and W[c+1]
+            __syncthreads(); // Barrier 1 (next): s_buf (W[c+1]) & s_uo (U[c+1]) ready
         }
     }
 
