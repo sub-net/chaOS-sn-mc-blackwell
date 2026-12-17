@@ -43,3 +43,6 @@ k_mb_qsa_qk_rope_cache p+40,p+48,p+56
 
 # k_p_gdn_chunk64_recur_v48: p+48 = batch_ptr (host-uploaded scalar packet)
 k_p_gdn_chunk64_recur_v48 p+48
+
+# k_tc_nvfp4_swiglu: p+48 = batch_ptr (host-uploaded scalar packet)
+k_tc_nvfp4_swiglu p+48
