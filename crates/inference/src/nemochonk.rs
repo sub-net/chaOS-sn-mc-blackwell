@@ -1,16 +1,28 @@
-//! Mistral 5 NemoChonk-Nano-95B (`CHNC4MX4` / `CHNCKERN`) binary model format,
+//! Mistral 5 NemoChonk-Nano-95B (`CHNC4MX4` v2 / `CHNCKERN` v2) binary model format,
 //! `sm_120a` kernel descriptor ABI, and scratch/state layouts.
+//!
+//! v2 upgrades over v1:
+//! - Native bit-exact MXFP8 (`FP8 E4M3FN` + `UE8M0` block-32) for all 112 `qscale_weight` matrices
+//!   (dense FFNs, shared experts, DSA projections, MTP projections).
+//! - Fused projections (`w_qkvgbd` GDP, `w_qkv`/`w_idx_kw` DSA, `w_router_down` MoE).
+//! - Per-row INT8 `lm_head` (`[262144, 3072]` `i8` + `[262144]` `f32` scales).
+//! - Embedded native 1-layer MoE MTP weights (`NemoChonkMtpOffsets`).
+//! - Split DSA KV (`544 B/row`) + contiguous FP8 index-key cache (`128 B/row` + `4 B/row` scale).
 
 use core::mem::size_of;
 
 pub use crate::bundle::KernelMeta;
 
 pub const MODEL_MAGIC: [u8; 8] = *b"CHNC4MX4";
-pub const MODEL_VERSION: u32 = 1;
+pub const MODEL_VERSION: u32 = 2;
+
+pub const FLAG_HAS_MTP: u32 = 1 << 0;
+pub const FLAG_I8_LM_HEAD: u32 = 1 << 1;
+pub const FLAG_NATIVE_MXFP8: u32 = 1 << 2;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
-pub const KERNEL_VERSION: u32 = 1;
-pub const NUM_KERNELS: usize = 23;
+pub const KERNEL_VERSION: u32 = 2;
+pub const NUM_KERNELS: usize = 29;
 
 pub const HIDDEN_SIZE: usize = 3072;
 pub const VOCAB_SIZE: usize = 262_144;
@@ -27,12 +39,16 @@ pub const GDP_V_HEADS: usize = 24;
 pub const GDP_QK_DIM: usize = 128;
 pub const GDP_V_DIM: usize = 64;
 pub const GDP_HOUSEHOLDER: usize = 3;
+pub const GDP_QKVGBD_DIM: usize = 3072 + 9216 + 4608 + 1536 + 72 + 24; // 18,528
 pub const DSA_Q_HEADS: usize = 16;
 pub const DSA_KV_HEADS: usize = 1;
 pub const DSA_HEAD_DIM: usize = 256;
+pub const DSA_QKV_DIM: usize = 4096 + 256 + 256; // 4,608
+pub const DSA_IDX_KW_DIM: usize = 128 + 4; // 132
 pub const DSA_IDX_HEADS: usize = 4;
 pub const DSA_IDX_DIM: usize = 128;
 pub const DSA_TOPK: usize = 2048;
+pub const MOE_ROUTER_DOWN_DIM: usize = NUM_EXPERTS + EXPERT_LATENT; // 1,280
 pub const ROUTED_SCALE: f32 = 3.16;
 
 /// Native packed MXFP4 byte offsets inside one routed expert (`3,342,336 B = 0x33_0000`).
@@ -46,9 +62,14 @@ pub const EXPERT_W2_SCALE_OFF: u64 = EXPERT_W2_DATA_OFF + EXPERT_W2_DATA_BYTES;
 pub const EXPERT_W2_SCALE_BYTES: u64 = (EXPERT_LATENT * EXPERT_INTER / 32) as u64; // 98,304
 pub const EXPERT_STRIDE_BYTES: u64 = EXPERT_W2_SCALE_OFF + EXPERT_W2_SCALE_BYTES; // 3,342,336
 
-/// Per-token FP8 DSA KV+Index row: `K[256] + V[256] + IK[128] + scales[5 x f32] + 12 B pad = 672 B`.
-pub const DSA_FP8_ROW_BYTES: usize = 672;
-pub const DSA_TOKEN_ALL_LAYERS_BYTES: usize = NUM_DSA_LAYERS * DSA_FP8_ROW_BYTES; // 5,376 B
+/// Per-token FP8 DSA KV row (`K[256] + V[256] + scales[4 x f32] + 16 B pad = 544 B`, 16B-aligned).
+/// Index keys (`IK[128]` FP8 + `ik_sc` f32) live in separate contiguous per-layer arrays for
+/// 100% cacheline-dense sparse index scoring.
+pub const DSA_KV_ROW_BYTES: usize = 544;
+pub const DSA_IK_ROW_BYTES: usize = 128;
+pub const DSA_IK_SC_BYTES: usize = 4;
+pub const DSA_TOKEN_ALL_LAYERS_BYTES: usize =
+    NUM_DSA_LAYERS * (DSA_KV_ROW_BYTES + DSA_IK_ROW_BYTES + DSA_IK_SC_BYTES); // 5,408 B
 
 /// Per-GDP-layer recurrent state layout (FP32, 4 KiB-aligned = `991,232 B`).
 pub const GDP_CONV_Q_OFF: u64 = 0;
@@ -69,8 +90,46 @@ pub const FFN_NONE: u32 = 0;
 pub const FFN_DENSE: u32 = 1;
 pub const FFN_MOE: u32 = 2;
 
-/// Maximum prefill micro-batch size for the Ring-0 NemoChonk scratch arena.
-pub const NC_MAX_BATCH: usize = 256;
+/// Maximum unified (dense + sparse) prefill micro-batch size for the 128 MiB scratch arena.
+pub const NC_MAX_BATCH: usize = 128;
+/// Stage-1 LM head grid size (`4 * 188` SMs on RTX PRO 6000 = zero tail wave).
+pub const LM_HEAD_GRID: u32 = 752;
+/// Maximum simultaneous tokens sampled in one `LmHeadSample1/2` pass (multi-batch / MTP verify).
+pub const NC_MAX_SAMPLE_BATCH: usize = 8;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct NemoChonkMtpOffsets {
+    pub mtp_norm_e: u64,    // FP32 [3072]
+    pub mtp_norm_h: u64,    // FP32 [3072]
+    pub mtp_linear: u64,    // MXFP8 [3072, 6144]
+    pub mtp_norm: u64,      // FP32 [3072]
+    pub attn_norm: u64,     // FP32 [3072]
+    pub w_qkv: u64,         // MXFP8 [4608, 3072]
+    pub wo: u64,            // MXFP8 [3072, 4096]
+    pub idx_wq_b: u64,      // MXFP8 [512, 3072]
+    pub w_idx_kw: u64,      // BF16 [132, 3072]
+    pub idx_q_norm_w: u64,  // FP32 [3072]
+    pub idx_q_norm_b: u64,  // FP32 [3072]
+    pub idx_k_norm_w: u64,  // FP32 [128]
+    pub idx_k_norm_b: u64,  // FP32 [128]
+    pub ffn_norm: u64,      // FP32 [3072]
+    pub shared_w1: u64,     // MXFP8 [4096, 3072]
+    pub shared_w2: u64,     // MXFP8 [3072, 4096]
+    pub sc_norm: u64,       // FP32 [3072]
+    pub w_router_down: u64, // BF16 [1280, 3072]
+    pub router_bias: u64,   // FP32 [512]
+    pub up_proj: u64,       // BF16 [3072, 768]
+    pub latent_norm: u64,   // FP32 [768]
+    pub experts_off: u64,   // 512 native MXFP4 experts
+    pub _pad: [u64; 2],
+}
+
+impl Default for NemoChonkMtpOffsets {
+    fn default() -> Self {
+        unsafe { core::mem::zeroed() }
+    }
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -84,12 +143,14 @@ pub struct NemoChonkBlockOffsets {
     pub mixer_norm: u64,
     pub mixer_write_logit: u64,
     pub mixer_retention_logit: u64,
-    // Mixer projections (BF16)
+    // Mixer projections:
+    // - GDP: `wq` = fused BF16 `w_qkvgbd` [18528, 3072], `wo` = BF16 [3072, 1536]
+    // - DSA: `wq` = fused MXFP8 `w_qkv` [4608, 3072], `wo` = MXFP8 [3072, 4096]
     pub wq: u64,
     pub wk: u64,
     pub wv: u64,
     pub wo: u64,
-    // GDP-only weights (0 for DSA): BF16 mats + FP32 vectors
+    // GDP-only vectors (FP32, 0 for DSA)
     pub wo_gate: u64,
     pub w_beta: u64,
     pub w_decay: u64,
@@ -99,7 +160,7 @@ pub struct NemoChonkBlockOffsets {
     pub a_log: u64,
     pub dt_bias: u64,
     pub o_norm: u64,
-    // DSA-only indexer weights (0 for GDP): BF16 mats + FP32 norms/biases
+    // DSA-only indexer weights: `idx_wq_b` MXFP8 [512, 3072], `idx_wk` fused BF16 [132, 3072]
     pub idx_wq_b: u64,
     pub idx_wk: u64,
     pub idx_weights_proj: u64,
@@ -112,10 +173,10 @@ pub struct NemoChonkBlockOffsets {
     pub ffn_norm: u64,
     pub ffn_write_logit: u64,
     pub ffn_retention_logit: u64,
-    // Shared expert (4096) or dense FFN (12288) projections (BF16, 0 when FFN_NONE)
+    // Shared expert (4096) or dense FFN (12288) projections (MXFP8, 0 when FFN_NONE)
     pub ffn_w1: u64,
     pub ffn_w2: u64,
-    // Shortcut MoE branch (0 when FFN != FFN_MOE)
+    // Shortcut MoE branch (`router_w` = fused BF16 [1280, 3072], `up_proj` BF16 [3072, 768])
     pub sc_read_logit: u64,
     pub sc_norm: u64,
     pub router_w: u64,
@@ -156,11 +217,12 @@ pub struct NemoChonkHeader {
     pub vram_total_bytes: u64,
     pub embed_file_off: u64,
     pub embed_total_bytes: u64,
-    // Final readout + LM head inside Region A (GDDR7)
+    // Final readout + per-row INT8 LM head inside Region A (GDDR7)
     pub readout_logit_off: u64, // FP32 [3]
     pub final_norm_off: u64,    // FP32 [3072]
-    pub lm_head_off: u64,       // BF16 [262144, 3072]
+    pub lm_head_off: u64,       // INT8 [262144, 3072] followed immediately by f32[262144] scales
     pub _reserved: [u64; 5],
+    pub mtp: NemoChonkMtpOffsets,
     pub blocks: [NemoChonkBlockOffsets; NUM_BLOCKS],
 }
 
@@ -193,6 +255,11 @@ impl NemoChonkHeader {
     pub const fn embed_bytes(&self) -> usize {
         (self.hidden_size as usize) * 2
     }
+
+    #[inline]
+    pub const fn has_mtp(&self) -> bool {
+        (self.flags & FLAG_HAS_MTP) != 0 && self.mtp.experts_off != 0
+    }
 }
 
 /// Canonical NemoChonk `sm_120a` kernel indices matching `tools/build_kernels.py` `NEMOCHONK_KERNEL_NAMES`.
@@ -201,27 +268,33 @@ impl NemoChonkHeader {
 pub enum NcKernelId {
     InitWide = 0,
     WideReadNorm = 1,
-    WideWrite = 2,
-    Bf16Matvec = 3,
-    Bf16Gemm = 4,
-    ClampedRelu2 = 5,
-    GdpConvSilu = 6,
-    GdpRecur = 7,
-    GdpGatedNorm = 8,
-    LayerNorm = 9,
-    DsaStoreFp8 = 10,
-    DsaIndexScore = 11,
-    DsaTopk2048 = 12,
-    DsaMqaAttn = 13,
-    MoeRouterTopk10 = 14,
-    MoeGroupCsr = 15,
-    MoeMxfp4UpDecode = 16,
-    MoeMxfp4DownMixDecode = 17,
-    MoeMxfp4UpBatch = 18,
-    MoeMxfp4DownBatch = 19,
-    MoeMixNormBatch = 20,
-    LmHeadSample1 = 21,
-    LmHeadSample2 = 22,
+    WideReadNormDual = 2,
+    WideWrite = 3,
+    Bf16Matvec = 4,
+    Bf16Gemm = 5,
+    Mxfp8Matvec = 6,
+    QuantMxfp8 = 7,
+    Mxfp8Gemm = 8,
+    ClampedRelu2 = 9,
+    GdpConvSilu = 10,
+    GdpRecur = 11,
+    GdpGatedNorm = 12,
+    LayerNorm = 13,
+    DsaStoreFp8 = 14,
+    DsaIndexScoreBatch = 15,
+    DsaTopk2048Batch = 16,
+    DsaMqaSplitk = 17,
+    DsaMqaReduce = 18,
+    MoeRouterTopk10 = 19,
+    MoeMxfp4UpDecode = 20,
+    MoeMxfp4DownDecode = 21,
+    QuantMxfp4 = 22,
+    MoeGroupTiles = 23,
+    MoeMxfp4UpTc = 24,
+    MoeMxfp4DownTc = 25,
+    MoeMixNormBatch = 26,
+    LmHeadSample1I8 = 27,
+    LmHeadSample2 = 28,
 }
 
 pub type NcKernelBundle<'a> = crate::bundle::KernelBundle<'a, NUM_KERNELS>;
@@ -231,61 +304,72 @@ pub fn parse_kernel_bundle(raw: &[u8]) -> Option<NcKernelBundle<'_>> {
     crate::bundle::KernelBundle::parse(raw, &KERNEL_MAGIC, KERNEL_VERSION)
 }
 
-/// Fixed offsets inside the Ring-0 NemoChonk activation scratch arena (`128 MiB`, sized for `B <= 256`).
+/// Fixed offsets inside the Ring-0 NemoChonk activation scratch arena (`128 MiB`, sized for `B <= 128`).
 pub mod scratch {
     pub const ARENA_BYTES: u64 = 128 * 1024 * 1024;
 
     pub const SCALARS: u64 = 0x0000_0000;
-    pub const SCALAR_POS: u64 = SCALARS;           // u32 (starting position of current batch)
-    pub const SCALAR_BATCH: u64 = SCALARS + 4;     // u32 (1..=256)
-    pub const SCALAR_INV_TEMP: u64 = SCALARS + 8;  // f32 (0.0 = greedy argmax)
-    pub const SCALAR_SEED: u64 = SCALARS + 16;     // u64
-    pub const SCALAR_OUT_TOK: u64 = SCALARS + 24;  // u32 (bit 31 = non-finite sentinel)
+    pub const SCALAR_POS: u64 = SCALARS;            // u32 (starting position of current batch)
+    pub const SCALAR_BATCH: u64 = SCALARS + 4;      // u32 (1..=128)
+    pub const SCALAR_INV_TEMP: u64 = SCALARS + 8;   // f32 (0.0 = greedy argmax)
+    pub const SCALAR_SEED: u64 = SCALARS + 16;      // u64
+    pub const SCALAR_OUT_TOK: u64 = SCALARS + 24;   // u32[8] (bit 31 = non-finite sentinel)
+    pub const SCALAR_SAMPLE_CNT: u64 = SCALARS + 56; // u32 (1..=8)
+    pub const SCALAR_SCORE_STRIDE: u64 = SCALARS + 60; // u32 (per-query stride in IDX_SCORES, >= max_seq)
 
-    pub const EMBED_BF16: u64 = 0x0001_0000;       // 1.5 MiB [256, 3072] BF16
-    pub const STREAMS: u64 = 0x0020_0000;          // 9.0 MiB [256, 3, 3072] FP32
-    pub const X_BUF: u64 = 0x00B0_0000;            // 3.0 MiB [256, 3072] FP32
-    pub const SKIP_BUF: u64 = 0x00E0_0000;         // 3.0 MiB [256, 3072] FP32
-    pub const UPDATE_BUF: u64 = 0x0110_0000;       // 3.0 MiB [256, 3072] FP32
-    pub const ROUTED_BUF: u64 = 0x0140_0000;       // 3.0 MiB [256, 3072] FP32
+    pub const EMBED_BF16: u64 = 0x0001_0000;        // 768 KiB [128, 3072] BF16
+    pub const STREAMS: u64 = 0x0010_0000;           // 4.5 MiB [128, 3, 3072] FP32
+    pub const X_BUF: u64 = 0x0058_0000;             // 1.5 MiB [128, 3072] FP32
+    pub const SKIP_BUF: u64 = 0x0070_0000;          // 1.5 MiB [128, 3072] FP32
+    pub const UPDATE_BUF: u64 = 0x0088_0000;        // 1.5 MiB [128, 3072] FP32
+    pub const ROUTED_BUF: u64 = 0x00A0_0000;        // 1.5 MiB [128, 3072] FP32
 
-    // GDP/DSA mixer workspace (union in memory: 256 tokens max)
-    pub const MIX_Q: u64 = 0x0170_0000;            // 4.0 MiB [256, 4096] FP32 (3072 GDP / 4096 DSA)
-    pub const MIX_K: u64 = 0x01B0_0000;            // 9.0 MiB [256, 9216] FP32 (9216 GDP / 256 DSA)
-    pub const MIX_V: u64 = 0x0240_0000;            // 4.5 MiB [256, 4608] FP32 (4608 GDP / 256 DSA)
-    pub const MIX_GATE: u64 = 0x0288_0000;         // 1.5 MiB [256, 1536] FP32
-    pub const MIX_BETA: u64 = 0x02A0_0000;         // 128 KiB [256, 72] FP32
-    pub const MIX_DECAY: u64 = 0x02A2_0000;        // 64 KiB  [256, 24] FP32
-    pub const MIX_Y: u64 = 0x02A4_0000;            // 4.0 MiB [256, 4096] FP32 (1536 GDP / 4096 DSA)
+    // Quantized activation buffers for MXFP8 & MXFP4 Tensor Core GEMMs
+    pub const X_MXFP8_DATA: u64 = 0x00B8_0000;      // 1.5 MiB [128, 12288] FP8 E4M3
+    pub const X_MXFP8_SCALES: u64 = 0x00D0_0000;    // 64 KiB  [128, 384] UE8M0
+    pub const X_MXFP4_DATA: u64 = 0x00D1_0000;      // 64 KiB  [128, 384] E2M1 (latent=768)
+    pub const X_MXFP4_SCALES: u64 = 0x00D2_0000;    // 8 KiB   [128, 24] UE8M0
 
-    // DSA indexer scratch (aliased safely after MIX_Y)
-    pub const IDX_TMP: u64 = 0x02E4_0000;          // 3.0 MiB [256, 3072] FP32
-    pub const IDX_IQ: u64 = 0x0314_0000;           // 512 KiB [256, 512] FP32
-    pub const IDX_IK: u64 = 0x031C_0000;           // 128 KiB [256, 128] FP32
-    pub const IDX_IW: u64 = 0x031E_0000;           // 16 KiB  [256, 4] FP32
-    pub const IDX_SCORES: u64 = 0x0320_0000;       // 4.0 MiB [1,048,576] u32 (for 1 query at a time)
-    pub const IDX_TOPK_IDS: u64 = 0x0360_0000;     // 2.0 MiB [256, 2048] u32
+    // Fused mixer projections + outputs (`B <= 128`):
+    // - GDP: MIX_QKVGBD [128, 18528] FP32 (9.05 MiB)
+    // - DSA: MIX_QKV aliases MIX_QKVGBD [128, 4608] FP32 (2.25 MiB)
+    pub const MIX_QKVGBD: u64 = 0x00E0_0000;        // 9.5 MiB [128, 18528] FP32
+    pub const MIX_Y: u64 = 0x0178_0000;             // 2.0 MiB [128, 4096] FP32 (1536 GDP / 4096 DSA)
 
-    // FFN / MoE scratch (256 tokens max)
-    pub const FFN_HIDDEN: u64 = 0x0380_0000;       // 12.0 MiB [256, 12288] FP32
-    pub const ROUTER_LOGITS: u64 = 0x0440_0000;    // 512 KiB [256, 512] FP32
-    pub const TOP_IDS: u64 = 0x0448_0000;          // 16 KiB  [256, 10] u32
-    pub const TOP_WEIGHTS: u64 = 0x0448_4000;      // 16 KiB  [256, 10] FP32
-    pub const LATENT_BUF: u64 = 0x0449_0000;       // 768 KiB [256, 768] FP32
-    pub const NORMED_BUF: u64 = 0x0455_0000;       // 768 KiB [256, 768] FP32
-    pub const MOE_MID: u64 = 0x0461_0000;          // 40.0 MiB [256, 10, 4096] FP32
-    pub const MOE_PARTIAL: u64 = 0x06E1_0000;      // 7.5 MiB  [256, 10, 768] FP32
+    // DSA indexer + Split-K MQA scratch
+    pub const IDX_TMP: u64 = 0x0198_0000;           // 1.5 MiB [128, 3072] FP32
+    pub const IDX_KW: u64 = 0x01B0_0000;            // 128 KiB [128, 132] FP32 (ik[128] + iw[4])
+    pub const IDX_IK: u64 = 0x01B2_0000;            // 64 KiB  [128, 128] FP32 (normed ik)
+    pub const IDX_IQ: u64 = 0x01B4_0000;            // 256 KiB [128, 512] FP32
+    pub const IDX_TOPK_IDS: u64 = 0x01B8_0000;      // 1.0 MiB [128, 2048] u32
+    pub const MQA_SPLIT: u64 = 0x01C8_0000;         // 8.5 MiB [128, 4, 16, 258] or [1, 16, 16, 258] FP32
+    pub const IDX_SCORES: u64 = 0x0250_0000;        // 32.0 MiB [128, 131072] u16 (ordered BF16 score keys)
 
-    // MoE CSR grouping metadata (`256 * 10 = 2560` pairs)
-    pub const CSR_OFFSETS: u64 = 0x0760_0000;      // 4 KiB [513] u32
-    pub const CSR_TOK: u64 = 0x0760_1000;          // 16 KiB [2560] u32
-    pub const CSR_DST: u64 = 0x0760_5000;          // 16 KiB [2560] u32
-    pub const CSR_ACTIVE_E: u64 = 0x0760_9000;     // 4 KiB [512] u32
-    pub const CSR_NUM_ACTIVE: u64 = 0x0760_A000;   // 64 B [1] u32
+    // FFN / MoE scratch (`B <= 128`)
+    pub const FFN_HIDDEN: u64 = 0x0450_0000;        // 6.0 MiB [128, 12288] FP32
+    pub const ROUTER_DOWN: u64 = 0x04B0_0000;       // 640 KiB [128, 1280] FP32 (router[512] + latent[768])
+    pub const TOP_IDS: u64 = 0x04BA_0000;           // 8 KiB   [128, 10] u32
+    pub const TOP_WEIGHTS: u64 = 0x04BA_4000;       // 8 KiB   [128, 10] FP32
+    pub const NORMED_BUF: u64 = 0x04BB_0000;        // 384 KiB [128, 768] FP32
+    pub const MOE_MID_F32: u64 = 0x04C2_0000;       // 160 KiB [10, 4096] FP32 (decode B=1 only)
+    pub const MOE_MID_MXFP4: u64 = 0x04C8_0000;     // 2.66 MiB [1280, 2048] E2M1 (batched TC MoE)
+    pub const MOE_MID_SCALES: u64 = 0x04F4_0000;    // 160 KiB  [1280, 128] UE8M0
+    pub const MOE_PARTIAL: u64 = 0x04F8_0000;       // 3.75 MiB [1280, 768] FP32
 
-    // Sampling stage 1/2 scratch
-    pub const SAMPLE_VALS: u64 = 0x0761_0000;      // 4 KiB [256] f32
-    pub const SAMPLE_IDS: u64 = 0x0761_1000;       // 4 KiB [256] u32
+    // MoE CSR + 32-token tile metadata (`128 * 10 = 1280` pairs, <= 544 tiles)
+    pub const CSR_OFFSETS: u64 = 0x0538_0000;       // 4 KiB [513] u32
+    pub const CSR_TOK: u64 = 0x0538_1000;           // 8 KiB [1280] u32
+    pub const CSR_DST: u64 = 0x0538_3000;           // 8 KiB [1280] u32
+    pub const CSR_TILE_META: u64 = 0x0538_5000;     // 8 KiB [1024] u32 (eid << 16 | count)
+    pub const CSR_TILE_OFF: u64 = 0x0538_7000;      // 8 KiB [1024] u32 (start index in csr_tok/dst)
+    pub const CSR_NUM_TILES: u64 = 0x0538_9000;     // 64 B  [1] u32
+
+    // Sampling stage 1/2 scratch (`LM_HEAD_GRID = 752` x `8` sample slots)
+    pub const SAMPLE_VALS: u64 = 0x0539_0000;       // 32 KiB [8, 752] f32
+    pub const SAMPLE_IDS: u64 = 0x0539_8000;        // 32 KiB [8, 752] u32
+
+    // Host prefill staging buffer (`768 KiB` for `128 * 3072` BF16)
+    pub const PF_STAGE_BF16: u64 = 0x0540_0000;
 }
 
 // ---------------------------------------------------------------------------
@@ -307,6 +391,19 @@ pub struct PNcWideReadNorm {
     pub streams: u64,
     pub read_logit: u64,
     pub norm_w: u64,
+    pub batch_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcWideReadNormDual {
+    pub out_x0: u64,
+    pub out_x1: u64,
+    pub streams: u64,
+    pub read_logit0: u64,
+    pub norm_w0: u64,
+    pub read_logit1: u64,
+    pub norm_w1: u64,
     pub batch_ptr: u64,
 }
 
@@ -334,6 +431,44 @@ pub struct PNcBf16Linear {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct PNcMxfp8Matvec {
+    pub out: u64,
+    pub x: u64,
+    pub w_data: u64,
+    pub w_scales: u64,
+    pub batch_ptr: u64,
+    pub n_out: u32,
+    pub k_in: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcQuantMxfp8 {
+    pub out_data: u64,
+    pub out_scales: u64,
+    pub x: u64,
+    pub batch_ptr: u64,
+    pub k_in: u32,
+    pub x_stride: u32,
+    pub x_col_off: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcMxfp8Gemm {
+    pub out: u64,
+    pub x_data: u64,
+    pub x_scales: u64,
+    pub w_data: u64,
+    pub w_scales: u64,
+    pub batch_ptr: u64,
+    pub n_out: u32,
+    pub k_in: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct PNcClampedRelu2 {
     pub x: u64,
     pub batch_ptr: u64,
@@ -344,11 +479,7 @@ pub struct PNcClampedRelu2 {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct PNcGdpConvSilu {
-    pub q: u64,
-    pub k: u64,
-    pub v: u64,
-    pub beta: u64,
-    pub decay: u64,
+    pub qkvgbd: u64,
     pub conv_q_w: u64,
     pub conv_k_w: u64,
     pub conv_v_w: u64,
@@ -362,12 +493,7 @@ pub struct PNcGdpConvSilu {
 #[derive(Clone, Copy)]
 pub struct PNcGdpRecur {
     pub y: u64,
-    pub q: u64,
-    pub k: u64,
-    pub v: u64,
-    pub gate: u64,
-    pub beta: u64,
-    pub decay: u64,
+    pub qkvgbd: u64,
     pub state_s: u64,
     pub batch_ptr: u64,
 }
@@ -389,57 +515,71 @@ pub struct PNcLayerNorm {
     pub b: u64,
     pub batch_ptr: u64,
     pub dim: u32,
-    pub _pad: u32,
+    pub x_stride: u32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct PNcDsaStoreFp8 {
-    pub k: u64,
-    pub v: u64,
-    pub ik: u64,
+    pub qkv: u64, // stride DSA_QKV_DIM (4608): K@4096, V@4352
+    pub ik: u64,  // stride 128
     pub kv_layer_base: u64,
+    pub ik_layer_base: u64,
+    pub ik_sc_layer_base: u64,
     pub pos_ptr: u64,
     pub batch_ptr: u64,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct PNcDsaIndexScore {
-    pub scores_out: u64,
-    pub iq: u64,
-    pub iw: u64,
-    pub kv_layer_base: u64,
+pub struct PNcDsaIndexScoreBatch {
+    pub scores_out: u64, // u16[B, score_stride]
+    pub iq: u64,         // f32[B, 512]
+    pub idx_kw: u64,     // f32[B, 132] (iw at +128)
+    pub ik_layer_base: u64,
+    pub ik_sc_layer_base: u64,
     pub pos_ptr: u64,
-    pub row_idx: u32,
-    pub _pad: u32,
+    pub batch_ptr: u64,
+    pub score_stride_ptr: u64,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct PNcDsaTopk2048 {
+pub struct PNcDsaTopk2048Batch {
     pub topk_ids_out: u64,
     pub scores_in: u64,
     pub pos_ptr: u64,
-    pub row_idx: u32,
-    pub _pad: u32,
+    pub batch_ptr: u64,
+    pub score_stride_ptr: u64,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct PNcDsaMqaAttn {
-    pub y_out: u64,
-    pub q: u64,
+pub struct PNcDsaMqaSplitk {
+    pub split_out: u64, // f32[B, n_splits, 16, 258] (m, l, o[256])
+    pub qkv: u64,       // stride DSA_QKV_DIM (4608), Q@0
     pub kv_layer_base: u64,
     pub topk_ids: u64,
     pub pos_ptr: u64,
     pub batch_ptr: u64,
+    pub n_splits: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcDsaMqaReduce {
+    pub y_out: u64, // f32[B, 4096]
+    pub split_in: u64,
+    pub batch_ptr: u64,
+    pub n_splits: u32,
+    pub _pad: u32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct PNcMoeRouter {
-    pub logits: u64,
+    pub router_down: u64, // stride MOE_ROUTER_DOWN_DIM (1280), logits@0
     pub bias: u64,
     pub ids_out: u64,
     pub weights_out: u64,
@@ -450,38 +590,67 @@ pub struct PNcMoeRouter {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct PNcMoeGroupCsr {
-    pub top_ids: u64,
-    pub csr_offsets: u64,
-    pub csr_tok: u64,
-    pub csr_dst: u64,
-    pub csr_active_e: u64,
-    pub csr_num_active: u64,
-    pub batch_ptr: u64,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
 pub struct PNcMoeMxfp4Decode {
     pub out: u64,
     pub x: u64,
     pub experts_base: u64,
     pub top_ids: u64,
-    pub top_weights: u64,
-    pub latent_norm: u64,
+    pub x_col_off: u32,
+    pub _pad: u32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct PNcMoeMxfp4Batch {
-    pub out: u64,
+pub struct PNcQuantMxfp4 {
+    pub out_data: u64,
+    pub out_scales: u64,
     pub x: u64,
-    pub experts_base: u64,
+    pub batch_ptr: u64,
+    pub k_in: u32,
+    pub x_stride: u32,
+    pub x_col_off: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcMoeGroupTiles {
+    pub top_ids: u64,
     pub csr_offsets: u64,
     pub csr_tok: u64,
     pub csr_dst: u64,
-    pub csr_active_e: u64,
-    pub csr_num_active: u64,
+    pub tile_meta: u64,
+    pub tile_off: u64,
+    pub num_tiles: u64,
+    pub batch_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcMoeMxfp4UpTc {
+    pub out_data: u64,
+    pub out_scales: u64,
+    pub x_data: u64,
+    pub x_scales: u64,
+    pub experts_base: u64,
+    pub csr_tok: u64,
+    pub csr_dst: u64,
+    pub tile_meta: u64,
+    pub tile_off: u64,
+    pub num_tiles: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcMoeMxfp4DownTc {
+    pub partial_out: u64,
+    pub mid_data: u64,
+    pub mid_scales: u64,
+    pub experts_base: u64,
+    pub csr_dst: u64,
+    pub tile_meta: u64,
+    pub tile_off: u64,
+    pub num_tiles: u64,
 }
 
 #[repr(C)]
@@ -496,12 +665,14 @@ pub struct PNcMoeMixNormBatch {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct PNcLmHeadSample1 {
+pub struct PNcLmHeadSample1I8 {
     pub vals_out: u64,
     pub ids_out: u64,
     pub x_final: u64,
-    pub lm_head_w: u64,
+    pub lm_head_i8: u64,
+    pub lm_head_scales: u64,
     pub batch_ptr: u64,
+    pub sample_cnt_ptr: u64,
     pub inv_temp_ptr: u64,
     pub seed_ptr: u64,
     pub pos_ptr: u64,
@@ -510,9 +681,10 @@ pub struct PNcLmHeadSample1 {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct PNcLmHeadSample2 {
-    pub out_tok_ptr: u64,
+    pub out_toks_ptr: u64,
     pub vals_in: u64,
     pub ids_in: u64,
+    pub sample_cnt_ptr: u64,
 }
 
 #[cfg(test)]
@@ -526,9 +698,11 @@ mod tests {
         assert_eq!(EXPERT_W1_SCALE_OFF % 256, 0);
         assert_eq!(EXPERT_W2_DATA_OFF % 256, 0);
         assert_eq!(EXPERT_W2_SCALE_OFF % 256, 0);
-        assert_eq!(DSA_FP8_ROW_BYTES % 16, 0);
+        assert_eq!(DSA_KV_ROW_BYTES % 16, 0);
+        assert_eq!(DSA_IK_ROW_BYTES % 128, 0);
         assert_eq!(GDP_LAYER_STATE_BYTES % 4096, 0);
         assert!(NemoChonkHeader::SIZE <= 16_384);
         assert_eq!(size_of::<NemoChonkBlockOffsets>(), 320);
+        assert_eq!(size_of::<NemoChonkMtpOffsets>(), 192);
     }
 }
