@@ -2799,8 +2799,8 @@ extern "C" __global__ void k_nc_wide_read_norm_raw(
 
 // ---------------------------------------------------------------------------
 // [36] k_nc_mtp_combine: grid=(batch), block=256
-//      out_z[r, 0..3072]    = RMSNorm(h_src[r], norm_h_w)
-//      out_z[r, 3072..6144] = RMSNorm(embed_bf16[r], norm_e_w)
+//      out_z[r, 0..3072]    = RMSNorm(embed_bf16[e_row], norm_e_w)
+//      out_z[r, 3072..6144] = RMSNorm(h_src[r], norm_h_w)
 //      mode: 0 = draft from h_cur, 1 = draft from h_last,
 //            2 = batch sync start_pos>0 (h = r==0?h_last:h_raw[r-1], e = embed[r]),
 //            3 = batch sync start_pos==0 (h = h_raw[r], e = embed[r+1])
@@ -2858,14 +2858,14 @@ extern "C" __global__ void k_nc_mtp_combine(
 
     const float4* nwh = reinterpret_cast<const float4*>(norm_h_w);
     const float4* nwe = reinterpret_cast<const float4*>(norm_e_w);
-    float4* dst_h = reinterpret_cast<float4*>(out_z + (size_t)r * (2 * NC_WIDTH));
-    float4* dst_e = dst_h + (NC_WIDTH / 4);
+    float4* dst_e = reinterpret_cast<float4*>(out_z + (size_t)r * (2 * NC_WIDTH));
+    float4* dst_h = dst_e + (NC_WIDTH / 4);
 #pragma unroll
     for (int k = 0; k < 3; ++k) {
         const uint32_t j = t + (uint32_t)(k * 256);
         float4 wh = nwh[j], we = nwe[j];
-        dst_h[j] = make_float4(vh[k].x * inv_h * wh.x, vh[k].y * inv_h * wh.y, vh[k].z * inv_h * wh.z, vh[k].w * inv_h * wh.w);
         dst_e[j] = make_float4(ve[k].x * inv_e * we.x, ve[k].y * inv_e * we.y, ve[k].z * inv_e * we.z, ve[k].w * inv_e * we.w);
+        dst_h[j] = make_float4(vh[k].x * inv_h * wh.x, vh[k].y * inv_h * wh.y, vh[k].z * inv_h * wh.z, vh[k].w * inv_h * wh.w);
     }
 }
 
