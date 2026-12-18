@@ -944,7 +944,7 @@ impl Scheduler {
                         &self.model, aj.prev2, aj.prev1, last_tok, &host_buf, host_k + 1, eos_id,
                     )
                 } else if self.model.engine_kind() == inference::ipc::EngineKind::Glimmer
-                    && self.model.spec_draft_len() > 0
+                    && self.spec_draft_len > 0
                     && rem >= 2
                     && seq_headroom >= 16
                 {

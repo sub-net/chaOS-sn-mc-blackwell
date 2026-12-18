@@ -1674,13 +1674,15 @@ fn ipc_poll_loop(
                             inference::ipc::STEP_MODE_GL_DF16 => {
                                 match eng.step_gl_df16(bar0, bar1.as_ref(), arg0) {
                                     Ok((accept, toks, gpu_ns)) => {
-                                        let mut out = [0u8; 76];
-                                        out[0..4].copy_from_slice(&accept.to_le_bytes());
-                                        for i in 0..16 {
-                                            out[4 + i * 4..8 + i * 4]
-                                                .copy_from_slice(&toks[i].to_le_bytes());
+                                        if let Some(out_bulk) = shm_bulk_slice_mut(shm, 64) {
+                                            for i in 0..16 {
+                                                out_bulk[i * 4..i * 4 + 4]
+                                                    .copy_from_slice(&toks[i].to_le_bytes());
+                                            }
                                         }
-                                        out[68..76].copy_from_slice(&gpu_ns.to_le_bytes());
+                                        let mut out = [0u8; 12];
+                                        out[0..4].copy_from_slice(&accept.to_le_bytes());
+                                        out[4..12].copy_from_slice(&gpu_ns.to_le_bytes());
                                         push_reply(
                                             shm,
                                             Message::new(MsgType::OutputToken, msg.seq, &out),

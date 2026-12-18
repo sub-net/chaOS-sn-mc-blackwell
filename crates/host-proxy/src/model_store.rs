@@ -2098,15 +2098,17 @@ impl ShmClient {
         dp.u32(anchor).u32(STEP_MODE_GL_DF16);
         let resp = self.rpc(MsgType::TokenStep, dp.as_slice(), Duration::from_secs(30))?;
         let rp = ReplySlice(resp.payload_slice());
-        if rp.len() < 76 {
+        if rp.len() < 12 {
             return Err("truncated GlDf16 reply".into());
         }
         let accept = (rp.u32_at(0) as usize).clamp(1, 16);
+        let gpu_ns = rp.u64_at(4);
+        let out_bulk = self.bulk_slice(64);
         let mut toks = Vec::with_capacity(accept);
         for i in 0..accept {
-            toks.push(rp.u32_at(4 + i * 4));
+            toks.push(u32::from_le_bytes(out_bulk[i * 4..i * 4 + 4].try_into().unwrap()));
         }
-        let gpu_ns = rp.u64_at(68);
+        self.slot_pos[0] += accept;
         Ok((toks, gpu_ns))
     }
 
