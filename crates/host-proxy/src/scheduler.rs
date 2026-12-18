@@ -1063,11 +1063,8 @@ impl Scheduler {
                             match nc_used_depth {
                                 3 => {
                                     if acc >= 3 {
-                                        aj.nc_spec_full_streak = aj.nc_spec_full_streak.saturating_add(1);
-                                        if aj.nc_spec_full_streak >= 2 {
-                                            aj.nc_spec_depth = 4;
-                                            aj.nc_spec_full_streak = 0;
-                                        }
+                                        aj.nc_spec_depth = 4;
+                                        aj.nc_spec_full_streak = 0;
                                     } else {
                                         aj.nc_spec_full_streak = 0;
                                     }
@@ -1075,13 +1072,13 @@ impl Scheduler {
                                 4 => {
                                     if acc >= 4 {
                                         aj.nc_spec_full_streak = aj.nc_spec_full_streak.saturating_add(1);
-                                        if aj.nc_spec_full_streak >= 3 {
+                                        if aj.nc_spec_full_streak >= 2 {
                                             aj.nc_spec_depth = 6;
                                             aj.nc_spec_full_streak = 0;
                                         }
                                     } else {
                                         aj.nc_spec_full_streak = 0;
-                                        if acc <= 2 && aj.nc_spec_ema < 2.25 {
+                                        if acc <= 1 && aj.nc_spec_ema < 1.65 {
                                             aj.nc_spec_depth = 3;
                                         }
                                     }
@@ -1095,14 +1092,14 @@ impl Scheduler {
                                         }
                                     } else {
                                         aj.nc_spec_full_streak = 0;
-                                        if acc <= 4 {
+                                        if acc <= 3 {
                                             aj.nc_spec_depth = 4;
                                         }
                                     }
                                 }
                                 _ => {
                                     aj.nc_spec_full_streak = 0;
-                                    if acc <= 5 {
+                                    if acc <= 4 {
                                         aj.nc_spec_depth = 4;
                                     } else if acc <= 6 {
                                         aj.nc_spec_depth = 6;

@@ -1685,7 +1685,7 @@ impl NemoChonkEngine {
                 )?;
                 self.push_k(
                     NcKernelId::Bf16TailStrided,
-                    [(GDP_BETA_DECAY_DIM as u32).div_ceil(8), max_b, 1],
+                    [(GDP_BETA_DECAY_DIM as u32).div_ceil(8), max_b.div_ceil(4), 1],
                     [256, 1, 1],
                     &PNcBf16TailStrided {
                         out: s + scratch::MIX_QKVGBD,
@@ -2651,7 +2651,7 @@ impl NemoChonkEngine {
                     )?;
                     self.push_k(
                         NcKernelId::Bf16TailStrided,
-                        [(NUM_EXPERTS as u32).div_ceil(8), max_b, 1],
+                        [(NUM_EXPERTS as u32).div_ceil(8), max_b.div_ceil(4), 1],
                         [256, 1, 1],
                         &PNcBf16TailStrided {
                             out: s + scratch::ROUTER_DOWN,
@@ -2693,7 +2693,7 @@ impl NemoChonkEngine {
                         false,
                         true,
                     )?;
-                    // Wave 3: MoeGroupTiles(1 CTA) // QuantNvfp4(X_BUF -> X_MXFP4)
+                    // Wave 3 (3-way parallel): MoeGroupTiles // QuantNvfp4(X_BUF->X_MXFP4) // QuantMxfp4(ROUTER_DOWN->MOE_X_MXFP4)
                     self.push_k(
                         NcKernelId::MoeGroupTiles,
                         [1, 1, 1],
@@ -2724,9 +2724,25 @@ impl NemoChonkEngine {
                             x_col_off: 0,
                             _pad: 0,
                         },
+                        false,
+                    )?;
+                    self.push_k(
+                        NcKernelId::QuantMxfp4,
+                        [(EXPERT_LATENT as u32).div_ceil(128), max_b, 1],
+                        [128, 1, 1],
+                        &PNcQuantMxfp4 {
+                            out_data: s + scratch::MOE_X_MXFP4_DATA,
+                            out_scales: s + scratch::MOE_X_MXFP4_SCALES,
+                            x: s + scratch::ROUTER_DOWN,
+                            batch_ptr: s + scratch::SCALAR_BATCH,
+                            k_in: EXPERT_LATENT as u32,
+                            x_stride: MOE_ROUTER_DOWN_DIM as u32,
+                            x_col_off: NUM_EXPERTS as u32,
+                            _pad: 0,
+                        },
                         true,
                     )?;
-                    // Wave 3b: shared ffn_w1(Nvfp4GemmN32 + relu2)
+                    // Wave 4 (2-way parallel): shared ffn_w1(Nvfp4GemmN32 + relu2) // MoeMxfp4UpTc!
                     self.push_nvfp4_linear_act(
                         lin_mode,
                         max_b,
@@ -2738,24 +2754,7 @@ impl NemoChonkEngine {
                         EXPERT_INTER as u32,
                         false,
                         true,
-                        true,
-                    )?;
-                    // Wave 4: QuantMxfp4(ROUTER_DOWN -> X_MXFP4) -> MoeMxfp4UpTc (PDL chain)
-                    self.push_k(
-                        NcKernelId::QuantMxfp4,
-                        [(EXPERT_LATENT as u32).div_ceil(128), max_b, 1],
-                        [128, 1, 1],
-                        &PNcQuantMxfp4 {
-                            out_data: s + scratch::X_MXFP4_DATA,
-                            out_scales: s + scratch::X_MXFP4_SCALES,
-                            x: s + scratch::ROUTER_DOWN,
-                            batch_ptr: s + scratch::SCALAR_BATCH,
-                            k_in: EXPERT_LATENT as u32,
-                            x_stride: MOE_ROUTER_DOWN_DIM as u32,
-                            x_col_off: NUM_EXPERTS as u32,
-                            _pad: 0,
-                        },
-                        true,
+                        false,
                     )?;
                     let max_tiles: u32 = ((max_b * 10).min(NUM_EXPERTS as u32)) + (max_b * 10).div_ceil(32);
                     self.push_k(
@@ -2765,8 +2764,8 @@ impl NemoChonkEngine {
                         &PNcMoeMxfp4UpTc {
                             out_data: s + scratch::MOE_MID_MXFP4,
                             out_scales: s + scratch::MOE_MID_SCALES,
-                            x_data: s + scratch::X_MXFP4_DATA,
-                            x_scales: s + scratch::X_MXFP4_SCALES,
+                            x_data: s + scratch::MOE_X_MXFP4_DATA,
+                            x_scales: s + scratch::MOE_X_MXFP4_SCALES,
                             experts_base: w + b.experts_off,
                             csr_tok: s + scratch::CSR_TOK,
                             csr_dst: s + scratch::CSR_DST,
@@ -2873,7 +2872,7 @@ impl NemoChonkEngine {
                         MOE_ROUTER_DOWN_DIM as u32,
                         HIDDEN_SIZE as u32,
                     )?;
-                    // Wave 2: MoeRouterTopk10 // QuantNvfp4(X_BUF -> X_MXFP4)
+                    // Wave 2 (3-way parallel): MoeRouterTopk10 // QuantNvfp4(X_BUF) // QuantMxfp4(ROUTER_DOWN->MOE_X_MXFP4)
                     self.push_k(
                         NcKernelId::MoeRouterTopk10,
                         [max_b, 1, 1],
@@ -2903,9 +2902,25 @@ impl NemoChonkEngine {
                             x_col_off: 0,
                             _pad: 0,
                         },
+                        false,
+                    )?;
+                    self.push_k(
+                        NcKernelId::QuantMxfp4,
+                        [(EXPERT_LATENT as u32).div_ceil(128), max_b, 1],
+                        [128, 1, 1],
+                        &PNcQuantMxfp4 {
+                            out_data: s + scratch::MOE_X_MXFP4_DATA,
+                            out_scales: s + scratch::MOE_X_MXFP4_SCALES,
+                            x: s + scratch::ROUTER_DOWN,
+                            batch_ptr: s + scratch::SCALAR_BATCH,
+                            k_in: EXPERT_LATENT as u32,
+                            x_stride: MOE_ROUTER_DOWN_DIM as u32,
+                            x_col_off: NUM_EXPERTS as u32,
+                            _pad: 0,
+                        },
                         true,
                     )?;
-                    // Wave 3: MoeGroupTiles(1 CTA) // shared ffn_w1(Nvfp4Gemm + relu2)
+                    // Wave 3: MoeGroupTiles (1 CTA, ~4 us)
                     self.push_k(
                         NcKernelId::MoeGroupTiles,
                         [1, 1, 1],
@@ -2920,8 +2935,9 @@ impl NemoChonkEngine {
                             num_tiles: s + scratch::CSR_NUM_TILES,
                             batch_ptr: s + scratch::SCALAR_BATCH,
                         },
-                        false,
+                        true,
                     )?;
+                    // Wave 4 (2-way parallel): shared ffn_w1(Nvfp4Gemm + relu2) // MoeMxfp4UpTc!
                     self.push_nvfp4_linear_act(
                         lin_mode,
                         max_b,
@@ -2933,24 +2949,7 @@ impl NemoChonkEngine {
                         EXPERT_INTER as u32,
                         false,
                         true,
-                        true,
-                    )?;
-                    // Wave 4: QuantMxfp4(ROUTER_DOWN -> X_MXFP4) -> MoeMxfp4UpTc (PDL chain)
-                    self.push_k(
-                        NcKernelId::QuantMxfp4,
-                        [(EXPERT_LATENT as u32).div_ceil(128), max_b, 1],
-                        [128, 1, 1],
-                        &PNcQuantMxfp4 {
-                            out_data: s + scratch::X_MXFP4_DATA,
-                            out_scales: s + scratch::X_MXFP4_SCALES,
-                            x: s + scratch::ROUTER_DOWN,
-                            batch_ptr: s + scratch::SCALAR_BATCH,
-                            k_in: EXPERT_LATENT as u32,
-                            x_stride: MOE_ROUTER_DOWN_DIM as u32,
-                            x_col_off: NUM_EXPERTS as u32,
-                            _pad: 0,
-                        },
-                        true,
+                        false,
                     )?;
                     let max_tiles: u32 = ((max_b * 10).min(NUM_EXPERTS as u32)) + (max_b * 10).div_ceil(32);
                     self.push_k(
@@ -2960,8 +2959,8 @@ impl NemoChonkEngine {
                         &PNcMoeMxfp4UpTc {
                             out_data: s + scratch::MOE_MID_MXFP4,
                             out_scales: s + scratch::MOE_MID_SCALES,
-                            x_data: s + scratch::X_MXFP4_DATA,
-                            x_scales: s + scratch::X_MXFP4_SCALES,
+                            x_data: s + scratch::MOE_X_MXFP4_DATA,
+                            x_scales: s + scratch::MOE_X_MXFP4_SCALES,
                             experts_base: w + b.experts_off,
                             csr_tok: s + scratch::CSR_TOK,
                             csr_dst: s + scratch::CSR_DST,

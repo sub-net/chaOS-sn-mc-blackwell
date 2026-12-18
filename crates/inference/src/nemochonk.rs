@@ -428,6 +428,9 @@ pub mod scratch {
     // Wide NVFP4/MXFP4 activation scratch placed in gap before IDX_SCORES (`B <= 512, K <= 16384`)
     pub const X_MXFP4_DATA: u64 = 0x0D00_0000;      // 4.0 MiB [512, 16384/2] E2M1 (GDP + Dense/MoE FFN + MoE)
     pub const X_MXFP4_SCALES: u64 = 0x0D40_0000;    // 512 KiB [512, 16384/16] UE4M3/UE8M0
+    // Dedicated routed-MoE MXFP4 input scratch (`B <= 1024, K = 768`) so shared FFN w1 overlaps MoeMxfp4UpTc!
+    pub const MOE_X_MXFP4_DATA: u64 = 0x0D48_0000;  // 512 KiB [1024, 768/2] E2M1
+    pub const MOE_X_MXFP4_SCALES: u64 = 0x0D50_0000;//  64 KiB [1024, 768/32] UE8M0
 
     // Fused mixer projections + outputs (`B <= 512`):
     // - GDP: MIX_QKVGBD [512, 18528] FP32 (36.19 MiB)

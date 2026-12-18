@@ -5458,11 +5458,11 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_nc_nvfp4_gemm(
 }
 
 // ---------------------------------------------------------------------------
-// [60] k_nc_bf16_tail_strided: Exact BF16 projection for the 96 GDP Beta/Decay rows
-//      grid=(ceil(n_out/8), max_b, 1), block=256 (8 warps, 1 warp/row).
-//      Writes to out[r * out_stride + out_col_off + row]. Overlaps with MXFP4 QKVGate!
+// [60] k_nc_bf16_tail_strided: Exact 4-token weight-shared BF16 projection
+//      grid=(ceil(n_out/8), ceil(max_b/4), 1), block=256 (8 warps, 1 warp/row).
+//      Writes to out[r * out_stride + out_col_off + row]. Cuts BF16 traffic 4x on Multi4/Gemm!
 // ---------------------------------------------------------------------------
-extern "C" __global__ void __launch_bounds__(256, 4) k_nc_bf16_tail_strided(
+extern "C" __global__ void __launch_bounds__(256, 2) k_nc_bf16_tail_strided(
     float* __restrict__ out,
     const float* __restrict__ x,
     const uint16_t* __restrict__ w,
@@ -5473,38 +5473,90 @@ extern "C" __global__ void __launch_bounds__(256, 4) k_nc_bf16_tail_strided(
     uint32_t out_col_off
 ) {
     nc_pdl_wait();
-    const uint32_t r = blockIdx.y;
-    if (r >= *batch_ptr) return;
+    const uint32_t B = *batch_ptr;
+    const uint32_t r0 = blockIdx.y * 4u;
+    if (r0 >= B) return;
+    const uint32_t r_cnt = (B - r0 < 4u) ? (B - r0) : 4u;
 
-    __shared__ float s_x[NC_WIDTH];
+    __shared__ __align__(16) uint16_t s_x[4][NC_WIDTH]; // 24 KiB
+
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
-    const float* xr = x + (size_t)r * k_in;
-    for (uint32_t i = tid * 4u; i < k_in; i += 1024u) {
-        *reinterpret_cast<float4*>(s_x + i) = *reinterpret_cast<const float4*>(xr + i);
+    const uint32_t k4 = k_in >> 2;
+    for (uint32_t k = 0u; k < r_cnt; ++k) {
+        const float4* xr4 = reinterpret_cast<const float4*>(x + (size_t)(r0 + k) * k_in);
+        uint2* sx2 = reinterpret_cast<uint2*>(s_x[k]);
+        for (uint32_t i = tid; i < k4; i += 256u) {
+            float4 v = xr4[i];
+            uint32_t p0 = ((uint32_t)nc_f32_to_bf16_rn(v.x)) | (((uint32_t)nc_f32_to_bf16_rn(v.y)) << 16);
+            uint32_t p1 = ((uint32_t)nc_f32_to_bf16_rn(v.z)) | (((uint32_t)nc_f32_to_bf16_rn(v.w)) << 16);
+            sx2[i] = make_uint2(p0, p1);
+        }
     }
     __syncthreads();
 
     const uint32_t row = blockIdx.x * 8u + warp;
     if (row >= n_out) return;
+    const uint64_t pol = nc_l2_evict_first_policy();
     const uint4* wp = reinterpret_cast<const uint4*>(w + (size_t)row * k_in);
     const uint32_t n_u4 = k_in >> 3;
-    float acc = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+#pragma unroll 1
     for (uint32_t i = lane; i < n_u4; i += 32u) {
-        const uint4 w8 = __ldg(wp + i);
-        const float4 x0 = *reinterpret_cast<const float4*>(s_x + i * 8u);
-        const float4 x1 = *reinterpret_cast<const float4*>(s_x + i * 8u + 4u);
-        float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w8.x));
-        float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w8.y));
-        float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w8.z));
-        float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w8.w));
-        acc += (f0.x * x0.x + f0.y * x0.y) + (f1.x * x0.z + f1.y * x0.w)
-             + (f2.x * x1.x + f2.y * x1.y) + (f3.x * x1.z + f3.y * x1.w);
+        const uint4 w8 = nc_ld_v4_evict(wp + i, pol);
+        const float2 p0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w8.x));
+        const float2 p1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w8.y));
+        const float2 p2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w8.z));
+        const float2 p3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w8.w));
+        const uint4 x0 = reinterpret_cast<const uint4*>(s_x[0])[i];
+        float2 q0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&x0.x));
+        float2 q1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&x0.y));
+        float2 q2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&x0.z));
+        float2 q3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&x0.w));
+        acc0 += (p0.x * q0.x + p0.y * q0.y) + (p1.x * q1.x + p1.y * q1.y)
+              + (p2.x * q2.x + p2.y * q2.y) + (p3.x * q3.x + p3.y * q3.y);
+        if (r_cnt > 1u) {
+            const uint4 x1 = reinterpret_cast<const uint4*>(s_x[1])[i];
+            q0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&x1.x));
+            q1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&x1.y));
+            q2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&x1.z));
+            q3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&x1.w));
+            acc1 += (p0.x * q0.x + p0.y * q0.y) + (p1.x * q1.x + p1.y * q1.y)
+                  + (p2.x * q2.x + p2.y * q2.y) + (p3.x * q3.x + p3.y * q3.y);
+        }
+        if (r_cnt > 2u) {
+            const uint4 x2 = reinterpret_cast<const uint4*>(s_x[2])[i];
+            q0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&x2.x));
+            q1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&x2.y));
+            q2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&x2.z));
+            q3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&x2.w));
+            acc2 += (p0.x * q0.x + p0.y * q0.y) + (p1.x * q1.x + p1.y * q1.y)
+                  + (p2.x * q2.x + p2.y * q2.y) + (p3.x * q3.x + p3.y * q3.y);
+        }
+        if (r_cnt > 3u) {
+            const uint4 x3 = reinterpret_cast<const uint4*>(s_x[3])[i];
+            q0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&x3.x));
+            q1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&x3.y));
+            q2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&x3.z));
+            q3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&x3.w));
+            acc3 += (p0.x * q0.x + p0.y * q0.y) + (p1.x * q1.x + p1.y * q1.y)
+                  + (p2.x * q2.x + p2.y * q2.y) + (p3.x * q3.x + p3.y * q3.y);
+        }
     }
-    acc = nc_warp_sum(acc);
-    if (lane == 0u) {
-        out[(size_t)r * out_stride + out_col_off + row] = acc;
+    acc0 = nc_warp_sum(acc0);
+    if (lane == 0u) out[(size_t)(r0 + 0u) * out_stride + out_col_off + row] = acc0;
+    if (r_cnt > 1u) {
+        acc1 = nc_warp_sum(acc1);
+        if (lane == 0u) out[(size_t)(r0 + 1u) * out_stride + out_col_off + row] = acc1;
+    }
+    if (r_cnt > 2u) {
+        acc2 = nc_warp_sum(acc2);
+        if (lane == 0u) out[(size_t)(r0 + 2u) * out_stride + out_col_off + row] = acc2;
+    }
+    if (r_cnt > 3u) {
+        acc3 = nc_warp_sum(acc3);
+        if (lane == 0u) out[(size_t)(r0 + 3u) * out_stride + out_col_off + row] = acc3;
     }
 }
 
