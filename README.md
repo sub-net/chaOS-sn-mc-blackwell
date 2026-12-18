@@ -4,7 +4,7 @@ Bare-metal Ring-0 Rust LLM and vision inference engine for **Qwen4-35B-A3B NVFP4
 
 No Linux guest OS. No NVIDIA kernel module inside the VM. No CUDA runtime. No Python at serving time.
 
-## Measured Blackwell Performance (`v0.15.0`)
+## Measured Blackwell Performance (`v0.19.0`)
 
 ### 1. NVIDIA RTX 5090 (`32 GiB`, `450 W` TGP cap): `Qwen4-35B-A3B` (`40L / 2048H / 256E / K=8` + `DFlash2 Turbo` + `Looped T=3`)
 
@@ -33,20 +33,20 @@ Single RTX PRO 6000 via PCIe VFIO passthrough running side-by-side with the RTX 
 | Ring-0 ViT (`512x512`, `1024 -> 256 tok`) | N/A | **`17.3 ms`** | Bare-metal GB202 vision encoder (`vis=true`) |
 | `77.1K` Context 5-Needle Recall | N/A | **`5/5` (`15.54 s` cold / `0.31 s` warm)** | Exact math `287663`, concurrent `B=4` `4/4`, `0` faults |
 
-### 3. NVIDIA RTX PRO 6000 (`96 GiB`, `450 W` TGP cap): `Mistral 5 NemoChonk-Nano-95B` (`40blk / 3072H / 512E / K=10` + `MTP-3` + `Pixtral-1540 ViT`)
+### 3. NVIDIA RTX PRO 6000 (`96 GiB`, `450 W` TGP cap): `Mistral 5 NemoChonk-Nano-95B` (`40blk / 3072H / 512E / K=10` + Adaptive `MTP-3..7` + `Pixtral-1540 ViT`)
 
-Single RTX PRO 6000 via PCIe VFIO passthrough (`4,941` SKED hardware-chained `sm_120a` QMDs with full Blackwell QMD v5.0 PDL latches and parallel QMD waves, `67` zero-spill kernels with strict PDL SASS auditing, `CHNC4MX4` v2 native `OMMA.SF.16864` MXFP4 MoE + 2-stage `cp.async` XOR-swizzled `ldmatrix.m8n8.x4` TC GEMMs + 512-thread bit-packed LPT `k_nc_moe_group_tiles` + register-hoisted GDP conv + 4-token `cp.async` double-buffered GDP recurrence + `10.1 ms` on-GPU boot quantization of `32` GDP `wq/wo` + `28` MoE `up_proj` to MXFP8 and lossless MXFP4 MTP draft LM head + VRAM-resident BF16 `tok_embeddings` for single-submit chained `spec4` + hybrid Tensor-Core `mb8`, `8` active continuous-batching slots at `256K` context, `15` FP8-compressed GDP prefix cache slots at `256K` with `16 GiB` Host DDR5 prefix parking and MTP KV sync, `30`-layer Pixtral-1540 Ring-0 ViT, streaming `[TOOL_CALLS]` SSE parser, `0` post-boot faults):
+Single RTX PRO 6000 via PCIe VFIO passthrough (`5,441` SKED hardware-chained `sm_120a` QMDs with full Blackwell QMD v5.0 PDL latches and parallel QMD waves, `72` zero-spill kernels with strict PDL SASS auditing, `CHNC4MX4` v2 native `OMMA.SF.16864` MXFP4 MoE + `15.1 ms` on-GPU boot quantization of `32` GDP `wq/wo`, `4` Dense FFN `w1/w2`, and `28` MoE shared FFN `w1/w2` to native Blackwell NVFP4 (`E2M1` + `UE4M3` block-16, exact BF16 Beta/Decay rows) + `28` MoE `up_proj` MXFP8 + lossless MXFP4 MTP draft LM head + 8-token-per-CTA `__dp4a` INT8 LM head + 100% token-parallel `k_nc_gdp_conv_silu_par` + zero-tail `96`-CTA `512`-thread `k_nc_gdp_recur` + `pf512` large-chunk prefill (`480 MiB` scratch) + VRAM-resident BF16 `tok_embeddings` for single-submit adaptive `spec3/4/6/8` on-GPU MTP + hybrid Tensor-Core `mb8`, `8` active continuous-batching slots at `256K` context, `15` FP8-compressed GDP prefix cache slots at `256K` with `16 GiB` Host DDR5 prefix parking and MTP KV sync, `30`-layer Pixtral-1540 Ring-0 ViT, streaming `[TOOL_CALLS]` SSE parser, `0` post-boot faults):
 
-| Workload | `v0.12.0` | **`v0.15.0` (Live, 256K)** | Gain / Notes |
+| Workload | `v0.12.0` | **`v0.19.0` (Live, 256K)** | Gain / Notes |
 | --- | ---: | ---: | --- |
-| Raw Solo Decode (`dec1`) | `5,404 us` (`185 tok/s`) | **`4,916 us` (`203 tok/s`)** | **`+9.9%`** (`body=4.42 ms`, `head=0.49 ms`, `1.66 TB/s` INT8 head) |
-| Solo Long Stream (`MTP-3`, `600` tok) | `275.4 tok/s` wall | **`329.8 tok/s` wall** | **`+19.8%`**, single-submit chained `spec4=9.33 ms`, `ver4=7.77 ms` |
-| Solo Math Thinking (`847*339=287133`) | `250.1 tok/s` wall | **`281.3 tok/s` wall** | **`+12.5%`**, `0.95 s` total, exact `287133` |
-| Streaming Multi-Tool Calls (SSE) | `271.6 tok/s` wall | **`2/2` exact (`0.45 s`)** | `0` leaked tags, incremental `[TOOL_CALLS]` parser |
-| Prefill (`pf128`, sparse DSA + MXFP8/4 TC) | `5,144 tok/s` (`24.88 ms`) | **`5,529 tok/s` (`23.15 ms`)** | **`+7.5%`**, register GDP conv + 4-tok `cp.async` GDP recur (`-98 us/blk`) |
-| `17.8K` Context 5-Needle Recall | `5/5` (`15.2K` in `4.19 s`) | **`5/5` (`4.97 s` cold / `0.56 s` warm)** | FP8 E4M3 GDP prefix (`12.4 MiB`), **`0.57 s`** after `16 GiB` DDR5 park/promote |
-| Ring-0 Pixtral-1540 ViT (`504x504` PNG) | `181.5 ms` TTFT | **`4/4` quadrants (`1.09 s` total)** | `30`-layer 2D RoPE + channel-outer `2x2` `PatchMerger` |
-| Continuous Batching (`mb4` / `mb8` / `B=8` wall) | `472` / `538` / `455.2 agg tok/s` | **`543` / `948` / `719.7 agg tok/s`** | **`+58.1%` wall**, hybrid TC `mb8=8.43 ms` (`-29.0%` vs `Multi4`), `8/8` PASS |
+| Raw Solo Decode (`dec1`) | `5,404 us` (`185 tok/s`) | **`4,308 us` (`232 tok/s`)** | **`+25.4%`** (`body=3.86 ms`, `head=0.49 ms`, `gdp+dense=96 us`) |
+| Solo Structured / JSON / Count (Adaptive MTP) | `275.4 tok/s` wall | **`311–387 tok/s` wall** | **`+40.7%` peak**, single-submit `spec3/4/6/8 = 6.82/7.58/9.59/11.02 ms`, `ver4 = 6.17 ms` |
+| Solo Math Thinking (`847*339=287133`) | `250.1 tok/s` wall | **`316.7 tok/s` wall** | **`+26.6%`**, `0.76 s` total, exact `287133` |
+| Streaming Multi-Tool Calls (SSE) | `271.6 tok/s` wall | **`2/2` exact (`0.28 s`)** | `0` leaked tags, incremental `[TOOL_CALLS]` parser |
+| Prefill (`pf512`, sparse DSA + NVFP4/MXFP4 TC) | `5,144 tok/s` (`pf128`) | **`11,570 tok/s` (`44.25 ms`)** | **`+124.9%` (`2.25x`)**, `pf512` + `conv_par` + `96`-CTA `recur` |
+| `17.8K` Context 5-Needle Recall | `5/5` (`15.2K` in `4.19 s`) | **`5/5` (`2.95 s` cold / `0.50 s` warm)** | **`6,092 eff tok/s`** cold incl. decode, FP8 GDP prefix (`12.4 MiB`) + `16 GiB` DDR5 cache |
+| Ring-0 Pixtral-1540 ViT (`504x504` PNG) | `181.5 ms` TTFT | **`4/4` quadrants (`0.64 s` total)** | `30`-layer 2D RoPE + channel-outer `2x2` `PatchMerger` (`88.8 ms` ViT) |
+| Continuous Batching (`mb4` / `mb8` / `B=8` wall) | `472` / `538` / `455.2 agg tok/s` | **`698` / `1,194` / `870.2 agg tok/s`** | **`+91.2%` wall (`2.22x` GPU `mb8=6.70 ms`)**, `8/8` PASS, `0` `<unk>` |
 
 ### Native `sm_120a` Blackwell Optimizations (`124` Zero-Spill Kernels)
 
@@ -68,7 +68,7 @@ Every kernel, scratch buffer, and host/unikernel table is header-driven (`CHQ4NV
 | --- | --- | ---: | ---: | --- |
 | `Qwen4-35B-A3B` + DF2 + Loop `T=3` + ViT | `40L / 2048H / 256E / K=8` | `20.05 GiB` | `20.03 GiB` | **RTX 5090 (32 GiB):** PagedKV `7.93 GiB` (`~783K` full / `~1,410K` T1), `8` batch slots (`128K`), `16` COW prefix slots |
 | `Qwen3.8-Flash-Next` + DF2 + Loop `T=2` + LoRA + ViT | `48L / 2560H / 512E / K=10` | `69.83 GiB` | `48.87 GiB` | **RTX PRO 6000 (96 GiB):** PagedKV `21.42 GiB` (`~2,379K` full / `~3,172K` T1), `8` batch slots (`524K`), `16` COW prefix slots |
-| `Mistral 5 NemoChonk-Nano-95B` + MTP-3 + Pixtral-1540 | `40blk / 3072H / 512E / K=10` | `52.25 GiB` | `1.50 GiB` | **RTX PRO 6000 (96 GiB):** `8` active slots (`256K`) + `15` FP8-GDP prefix slots (`256K`) + `16 GiB` DDR5 cache + VRAM `tok_embeddings` (`1.50 GiB`) + boot-quant MXFP8/4 + `3.11 GiB` Pixtral ViT (`0.95 GiB` free) |
+| `Mistral 5 NemoChonk-Nano-95B` + MTP + Pixtral-1540 | `40blk / 3072H / 512E / K=10` | `52.25 GiB` | `1.50 GiB` | **RTX PRO 6000 (96 GiB):** `8` active slots (`256K`) + `15` FP8-GDP prefix slots (`256K`) + `16 GiB` DDR5 cache + `480 MiB` `pf512` scratch + VRAM `tok_embeddings` (`1.50 GiB`) + boot-quant NVFP4/MXFP8/4 + `3.61 GiB` Pixtral ViT (`1.08 GiB` free) |
 
 ## Architecture
 
@@ -78,12 +78,12 @@ Every kernel, scratch buffer, and host/unikernel table is header-driven (`CHQ4NV
 
 - **Host proxy (`crates/host-proxy`):** Pure Rust OpenAI HTTP/SSE server with continuous multi-slot scheduler (`bs=1..8`), COW LRU prefix-cache index, Qwen4 `tiktoken` tokenizer, multimodal image preprocessing for Ring-0 ViT, `<think>` separation, OpenAI `tool_calls` parsing, `MADV_WILLNEED` embeddings, `MADV_HUGEPAGE` PLE staging, and lock-free `ivshmem-plain` SPSC rings + `8 MiB` bulk window (supports dual-GPU multi-VM hosts via `--shm`).
 - **`chaOS` Ring-0 unikernel (`crates/unikernel`):** `no_std` PVH ELF (`~60 ms` cold boot, `1 GiB` identity huge pages). Uses `chaos-drv-gb202` for VFIO BAR0/BAR1 mapping, FSP Chain-of-Trust -> GSP-RM R620 MSGQ + `450 W` PMGR cap, Async Copy Engine (`0xCAB5`), and Compute Channel (`0xCEC0`, `16,384`-slot QMD v5.0 pool with hardware PDL latches, task chasing, `c[0x0]` prefetch, and `PROGRAM_PREFETCH`).
-- **Blackwell `sm_120a` kernels (`kernels/qwen4_sm120a.cu`, `kernels/nemochonk_sm120a.cu`):** `124` zero-spill Qwen4 kernels and `67` zero-spill NemoChonk kernels (`0 bytes stack frame, 0 spills`, `--strict-pdl` verified) covering native `mxf4nvf4` `m16n8k64` FP4 and `mxf8f6f4` `m16n8k32` FP8 Tensor Core MoE and dense GEMMs, SM-aligned persistent `half2` `__hfma2` MXFP8/MXFP4/INT8 matvecs, on-GPU boot quantization (`BF16 -> MXFP8`, `INT8 -> MXFP4`), 3-phase Chunk-64 GDN and 4-token `cp.async` rank-3 Householder GDP with FP8 prefix state compression, PagedKV NVFP4 FlashDecoding and sparse top-2048 DSA MQA, single-submit chained 1-layer MoE MTP-3 speculative decoding, DFlash2 Turbo, Qwen4-VL and Pixtral-1540 Ring-0 ViTs, `r=16` Tensor Core LoRA, and `Looped-Qwen4` Open-Channel v4.
+- **Blackwell `sm_120a` kernels (`kernels/qwen4_sm120a.cu`, `kernels/nemochonk_sm120a.cu`):** `124` zero-spill Qwen4 kernels and `72` zero-spill NemoChonk kernels (`0 bytes stack frame, 0 spills`, `--strict-pdl` verified) covering native `mxf4nvf4` `m16n8k64` NVFP4/MXFP4 and `mxf8f6f4` `m16n8k32` MXFP8 Tensor Core MoE and dense GEMMs, SM-aligned persistent `half2` `__hfma2` NVFP4/MXFP8/MXFP4/INT8 matvecs, 8-token-per-CTA `__dp4a` INT8 LM head, on-GPU boot quantization (`BF16 -> NVFP4/MXFP8`, `MXFP8 -> NVFP4`, `INT8 -> MXFP4`), 3-phase Chunk-64 GDN and token-parallel conv1d + zero-tail `96`-CTA 4-token `cp.async` rank-3 Householder GDP with FP8 prefix state compression, PagedKV NVFP4 FlashDecoding and sparse top-2048 DSA MQA (`pf512`), single-submit adaptive `spec3/4/6/8` 1-layer MoE MTP speculative decoding, DFlash2 Turbo, Qwen4-VL and Pixtral-1540 Ring-0 ViTs, `r=16` Tensor Core LoRA, and `Looped-Qwen4` Open-Channel v4.
 
 ## Repository Layout
 
 - [`crates/unikernel/`](crates/unikernel/): `chaOS` Ring-0 module (`BOOTX64` PVH ELF / `BOOTX64.EFI`) with unified `ActiveEngine` dispatch (`qwen4/` and `nemochonk.rs`), GB202 boot, parameterized graph recording, prefix caching, speculative decoding, Ring-0 ViT, and `ivshmem` poll loop.
-- [`crates/inference/`](crates/inference/): `no_std` `CHQ4NVF4` v6 and `CHNC4MX4` v2 binary formats and `CHQ4KERN` (`124`) / `CHNCKERN` (`67`) descriptor ABIs.
+- [`crates/inference/`](crates/inference/): `no_std` `CHQ4NVF4` v6 and `CHNC4MX4` v2 binary formats and `CHQ4KERN` (`124`) / `CHNCKERN` (`72`) descriptor ABIs.
 - [`crates/host-proxy/`](crates/host-proxy/): Linux host `ivshmem` client, multi-slot continuous-batch scheduler, prefix manager, Qwen4 `tiktoken` and Mistral Tekken v15 tokenizers, Qwen4-VL and Pixtral-1540 vision frontends, and OpenAI-compatible HTTP/SSE server (`serve`, `generate`, `status`, `ping`, `shutdown`).
 - [`kernels/`](kernels/): clean-room MIT `sm_120a` CUDA C++ / inline PTX sources (`qwen4_sm120a.cu`, `nemochonk_sm120a.cu`).
 - [`tools/`](tools/): `build_kernels.py` (`--target qwen4|nemochonk`, strict zero-spill `sm_120a` cubin packer + `--strict-pdl` SASS auditor), `pack_qwen4_nvfp4.py`, and `pack_nemochonk_mxfp4.py`.
@@ -118,7 +118,7 @@ python3 tools/build_kernels.py \
   --out /tmp/qwen4_kernels.bin \
   --strict-pdl
 
-# Mistral 5 NemoChonk (56 kernels)
+# Mistral 5 NemoChonk (72 kernels)
 python3 tools/build_kernels.py \
   --target nemochonk \
   --src kernels/nemochonk_sm120a.cu \
