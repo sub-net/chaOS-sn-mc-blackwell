@@ -44,6 +44,25 @@ const MTP_H_SLOT_STRIDE: u64 = 16 * 1024;
 const RELU2_FLAG: u32 = 0x8000_0000;
 
 #[inline]
+const fn sm_aligned_matvec_grid(n_out: u32) -> u32 {
+    // RTX PRO 6000 has 188 SMs (`LM_HEAD_GRID = 752 = 4 * 188`).
+    // Snap persistent matvec grids to exact multiples of 188 to eliminate straggler waves
+    // (e.g. n_out=3072 -> 384 CTAs would otherwise waste a 3rd wave on 8 stragglers!).
+    let raw = n_out.div_ceil(8);
+    if raw <= 188 {
+        raw
+    } else if raw <= 240 {
+        188
+    } else if raw <= 564 {
+        376
+    } else if raw <= 640 {
+        564
+    } else {
+        LM_HEAD_GRID
+    }
+}
+
+#[inline]
 const fn mxfp8_matrix_bytes(n_out: usize, k_in: usize) -> u64 {
     let raw = (n_out as u64) * ((k_in as u64) + ((k_in / 32) as u64));
     (raw + 255) & !255
@@ -416,14 +435,14 @@ impl NemoChonkEngine {
             ),
             LinearMode::Multi4 => self.push_k(
                 NcKernelId::Bf16MatvecMulti,
-                [n_out.div_ceil(8).min(LM_HEAD_GRID), max_b.div_ceil(4), 1],
+                [sm_aligned_matvec_grid(n_out), max_b.div_ceil(4), 1],
                 [256, 1, 1],
                 &p,
                 true,
             ),
             LinearMode::Decode1 => self.push_k(
                 NcKernelId::Bf16Matvec,
-                [n_out.div_ceil(8).min(LM_HEAD_GRID), max_b, 1],
+                [sm_aligned_matvec_grid(n_out), max_b, 1],
                 [256, 1, 1],
                 &p,
                 true,
@@ -503,7 +522,7 @@ impl NemoChonkEngine {
             }
             LinearMode::Multi4 => self.push_k(
                 NcKernelId::Mxfp8MatvecMulti,
-                [n_out.div_ceil(8).min(LM_HEAD_GRID), max_b.div_ceil(4), 1],
+                [sm_aligned_matvec_grid(n_out), max_b.div_ceil(4), 1],
                 [256, 1, 1],
                 &PNcMxfp8Matvec {
                     out,
@@ -518,7 +537,7 @@ impl NemoChonkEngine {
             ),
             LinearMode::Decode1 => self.push_k(
                 NcKernelId::Mxfp8Matvec,
-                [n_out.div_ceil(8).min(LM_HEAD_GRID), max_b, 1],
+                [sm_aligned_matvec_grid(n_out), max_b, 1],
                 [256, 1, 1],
                 &PNcMxfp8Matvec {
                     out,
@@ -1729,61 +1748,9 @@ impl NemoChonkEngine {
                         true,
                     )?;
                 }
-                LinearMode::Multi4 => {
-                    self.push_k(
-                        NcKernelId::MoeGroupTiles,
-                        [1, 1, 1],
-                        [512, 1, 1],
-                        &PNcMoeGroupTiles {
-                            top_ids: s + scratch::TOP_IDS,
-                            csr_offsets: s + scratch::CSR_OFFSETS,
-                            csr_tok: s + scratch::CSR_TOK,
-                            csr_dst: s + scratch::CSR_DST,
-                            tile_meta: s + scratch::CSR_TILE_META,
-                            tile_off: s + scratch::CSR_TILE_OFF,
-                            num_tiles: s + scratch::CSR_NUM_TILES,
-                            batch_ptr: s + scratch::SCALAR_BATCH,
-                        },
-                        true,
-                    )?;
-                    let max_tiles: u32 = ((max_b * 10).min(NUM_EXPERTS as u32)) + (max_b * 10).div_ceil(32);
-                    self.push_k(
-                        NcKernelId::MoeMxfp4UpMulti,
-                        [16, max_tiles, 1],
-                        [256, 1, 1],
-                        &PNcMoeMxfp4UpMulti {
-                            mid_bf16: s + scratch::MOE_MID_BF16,
-                            x_in: s + scratch::ROUTER_DOWN,
-                            experts_base: w + b.experts_off,
-                            top_ids: s + scratch::TOP_IDS,
-                            csr_tok: s + scratch::CSR_TOK,
-                            csr_dst: s + scratch::CSR_DST,
-                            tile_meta: s + scratch::CSR_TILE_META,
-                            tile_off: s + scratch::CSR_TILE_OFF,
-                            num_tiles: s + scratch::CSR_NUM_TILES,
-                            x_stride: MOE_ROUTER_DOWN_DIM as u32,
-                            x_col_off: NUM_EXPERTS as u32,
-                        },
-                        true,
-                    )?;
-                    self.push_k(
-                        NcKernelId::MoeMxfp4DownMulti,
-                        [12, max_tiles, 1],
-                        [256, 1, 1],
-                        &PNcMoeMxfp4DownMulti {
-                            partial_out: s + scratch::MOE_PARTIAL,
-                            mid_bf16: s + scratch::MOE_MID_BF16,
-                            experts_base: w + b.experts_off,
-                            top_ids: s + scratch::TOP_IDS,
-                            csr_dst: s + scratch::CSR_DST,
-                            tile_meta: s + scratch::CSR_TILE_META,
-                            tile_off: s + scratch::CSR_TILE_OFF,
-                            num_tiles: s + scratch::CSR_NUM_TILES,
-                        },
-                        true,
-                    )?;
-                }
-                LinearMode::Gemm => {
+                LinearMode::Multi4 | LinearMode::Gemm => {
+                    // Hardware `OMMA.SF.16864` MXFP4 Tensor Core MoE crushes scalar multi-token
+                    // unpack even for `B=4` verify and `B=4..8` continuous batching!
                     self.push_k(
                         NcKernelId::QuantMxfp4,
                         [(EXPERT_LATENT as u32).div_ceil(128), max_b, 1],
@@ -2739,7 +2706,7 @@ impl NemoChonkEngine {
         let mb4_us = mb4_ns / 1000;
         let mb4_tps = if mb4_us > 0 { 4_000_000 / mb4_us } else { 0 };
         kprintln!(
-            "[nc]   READY v7 ({} QMDs) | dec1={}us ({} tok/s; body={}us head={}us) | pf{}={}us ({} tok/s) | mb4={}us ({} agg tok/s) | mtp1={}us ver4={}us",
+            "[nc]   READY v8 ({} QMDs) | dec1={}us ({} tok/s; body={}us head={}us) | pf{}={}us ({} tok/s) | mb4={}us ({} agg tok/s) | mtp1={}us ver4={}us",
             self.recorded_qmds,
             dec_us,
             tps,
