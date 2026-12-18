@@ -21,8 +21,8 @@ pub const FLAG_I8_LM_HEAD: u32 = 1 << 1;
 pub const FLAG_NATIVE_MXFP8: u32 = 1 << 2;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
-pub const KERNEL_VERSION: u32 = 16;
-pub const NUM_KERNELS: usize = 74;
+pub const KERNEL_VERSION: u32 = 17;
+pub const NUM_KERNELS: usize = 78;
 
 pub const HIDDEN_SIZE: usize = 3072;
 pub const VOCAB_SIZE: usize = 262_144;
@@ -350,6 +350,10 @@ pub enum NcKernelId {
     QuantMxfp8ToNvfp4 = 71,
     GdpWyPrep = 72,
     GdpWyRecur = 73,
+    QuantI8ToQ2 = 74,
+    LmHeadScreen1Q2 = 75,
+    LmHeadScreen1Q2Multi = 76,
+    LmHeadScreen2I8 = 77,
 }
 
 impl NcKernelId {
@@ -364,6 +368,7 @@ impl NcKernelId {
                 | Self::Bf16ToF32
                 | Self::QuantBf16ToMxfp8
                 | Self::QuantI8ToMxfp4
+                | Self::QuantI8ToQ2
                 | Self::QuantBf16ToNvfp4
                 | Self::QuantMxfp8ToNvfp4
                 | Self::MoeMxfp4UpDecode
@@ -463,6 +468,9 @@ pub mod scratch {
     // Sampling stage 1/2 scratch (`LM_HEAD_GRID = 752` x `16` sample slots)
     pub const SAMPLE_VALS: u64 = 0x0B45_6000;       // 64 KiB [16, 752] f32
     pub const SAMPLE_IDS: u64 = 0x0B46_6000;        // 64 KiB [16, 752] u32
+    // Two-stage 2-bit LM head screening scratch (aliases dead MIX_QKVGBD during lm_head!)
+    pub const SCREEN_CAND_VALS: u64 = MIX_QKVGBD;               // 192.5 KiB [16, 3008] f32
+    pub const SCREEN_CAND_IDS: u64 = MIX_QKVGBD + 0x0004_0000;  // 192.5 KiB [16, 3008] u32
 
     // Host prefill staging buffer (`3.0 MiB` for `512 * 3072` BF16)
     pub const PF_STAGE_BF16: u64 = 0x0B48_0000;
@@ -1265,6 +1273,31 @@ pub struct PNcGdpWyRecur {
     pub active_slot_ptr: u64,
     pub slot_stride: u64,
     pub batch_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcQuantI8ToQ2 {
+    pub wq_out: u64,
+    pub sc_out: u64,
+    pub lm_head_i8: u64,
+    pub lm_head_scales: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcLmHeadScreen2I8 {
+    pub out_toks_ptr: u64,
+    pub cand_vals: u64,
+    pub cand_ids: u64,
+    pub x_final: u64,
+    pub lm_head_i8: u64,
+    pub lm_head_scales: u64,
+    pub batch_ptr: u64,
+    pub sample_cnt_ptr: u64,
+    pub inv_temp_ptr: u64,
+    pub seed_ptr: u64,
+    pub pos_ptr: u64,
 }
 
 #[cfg(test)]

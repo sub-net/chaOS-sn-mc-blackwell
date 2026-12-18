@@ -229,6 +229,10 @@ NEMOCHONK_KERNEL_NAMES: list[str] = [
     "k_nc_quant_mxfp8_to_nvfp4",
     "k_nc_gdp_wy_prep",
     "k_nc_gdp_wy_recur",
+    "k_nc_quant_i8_to_q2",
+    "k_nc_lm_head_screen1_q2",
+    "k_nc_lm_head_screen1_q2_multi",
+    "k_nc_lm_head_screen2_i8",
 ]
 
 KERNEL_NAMES = QWEN4_KERNEL_NAMES
@@ -242,7 +246,7 @@ TARGETS = {
     },
     "nemochonk": {
         "magic": b"CHNCKERN",
-        "version": 16,
+        "version": 17,
         "kernels": NEMOCHONK_KERNEL_NAMES,
         "cubin": "nemochonk.cubin",
     },

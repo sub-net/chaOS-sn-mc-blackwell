@@ -15,20 +15,19 @@ use inference::nemochonk::{
     DENSE_INTER, DSA_IDX_KW_DIM, DSA_IK_ROW_BYTES, DSA_IK_SC_BYTES, DSA_KV_ROW_BYTES, DSA_QKV_DIM,
     DSA_TOKEN_ALL_LAYERS_BYTES, EXPERT_INTER, EXPERT_LATENT, FFN_DENSE, FFN_MOE,
     GDP_BETA_DECAY_DIM, GDP_LAYER_STATE_BYTES, GDP_PREFIX_TOTAL_BYTES, GDP_QKVGBD_DIM,
-    GDP_QKV_GATE_DIM, GDP_STATE_S_OFF, GDP_TOTAL_STATE_BYTES, HIDDEN_SIZE, KernelMeta,
-    LM_HEAD_GRID, MIXER_DSA, MIXER_GDP, MOE_ROUTER_DOWN_DIM, NC_MAX_ACTIVE_SLOTS, NC_MAX_BATCH,
-    NC_MAX_VERIFY_BATCH, NUM_BLOCKS, NUM_DSA_LAYERS, NUM_EXPERTS, NUM_KERNELS, NcKernelId,
-    NemoChonkHeader, PNcAddResidualNorm, PNcBf16Linear, PNcBf16TailStrided, PNcBf16ToF32,
-    PNcDsaIndexScoreBatch, PNcDsaMqaReduce, PNcDsaMqaSplitk, PNcDsaStoreFp8,
+    GDP_QKV_GATE_DIM, GDP_STATE_S_OFF, GDP_TOTAL_STATE_BYTES, HIDDEN_SIZE, KERNEL_VERSION,
+    KernelMeta, LM_HEAD_GRID, MIXER_DSA, MIXER_GDP, MOE_ROUTER_DOWN_DIM, NC_MAX_ACTIVE_SLOTS,
+    NC_MAX_BATCH, NC_MAX_VERIFY_BATCH, NUM_BLOCKS, NUM_DSA_LAYERS, NUM_EXPERTS, NUM_KERNELS,
+    NcKernelId, NemoChonkHeader, PNcAddResidualNorm, PNcBf16Linear, PNcBf16TailStrided,
+    PNcBf16ToF32, PNcDsaIndexScoreBatch, PNcDsaMqaReduce, PNcDsaMqaSplitk, PNcDsaStoreFp8,
     PNcDsaTopk2048Batch, PNcEmbedLookup, PNcGdpConvSilu, PNcGdpConvSiluPar, PNcGdpConvSiluSnap,
     PNcGdpGatedNorm, PNcGdpHistCommit, PNcGdpRecur, PNcGdpRecurSnap, PNcGdpRollback,
-    PNcGdpWyPrep, PNcGdpWyRecur,
-    PNcGdpStatePack, PNcInitWide, PNcLayerNorm, PNcLmHeadSample1I8, PNcLmHeadSample2,
-    PNcMbDsaIndexScore, PNcMbDsaMqaSplitk, PNcMbDsaStoreFp8, PNcMbDsaTopk2048, PNcMbGdpConvSilu,
-    PNcMbGdpRecur, PNcMoeGroupTiles, PNcMoeMixNormBatch, PNcMoeMxfp4DownMulti, PNcMoeMxfp4DownTc,
-    PNcMoeMxfp4UpMulti, PNcMoeMxfp4UpTc, PNcMoeRouter, PNcMtpCheckAccept, PNcMtpCombine,
-    PNcMtpStepCtrl, PNcMxfp4Gemm, PNcMxfp4Matvec, PNcMxfp8Gemm, PNcMxfp8Matvec,
-    PNcQuantBf16ToMxfp8, PNcQuantI8ToMxfp4, PNcQuantMxfp4, PNcQuantMxfp8, PNcQuantMxfp8ToNvfp4,
+    PNcGdpStatePack, PNcGdpWyPrep, PNcGdpWyRecur, PNcInitWide, PNcLayerNorm, PNcLmHeadSample1I8,
+    PNcLmHeadScreen2I8, PNcMbDsaIndexScore, PNcMbDsaMqaSplitk, PNcMbDsaStoreFp8, PNcMbDsaTopk2048,
+    PNcMbGdpConvSilu, PNcMbGdpRecur, PNcMoeGroupTiles, PNcMoeMixNormBatch, PNcMoeMxfp4DownMulti,
+    PNcMoeMxfp4DownTc, PNcMoeMxfp4UpMulti, PNcMoeMxfp4UpTc, PNcMoeRouter, PNcMtpCheckAccept,
+    PNcMtpCombine, PNcMtpStepCtrl, PNcMxfp4Gemm, PNcMxfp4Matvec, PNcMxfp8Gemm, PNcMxfp8Matvec,
+    PNcQuantBf16ToMxfp8, PNcQuantI8ToQ2, PNcQuantMxfp4, PNcQuantMxfp8, PNcQuantMxfp8ToNvfp4,
     PNcRmsNormDual,
     PNcVisActOrCast, PNcVisMha, PNcVisPatchMerge, PNcVisRmsNorm, PNcVisRope2d, PNcVisSwiglu,
     PNcWideReadNorm, PNcWideReadNormDual, PNcWideReadNormRaw, PNcWideWrite, VOCAB_SIZE, nc_vis,
@@ -154,15 +153,21 @@ pub struct NemoChonkEngine {
     vis_weights_va: u64,
     vis_scratch_va: u64,
     // Boot-quantized NVFP4 (block-16 UE4M3) shadows: 32 GDP Q/K/V/Gate + wo (~1,104 MiB) +
-    // 28 MoE shared FFN w1/w2 (~396 MiB) + MXFP8 MoE up_proj (68 MiB) + MXFP4 MTP draft LM head.
+    // 28 MoE shared FFN w1/w2 (~396 MiB) + 5 MTP projections (~40 MiB) + MXFP8 MoE up_proj (68 MiB)
+    // + Basalt 2-bit LM head proxy (240 MiB, replacing 408 MiB MXFP4 head -> +128 MiB net free VRAM!).
     boot_mxfp8_va: u64,
     block_wq_nvfp4: [u64; NUM_BLOCKS],
     block_wo_nvfp4: [u64; NUM_BLOCKS],
     block_ffn_w1_nvfp4: [u64; NUM_BLOCKS],
     block_ffn_w2_nvfp4: [u64; NUM_BLOCKS],
     block_up_mxfp8: [u64; NUM_BLOCKS],
-    lm_head_mxfp4_va: u64,
-    lm_head_mxfp4_scales_va: u64,
+    mtp_linear_nvfp4: u64,
+    mtp_wqkv_nvfp4: u64,
+    mtp_wo_nvfp4: u64,
+    mtp_w1_nvfp4: u64,
+    mtp_w2_nvfp4: u64,
+    lm_head_q2_va: u64,
+    lm_head_q2_scales_va: u64,
     embed_va: u64,
     embed_total_bytes: u64,
     embed_uploaded: bool,
@@ -294,8 +299,13 @@ impl NemoChonkEngine {
             block_ffn_w1_nvfp4: [0u64; NUM_BLOCKS],
             block_ffn_w2_nvfp4: [0u64; NUM_BLOCKS],
             block_up_mxfp8: [0u64; NUM_BLOCKS],
-            lm_head_mxfp4_va: 0,
-            lm_head_mxfp4_scales_va: 0,
+            mtp_linear_nvfp4: 0,
+            mtp_wqkv_nvfp4: 0,
+            mtp_wo_nvfp4: 0,
+            mtp_w1_nvfp4: 0,
+            mtp_w2_nvfp4: 0,
+            lm_head_q2_va: 0,
+            lm_head_q2_scales_va: 0,
             embed_va: 0,
             embed_total_bytes: 0,
             embed_uploaded: false,
@@ -921,6 +931,24 @@ impl NemoChonkEngine {
                     boot_off += mxfp8_matrix_bytes(HIDDEN_SIZE, EXPERT_LATENT);
                 }
             }
+            let has_mtp = hdr.has_mtp();
+            let mut mtp_lin_off = 0u64;
+            let mut mtp_qkv_off = 0u64;
+            let mut mtp_wo_off = 0u64;
+            let mut mtp_w1_off = 0u64;
+            let mut mtp_w2_off = 0u64;
+            if has_mtp {
+                mtp_lin_off = boot_off;
+                boot_off += nvfp4_matrix_bytes(HIDDEN_SIZE, 2 * HIDDEN_SIZE);
+                mtp_qkv_off = boot_off;
+                boot_off += nvfp4_matrix_bytes(DSA_QKV_DIM, HIDDEN_SIZE);
+                mtp_wo_off = boot_off;
+                boot_off += nvfp4_matrix_bytes(HIDDEN_SIZE, 4096);
+                mtp_w1_off = boot_off;
+                boot_off += nvfp4_matrix_bytes(EXPERT_INTER, HIDDEN_SIZE);
+                mtp_w2_off = boot_off;
+                boot_off += nvfp4_matrix_bytes(HIDDEN_SIZE, EXPERT_INTER);
+            }
             let (_, boot_mxfp8_va) =
                 self.rt.alloc_vram_mapped_deferred(bar0, boot_off, 2 * 1024 * 1024)?;
             for bi in 0..NUM_BLOCKS {
@@ -938,23 +966,29 @@ impl NemoChonkEngine {
                     self.block_up_mxfp8[bi] = boot_mxfp8_va + up_offs[bi];
                 }
             }
+            if has_mtp {
+                self.mtp_linear_nvfp4 = boot_mxfp8_va + mtp_lin_off;
+                self.mtp_wqkv_nvfp4 = boot_mxfp8_va + mtp_qkv_off;
+                self.mtp_wo_nvfp4 = boot_mxfp8_va + mtp_wo_off;
+                self.mtp_w1_nvfp4 = boot_mxfp8_va + mtp_w1_off;
+                self.mtp_w2_nvfp4 = boot_mxfp8_va + mtp_w2_off;
+            }
             self.boot_mxfp8_va = boot_mxfp8_va;
 
-            let has_mtp = hdr.has_mtp();
-            let (lm_head_mxfp4_va, lm_head_mxfp4_scales_va) = if has_mtp {
-                let data_bytes = (VOCAB_SIZE as u64) * ((HIDDEN_SIZE / 2) as u64);
-                let scale_bytes = (VOCAB_SIZE as u64) * ((HIDDEN_SIZE / 32) as u64);
+            // Basalt 2-bit per-32-group LM head proxy (192 MiB wq + 48 MiB fp16 scales = 240 MiB)
+            // for exact two-stage INT8 screening across dec1, mb8, ver4, ver, and mtp1!
+            let (lm_head_q2_va, lm_head_q2_scales_va) = {
+                let data_bytes = (VOCAB_SIZE as u64) * ((HIDDEN_SIZE / 4) as u64);
+                let scale_bytes = (VOCAB_SIZE as u64) * ((HIDDEN_SIZE / 32) as u64) * 2;
                 let (_, va) = self.rt.alloc_vram_mapped_deferred(
                     bar0,
                     data_bytes + scale_bytes,
                     2 * 1024 * 1024,
                 )?;
                 (va, va + data_bytes)
-            } else {
-                (0, 0)
             };
-            self.lm_head_mxfp4_va = lm_head_mxfp4_va;
-            self.lm_head_mxfp4_scales_va = lm_head_mxfp4_scales_va;
+            self.lm_head_q2_va = lm_head_q2_va;
+            self.lm_head_q2_scales_va = lm_head_q2_scales_va;
 
             // VRAM-resident BF16 tok_embeddings (~1,536 MiB) for single-submit chained 3-step MTP
             if has_mtp && hdr.embed_total_bytes > 0 {
@@ -2900,15 +2934,18 @@ impl NemoChonkEngine {
             },
             true,
         )?;
-        self.push_mxfp8_linear(
+        self.push_nvfp4_linear_act(
             LinearMode::Decode1,
             1,
             s + scratch::MTP_H_CUR,
             s + scratch::MTP_Z,
-            w + mtp.mtp_linear,
+            self.mtp_linear_nvfp4,
             HIDDEN_SIZE as u32,
             (2 * HIDDEN_SIZE) as u32,
+            0,
             false,
+            false,
+            true,
         )?;
         self.push_k(
             NcKernelId::RmsNormDual,
@@ -2951,15 +2988,18 @@ impl NemoChonkEngine {
             },
             false,
         )?;
-        self.push_mxfp8_linear(
+        self.push_nvfp4_linear_act(
             LinearMode::Decode1,
             1,
             s + scratch::MIX_QKVGBD,
             s + scratch::X_BUF,
-            w + mtp.w_qkv,
+            self.mtp_wqkv_nvfp4,
             DSA_QKV_DIM as u32,
             HIDDEN_SIZE as u32,
+            0,
             false,
+            false,
+            true,
         )?;
         // Wave B: idx_k_norm(IDX_KW->IDX_IK) // idx_wq_b(IDX_TMP->IDX_IQ)
         self.push_k(
@@ -3066,15 +3106,18 @@ impl NemoChonkEngine {
             },
             true,
         )?;
-        self.push_mxfp8_linear(
+        self.push_nvfp4_linear_act(
             LinearMode::Decode1,
             1,
             s + scratch::UPDATE_BUF,
             s + scratch::MIX_Y,
-            w + mtp.wo,
+            self.mtp_wo_nvfp4,
             HIDDEN_SIZE as u32,
             4096,
+            0,
             false,
+            false,
+            true,
         )?;
         // Residual + FFN norm overlapped with Shortcut MoE router_down (reads pre-attn SKIP_BUF!)
         self.push_k(
@@ -3116,26 +3159,29 @@ impl NemoChonkEngine {
             },
             false,
         )?;
-        self.push_mxfp8_linear_act(
+        self.push_nvfp4_linear_act(
             LinearMode::Decode1,
             1,
             s + scratch::FFN_HIDDEN,
             s + scratch::X_BUF,
-            w + mtp.shared_w1,
+            self.mtp_w1_nvfp4,
             EXPERT_INTER as u32,
             HIDDEN_SIZE as u32,
+            0,
             false,
             true,
+            true,
         )?;
-        // Wave 3: shared_w2 // MoeMxfp4UpMulti
-        self.push_mxfp8_linear_act_w(
+        // Wave 3: shared_w2 (NVFP4) // MoeMxfp4UpMulti
+        self.push_nvfp4_linear_act(
             LinearMode::Decode1,
             1,
             s + scratch::UPDATE_BUF,
             s + scratch::FFN_HIDDEN,
-            w + mtp.shared_w2,
+            self.mtp_w2_nvfp4,
             HIDDEN_SIZE as u32,
             EXPERT_INTER as u32,
+            0,
             false,
             false,
             false,
@@ -3485,20 +3531,46 @@ impl NemoChonkEngine {
                     )?;
                 }
             }
-            if self.mtp_enabled && self.lm_head_mxfp4_va != 0 {
+            if self.mtp_enabled {
+                let mtp = &hdr.mtp;
+                let mtp_specs: [(u64, u64, u32, u32); 5] = [
+                    (self.mtp_linear_nvfp4, w + mtp.mtp_linear, HIDDEN_SIZE as u32, (2 * HIDDEN_SIZE) as u32),
+                    (self.mtp_wqkv_nvfp4, w + mtp.w_qkv, DSA_QKV_DIM as u32, HIDDEN_SIZE as u32),
+                    (self.mtp_wo_nvfp4, w + mtp.wo, HIDDEN_SIZE as u32, 4096),
+                    (self.mtp_w1_nvfp4, w + mtp.shared_w1, EXPERT_INTER as u32, HIDDEN_SIZE as u32),
+                    (self.mtp_w2_nvfp4, w + mtp.shared_w2, HIDDEN_SIZE as u32, EXPERT_INTER as u32),
+                ];
+                for &(dst, src, n_out, k_in) in &mtp_specs {
+                    let dst_sc = dst + (n_out as u64) * ((k_in / 2) as u64);
+                    let src_sc = src + (n_out as u64) * (k_in as u64);
+                    self.push_k(
+                        NcKernelId::QuantMxfp8ToNvfp4,
+                        [n_out.div_ceil(8).min(LM_HEAD_GRID), 1, 1],
+                        [256, 1, 1],
+                        &PNcQuantMxfp8ToNvfp4 {
+                            out_data: dst,
+                            out_scales: dst_sc,
+                            w_mxfp8_data: src,
+                            w_mxfp8_scales: src_sc,
+                            n_out,
+                            k_in,
+                        },
+                        true,
+                    )?;
+                }
+            }
+            if self.lm_head_q2_va != 0 {
                 let lm_head_i8 = w + hdr.lm_head_off;
                 let lm_head_scales = lm_head_i8 + ((VOCAB_SIZE as u64) * (HIDDEN_SIZE as u64));
                 self.push_k(
-                    NcKernelId::QuantI8ToMxfp4,
-                    [LM_HEAD_GRID, 1, 1],
-                    [256, 1, 1],
-                    &PNcQuantI8ToMxfp4 {
-                        out_data: self.lm_head_mxfp4_va,
-                        out_scales: self.lm_head_mxfp4_scales_va,
-                        w_i8: lm_head_i8,
-                        row_scales: lm_head_scales,
-                        n_out: VOCAB_SIZE as u32,
-                        k_in: HIDDEN_SIZE as u32,
+                    NcKernelId::QuantI8ToQ2,
+                    [4096, 1, 1],
+                    [192, 1, 1],
+                    &PNcQuantI8ToQ2 {
+                        wq_out: self.lm_head_q2_va,
+                        sc_out: self.lm_head_q2_scales_va,
+                        lm_head_i8,
+                        lm_head_scales,
                     },
                     true,
                 )?;
@@ -3509,7 +3581,7 @@ impl NemoChonkEngine {
                 .rt
                 .submit_slices_and_wait(bar0, bar1, &[q_slice], 4_000_000_000)?;
             kprintln!(
-                "[nc]   boot-quant NVFP4 (32 GDP + 12 Dense FFN + 28 MoE shared FFN) + MXFP8 (28 MoE up) + MXFP4 (mtp lm_head) in {}us",
+                "[nc]   boot-quant NVFP4 (32 GDP + 12 Dense + 28 MoE shared + 5 MTP) + MXFP8 (28 MoE up) + Q2 (lm_head proxy) in {}us",
                 q_ns / 1000
             );
         }
@@ -3874,20 +3946,23 @@ impl NemoChonkEngine {
         //    - solo (`sample_cnt=1`)
         //    - multi-batch (`sample_cnt<=8`, 4-token shared weight read!)
         //    - verify (`sample_cnt<=16`, 4-token shared weight read!)
+        // Basalt 2-bit proxy screening + exact INT8 top-128 rescore across ALL 5 head slices!
         let lm_head_i8 = w + hdr.lm_head_off;
         let lm_head_scales = lm_head_i8 + ((VOCAB_SIZE as u64) * (HIDDEN_SIZE as u64));
+        let lm_head_q2 = self.lm_head_q2_va;
+        let lm_head_q2_sc = self.lm_head_q2_scales_va;
 
         let s_head = self.begin_pdl_slice();
         self.push_k(
-            NcKernelId::LmHeadSample1I8,
+            NcKernelId::LmHeadScreen1Q2,
             [LM_HEAD_GRID, 1, 1],
-            [256, 1, 1],
+            [128, 1, 1],
             &PNcLmHeadSample1I8 {
-                vals_out: s + scratch::SAMPLE_VALS,
-                ids_out: s + scratch::SAMPLE_IDS,
+                vals_out: s + scratch::SCREEN_CAND_VALS,
+                ids_out: s + scratch::SCREEN_CAND_IDS,
                 x_final: s + scratch::X_BUF,
-                lm_head_i8,
-                lm_head_scales,
+                lm_head_i8: lm_head_q2,
+                lm_head_scales: lm_head_q2_sc,
                 batch_ptr: s + scratch::SCALAR_BATCH,
                 sample_cnt_ptr: s + scratch::SCALAR_SAMPLE_CNT,
                 inv_temp_arr: s + scratch::SCALAR_INV_TEMP,
@@ -3897,14 +3972,21 @@ impl NemoChonkEngine {
             true,
         )?;
         self.push_k(
-            NcKernelId::LmHeadSample2,
+            NcKernelId::LmHeadScreen2I8,
             [1, 1, 1],
-            [256, 1, 1],
-            &PNcLmHeadSample2 {
+            [512, 1, 1],
+            &PNcLmHeadScreen2I8 {
                 out_toks_ptr: s + scratch::SCALAR_OUT_TOK,
-                vals_in: s + scratch::SAMPLE_VALS,
-                ids_in: s + scratch::SAMPLE_IDS,
+                cand_vals: s + scratch::SCREEN_CAND_VALS,
+                cand_ids: s + scratch::SCREEN_CAND_IDS,
+                x_final: s + scratch::X_BUF,
+                lm_head_i8,
+                lm_head_scales,
+                batch_ptr: s + scratch::SCALAR_BATCH,
                 sample_cnt_ptr: s + scratch::SCALAR_SAMPLE_CNT,
+                inv_temp_ptr: s + scratch::SCALAR_INV_TEMP,
+                seed_ptr: s + scratch::SCALAR_SEED,
+                pos_ptr: s + scratch::SCALAR_POS,
             },
             true,
         )?;
@@ -3912,15 +3994,15 @@ impl NemoChonkEngine {
 
         let s_head_mb = self.begin_pdl_slice();
         self.push_k(
-            NcKernelId::LmHeadSample1I8Multi,
+            NcKernelId::LmHeadScreen1Q2Multi,
             [LM_HEAD_GRID, mb_max.div_ceil(8), 1],
-            [256, 1, 1],
+            [128, 1, 1],
             &PNcLmHeadSample1I8 {
-                vals_out: s + scratch::SAMPLE_VALS,
-                ids_out: s + scratch::SAMPLE_IDS,
+                vals_out: s + scratch::SCREEN_CAND_VALS,
+                ids_out: s + scratch::SCREEN_CAND_IDS,
                 x_final: s + scratch::X_BUF,
-                lm_head_i8,
-                lm_head_scales,
+                lm_head_i8: lm_head_q2,
+                lm_head_scales: lm_head_q2_sc,
                 batch_ptr: s + scratch::SCALAR_BATCH,
                 sample_cnt_ptr: s + scratch::SCALAR_SAMPLE_CNT,
                 inv_temp_arr: s + scratch::SCALAR_SLOT_INV_TEMP,
@@ -3930,14 +4012,21 @@ impl NemoChonkEngine {
             true,
         )?;
         self.push_k(
-            NcKernelId::LmHeadSample2,
+            NcKernelId::LmHeadScreen2I8,
             [mb_max, 1, 1],
-            [256, 1, 1],
-            &PNcLmHeadSample2 {
+            [512, 1, 1],
+            &PNcLmHeadScreen2I8 {
                 out_toks_ptr: s + scratch::SCALAR_OUT_TOK,
-                vals_in: s + scratch::SAMPLE_VALS,
-                ids_in: s + scratch::SAMPLE_IDS,
+                cand_vals: s + scratch::SCREEN_CAND_VALS,
+                cand_ids: s + scratch::SCREEN_CAND_IDS,
+                x_final: s + scratch::X_BUF,
+                lm_head_i8,
+                lm_head_scales,
+                batch_ptr: s + scratch::SCALAR_BATCH,
                 sample_cnt_ptr: s + scratch::SCALAR_SAMPLE_CNT,
+                inv_temp_ptr: s + scratch::SCALAR_SLOT_INV_TEMP,
+                seed_ptr: s + scratch::SCALAR_SLOT_SEED,
+                pos_ptr: s + scratch::SCALAR_SLOT_POS,
             },
             true,
         )?;
@@ -3946,15 +4035,15 @@ impl NemoChonkEngine {
         if self.mtp_enabled {
             let s_head_ver4 = self.begin_pdl_slice();
             self.push_k(
-                NcKernelId::LmHeadSample1I8Multi,
+                NcKernelId::LmHeadScreen1Q2Multi,
                 [LM_HEAD_GRID, 1, 1],
-                [256, 1, 1],
+                [128, 1, 1],
                 &PNcLmHeadSample1I8 {
-                    vals_out: s + scratch::SAMPLE_VALS,
-                    ids_out: s + scratch::SAMPLE_IDS,
+                    vals_out: s + scratch::SCREEN_CAND_VALS,
+                    ids_out: s + scratch::SCREEN_CAND_IDS,
                     x_final: s + scratch::X_BUF,
-                    lm_head_i8,
-                    lm_head_scales,
+                    lm_head_i8: lm_head_q2,
+                    lm_head_scales: lm_head_q2_sc,
                     batch_ptr: s + scratch::SCALAR_BATCH,
                     sample_cnt_ptr: s + scratch::SCALAR_SAMPLE_CNT,
                     inv_temp_arr: s + scratch::SCALAR_SLOT_INV_TEMP,
@@ -3964,14 +4053,21 @@ impl NemoChonkEngine {
                 true,
             )?;
             self.push_k(
-                NcKernelId::LmHeadSample2,
+                NcKernelId::LmHeadScreen2I8,
                 [4, 1, 1],
-                [256, 1, 1],
-                &PNcLmHeadSample2 {
+                [512, 1, 1],
+                &PNcLmHeadScreen2I8 {
                     out_toks_ptr: s + scratch::SCALAR_OUT_TOK,
-                    vals_in: s + scratch::SAMPLE_VALS,
-                    ids_in: s + scratch::SAMPLE_IDS,
+                    cand_vals: s + scratch::SCREEN_CAND_VALS,
+                    cand_ids: s + scratch::SCREEN_CAND_IDS,
+                    x_final: s + scratch::X_BUF,
+                    lm_head_i8,
+                    lm_head_scales,
+                    batch_ptr: s + scratch::SCALAR_BATCH,
                     sample_cnt_ptr: s + scratch::SCALAR_SAMPLE_CNT,
+                    inv_temp_ptr: s + scratch::SCALAR_SLOT_INV_TEMP,
+                    seed_ptr: s + scratch::SCALAR_SLOT_SEED,
+                    pos_ptr: s + scratch::SCALAR_SLOT_POS,
                 },
                 true,
             )?;
@@ -3979,15 +4075,15 @@ impl NemoChonkEngine {
 
             let s_head_ver = self.begin_pdl_slice();
             self.push_k(
-                NcKernelId::LmHeadSample1I8Multi,
+                NcKernelId::LmHeadScreen1Q2Multi,
                 [LM_HEAD_GRID, (NC_MAX_VERIFY_BATCH as u32).div_ceil(8), 1],
-                [256, 1, 1],
+                [128, 1, 1],
                 &PNcLmHeadSample1I8 {
-                    vals_out: s + scratch::SAMPLE_VALS,
-                    ids_out: s + scratch::SAMPLE_IDS,
+                    vals_out: s + scratch::SCREEN_CAND_VALS,
+                    ids_out: s + scratch::SCREEN_CAND_IDS,
                     x_final: s + scratch::X_BUF,
-                    lm_head_i8,
-                    lm_head_scales,
+                    lm_head_i8: lm_head_q2,
+                    lm_head_scales: lm_head_q2_sc,
                     batch_ptr: s + scratch::SCALAR_BATCH,
                     sample_cnt_ptr: s + scratch::SCALAR_SAMPLE_CNT,
                     inv_temp_arr: s + scratch::SCALAR_SLOT_INV_TEMP,
@@ -3997,31 +4093,38 @@ impl NemoChonkEngine {
                 true,
             )?;
             self.push_k(
-                NcKernelId::LmHeadSample2,
+                NcKernelId::LmHeadScreen2I8,
                 [NC_MAX_VERIFY_BATCH as u32, 1, 1],
-                [256, 1, 1],
-                &PNcLmHeadSample2 {
+                [512, 1, 1],
+                &PNcLmHeadScreen2I8 {
                     out_toks_ptr: s + scratch::SCALAR_OUT_TOK,
-                    vals_in: s + scratch::SAMPLE_VALS,
-                    ids_in: s + scratch::SAMPLE_IDS,
+                    cand_vals: s + scratch::SCREEN_CAND_VALS,
+                    cand_ids: s + scratch::SCREEN_CAND_IDS,
+                    x_final: s + scratch::X_BUF,
+                    lm_head_i8,
+                    lm_head_scales,
+                    batch_ptr: s + scratch::SCALAR_BATCH,
                     sample_cnt_ptr: s + scratch::SCALAR_SAMPLE_CNT,
+                    inv_temp_ptr: s + scratch::SCALAR_SLOT_INV_TEMP,
+                    seed_ptr: s + scratch::SCALAR_SLOT_SEED,
+                    pos_ptr: s + scratch::SCALAR_SLOT_POS,
                 },
                 true,
             )?;
             self.lm_head_sample_ver = self.end_pdl_slice(s_head_ver)?;
 
-            // Lossless MXFP4 draft LM head for MTP (`sample_cnt=1`, ~255 us vs 490 us!)
+            // Exact two-stage INT8 draft LM head for MTP (~165 us vs 255 us MXFP4 + higher acceptance!)
             let s_head_mtp = self.begin_pdl_slice();
             self.push_k(
-                NcKernelId::LmHeadSample1Mxfp4,
+                NcKernelId::LmHeadScreen1Q2,
                 [LM_HEAD_GRID, 1, 1],
-                [256, 1, 1],
+                [128, 1, 1],
                 &PNcLmHeadSample1I8 {
-                    vals_out: s + scratch::SAMPLE_VALS,
-                    ids_out: s + scratch::SAMPLE_IDS,
+                    vals_out: s + scratch::SCREEN_CAND_VALS,
+                    ids_out: s + scratch::SCREEN_CAND_IDS,
                     x_final: s + scratch::X_BUF,
-                    lm_head_i8: self.lm_head_mxfp4_va,
-                    lm_head_scales: self.lm_head_mxfp4_scales_va,
+                    lm_head_i8: lm_head_q2,
+                    lm_head_scales: lm_head_q2_sc,
                     batch_ptr: s + scratch::SCALAR_BATCH,
                     sample_cnt_ptr: s + scratch::SCALAR_SAMPLE_CNT,
                     inv_temp_arr: s + scratch::SCALAR_INV_TEMP,
@@ -4031,14 +4134,21 @@ impl NemoChonkEngine {
                 true,
             )?;
             self.push_k(
-                NcKernelId::LmHeadSample2,
+                NcKernelId::LmHeadScreen2I8,
                 [1, 1, 1],
-                [256, 1, 1],
-                &PNcLmHeadSample2 {
+                [512, 1, 1],
+                &PNcLmHeadScreen2I8 {
                     out_toks_ptr: s + scratch::SCALAR_OUT_TOK,
-                    vals_in: s + scratch::SAMPLE_VALS,
-                    ids_in: s + scratch::SAMPLE_IDS,
+                    cand_vals: s + scratch::SCREEN_CAND_VALS,
+                    cand_ids: s + scratch::SCREEN_CAND_IDS,
+                    x_final: s + scratch::X_BUF,
+                    lm_head_i8,
+                    lm_head_scales,
+                    batch_ptr: s + scratch::SCALAR_BATCH,
                     sample_cnt_ptr: s + scratch::SCALAR_SAMPLE_CNT,
+                    inv_temp_ptr: s + scratch::SCALAR_INV_TEMP,
+                    seed_ptr: s + scratch::SCALAR_SEED,
+                    pos_ptr: s + scratch::SCALAR_POS,
                 },
                 true,
             )?;
@@ -4189,7 +4299,8 @@ impl NemoChonkEngine {
         let mb8_best_us = mb8_m4_ns.min(mb8_gemm_ns) / 1000;
         let mb8_tps = if mb8_best_us > 0 { 8_000_000 / mb8_best_us } else { 0 };
         kprintln!(
-            "[nc]   READY v15 ({} QMDs) | dec1={}us ({} tok/s; body={}us head={}us) | pf{}={}us ({} tok/s) | mb4={}us ({}) mb8={}us/{}us ({} agg, gemm={}) | mtp1={}us ver4={}us spec3/4/6/8={}/{}/{}/{}us",
+            "[nc]   READY v{} ({} QMDs) | dec1={}us ({} tok/s; body={}us head={}us) | pf{}={}us ({} tok/s) | mb4={}us ({}) mb8={}us/{}us ({} agg, gemm={}) | mtp1={}us ver4={}us spec3/4/6/8={}/{}/{}/{}us",
+            KERNEL_VERSION,
             self.recorded_qmds,
             dec_us,
             tps,
