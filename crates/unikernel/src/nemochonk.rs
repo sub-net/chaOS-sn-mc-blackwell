@@ -983,7 +983,7 @@ impl NemoChonkEngine {
         )?;
         let dt_ns = self
             .rt
-            .submit_slices_and_wait(bar0, bar1, &[self.vis_encode_body], 10_000_000_000)?;
+            .submit_slices_and_wait(bar0, bar1, &[self.vis_encode_body], 4_000_000_000)?;
         self.rt.download_vram_dma(
             bar0,
             bar1,
