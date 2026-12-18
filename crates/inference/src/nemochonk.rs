@@ -21,8 +21,8 @@ pub const FLAG_I8_LM_HEAD: u32 = 1 << 1;
 pub const FLAG_NATIVE_MXFP8: u32 = 1 << 2;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
-pub const KERNEL_VERSION: u32 = 18;
-pub const NUM_KERNELS: usize = 80;
+pub const KERNEL_VERSION: u32 = 19;
+pub const NUM_KERNELS: usize = 82;
 
 pub const HIDDEN_SIZE: usize = 3072;
 pub const VOCAB_SIZE: usize = 262_144;
@@ -356,6 +356,8 @@ pub enum NcKernelId {
     LmHeadScreen2I8 = 77,
     MbGdpConvSiluSnap = 78,
     MbGdpRecurSnap = 79,
+    Nvfp4GemmPf = 80,
+    Bf16TailM4 = 81,
 }
 
 impl NcKernelId {

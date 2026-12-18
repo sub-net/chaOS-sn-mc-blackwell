@@ -831,14 +831,34 @@ impl NemoChonkEngine {
                         true,
                     )?;
                 }
-                // Use N32 (BN=32) only when `n_out < 12288` so small matrices fill 188 SMs;
-                // for wide projections (`12288` Dense w1 = 192 CTAs, `18432` GDP w_qkvg = 288 CTAs),
-                // `Nvfp4Gemm` (BN=64) already fills all 188 SMs at 1.68 TB/s (`19us` vs `28us`!).
+                // Dispatch NVFP4 Tensor Core GEMM by batch/width regime:
+                // - `max_b <= 16 && n_out < 12288`: `Nvfp4GemmN32` (BM=16, BN=32) fills 188 SMs on small N
+                // - `max_b > 32 && n_out >= 128`: `Nvfp4GemmPf` (BM=64, BN=128, GROUP_M=8 L2-swizzled, 256T)
+                // - Otherwise (`ver4`/`mb8`/`spec` wide `n_out >= 12288`): `Nvfp4Gemm` (BM=32, BN=64, 1.68 TB/s)
                 if max_b <= 16 && n_out < 12288 {
                     self.push_k(
                         NcKernelId::Nvfp4GemmN32,
                         [n_out.div_ceil(32), 1, 1],
                         [128, 1, 1],
+                        &PNcMxfp4Gemm {
+                            out,
+                            x_data: s + scratch::X_MXFP4_DATA,
+                            x_scales: s + scratch::X_MXFP4_SCALES,
+                            w_data: w_base,
+                            w_scales,
+                            batch_ptr: s + scratch::SCALAR_BATCH,
+                            n_out,
+                            k_in: k_in_flags,
+                            out_stride,
+                            _pad: 0,
+                        },
+                        wait_after,
+                    )
+                } else if max_b > 32 && n_out >= 128 {
+                    self.push_k(
+                        NcKernelId::Nvfp4GemmPf,
+                        [n_out.div_ceil(128), max_b.div_ceil(64), 1],
+                        [256, 1, 1],
                         &PNcMxfp4Gemm {
                             out,
                             x_data: s + scratch::X_MXFP4_DATA,
@@ -1642,8 +1662,8 @@ impl NemoChonkEngine {
             if lin_mode == LinearMode::Decode1 {
                 // Solo B=1: overlap 12-CTA exact BF16 Beta/Decay tail with NVFP4 matvec!
                 self.push_k(
-                    NcKernelId::Bf16TailStrided,
-                    [(GDP_BETA_DECAY_DIM as u32).div_ceil(8), max_b, 1],
+                    NcKernelId::Bf16TailM4,
+                    [(GDP_BETA_DECAY_DIM as u32).div_ceil(8), max_b.div_ceil(4), 1],
                     [256, 1, 1],
                     &PNcBf16TailStrided {
                         out: s + scratch::MIX_QKVGBD,
@@ -1689,8 +1709,8 @@ impl NemoChonkEngine {
                     false,
                 )?;
                 self.push_k(
-                    NcKernelId::Bf16TailStrided,
-                    [(GDP_BETA_DECAY_DIM as u32).div_ceil(8), max_b, 1],
+                    NcKernelId::Bf16TailM4,
+                    [(GDP_BETA_DECAY_DIM as u32).div_ceil(8), max_b.div_ceil(4), 1],
                     [256, 1, 1],
                     &PNcBf16TailStrided {
                         out: s + scratch::MIX_QKVGBD,
@@ -2655,8 +2675,8 @@ impl NemoChonkEngine {
                         false,
                     )?;
                     self.push_k(
-                        NcKernelId::Bf16TailStrided,
-                        [(NUM_EXPERTS as u32).div_ceil(8), max_b, 1],
+                        NcKernelId::Bf16TailM4,
+                        [(NUM_EXPERTS as u32).div_ceil(8), max_b.div_ceil(4), 1],
                         [256, 1, 1],
                         &PNcBf16TailStrided {
                             out: s + scratch::ROUTER_DOWN,
@@ -2764,8 +2784,8 @@ impl NemoChonkEngine {
                     let max_tiles: u32 = ((max_b * 10).min(NUM_EXPERTS as u32)) + (max_b * 10).div_ceil(32);
                     self.push_k(
                         NcKernelId::MoeMxfp4UpTc,
-                        [(EXPERT_INTER as u32) / 64, max_tiles, 1],
-                        [128, 1, 1],
+                        [(EXPERT_INTER as u32) / 128, max_tiles, 1],
+                        [256, 1, 1],
                         &PNcMoeMxfp4UpTc {
                             out_data: s + scratch::MOE_MID_MXFP4,
                             out_scales: s + scratch::MOE_MID_SCALES,
@@ -2959,8 +2979,8 @@ impl NemoChonkEngine {
                     let max_tiles: u32 = ((max_b * 10).min(NUM_EXPERTS as u32)) + (max_b * 10).div_ceil(32);
                     self.push_k(
                         NcKernelId::MoeMxfp4UpTc,
-                        [(EXPERT_INTER as u32) / 64, max_tiles, 1],
-                        [128, 1, 1],
+                        [(EXPERT_INTER as u32) / 128, max_tiles, 1],
+                        [256, 1, 1],
                         &PNcMoeMxfp4UpTc {
                             out_data: s + scratch::MOE_MID_MXFP4,
                             out_scales: s + scratch::MOE_MID_SCALES,
@@ -3977,7 +3997,7 @@ impl NemoChonkEngine {
                 num_tiles: s + scratch::CSR_NUM_TILES, batch_ptr: s + scratch::SCALAR_BATCH,
             }, true)?;
             let max_t4: u32 = 42;
-            self.push_k(NcKernelId::MoeMxfp4UpTc, [(EXPERT_INTER as u32) / 64, max_t4, 1], [128, 1, 1], &PNcMoeMxfp4UpTc {
+            self.push_k(NcKernelId::MoeMxfp4UpTc, [(EXPERT_INTER as u32) / 128, max_t4, 1], [256, 1, 1], &PNcMoeMxfp4UpTc {
                 out_data: s + scratch::MOE_MID_MXFP4, out_scales: s + scratch::MOE_MID_SCALES,
                 x_data: s + scratch::X_MXFP4_DATA, x_scales: s + scratch::X_MXFP4_SCALES,
                 experts_base: w + b_gm.experts_off, csr_tok: s + scratch::CSR_TOK, csr_dst: s + scratch::CSR_DST,
