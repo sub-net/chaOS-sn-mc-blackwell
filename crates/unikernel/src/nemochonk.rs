@@ -831,7 +831,10 @@ impl NemoChonkEngine {
                         true,
                     )?;
                 }
-                if max_b <= 16 {
+                // Use N32 (BN=32) only when `n_out < 12288` so small matrices fill 188 SMs;
+                // for wide projections (`12288` Dense w1 = 192 CTAs, `18432` GDP w_qkvg = 288 CTAs),
+                // `Nvfp4Gemm` (BN=64) already fills all 188 SMs at 1.68 TB/s (`19us` vs `28us`!).
+                if max_b <= 16 && n_out < 12288 {
                     self.push_k(
                         NcKernelId::Nvfp4GemmN32,
                         [n_out.div_ceil(32), 1, 1],
@@ -1132,8 +1135,10 @@ impl NemoChonkEngine {
             self.gdp_snap_va = gdp_snap_va;
             self.prefix_mtp_h_va = prefix_mtp_h_va;
             self.max_seq_len = max_seq;
-            self.pf_max_batch = ((IDX_SCORES_BUDGET_BYTES / ((max_seq as u64) * 2)) as usize)
-                .clamp(1, NC_MAX_BATCH);
+            // Dynamic SCALAR_SCORE_STRIDE = ceil64(pos + batch) fits full B=1024 up to 128K
+            // context inside the 256 MiB IDX_SCORES budget; above 128K, `pf_chunk_cap(pos)`
+            // automatically sub-chunks to B <= 512 inside `exec_pf_large` / `step_slot_prefill`.
+            self.pf_max_batch = NC_MAX_BATCH;
 
             self.rt
                 .memset_vram_dma(bar0, bar1, gdp_slots_va, total_gdp_bytes, 0)?;
@@ -1685,7 +1690,7 @@ impl NemoChonkEngine {
                 )?;
                 self.push_k(
                     NcKernelId::Bf16TailStrided,
-                    [(GDP_BETA_DECAY_DIM as u32).div_ceil(8), max_b.div_ceil(4), 1],
+                    [(GDP_BETA_DECAY_DIM as u32).div_ceil(8), max_b, 1],
                     [256, 1, 1],
                     &PNcBf16TailStrided {
                         out: s + scratch::MIX_QKVGBD,
@@ -2651,7 +2656,7 @@ impl NemoChonkEngine {
                     )?;
                     self.push_k(
                         NcKernelId::Bf16TailStrided,
-                        [(NUM_EXPERTS as u32).div_ceil(8), max_b.div_ceil(4), 1],
+                        [(NUM_EXPERTS as u32).div_ceil(8), max_b, 1],
                         [256, 1, 1],
                         &PNcBf16TailStrided {
                             out: s + scratch::ROUTER_DOWN,
@@ -3913,7 +3918,7 @@ impl NemoChonkEngine {
             let bi_dsa_moe = (0..NUM_BLOCKS)
                 .find(|&i| hdr.blocks[i].mixer_kind == MIXER_DSA && hdr.blocks[i].ffn_kind == FFN_MOE)
                 .unwrap_or(7);
-            let pf_b = (self.pf_max_batch as u32).min(512);
+            let pf_b = (self.pf_max_batch as u32).min(1024);
             self.rt.begin_compute_batch();
             let s0 = self.begin_pdl_slice();
             self.record_block(&hdr, bi_gdp_dense, LinearMode::Decode1, false, false, 1)?;
@@ -4493,11 +4498,18 @@ impl NemoChonkEngine {
         let dec_ns = self
             .rt
             .submit_slices_and_wait(bar0, bar1, &[self.decode_body, self.lm_head_sample], 2_000_000_000)?;
-        let pf_b = (self.pf_max_batch as u32).min(512);
+        let pf_b = (self.pf_max_batch as u32).min(1024);
         self.write_solo_scalars(bar0, bar1, 0, 0, pf_b)?;
         let pf_max_ns = self
             .rt
             .submit_slices_and_wait(bar0, bar1, &[self.prefill_body], 2_000_000_000)?;
+        let pf512_ns = if pf_b > 512 {
+            self.write_solo_scalars(bar0, bar1, 0, 0, 512)?;
+            self.rt
+                .submit_slices_and_wait(bar0, bar1, &[self.prefill_body], 2_000_000_000)?
+        } else {
+            pf_max_ns
+        };
         let mb4_ns = if self.num_active_slots >= 4 {
             let slots = [0u32, 1, 2, 3];
             self.write_mb_scalars(bar0, bar1, &slots)?;
@@ -4625,18 +4637,22 @@ impl NemoChonkEngine {
         let tps = if dec_us > 0 { 1_000_000 / dec_us } else { 0 };
         let pf_us = pf_max_ns / 1000;
         let pf_tps = if pf_us > 0 { ((pf_b as u64) * 1_000_000) / pf_us } else { 0 };
+        let pf512_us = pf512_ns / 1000;
+        let pf512_tps = if pf512_us > 0 { 512_000_000 / pf512_us } else { 0 };
         let mb4_us = mb4_ns / 1000;
         let mb4_tps = if mb4_us > 0 { 4_000_000 / mb4_us } else { 0 };
         let mb8_best_us = mb8_m4_ns.min(mb8_gemm_ns) / 1000;
         let mb8_tps = if mb8_best_us > 0 { 8_000_000 / mb8_best_us } else { 0 };
         kprintln!(
-            "[nc]   READY v{} ({} QMDs) | dec1={}us ({} tok/s; body={}us head={}us) | pf{}={}us ({} tok/s) | mb4={}us ({}) mb8={}us/{}us ({} agg, gemm={}) | mtp1={}us ver4={}us spec3/4/6/8={}/{}/{}/{}us",
+            "[nc]   READY v{} ({} QMDs) | dec1={}us ({} tok/s; body={}us head={}us) | pf512={}us ({}) pf{}={}us ({} tok/s) | mb4={}us ({}) mb8={}us/{}us ({} agg, gemm={}) | mtp1={}us ver4={}us spec3/4/6/8={}/{}/{}/{}us",
             KERNEL_VERSION,
             self.recorded_qmds,
             dec_us,
             tps,
             dec_body_ns / 1000,
             head_ns / 1000,
+            pf512_us,
+            pf512_tps,
             pf_b,
             pf_us,
             pf_tps,
@@ -4676,8 +4692,13 @@ impl NemoChonkEngine {
             .copy_from_slice(&slot.rng_seed.to_le_bytes());
         pkt[scratch::SCALAR_SAMPLE_CNT as usize..scratch::SCALAR_SAMPLE_CNT as usize + 4]
             .copy_from_slice(&1u32.to_le_bytes());
+        let score_stride = pos
+            .saturating_add(batch)
+            .next_multiple_of(64)
+            .max(64)
+            .min(self.max_seq_len);
         pkt[scratch::SCALAR_SCORE_STRIDE as usize..scratch::SCALAR_SCORE_STRIDE as usize + 4]
-            .copy_from_slice(&self.max_seq_len.to_le_bytes());
+            .copy_from_slice(&score_stride.to_le_bytes());
         pkt[scratch::SCALAR_ACTIVE_SLOT as usize..scratch::SCALAR_ACTIVE_SLOT as usize + 4]
             .copy_from_slice(&(slot_id as u32).to_le_bytes());
         self.rt
@@ -4824,8 +4845,13 @@ impl NemoChonkEngine {
             .copy_from_slice(&batch.to_le_bytes());
         pkt[scratch::SCALAR_SAMPLE_CNT as usize..scratch::SCALAR_SAMPLE_CNT as usize + 4]
             .copy_from_slice(&batch.to_le_bytes());
+        let score_stride = start_pos
+            .saturating_add(batch)
+            .next_multiple_of(64)
+            .max(64)
+            .min(self.max_seq_len);
         pkt[scratch::SCALAR_SCORE_STRIDE as usize..scratch::SCALAR_SCORE_STRIDE as usize + 4]
-            .copy_from_slice(&self.max_seq_len.to_le_bytes());
+            .copy_from_slice(&score_stride.to_le_bytes());
         let pos_base = scratch::SCALAR_SLOT_POS as usize;
         let inv_base = scratch::SCALAR_SLOT_INV_TEMP as usize;
         let seed_base = scratch::SCALAR_SLOT_SEED as usize;
@@ -5490,6 +5516,23 @@ impl NemoChonkEngine {
         )
     }
 
+    #[inline]
+    fn pf_chunk_cap(&self, pos: u32) -> usize {
+        let mut b = self.pf_max_batch;
+        while b > 1 {
+            let stride = pos
+                .saturating_add(b as u32)
+                .next_multiple_of(64)
+                .max(64)
+                .min(self.max_seq_len) as u64;
+            if (b as u64) * stride * 2 <= IDX_SCORES_BUDGET_BYTES {
+                return b;
+            }
+            b /= 2;
+        }
+        1
+    }
+
     pub fn step_slot_prefill(
         &mut self,
         bar0: &MmioRegion,
@@ -5512,7 +5555,8 @@ impl NemoChonkEngine {
         let mut total_ns = 0u64;
         let mut tok = 0u32;
         while done < total {
-            let chunk = (total - done).min(self.pf_max_batch);
+            let cap = self.pf_chunk_cap(self.active_slots[sid].pos);
+            let chunk = (total - done).min(cap);
             let is_last = done + chunk == total;
             self.rt.upload_vram_dma(
                 bar0,
@@ -5653,17 +5697,26 @@ impl NemoChonkEngine {
             return Err(ExecError::MissingStaticInfo);
         }
         let eb = self.embed_bytes() as u64;
-        self.rt.copy_vram_dma_batch(
-            bar0,
-            bar1,
-            &[(
-                self.scratch_va + scratch::EMBED_BF16,
-                self.scratch_va + scratch::PF_STAGE_BF16,
-                (tok_count as u64) * eb,
-            )],
-        )?;
-        let (_, dt) = self.exec_slot_batch_in_embed(bar0, bar1, sid, tok_count, false)?;
-        Ok(dt)
+        let total = tok_count as usize;
+        let mut done = 0usize;
+        let mut total_ns = 0u64;
+        while done < total {
+            let cap = self.pf_chunk_cap(self.active_slots[sid].pos);
+            let sub = (total - done).min(cap);
+            self.rt.copy_vram_dma_batch(
+                bar0,
+                bar1,
+                &[(
+                    self.scratch_va + scratch::EMBED_BF16,
+                    self.scratch_va + scratch::PF_STAGE_BF16 + (done as u64) * eb,
+                    (sub as u64) * eb,
+                )],
+            )?;
+            let (_, dt) = self.exec_slot_batch_in_embed(bar0, bar1, sid, sub as u32, false)?;
+            total_ns = total_ns.saturating_add(dt);
+            done += sub;
+        }
+        Ok(total_ns)
     }
 
     fn exec_gdp_fp8_transfer(
