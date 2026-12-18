@@ -3627,7 +3627,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) k_nc_gdp_recur_snap(
 //      Reads `lm_head_i8` (806 MB) ONCE for up to 4 tokens (`s_x[4][3072]` BF16 = 24 KiB)!
 //      4x less LM-head bandwidth on `ver4` (2.0ms -> 0.55ms) and `mb4/mb8`!
 // ---------------------------------------------------------------------------
-extern "C" __global__ void __launch_bounds__(256, 2) k_nc_lm_head_sample1_i8_multi(
+extern "C" __global__ void __launch_bounds__(256, 3) k_nc_lm_head_sample1_i8_multi(
     float* __restrict__ vals_out,
     uint32_t* __restrict__ ids_out,
     const float* __restrict__ x_final,
@@ -3641,64 +3641,47 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_lm_head_sample1_i8_mul
 ) {
     nc_pdl_wait();
     const uint32_t sample_cnt = *sample_cnt_ptr;
-    const uint32_t s0 = blockIdx.y * 4u;
+    const uint32_t s0 = blockIdx.y * 8u;
     if (s0 >= sample_cnt) return;
-    const uint32_t s_cnt = (sample_cnt - s0 < 4u) ? (sample_cnt - s0) : 4u;
+    const uint32_t s_cnt = (sample_cnt - s0 < 8u) ? (sample_cnt - s0) : 8u;
 
-    __shared__ __align__(16) __half s_x[4][NC_WIDTH]; // 24 KiB (normalized to [-1, 1] -> native __hfma2!)
-    __shared__ float s_wmax[4][8];
-    __shared__ float s_xsc[4];
-    __shared__ float s_best_v[4][8];
-    __shared__ uint32_t s_best_i[4][8];
+    // 8 tokens x 3072 int8 (24 KiB) + per-128-element FP32 scales (768 B) -> 3 CTAs/SM,
+    // native `IDP.4A` (__dp4a), reads 810 MB lm_head ONCE for up to 8 tokens!
+    __shared__ __align__(16) uint32_t s_xi8[8][NC_WIDTH / 4]; // 24,576 B
+    __shared__ float s_xsc[8][NC_WIDTH / 128];                // 768 B
+    __shared__ float s_best_v[8][8];                          // 256 B
+    __shared__ uint32_t s_best_i[8][8];                       // 256 B
 
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
     const uint32_t B = *batch_ptr;
 
-    for (uint32_t k = 0; k < s_cnt; ++k) {
+    for (uint32_t k = 0u; k < s_cnt; ++k) {
         const uint32_t s_idx = s0 + k;
         const uint32_t row_tok = (B >= sample_cnt) ? (B - sample_cnt + s_idx) : 0u;
         const float4* xr4 = reinterpret_cast<const float4*>(x_final + (size_t)row_tok * NC_WIDTH);
-        float lm = 0.0f;
-        for (uint32_t i = tid; i < (uint32_t)(NC_WIDTH / 4); i += 256u) {
-            float4 v = xr4[i];
-            lm = fmaxf(lm, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
-        }
-        lm = nc_warp_max(lm);
-        if (lane == 0u) s_wmax[k][warp] = lm;
-    }
-    __syncthreads();
-    if (tid < s_cnt) {
-        float m = 0.0f;
-        for (int w = 0; w < 8; ++w) m = fmaxf(m, s_wmax[tid][w]);
-        s_xsc[tid] = (m > 0.0f) ? m : 1.0f;
-    }
-    __syncthreads();
-    for (uint32_t k = 0; k < s_cnt; ++k) {
-        const float inv = 1.0f / s_xsc[k];
-        const uint32_t s_idx = s0 + k;
-        const uint32_t row_tok = (B >= sample_cnt) ? (B - sample_cnt + s_idx) : 0u;
-        const float4* xr4 = reinterpret_cast<const float4*>(x_final + (size_t)row_tok * NC_WIDTH);
-        uint2* sx2 = reinterpret_cast<uint2*>(s_x[k]);
-        for (uint32_t i = tid; i < (uint32_t)(NC_WIDTH / 4); i += 256u) {
-            float4 v = xr4[i];
-            __half2 h0 = __floats2half2_rn(v.x * inv, v.y * inv);
-            __half2 h1 = __floats2half2_rn(v.z * inv, v.w * inv);
-            sx2[i] = make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+#pragma unroll
+        for (uint32_t blk = warp; blk < (uint32_t)(NC_WIDTH / 128); blk += 8u) {
+            const float4 v = xr4[blk * 32u + lane];
+            const float amax = nc_warp_max(fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+            const float sc = (amax > 1.0e-30f) ? (amax * (1.0f / 127.0f)) : 1.0f;
+            const float inv = (amax > 1.0e-30f) ? (127.0f / amax) : 0.0f;
+            const uint32_t q0 = (uint32_t)(__float2int_rn(v.x * inv) & 0xFF);
+            const uint32_t q1 = (uint32_t)(__float2int_rn(v.y * inv) & 0xFF);
+            const uint32_t q2 = (uint32_t)(__float2int_rn(v.z * inv) & 0xFF);
+            const uint32_t q3 = (uint32_t)(__float2int_rn(v.w * inv) & 0xFF);
+            s_xi8[k][blk * 32u + lane] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+            if (lane == 0u) s_xsc[k][blk] = sc;
         }
     }
     __syncthreads();
 
-    const float xsc0 = s_xsc[0];
-    const float xsc1 = (s_cnt > 1u) ? s_xsc[1] : 1.0f;
-    const float xsc2 = (s_cnt > 2u) ? s_xsc[2] : 1.0f;
-    const float xsc3 = (s_cnt > 3u) ? s_xsc[3] : 1.0f;
-    float inv_t[4];
-    uint64_t sd[4];
-    uint32_t ps[4];
+    float inv_t[8];
+    uint64_t sd[8];
+    uint32_t ps[8];
 #pragma unroll
-    for (uint32_t k = 0; k < 4u; ++k) {
+    for (uint32_t k = 0u; k < 8u; ++k) {
         if (k < s_cnt) {
             const uint32_t si = s0 + k;
             inv_t[k] = inv_temp_ptr[si];
@@ -3714,72 +3697,108 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_lm_head_sample1_i8_mul
     const uint32_t v0 = blockIdx.x * rows_per_blk;
     const uint32_t v1 = (v0 + rows_per_blk < (uint32_t)NC_VOCAB) ? (v0 + rows_per_blk) : (uint32_t)NC_VOCAB;
 
-    float best_v[4] = {-1.0e30f, -1.0e30f, -1.0e30f, -1.0e30f};
-    uint32_t best_id[4] = {v0, v0, v0, v0};
-    uint32_t bad_flag[4] = {0u, 0u, 0u, 0u};
-
-    for (uint32_t row = v0 + warp; row < v1; row += 8u) {
-        const uint4* w_row = reinterpret_cast<const uint4*>(lm_head_i8 + (size_t)row * NC_WIDTH);
-        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-#pragma unroll 1
-        for (uint32_t it = 0; it < 6u; ++it) {
-            const uint32_t i = it * 32u + lane;
-            const uint4 wv = nc_ld_v4_evict(w_row + i, pol);
-            // Unpack 16 int8 -> 8x half2 ONCE, reuse across all `s_cnt` tokens via __hfma2!
-            __half2 wh0 = __floats2half2_rn((float)(int8_t)(wv.x & 0xFFu), (float)(int8_t)((wv.x >> 8) & 0xFFu));
-            __half2 wh1 = __floats2half2_rn((float)(int8_t)((wv.x >> 16) & 0xFFu), (float)(int8_t)((wv.x >> 24) & 0xFFu));
-            __half2 wh2 = __floats2half2_rn((float)(int8_t)(wv.y & 0xFFu), (float)(int8_t)((wv.y >> 8) & 0xFFu));
-            __half2 wh3 = __floats2half2_rn((float)(int8_t)((wv.y >> 16) & 0xFFu), (float)(int8_t)((wv.y >> 24) & 0xFFu));
-            __half2 wh4 = __floats2half2_rn((float)(int8_t)(wv.z & 0xFFu), (float)(int8_t)((wv.z >> 8) & 0xFFu));
-            __half2 wh5 = __floats2half2_rn((float)(int8_t)((wv.z >> 16) & 0xFFu), (float)(int8_t)((wv.z >> 24) & 0xFFu));
-            __half2 wh6 = __floats2half2_rn((float)(int8_t)(wv.w & 0xFFu), (float)(int8_t)((wv.w >> 8) & 0xFFu));
-            __half2 wh7 = __floats2half2_rn((float)(int8_t)((wv.w >> 16) & 0xFFu), (float)(int8_t)((wv.w >> 24) & 0xFFu));
-
-#define NC_DOT_SX_H2(K_IDX, ACC_VAR) do {                                                  \
-                const uint4 xv0 = reinterpret_cast<const uint4*>(s_x[K_IDX])[i * 2u];      \
-                const uint4 xv1 = reinterpret_cast<const uint4*>(s_x[K_IDX])[i * 2u + 1u]; \
-                __half2 ha = __hmul2(wh0, *reinterpret_cast<const __half2*>(&xv0.x));      \
-                ha = __hfma2(wh1, *reinterpret_cast<const __half2*>(&xv0.y), ha);          \
-                ha = __hfma2(wh2, *reinterpret_cast<const __half2*>(&xv0.z), ha);          \
-                ha = __hfma2(wh3, *reinterpret_cast<const __half2*>(&xv0.w), ha);          \
-                ha = __hfma2(wh4, *reinterpret_cast<const __half2*>(&xv1.x), ha);          \
-                ha = __hfma2(wh5, *reinterpret_cast<const __half2*>(&xv1.y), ha);          \
-                ha = __hfma2(wh6, *reinterpret_cast<const __half2*>(&xv1.z), ha);          \
-                ha = __hfma2(wh7, *reinterpret_cast<const __half2*>(&xv1.w), ha);          \
-                float2 hf = __half22float2(ha);                                            \
-                ACC_VAR += hf.x + hf.y;                                                    \
-            } while (0)
-
-            NC_DOT_SX_H2(0, acc0);
-            if (s_cnt > 1u) NC_DOT_SX_H2(1, acc1);
-            if (s_cnt > 2u) NC_DOT_SX_H2(2, acc2);
-            if (s_cnt > 3u) NC_DOT_SX_H2(3, acc3);
-#undef NC_DOT_SX_H2
-        }
-        const float rsc = __ldg(lm_head_scales + row);
-        float a[4] = {nc_warp_sum(acc0) * (rsc * xsc0), nc_warp_sum(acc1) * (rsc * xsc1),
-                      nc_warp_sum(acc2) * (rsc * xsc2), nc_warp_sum(acc3) * (rsc * xsc3)};
-        if (lane == 0u) {
+    float best_v[8];
+    uint32_t best_id[8];
+    uint32_t bad_flag[8];
 #pragma unroll
-            for (uint32_t k = 0; k < 4u; ++k) {
-                if (k < s_cnt) {
-                    if (!isfinite(a[k])) {
-                        bad_flag[k] = 0x80000000u;
-                    } else {
-                        float sc = (inv_t[k] > 0.0f) ? (a[k] * inv_t[k] + nc_gumbel_noise(sd[k], ps[k], row)) : a[k];
-                        if (sc > best_v[k]) {
-                            best_v[k] = sc;
-                            best_id[k] = row;
+    for (uint32_t k = 0u; k < 8u; ++k) {
+        best_v[k] = -1.0e30f;
+        best_id[k] = v0;
+        bad_flag[k] = 0u;
+    }
+
+#define NC_DP4A_STEP(K_IDX, ACC_VAR) do {                                                \
+        const uint4 xv = reinterpret_cast<const uint4*>(s_xi8[K_IDX])[i];                \
+        int32_t d = __dp4a((int32_t)wv.x, (int32_t)xv.x, 0);                             \
+        d = __dp4a((int32_t)wv.y, (int32_t)xv.y, d);                                     \
+        d = __dp4a((int32_t)wv.z, (int32_t)xv.z, d);                                     \
+        d = __dp4a((int32_t)wv.w, (int32_t)xv.w, d);                                     \
+        ACC_VAR = fmaf((float)d, s_xsc[K_IDX][blk], ACC_VAR);                            \
+    } while (0)
+
+    if (s_cnt <= 4u) {
+        for (uint32_t row = v0 + warp; row < v1; row += 8u) {
+            const uint4* w_row = reinterpret_cast<const uint4*>(lm_head_i8 + (size_t)row * NC_WIDTH);
+            float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+#pragma unroll
+            for (uint32_t it = 0u; it < 6u; ++it) {
+                const uint32_t i = it * 32u + lane;
+                const uint32_t blk = i >> 3;
+                const uint4 wv = nc_ld_v4_evict(w_row + i, pol);
+                NC_DP4A_STEP(0, acc0);
+                if (s_cnt > 1u) NC_DP4A_STEP(1, acc1);
+                if (s_cnt > 2u) NC_DP4A_STEP(2, acc2);
+                if (s_cnt > 3u) NC_DP4A_STEP(3, acc3);
+            }
+            const float rsc = __ldg(lm_head_scales + row);
+            float a[4] = {nc_warp_sum(acc0) * rsc, nc_warp_sum(acc1) * rsc,
+                          nc_warp_sum(acc2) * rsc, nc_warp_sum(acc3) * rsc};
+            if (lane == 0u) {
+#pragma unroll
+                for (uint32_t k = 0u; k < 4u; ++k) {
+                    if (k < s_cnt) {
+                        if (!isfinite(a[k])) {
+                            bad_flag[k] = 0x80000000u;
+                        } else {
+                            float sc = (inv_t[k] > 0.0f) ? (a[k] * inv_t[k] + nc_gumbel_noise(sd[k], ps[k], row)) : a[k];
+                            if (sc > best_v[k]) {
+                                best_v[k] = sc;
+                                best_id[k] = row;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        for (uint32_t row = v0 + warp; row < v1; row += 8u) {
+            const uint4* w_row = reinterpret_cast<const uint4*>(lm_head_i8 + (size_t)row * NC_WIDTH);
+            float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+            float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
+#pragma unroll 1
+            for (uint32_t it = 0u; it < 6u; ++it) {
+                const uint32_t i = it * 32u + lane;
+                const uint32_t blk = i >> 3;
+                const uint4 wv = nc_ld_v4_evict(w_row + i, pol);
+                NC_DP4A_STEP(0, acc0);
+                NC_DP4A_STEP(1, acc1);
+                NC_DP4A_STEP(2, acc2);
+                NC_DP4A_STEP(3, acc3);
+                NC_DP4A_STEP(4, acc4);
+                if (s_cnt > 5u) NC_DP4A_STEP(5, acc5);
+                if (s_cnt > 6u) NC_DP4A_STEP(6, acc6);
+                if (s_cnt > 7u) NC_DP4A_STEP(7, acc7);
+            }
+            const float rsc = __ldg(lm_head_scales + row);
+            float a[8] = {
+                nc_warp_sum(acc0) * rsc, nc_warp_sum(acc1) * rsc,
+                nc_warp_sum(acc2) * rsc, nc_warp_sum(acc3) * rsc,
+                nc_warp_sum(acc4) * rsc, nc_warp_sum(acc5) * rsc,
+                nc_warp_sum(acc6) * rsc, nc_warp_sum(acc7) * rsc,
+            };
+            if (lane == 0u) {
+#pragma unroll
+                for (uint32_t k = 0u; k < 8u; ++k) {
+                    if (k < s_cnt) {
+                        if (!isfinite(a[k])) {
+                            bad_flag[k] = 0x80000000u;
+                        } else {
+                            float sc = (inv_t[k] > 0.0f) ? (a[k] * inv_t[k] + nc_gumbel_noise(sd[k], ps[k], row)) : a[k];
+                            if (sc > best_v[k]) {
+                                best_v[k] = sc;
+                                best_id[k] = row;
+                            }
                         }
                     }
                 }
             }
         }
     }
+#undef NC_DP4A_STEP
 
     if (lane == 0u) {
 #pragma unroll
-        for (uint32_t k = 0; k < 4u; ++k) {
+        for (uint32_t k = 0u; k < 8u; ++k) {
             if (k < s_cnt) {
                 s_best_v[k][warp] = best_v[k];
                 s_best_i[k][warp] = best_id[k] | bad_flag[k];
@@ -4174,7 +4193,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_bf16_matvec_multi(
 //      4-token-shared persistent coalesced MXFP8 matvec using max-normalized FP16
 //      `__hfma2` dot products (10-bit mantissa, 3x less ALU, zero overflow!).
 // ---------------------------------------------------------------------------
-extern "C" __global__ void __launch_bounds__(256, 2) k_nc_mxfp8_matvec_multi(
+extern "C" __global__ void __launch_bounds__(256, 3) k_nc_mxfp8_matvec_multi(
     float* __restrict__ out,
     const float* __restrict__ x,
     const uint8_t* __restrict__ w_data,

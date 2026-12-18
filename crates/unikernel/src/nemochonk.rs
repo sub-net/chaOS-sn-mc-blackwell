@@ -3076,6 +3076,92 @@ impl NemoChonkEngine {
             let s6 = self.begin_pdl_slice();
             self.record_block(&hdr, bi_dsa_moe, LinearMode::Gemm, false, false, pf_b)?;
             let p_pf_dm = self.end_pdl_slice(s6)?;
+            let b_gm = &hdr.blocks[bi_gdp_moe];
+            let st_gm = self.gdp_slots_va + (b_gm.mixer_idx as u64) * GDP_LAYER_STATE_BYTES;
+            let sn_gm = self.gdp_snap_va + (b_gm.mixer_idx as u64) * GDP_LAYER_STATE_BYTES;
+            // Sub-kernel micro-breakdown for ver4 (B=4) and pf128 (B=128) on bi_gdp_moe
+            let k0 = self.begin_pdl_slice();
+            self.push_mxfp8_linear(LinearMode::Multi4, 4, s + scratch::MIX_QKVGBD, s + scratch::X_BUF, self.block_wq_mxfp8[bi_gdp_moe], GDP_QKVGBD_DIM as u32, HIDDEN_SIZE as u32, true)?;
+            let p_v4_wq_m4 = self.end_pdl_slice(k0)?;
+            let k1 = self.begin_pdl_slice();
+            self.push_mxfp8_linear(LinearMode::Gemm, 4, s + scratch::MIX_QKVGBD, s + scratch::X_BUF, self.block_wq_mxfp8[bi_gdp_moe], GDP_QKVGBD_DIM as u32, HIDDEN_SIZE as u32, true)?;
+            let p_v4_wq_gm = self.end_pdl_slice(k1)?;
+            let k2 = self.begin_pdl_slice();
+            self.push_k(NcKernelId::GdpConvSiluSnap, [42, 1, 1], [128, 1, 1], &PNcGdpConvSiluSnap {
+                qkvgbd: s + scratch::MIX_QKVGBD, conv_q_w: w + b_gm.q_conv1d, conv_k_w: w + b_gm.k_conv1d,
+                conv_v_w: w + b_gm.v_conv1d, a_log: w + b_gm.a_log, dt_bias: w + b_gm.dt_bias,
+                state_base: st_gm, snap_base: sn_gm, snap_stride: GDP_TOTAL_STATE_BYTES, batch_ptr: s + scratch::SCALAR_BATCH,
+            }, true)?;
+            self.push_k(NcKernelId::GdpRecurSnap, [8, 24, 1], [256, 1, 1], &PNcGdpRecurSnap {
+                y: s + scratch::MIX_Y, qkvgbd: s + scratch::MIX_QKVGBD, state_s: st_gm + GDP_STATE_S_OFF,
+                snap_s_base: sn_gm + GDP_STATE_S_OFF, snap_stride: GDP_TOTAL_STATE_BYTES, batch_ptr: s + scratch::SCALAR_BATCH,
+            }, true)?;
+            self.push_k(NcKernelId::GdpGatedNorm, [24, 4, 1], [32, 1, 1], &PNcGdpGatedNorm {
+                y: s + scratch::MIX_Y, o_norm: w + b_gm.o_norm, batch_ptr: s + scratch::SCALAR_BATCH,
+            }, true)?;
+            let p_v4_gdp = self.end_pdl_slice(k2)?;
+            let k3 = self.begin_pdl_slice();
+            self.push_k(NcKernelId::QuantMxfp4, [(EXPERT_LATENT as u32).div_ceil(128), 4, 1], [128, 1, 1], &PNcQuantMxfp4 {
+                out_data: s + scratch::X_MXFP4_DATA, out_scales: s + scratch::X_MXFP4_SCALES,
+                x: s + scratch::ROUTER_DOWN, batch_ptr: s + scratch::SCALAR_BATCH,
+                k_in: EXPERT_LATENT as u32, x_stride: MOE_ROUTER_DOWN_DIM as u32, x_col_off: NUM_EXPERTS as u32, _pad: 0,
+            }, true)?;
+            self.push_k(NcKernelId::MoeGroupTiles, [1, 1, 1], [512, 1, 1], &PNcMoeGroupTiles {
+                top_ids: s + scratch::TOP_IDS, csr_offsets: s + scratch::CSR_OFFSETS, csr_tok: s + scratch::CSR_TOK,
+                csr_dst: s + scratch::CSR_DST, tile_meta: s + scratch::CSR_TILE_META, tile_off: s + scratch::CSR_TILE_OFF,
+                num_tiles: s + scratch::CSR_NUM_TILES, batch_ptr: s + scratch::SCALAR_BATCH,
+            }, true)?;
+            let max_t4: u32 = 42;
+            self.push_k(NcKernelId::MoeMxfp4UpTc, [(EXPERT_INTER as u32) / 64, max_t4, 1], [128, 1, 1], &PNcMoeMxfp4UpTc {
+                out_data: s + scratch::MOE_MID_MXFP4, out_scales: s + scratch::MOE_MID_SCALES,
+                x_data: s + scratch::X_MXFP4_DATA, x_scales: s + scratch::X_MXFP4_SCALES,
+                experts_base: w + b_gm.experts_off, csr_tok: s + scratch::CSR_TOK, csr_dst: s + scratch::CSR_DST,
+                tile_meta: s + scratch::CSR_TILE_META, tile_off: s + scratch::CSR_TILE_OFF, num_tiles: s + scratch::CSR_NUM_TILES,
+            }, true)?;
+            self.push_k(NcKernelId::MoeMxfp4DownTc, [(EXPERT_LATENT as u32) / 64, max_t4, 1], [128, 1, 1], &PNcMoeMxfp4DownTc {
+                partial_out: s + scratch::MOE_PARTIAL, mid_data: s + scratch::MOE_MID_MXFP4, mid_scales: s + scratch::MOE_MID_SCALES,
+                experts_base: w + b_gm.experts_off, csr_dst: s + scratch::CSR_DST,
+                tile_meta: s + scratch::CSR_TILE_META, tile_off: s + scratch::CSR_TILE_OFF, num_tiles: s + scratch::CSR_NUM_TILES,
+            }, true)?;
+            let p_v4_moe_tc = self.end_pdl_slice(k3)?;
+            let k4 = self.begin_pdl_slice();
+            self.push_k(NcKernelId::MoeGroupTiles, [1, 1, 1], [512, 1, 1], &PNcMoeGroupTiles {
+                top_ids: s + scratch::TOP_IDS, csr_offsets: s + scratch::CSR_OFFSETS, csr_tok: s + scratch::CSR_TOK,
+                csr_dst: s + scratch::CSR_DST, tile_meta: s + scratch::CSR_TILE_META, tile_off: s + scratch::CSR_TILE_OFF,
+                num_tiles: s + scratch::CSR_NUM_TILES, batch_ptr: s + scratch::SCALAR_BATCH,
+            }, true)?;
+            self.push_k(NcKernelId::MoeMxfp4UpMulti, [16, max_t4, 1], [256, 1, 1], &PNcMoeMxfp4UpMulti {
+                mid_bf16: s + scratch::MOE_MID_BF16, x_in: s + scratch::ROUTER_DOWN,
+                experts_base: w + b_gm.experts_off, top_ids: s + scratch::TOP_IDS,
+                csr_tok: s + scratch::CSR_TOK, csr_dst: s + scratch::CSR_DST,
+                tile_meta: s + scratch::CSR_TILE_META, tile_off: s + scratch::CSR_TILE_OFF,
+                num_tiles: s + scratch::CSR_NUM_TILES, x_stride: MOE_ROUTER_DOWN_DIM as u32, x_col_off: NUM_EXPERTS as u32,
+            }, true)?;
+            self.push_k(NcKernelId::MoeMxfp4DownMulti, [12, max_t4, 1], [256, 1, 1], &PNcMoeMxfp4DownMulti {
+                partial_out: s + scratch::MOE_PARTIAL, mid_bf16: s + scratch::MOE_MID_BF16,
+                experts_base: w + b_gm.experts_off, top_ids: s + scratch::TOP_IDS,
+                csr_dst: s + scratch::CSR_DST, tile_meta: s + scratch::CSR_TILE_META,
+                tile_off: s + scratch::CSR_TILE_OFF, num_tiles: s + scratch::CSR_NUM_TILES,
+            }, true)?;
+            let p_v4_moe_mu = self.end_pdl_slice(k4)?;
+            let k5 = self.begin_pdl_slice();
+            self.push_mxfp8_linear(LinearMode::Gemm, pf_b, s + scratch::MIX_QKVGBD, s + scratch::X_BUF, self.block_wq_mxfp8[bi_gdp_moe], GDP_QKVGBD_DIM as u32, HIDDEN_SIZE as u32, true)?;
+            let p_pf_wq = self.end_pdl_slice(k5)?;
+            let k6 = self.begin_pdl_slice();
+            self.push_k(NcKernelId::GdpConvSilu, [42, 1, 1], [128, 1, 1], &PNcGdpConvSilu {
+                qkvgbd: s + scratch::MIX_QKVGBD, conv_q_w: w + b_gm.q_conv1d, conv_k_w: w + b_gm.k_conv1d,
+                conv_v_w: w + b_gm.v_conv1d, a_log: w + b_gm.a_log, dt_bias: w + b_gm.dt_bias,
+                state_base: st_gm, active_slot_ptr: s + scratch::SCALAR_ACTIVE_SLOT,
+                slot_stride: GDP_TOTAL_STATE_BYTES, batch_ptr: s + scratch::SCALAR_BATCH,
+            }, true)?;
+            let p_pf_conv = self.end_pdl_slice(k6)?;
+            let k7 = self.begin_pdl_slice();
+            self.push_k(NcKernelId::GdpRecur, [8, 24, 1], [256, 1, 1], &PNcGdpRecur {
+                y: s + scratch::MIX_Y, qkvgbd: s + scratch::MIX_QKVGBD, state_s: st_gm + GDP_STATE_S_OFF,
+                active_slot_ptr: s + scratch::SCALAR_ACTIVE_SLOT, slot_stride: GDP_TOTAL_STATE_BYTES,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+            }, true)?;
+            let p_pf_rec = self.end_pdl_slice(k7)?;
             self.rt.sync_graphs_to_vram(bar0, bar1)?;
             self.write_solo_scalars(bar0, bar1, 0, 0, 1)?;
             let _ = self.rt.submit_slices_and_wait(bar0, bar1, &[p_d1_gm], 1_000_000_000)?;
@@ -3085,12 +3171,24 @@ impl NemoChonkEngine {
             self.write_ver_scalars(bar0, bar1, 0, 4)?;
             let v4_gm = self.rt.submit_slices_and_wait(bar0, bar1, &[p_v4_gm], 1_000_000_000)? / 1000;
             let v4_dm = self.rt.submit_slices_and_wait(bar0, bar1, &[p_v4_dm], 1_000_000_000)? / 1000;
+            let v4_wq_m4 = self.rt.submit_slices_and_wait(bar0, bar1, &[p_v4_wq_m4], 1_000_000_000)? / 1000;
+            let v4_wq_gm = self.rt.submit_slices_and_wait(bar0, bar1, &[p_v4_wq_gm], 1_000_000_000)? / 1000;
+            let v4_gdp = self.rt.submit_slices_and_wait(bar0, bar1, &[p_v4_gdp], 1_000_000_000)? / 1000;
+            let v4_moe_tc = self.rt.submit_slices_and_wait(bar0, bar1, &[p_v4_moe_tc], 1_000_000_000)? / 1000;
+            let v4_moe_mu = self.rt.submit_slices_and_wait(bar0, bar1, &[p_v4_moe_mu], 1_000_000_000)? / 1000;
             self.write_solo_scalars(bar0, bar1, 0, 0, pf_b)?;
             let pf_gm = self.rt.submit_slices_and_wait(bar0, bar1, &[p_pf_gm], 1_000_000_000)? / 1000;
             let pf_dm = self.rt.submit_slices_and_wait(bar0, bar1, &[p_pf_dm], 1_000_000_000)? / 1000;
+            let pf_wq = self.rt.submit_slices_and_wait(bar0, bar1, &[p_pf_wq], 1_000_000_000)? / 1000;
+            let pf_conv = self.rt.submit_slices_and_wait(bar0, bar1, &[p_pf_conv], 1_000_000_000)? / 1000;
+            let pf_rec = self.rt.submit_slices_and_wait(bar0, bar1, &[p_pf_rec], 1_000_000_000)? / 1000;
             kprintln!(
                 "[nc]   stage-profile (1 blk): dec1[gdp+dense={}us gdp+moe={}us dsa+moe={}us] | ver4[gdp+moe={}us dsa+moe={}us] | pf{}[gdp+moe={}us dsa+moe={}us]",
                 d1_gd, d1_gm, d1_dm, v4_gm, v4_dm, pf_b, pf_gm, pf_dm
+            );
+            kprintln!(
+                "[nc]   micro-profile (gdp+moe): ver4[wq_m4={}us wq_gemm={}us gdp={}us moe_tc={}us moe_multi={}us] | pf{}[wq={}us conv={}us recur={}us]",
+                v4_wq_m4, v4_wq_gm, v4_gdp, v4_moe_tc, v4_moe_mu, pf_b, pf_wq, pf_conv, pf_rec
             );
         }
 
@@ -3360,7 +3458,7 @@ impl NemoChonkEngine {
         let s_head_mb = self.begin_pdl_slice();
         self.push_k(
             NcKernelId::LmHeadSample1I8Multi,
-            [LM_HEAD_GRID, mb_max.div_ceil(4), 1],
+            [LM_HEAD_GRID, mb_max.div_ceil(8), 1],
             [256, 1, 1],
             &PNcLmHeadSample1I8 {
                 vals_out: s + scratch::SAMPLE_VALS,
@@ -3427,7 +3525,7 @@ impl NemoChonkEngine {
             let s_head_ver = self.begin_pdl_slice();
             self.push_k(
                 NcKernelId::LmHeadSample1I8Multi,
-                [LM_HEAD_GRID, (NC_MAX_VERIFY_BATCH as u32).div_ceil(4), 1],
+                [LM_HEAD_GRID, (NC_MAX_VERIFY_BATCH as u32).div_ceil(8), 1],
                 [256, 1, 1],
                 &PNcLmHeadSample1I8 {
                     vals_out: s + scratch::SAMPLE_VALS,
@@ -3560,6 +3658,42 @@ impl NemoChonkEngine {
                 &[self.verify4_body, self.lm_head_sample_ver4],
                 2_000_000_000,
             )?;
+            let v4_head = self.rt.submit_slices_and_wait(
+                bar0,
+                bar1,
+                &[self.lm_head_sample_ver4],
+                2_000_000_000,
+            )?;
+            let v4_gemm = self.rt.submit_slices_and_wait(
+                bar0,
+                bar1,
+                &[self.verify_body, self.lm_head_sample_ver4],
+                2_000_000_000,
+            )?;
+            self.write_ver_scalars(bar0, bar1, 0, 8)?;
+            let v8_gemm = self.rt.submit_slices_and_wait(
+                bar0,
+                bar1,
+                &[self.verify_body, self.lm_head_sample_ver],
+                2_000_000_000,
+            )?;
+            let v8_head = self.rt.submit_slices_and_wait(
+                bar0,
+                bar1,
+                &[self.lm_head_sample_ver],
+                2_000_000_000,
+            )?;
+            self.write_mtp_scalars(bar0, bar1, 0, 1, 1)?;
+            let mtp_head = self.rt.submit_slices_and_wait(
+                bar0,
+                bar1,
+                &[self.lm_head_sample_mtp],
+                2_000_000_000,
+            )?;
+            kprintln!(
+                "[nc]   head+ver-profile: mtp_head={}us | ver4_head={}us ver4_gemm={}us | ver8_head={}us ver8_gemm={}us",
+                mtp_head / 1000, v4_head / 1000, v4_gemm / 1000, v8_head / 1000, v8_gemm / 1000
+            );
             let sp4 = if self.embed_va != 0 && self.embed_uploaded {
                 self.write_spec4_scalars(bar0, bar1, 1, 1)?;
                 self.rt.submit_slices_and_wait(
