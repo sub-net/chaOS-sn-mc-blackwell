@@ -1991,45 +1991,7 @@ impl NemoChonkEngine {
                     true,
                 )?;
                 // Wave A3 (2-way parallel): DsaStoreFp8 // QuantMxfp8(IDX_TMP)
-                if multi_slot && snap_gdp {
-                let snap_base = self.gdp_snap_va + (b.mixer_idx as u64) * GDP_LAYER_STATE_BYTES;
-                self.push_k(
-                    NcKernelId::MbGdpConvSiluSnap,
-                    [42, NC_MTP_SLOTS as u32, 1],
-                    [128, 1, 1],
-                    &PNcMbGdpConvSiluSnap {
-                        qkvgbd: s + scratch::MIX_QKVGBD,
-                        conv_q_w: w + b.q_conv1d,
-                        conv_k_w: w + b.k_conv1d,
-                        conv_v_w: w + b.v_conv1d,
-                        a_log: w + b.a_log,
-                        dt_bias: w + b.dt_bias,
-                        state_base: st_base,
-                        slot_stride: GDP_TOTAL_STATE_BYTES,
-                        snap_base,
-                        snap_stride: GDP_TOTAL_STATE_BYTES,
-                        slot_ids_ptr: s + scratch::SCALAR_SLOT_IDS,
-                        batch_ptr: s + scratch::SCALAR_BATCH,
-                    },
-                    true,
-                )?;
-                self.push_k(
-                    NcKernelId::MbGdpRecurSnap,
-                    [8, 24, NC_MTP_SLOTS as u32],
-                    [256, 1, 1],
-                    &PNcMbGdpRecurSnap {
-                        y: s + scratch::MIX_Y,
-                        qkvgbd: s + scratch::MIX_QKVGBD,
-                        state_s_base: st_base + GDP_STATE_S_OFF,
-                        slot_stride: GDP_TOTAL_STATE_BYTES,
-                        snap_s_base: snap_base + GDP_STATE_S_OFF,
-                        snap_stride: GDP_TOTAL_STATE_BYTES,
-                        slot_ids_ptr: s + scratch::SCALAR_SLOT_IDS,
-                        batch_ptr: s + scratch::SCALAR_BATCH,
-                    },
-                    true,
-                )?;
-            } else if multi_slot {
+                if multi_slot {
                     self.push_k(
                         NcKernelId::MbDsaStoreFp8,
                         [max_b, 1, 1],
@@ -2156,45 +2118,7 @@ impl NemoChonkEngine {
                     HIDDEN_SIZE as u32,
                     false,
                 )?;
-                if multi_slot && snap_gdp {
-                let snap_base = self.gdp_snap_va + (b.mixer_idx as u64) * GDP_LAYER_STATE_BYTES;
-                self.push_k(
-                    NcKernelId::MbGdpConvSiluSnap,
-                    [42, NC_MTP_SLOTS as u32, 1],
-                    [128, 1, 1],
-                    &PNcMbGdpConvSiluSnap {
-                        qkvgbd: s + scratch::MIX_QKVGBD,
-                        conv_q_w: w + b.q_conv1d,
-                        conv_k_w: w + b.k_conv1d,
-                        conv_v_w: w + b.v_conv1d,
-                        a_log: w + b.a_log,
-                        dt_bias: w + b.dt_bias,
-                        state_base: st_base,
-                        slot_stride: GDP_TOTAL_STATE_BYTES,
-                        snap_base,
-                        snap_stride: GDP_TOTAL_STATE_BYTES,
-                        slot_ids_ptr: s + scratch::SCALAR_SLOT_IDS,
-                        batch_ptr: s + scratch::SCALAR_BATCH,
-                    },
-                    true,
-                )?;
-                self.push_k(
-                    NcKernelId::MbGdpRecurSnap,
-                    [8, 24, NC_MTP_SLOTS as u32],
-                    [256, 1, 1],
-                    &PNcMbGdpRecurSnap {
-                        y: s + scratch::MIX_Y,
-                        qkvgbd: s + scratch::MIX_QKVGBD,
-                        state_s_base: st_base + GDP_STATE_S_OFF,
-                        slot_stride: GDP_TOTAL_STATE_BYTES,
-                        snap_s_base: snap_base + GDP_STATE_S_OFF,
-                        snap_stride: GDP_TOTAL_STATE_BYTES,
-                        slot_ids_ptr: s + scratch::SCALAR_SLOT_IDS,
-                        batch_ptr: s + scratch::SCALAR_BATCH,
-                    },
-                    true,
-                )?;
-            } else if multi_slot {
+                if multi_slot {
                     self.push_k(
                         NcKernelId::MbDsaStoreFp8,
                         [max_b, 1, 1],
@@ -2241,45 +2165,7 @@ impl NemoChonkEngine {
             } else {
                 MQA_SPLITS_DECODE
             };
-            if multi_slot && snap_gdp {
-                let snap_base = self.gdp_snap_va + (b.mixer_idx as u64) * GDP_LAYER_STATE_BYTES;
-                self.push_k(
-                    NcKernelId::MbGdpConvSiluSnap,
-                    [42, NC_MTP_SLOTS as u32, 1],
-                    [128, 1, 1],
-                    &PNcMbGdpConvSiluSnap {
-                        qkvgbd: s + scratch::MIX_QKVGBD,
-                        conv_q_w: w + b.q_conv1d,
-                        conv_k_w: w + b.k_conv1d,
-                        conv_v_w: w + b.v_conv1d,
-                        a_log: w + b.a_log,
-                        dt_bias: w + b.dt_bias,
-                        state_base: st_base,
-                        slot_stride: GDP_TOTAL_STATE_BYTES,
-                        snap_base,
-                        snap_stride: GDP_TOTAL_STATE_BYTES,
-                        slot_ids_ptr: s + scratch::SCALAR_SLOT_IDS,
-                        batch_ptr: s + scratch::SCALAR_BATCH,
-                    },
-                    true,
-                )?;
-                self.push_k(
-                    NcKernelId::MbGdpRecurSnap,
-                    [8, 24, NC_MTP_SLOTS as u32],
-                    [256, 1, 1],
-                    &PNcMbGdpRecurSnap {
-                        y: s + scratch::MIX_Y,
-                        qkvgbd: s + scratch::MIX_QKVGBD,
-                        state_s_base: st_base + GDP_STATE_S_OFF,
-                        slot_stride: GDP_TOTAL_STATE_BYTES,
-                        snap_s_base: snap_base + GDP_STATE_S_OFF,
-                        snap_stride: GDP_TOTAL_STATE_BYTES,
-                        slot_ids_ptr: s + scratch::SCALAR_SLOT_IDS,
-                        batch_ptr: s + scratch::SCALAR_BATCH,
-                    },
-                    true,
-                )?;
-            } else if multi_slot {
+            if multi_slot {
                 self.push_k(
                     NcKernelId::MbDsaIndexScore,
                     [128, max_b, 1],
