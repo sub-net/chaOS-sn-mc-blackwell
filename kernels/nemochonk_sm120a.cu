@@ -7521,3 +7521,156 @@ extern "C" __global__ void __launch_bounds__(512, 1) k_nc_lm_head_screen2_i8(
         out_toks_ptr[s_idx] = bi;
     }
 }
+
+// ---------------------------------------------------------------------------
+// [78] k_nc_mb_gdp_conv_silu_snap: grid=(42, 4, 1), block=128
+//      Multi-slot depth-4 speculative verify conv1d + SiLU + per-token snapshot.
+//      `L = (*batch_ptr) >> 2` active lanes (`1..=4`); lane `b = blockIdx.y` runs
+//      4 sequential tokens `row = b*4 + 0..3` on `slot_ids[b*4]` and writes post-step
+//      conv snapshots into `snap_base + row * snap_stride`.
+// ---------------------------------------------------------------------------
+extern "C" __global__ void k_nc_mb_gdp_conv_silu_snap(
+    float* __restrict__ qkvgbd,
+    const float* __restrict__ conv_q_w,
+    const float* __restrict__ conv_k_w,
+    const float* __restrict__ conv_v_w,
+    const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias,
+    uint8_t* __restrict__ state_base,
+    uint64_t slot_stride,
+    uint8_t* __restrict__ snap_base,
+    uint64_t snap_stride,
+    const uint32_t* __restrict__ slot_ids_ptr,
+    const uint32_t* __restrict__ batch_ptr
+) {
+    nc_pdl_wait();
+    const uint32_t lane_idx = blockIdx.y;
+    const uint32_t L = (*batch_ptr) >> 2;
+    if (lane_idx >= L) return;
+    const int head = (int)(blockIdx.x * 4u + (threadIdx.x >> 5));
+    const int lane = (int)(threadIdx.x & 31u);
+    if (head >= 168) return;
+
+    const uint32_t sid = slot_ids_ptr[lane_idx * 4u];
+    uint8_t* st = state_base + (uint64_t)sid * slot_stride;
+    float* hist_q = reinterpret_cast<float*>(st + NC_GDP_CONV_Q_OFF);
+    float* hist_k = reinterpret_cast<float*>(st + NC_GDP_CONV_K_OFF);
+    float* hist_v = reinterpret_cast<float*>(st + NC_GDP_CONV_V_OFF);
+
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        const uint32_t row_idx = lane_idx * 4u + r;
+        uint8_t* sp = snap_base + (uint64_t)row_idx * snap_stride;
+        float* row = qkvgbd + (size_t)row_idx * NC_GDP_QKVGBD;
+        if (head < 24) {
+            nc_convolve_head_snap<3072, 128>(head, lane, row + 0, hist_q, reinterpret_cast<float*>(sp + NC_GDP_CONV_Q_OFF), conv_q_w);
+            if (lane == 0) {
+                const float dt = nc_ld_f32_cg(row + 18504 + head) + dt_bias[head];
+                const float spv = (dt > 20.0f) ? dt : log1pf(__expf(dt));
+                row[18504 + head] = __expf(-__expf(a_log[head]) * spv);
+            }
+        } else if (head < 96) {
+            const int kh = head - 24;
+            nc_convolve_head_snap<9216, 128>(kh, lane, row + 3072, hist_k, reinterpret_cast<float*>(sp + NC_GDP_CONV_K_OFF), conv_k_w);
+            if (lane == 0) row[18432 + kh] = nc_sigmoid(nc_ld_f32_cg(row + 18432 + kh));
+        } else {
+            const int vh = head - 96;
+            nc_convolve_head_snap<4608, 64>(vh, lane, row + 12288, hist_v, reinterpret_cast<float*>(sp + NC_GDP_CONV_V_OFF), conv_v_w);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// [79] k_nc_mb_gdp_recur_snap: grid=(8, 24, 4), block=256
+//      Multi-slot depth-4 speculative verify rank-3 GDP recurrence + per-token S snapshot.
+//      Uses L2-coherent `nc_ld_f32_cg` on `qkvgbd` across the PDL edge from conv_silu_snap.
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(256, 4) k_nc_mb_gdp_recur_snap(
+    float* __restrict__ y,
+    const float* qkvgbd,
+    uint8_t* __restrict__ state_s_base,
+    uint64_t slot_stride,
+    uint8_t* __restrict__ snap_s_base,
+    uint64_t snap_stride,
+    const uint32_t* __restrict__ slot_ids_ptr,
+    const uint32_t* __restrict__ batch_ptr
+) {
+    nc_pdl_wait();
+    const uint32_t lane_idx = blockIdx.z;
+    const uint32_t L = (*batch_ptr) >> 2;
+    if (lane_idx >= L) return;
+
+    __shared__ float sm_q[128];
+    __shared__ float sm_k[3][128];
+    __shared__ float sm_v[3][8];
+    __shared__ float sm_beta[3];
+    __shared__ float sm_g;
+
+    const int h = (int)blockIdx.y;
+    const int vc_base = (int)(blockIdx.x * 8u);
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int vc = vc_base + warp;
+
+    const uint32_t sid = slot_ids_ptr[lane_idx * 4u];
+    const size_t row_off = ((size_t)h * 64 + vc) * 128;
+    float* s_row = reinterpret_cast<float*>(state_s_base + (uint64_t)sid * slot_stride) + row_off;
+    float s[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) s[i] = s_row[lane + i * 32];
+
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        const uint32_t row_idx = lane_idx * 4u + r;
+        const float* row = qkvgbd + (size_t)row_idx * NC_GDP_QKVGBD;
+        if (tid < 128) {
+            sm_q[tid] = nc_ld_f32_cg(row + h * 128 + tid);
+            sm_k[0][tid] = nc_ld_f32_cg(row + 3072 + (h * 3 + 0) * 128 + tid);
+        } else {
+            const int u = tid - 128;
+            sm_k[1][u] = nc_ld_f32_cg(row + 3072 + (h * 3 + 1) * 128 + u);
+            sm_k[2][u] = nc_ld_f32_cg(row + 3072 + (h * 3 + 2) * 128 + u);
+        }
+        if (tid < 24) {
+            const int stp = tid >> 3;
+            const int c = tid & 7;
+            sm_v[stp][c] = nc_ld_f32_cg(row + 12288 + (h * 3 + stp) * 64 + vc_base + c);
+        }
+        if (tid < 3) sm_beta[tid] = nc_ld_f32_cg(row + 18432 + h * 3 + tid);
+        if (tid == 0) sm_g = nc_ld_f32_cg(row + 18504 + h);
+        __syncthreads();
+
+        const float g = sm_g;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) s[i] *= g;
+#pragma unroll
+        for (int step = 0; step < 3; ++step) {
+            float kv[4];
+            float pred = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                kv[i] = sm_k[step][lane + i * 32];
+                pred = fmaf(s[i], kv[i], pred);
+            }
+            const float delta = (sm_v[step][warp] - nc_warp_sum(pred)) * sm_beta[step];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) s[i] = fmaf(delta, kv[i], s[i]);
+        }
+
+        float* snap_row = reinterpret_cast<float*>(snap_s_base + (uint64_t)row_idx * snap_stride) + row_off;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) snap_row[lane + i * 32] = s[i];
+
+        float out_v = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) out_v = fmaf(s[i], sm_q[lane + i * 32], out_v);
+        out_v = nc_warp_sum(out_v) * 0.08838834764831845f;
+        if (lane == 0) {
+            const float gt = nc_ld_f32_cg(row + 16896 + h * 64 + vc);
+            y[((size_t)row_idx * 24 + h) * 64 + vc] = out_v * gt * nc_sigmoid(gt);
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int i = 0; i < 4; ++i) s_row[lane + i * 32] = s[i];
+}

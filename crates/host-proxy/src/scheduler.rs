@@ -1386,6 +1386,33 @@ impl Scheduler {
             lanes.push((aj.slot_id, aj.prev2, aj.prev1, last_tok));
         }
 
+        // NemoChonk multi-slot depth-4 MTP speculative decoding (`2 <= L <= 4`, slots 0..3).
+        let can_mb_nc_spec = self.model.engine_kind() == inference::ipc::EngineKind::NemoChonk
+            && selected.len() >= 2
+            && selected.len() <= 4
+            && selected.iter().all(|&idx| {
+                let aj = &self.active[idx];
+                let rem = aj.job.max_tokens.saturating_sub(aj.comp_tokens) as usize;
+                let cur_len = aj.job.prompt_tokens.len() + (aj.comp_tokens as usize);
+                let head = aj.slot_max_seq.saturating_sub(cur_len + 1);
+                aj.slot_id < 4 && rem >= 4 && head >= 4
+            });
+        if can_mb_nc_spec {
+            if let Ok((lane_results, dt_ns)) = self.client.step_nc_mb_spec4(&lanes) {
+                let per_lane_ns = dt_ns / (selected.len() as u64).max(1);
+                let mut outcomes = vec![None; self.active.len()];
+                for (bi, &idx) in selected.iter().enumerate() {
+                    let (ref toks, np2, np1) = lane_results[bi];
+                    let anchor_tok = lanes[bi].3;
+                    outcomes[idx] = self.active[idx].apply_spec_tokens(
+                        anchor_tok, toks, np2, np1, per_lane_ns, self.host_draft_enabled,
+                    );
+                }
+                self.finish_and_retain(&outcomes);
+                return;
+            }
+        }
+
         match self.client.step_multi_batch(&self.model, &lanes, step_use_t1) {
             Ok((out_toks, dt_ns)) => {
                 self.curvek_mb.observe_step_us(lanes.len(), 1, (dt_ns as f32) * 1e-3);

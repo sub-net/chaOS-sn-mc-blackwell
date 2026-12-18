@@ -21,8 +21,8 @@ pub const FLAG_I8_LM_HEAD: u32 = 1 << 1;
 pub const FLAG_NATIVE_MXFP8: u32 = 1 << 2;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
-pub const KERNEL_VERSION: u32 = 17;
-pub const NUM_KERNELS: usize = 78;
+pub const KERNEL_VERSION: u32 = 18;
+pub const NUM_KERNELS: usize = 80;
 
 pub const HIDDEN_SIZE: usize = 3072;
 pub const VOCAB_SIZE: usize = 262_144;
@@ -354,6 +354,8 @@ pub enum NcKernelId {
     LmHeadScreen1Q2 = 75,
     LmHeadScreen1Q2Multi = 76,
     LmHeadScreen2I8 = 77,
+    MbGdpConvSiluSnap = 78,
+    MbGdpRecurSnap = 79,
 }
 
 impl NcKernelId {
@@ -1298,6 +1300,36 @@ pub struct PNcLmHeadScreen2I8 {
     pub inv_temp_ptr: u64,
     pub seed_ptr: u64,
     pub pos_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcMbGdpConvSiluSnap {
+    pub qkvgbd: u64,
+    pub conv_q_w: u64,
+    pub conv_k_w: u64,
+    pub conv_v_w: u64,
+    pub a_log: u64,
+    pub dt_bias: u64,
+    pub state_base: u64,
+    pub slot_stride: u64,
+    pub snap_base: u64,
+    pub snap_stride: u64,
+    pub slot_ids_ptr: u64,
+    pub batch_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcMbGdpRecurSnap {
+    pub y: u64,
+    pub qkvgbd: u64,
+    pub state_s_base: u64,
+    pub slot_stride: u64,
+    pub snap_s_base: u64,
+    pub snap_stride: u64,
+    pub slot_ids_ptr: u64,
+    pub batch_ptr: u64,
 }
 
 #[cfg(test)]

@@ -34,6 +34,7 @@ pub const STEP_MODE_HIDRAFT_EXPORT: u32 = 26;
 pub const STEP_MODE_HIDRAFT_INSTALL: u32 = 27;
 pub const STEP_MODE_EMBED_UPLOAD: u32 = 28;
 pub const STEP_MODE_NC_SPEC4: u32 = 29;
+pub const STEP_MODE_NC_MB_SPEC4: u32 = 30;
 
 /// Engine architecture booted inside the Ring-0 unikernel.
 #[repr(u32)]

@@ -564,6 +564,19 @@ impl ActiveEngine {
         }
     }
 
+    pub fn step_nc_mb_spec4(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        lane_slots: &[u32],
+        anchors: &[u32],
+    ) -> Result<([u8; 4], [u32; 16], u64), ExecError> {
+        match self {
+            Self::Qwen4(_) => Err(ExecError::MissingStaticInfo),
+            Self::NemoChonk(e) => e.step_nc_mb_spec4(bar0, bar1, lane_slots, anchors),
+        }
+    }
+
     pub fn stage_vis_patches(
         &mut self,
         bar0: &MmioRegion,

@@ -1670,6 +1670,48 @@ fn ipc_poll_loop(
                                     }
                                 }
                             }
+                            inference::ipc::STEP_MODE_NC_MB_SPEC4 => {
+                                let l_cnt = (arg0 as usize).min(4);
+                                if l_cnt >= 2 && p.len() >= 12 + l_cnt * 4 {
+                                    let packed = u32::from_le_bytes(p[8..12].try_into().unwrap());
+                                    let mut lane_slots = [0u32; 4];
+                                    let mut anchors = [0u32; 4];
+                                    for li in 0..l_cnt {
+                                        lane_slots[li] = (packed >> (li * 8)) & 0xFF;
+                                        let off = 12 + li * 4;
+                                        anchors[li] = u32::from_le_bytes(p[off..off + 4].try_into().unwrap());
+                                    }
+                                    match eng.step_nc_mb_spec4(
+                                        bar0,
+                                        bar1.as_ref(),
+                                        &lane_slots[..l_cnt],
+                                        &anchors[..l_cnt],
+                                    ) {
+                                        Ok((accepts, toks, gpu_ns)) => {
+                                            if let Some(bulk) = shm_bulk_slice_mut(shm, 64) {
+                                                for i in 0..16 {
+                                                    bulk[i * 4..i * 4 + 4]
+                                                        .copy_from_slice(&toks[i].to_le_bytes());
+                                                }
+                                                let mut out = [0u8; 12];
+                                                out[0..4].copy_from_slice(&accepts);
+                                                out[4..12].copy_from_slice(&gpu_ns.to_le_bytes());
+                                                push_reply(
+                                                    shm,
+                                                    Message::new(MsgType::OutputToken, msg.seq, &out),
+                                                );
+                                            } else {
+                                                send_error(shm, msg.seq, 54);
+                                            }
+                                        }
+                                        Err(_) => {
+                                            send_error(shm, msg.seq, 55);
+                                        }
+                                    }
+                                } else {
+                                    send_error(shm, msg.seq, 56);
+                                }
+                            }
                             inference::ipc::STEP_MODE_VIS_STAGE => {
                                 let len = arg0 as usize;
                                 let byte_off = if p.len() >= 12 {
