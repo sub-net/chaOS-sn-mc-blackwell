@@ -68,12 +68,6 @@ const fn sm_aligned_matvec_grid(n_out: u32) -> u32 {
 }
 
 #[inline]
-const fn mxfp8_matrix_bytes(n_out: usize, k_in: usize) -> u64 {
-    let raw = (n_out as u64) * ((k_in as u64) + ((k_in / 32) as u64));
-    (raw + 255) & !255
-}
-
-#[inline]
 const fn nvfp4_matrix_bytes(n_out: usize, k_in: usize) -> u64 {
     let raw = (n_out as u64) * (((k_in / 2) as u64) + ((k_in / 16) as u64));
     (raw + 255) & !255
@@ -164,12 +158,14 @@ pub struct NemoChonkEngine {
     block_ffn_w1_nvfp4: [u64; NUM_BLOCKS],
     block_ffn_w2_nvfp4: [u64; NUM_BLOCKS],
     block_down_nvfp4: [u64; NUM_BLOCKS],
-    block_up_mxfp8: [u64; NUM_BLOCKS],
+    block_up_nvfp4: [u64; NUM_BLOCKS],
     mtp_linear_nvfp4: u64,
     mtp_wqkv_nvfp4: u64,
     mtp_wo_nvfp4: u64,
     mtp_w1_nvfp4: u64,
     mtp_w2_nvfp4: u64,
+    mtp_down_nvfp4: u64,
+    mtp_up_nvfp4: u64,
     lm_head_q2_va: u64,
     lm_head_q2_scales_va: u64,
     embed_va: u64,
@@ -304,12 +300,14 @@ impl NemoChonkEngine {
             block_ffn_w1_nvfp4: [0u64; NUM_BLOCKS],
             block_ffn_w2_nvfp4: [0u64; NUM_BLOCKS],
             block_down_nvfp4: [0u64; NUM_BLOCKS],
-            block_up_mxfp8: [0u64; NUM_BLOCKS],
+            block_up_nvfp4: [0u64; NUM_BLOCKS],
             mtp_linear_nvfp4: 0,
             mtp_wqkv_nvfp4: 0,
             mtp_wo_nvfp4: 0,
             mtp_w1_nvfp4: 0,
             mtp_w2_nvfp4: 0,
+            mtp_down_nvfp4: 0,
+            mtp_up_nvfp4: 0,
             lm_head_q2_va: 0,
             lm_head_q2_scales_va: 0,
             embed_va: 0,
@@ -908,8 +906,9 @@ impl NemoChonkEngine {
             let (_, weights_va) =
                 self.rt.alloc_vram_mapped_deferred(bar0, w_bytes, 2 * 1024 * 1024)?;
 
-            // Allocate boot-quantized NVFP4 (block-16 UE4M3) shadows for 32 GDP Q/K/V/Gate + wo
-            // (~1,104 MiB) + 28 MoE shared FFN w1/w2 (~396 MiB) + MXFP8 MoE up_proj (68 MiB).
+            // Allocate boot-quantized NVFP4 (block-16 UE4M3) shadows for 32 GDP Q/K/V/Gate + wo,
+            // 8 DSA w_qkv + wo, 4 Dense FFN w1/w2, 28 MoE shared FFN w1/w2 + down_proj + up_proj,
+            // and 7 MTP projections.
             let mut boot_off = 0u64;
             let mut wq_offs = [0u64; NUM_BLOCKS];
             let mut wo_offs = [0u64; NUM_BLOCKS];
@@ -924,6 +923,11 @@ impl NemoChonkEngine {
                     boot_off += nvfp4_matrix_bytes(GDP_QKV_GATE_DIM, HIDDEN_SIZE);
                     wo_offs[bi] = boot_off;
                     boot_off += nvfp4_matrix_bytes(HIDDEN_SIZE, 1536);
+                } else if b.mixer_kind == MIXER_DSA {
+                    wq_offs[bi] = boot_off;
+                    boot_off += nvfp4_matrix_bytes(DSA_QKV_DIM, HIDDEN_SIZE);
+                    wo_offs[bi] = boot_off;
+                    boot_off += nvfp4_matrix_bytes(HIDDEN_SIZE, 4096);
                 }
                 if b.ffn_kind == FFN_DENSE {
                     ffn_w1_offs[bi] = boot_off;
@@ -938,7 +942,7 @@ impl NemoChonkEngine {
                     down_offs[bi] = boot_off;
                     boot_off += nvfp4_matrix_bytes(EXPERT_LATENT, HIDDEN_SIZE);
                     up_offs[bi] = boot_off;
-                    boot_off += mxfp8_matrix_bytes(HIDDEN_SIZE, EXPERT_LATENT);
+                    boot_off += nvfp4_matrix_bytes(HIDDEN_SIZE, EXPERT_LATENT);
                 }
             }
             let has_mtp = hdr.has_mtp();
@@ -947,6 +951,8 @@ impl NemoChonkEngine {
             let mut mtp_wo_off = 0u64;
             let mut mtp_w1_off = 0u64;
             let mut mtp_w2_off = 0u64;
+            let mut mtp_down_off = 0u64;
+            let mut mtp_up_off = 0u64;
             if has_mtp {
                 mtp_lin_off = boot_off;
                 boot_off += nvfp4_matrix_bytes(HIDDEN_SIZE, 2 * HIDDEN_SIZE);
@@ -958,12 +964,16 @@ impl NemoChonkEngine {
                 boot_off += nvfp4_matrix_bytes(EXPERT_INTER, HIDDEN_SIZE);
                 mtp_w2_off = boot_off;
                 boot_off += nvfp4_matrix_bytes(HIDDEN_SIZE, EXPERT_INTER);
+                mtp_down_off = boot_off;
+                boot_off += nvfp4_matrix_bytes(EXPERT_LATENT, HIDDEN_SIZE);
+                mtp_up_off = boot_off;
+                boot_off += nvfp4_matrix_bytes(HIDDEN_SIZE, EXPERT_LATENT);
             }
             let (_, boot_mxfp8_va) =
                 self.rt.alloc_vram_mapped_deferred(bar0, boot_off, 2 * 1024 * 1024)?;
             for bi in 0..NUM_BLOCKS {
                 let b = &hdr.blocks[bi];
-                if b.mixer_kind == MIXER_GDP {
+                if b.mixer_kind == MIXER_GDP || b.mixer_kind == MIXER_DSA {
                     self.block_wq_nvfp4[bi] = boot_mxfp8_va + wq_offs[bi];
                     self.block_wo_nvfp4[bi] = boot_mxfp8_va + wo_offs[bi];
                 }
@@ -974,7 +984,7 @@ impl NemoChonkEngine {
                     self.block_ffn_w1_nvfp4[bi] = boot_mxfp8_va + ffn_w1_offs[bi];
                     self.block_ffn_w2_nvfp4[bi] = boot_mxfp8_va + ffn_w2_offs[bi];
                     self.block_down_nvfp4[bi] = boot_mxfp8_va + down_offs[bi];
-                    self.block_up_mxfp8[bi] = boot_mxfp8_va + up_offs[bi];
+                    self.block_up_nvfp4[bi] = boot_mxfp8_va + up_offs[bi];
                 }
             }
             if has_mtp {
@@ -983,6 +993,8 @@ impl NemoChonkEngine {
                 self.mtp_wo_nvfp4 = boot_mxfp8_va + mtp_wo_off;
                 self.mtp_w1_nvfp4 = boot_mxfp8_va + mtp_w1_off;
                 self.mtp_w2_nvfp4 = boot_mxfp8_va + mtp_w2_off;
+                self.mtp_down_nvfp4 = boot_mxfp8_va + mtp_down_off;
+                self.mtp_up_nvfp4 = boot_mxfp8_va + mtp_up_off;
             }
             self.boot_mxfp8_va = boot_mxfp8_va;
 
@@ -1926,14 +1938,14 @@ impl NemoChonkEngine {
             debug_assert_eq!(b.mixer_kind, MIXER_DSA);
             let (kv_base, ik_base, ik_sc_base) = self.dsa_layer_bases_slot0(b.mixer_idx);
             if lin_mode == LinearMode::Gemm {
-                // Wave A1 (3-way parallel): QuantMxfp8(X_BUF) // idx_wk(X_BUF->IDX_KW) // idx_q_norm(X_BUF->IDX_TMP)
+                // Wave A1 (3-way parallel): QuantNvfp4(X_BUF) // idx_wk(X_BUF->IDX_KW) // idx_q_norm(X_BUF->IDX_TMP)
                 self.push_k(
-                    NcKernelId::QuantMxfp8,
+                    NcKernelId::QuantNvfp4,
                     [(HIDDEN_SIZE as u32).div_ceil(128), max_b, 1],
                     [128, 1, 1],
-                    &PNcQuantMxfp8 {
-                        out_data: s + scratch::X_MXFP8_DATA,
-                        out_scales: s + scratch::X_MXFP8_SCALES,
+                    &PNcQuantMxfp4 {
+                        out_data: s + scratch::X_MXFP4_DATA,
+                        out_scales: s + scratch::X_MXFP4_SCALES,
                         x: s + scratch::X_BUF,
                         batch_ptr: s + scratch::SCALAR_BATCH,
                         k_in: HIDDEN_SIZE as u32,
@@ -1968,16 +1980,16 @@ impl NemoChonkEngine {
                     },
                     true,
                 )?;
-                // Wave A2 (2-way parallel): Mxfp8Gemm(w_qkv) // idx_k_norm(IDX_KW->IDX_IK)
-                self.push_mxfp8_linear_act_w(
+                // Wave A2 (2-way parallel): Nvfp4Gemm(w_qkv) // idx_k_norm(IDX_KW->IDX_IK)
+                self.push_nvfp4_linear(
                     lin_mode,
                     max_b,
                     s + scratch::MIX_QKVGBD,
                     s + scratch::X_BUF,
-                    w + b.wq,
+                    self.block_wq_nvfp4[bi],
                     DSA_QKV_DIM as u32,
                     HIDDEN_SIZE as u32,
-                    false,
+                    0,
                     false,
                     false,
                 )?;
@@ -2061,69 +2073,154 @@ impl NemoChonkEngine {
                     false,
                 )?;
             } else {
-                // Decode1 / Multi4: 5 serial pre-attention kernels -> 2 parallel waves!
-                // Wave A: idx_wk(X_BUF->IDX_KW) // idx_q_norm(X_BUF->IDX_TMP) // w_qkv(X_BUF->MIX_QKVGBD)
-                self.push_bf16_linear_w(
-                    lin_mode,
-                    max_b,
-                    s + scratch::IDX_KW,
-                    s + scratch::X_BUF,
-                    w + b.idx_wk,
-                    DSA_IDX_KW_DIM as u32,
-                    HIDDEN_SIZE as u32,
-                    false,
-                )?;
-                self.push_k(
-                    NcKernelId::LayerNorm,
-                    [max_b, 1, 1],
-                    [128, 1, 1],
-                    &PNcLayerNorm {
-                        out: s + scratch::IDX_TMP,
-                        x: s + scratch::X_BUF,
-                        w: w + b.idx_q_norm_w,
-                        b: w + b.idx_q_norm_b,
-                        batch_ptr: s + scratch::SCALAR_BATCH,
-                        dim: HIDDEN_SIZE as u32,
-                        x_stride: HIDDEN_SIZE as u32,
-                    },
-                    false,
-                )?;
-                self.push_mxfp8_linear(
-                    lin_mode,
-                    max_b,
-                    s + scratch::MIX_QKVGBD,
-                    s + scratch::X_BUF,
-                    w + b.wq,
-                    DSA_QKV_DIM as u32,
-                    HIDDEN_SIZE as u32,
-                    false,
-                )?;
-                // Wave B: idx_k_norm(IDX_KW->IDX_IK) // idx_wq_b(IDX_TMP->IDX_IQ)
-                self.push_k(
-                    NcKernelId::LayerNorm,
-                    [max_b, 1, 1],
-                    [128, 1, 1],
-                    &PNcLayerNorm {
-                        out: s + scratch::IDX_IK,
-                        x: s + scratch::IDX_KW,
-                        w: w + b.idx_k_norm_w,
-                        b: w + b.idx_k_norm_b,
-                        batch_ptr: s + scratch::SCALAR_BATCH,
-                        dim: 128,
-                        x_stride: DSA_IDX_KW_DIM as u32,
-                    },
-                    false,
-                )?;
-                self.push_mxfp8_linear(
-                    lin_mode,
-                    max_b,
-                    s + scratch::IDX_IQ,
-                    s + scratch::IDX_TMP,
-                    w + b.idx_wq_b,
-                    512,
-                    HIDDEN_SIZE as u32,
-                    false,
-                )?;
+                // Decode1 / Multi4: 5 serial pre-attention kernels -> 2 parallel waves (NVFP4 w_qkv)!
+                if lin_mode == LinearMode::Decode1 {
+                    // Wave A: idx_wk(X_BUF->IDX_KW) // idx_q_norm(X_BUF->IDX_TMP) // w_qkv(NVFP4)
+                    self.push_bf16_linear_w(
+                        lin_mode,
+                        max_b,
+                        s + scratch::IDX_KW,
+                        s + scratch::X_BUF,
+                        w + b.idx_wk,
+                        DSA_IDX_KW_DIM as u32,
+                        HIDDEN_SIZE as u32,
+                        false,
+                    )?;
+                    self.push_k(
+                        NcKernelId::LayerNorm,
+                        [max_b, 1, 1],
+                        [128, 1, 1],
+                        &PNcLayerNorm {
+                            out: s + scratch::IDX_TMP,
+                            x: s + scratch::X_BUF,
+                            w: w + b.idx_q_norm_w,
+                            b: w + b.idx_q_norm_b,
+                            batch_ptr: s + scratch::SCALAR_BATCH,
+                            dim: HIDDEN_SIZE as u32,
+                            x_stride: HIDDEN_SIZE as u32,
+                        },
+                        false,
+                    )?;
+                    self.push_nvfp4_linear(
+                        lin_mode,
+                        max_b,
+                        s + scratch::MIX_QKVGBD,
+                        s + scratch::X_BUF,
+                        self.block_wq_nvfp4[bi],
+                        DSA_QKV_DIM as u32,
+                        HIDDEN_SIZE as u32,
+                        0,
+                        false,
+                        true,
+                    )?;
+                    // Wave B: idx_k_norm(IDX_KW->IDX_IK) // idx_wq_b(IDX_TMP->IDX_IQ)
+                    self.push_k(
+                        NcKernelId::LayerNorm,
+                        [max_b, 1, 1],
+                        [128, 1, 1],
+                        &PNcLayerNorm {
+                            out: s + scratch::IDX_IK,
+                            x: s + scratch::IDX_KW,
+                            w: w + b.idx_k_norm_w,
+                            b: w + b.idx_k_norm_b,
+                            batch_ptr: s + scratch::SCALAR_BATCH,
+                            dim: 128,
+                            x_stride: DSA_IDX_KW_DIM as u32,
+                        },
+                        false,
+                    )?;
+                    self.push_mxfp8_linear(
+                        lin_mode,
+                        max_b,
+                        s + scratch::IDX_IQ,
+                        s + scratch::IDX_TMP,
+                        w + b.idx_wq_b,
+                        512,
+                        HIDDEN_SIZE as u32,
+                        false,
+                    )?;
+                } else {
+                    // Multi4: Wave A1 = QuantNvfp4(X_BUF) // idx_wk // idx_q_norm
+                    self.push_k(
+                        NcKernelId::QuantNvfp4,
+                        [(HIDDEN_SIZE as u32).div_ceil(128), max_b, 1],
+                        [128, 1, 1],
+                        &PNcQuantMxfp4 {
+                            out_data: s + scratch::X_MXFP4_DATA,
+                            out_scales: s + scratch::X_MXFP4_SCALES,
+                            x: s + scratch::X_BUF,
+                            batch_ptr: s + scratch::SCALAR_BATCH,
+                            k_in: HIDDEN_SIZE as u32,
+                            x_stride: HIDDEN_SIZE as u32,
+                            x_col_off: 0,
+                            _pad: 0,
+                        },
+                        false,
+                    )?;
+                    self.push_bf16_linear_w(
+                        lin_mode,
+                        max_b,
+                        s + scratch::IDX_KW,
+                        s + scratch::X_BUF,
+                        w + b.idx_wk,
+                        DSA_IDX_KW_DIM as u32,
+                        HIDDEN_SIZE as u32,
+                        false,
+                    )?;
+                    self.push_k(
+                        NcKernelId::LayerNorm,
+                        [max_b, 1, 1],
+                        [128, 1, 1],
+                        &PNcLayerNorm {
+                            out: s + scratch::IDX_TMP,
+                            x: s + scratch::X_BUF,
+                            w: w + b.idx_q_norm_w,
+                            b: w + b.idx_q_norm_b,
+                            batch_ptr: s + scratch::SCALAR_BATCH,
+                            dim: HIDDEN_SIZE as u32,
+                            x_stride: HIDDEN_SIZE as u32,
+                        },
+                        true,
+                    )?;
+                    // Wave A2: Nvfp4GemmN32(w_qkv) // idx_k_norm // idx_wq_b
+                    self.push_nvfp4_linear(
+                        lin_mode,
+                        max_b,
+                        s + scratch::MIX_QKVGBD,
+                        s + scratch::X_BUF,
+                        self.block_wq_nvfp4[bi],
+                        DSA_QKV_DIM as u32,
+                        HIDDEN_SIZE as u32,
+                        0,
+                        false,
+                        false,
+                    )?;
+                    self.push_k(
+                        NcKernelId::LayerNorm,
+                        [max_b, 1, 1],
+                        [128, 1, 1],
+                        &PNcLayerNorm {
+                            out: s + scratch::IDX_IK,
+                            x: s + scratch::IDX_KW,
+                            w: w + b.idx_k_norm_w,
+                            b: w + b.idx_k_norm_b,
+                            batch_ptr: s + scratch::SCALAR_BATCH,
+                            dim: 128,
+                            x_stride: DSA_IDX_KW_DIM as u32,
+                        },
+                        false,
+                    )?;
+                    self.push_mxfp8_linear(
+                        lin_mode,
+                        max_b,
+                        s + scratch::IDX_IQ,
+                        s + scratch::IDX_TMP,
+                        w + b.idx_wq_b,
+                        512,
+                        HIDDEN_SIZE as u32,
+                        false,
+                    )?;
+                }
                 if multi_slot {
                     self.push_k(
                         NcKernelId::MbDsaStoreFp8,
@@ -2285,14 +2382,16 @@ impl NemoChonkEngine {
                 },
                 true,
             )?;
-            self.push_mxfp8_linear(
+            self.push_nvfp4_linear(
                 lin_mode,
                 max_b,
                 s + scratch::UPDATE_BUF,
                 s + scratch::MIX_Y,
-                w + b.wo,
+                self.block_wo_nvfp4[bi],
                 HIDDEN_SIZE as u32,
                 4096,
+                0,
+                true,
                 true,
             )?;
         }
@@ -2506,19 +2605,21 @@ impl NemoChonkEngine {
                         },
                         true,
                     )?;
-                    self.push_mxfp8_linear(
+                    self.push_nvfp4_linear(
                         lin_mode,
                         max_b,
                         s + scratch::ROUTED_BUF,
                         s + scratch::NORMED_BUF,
-                        self.block_up_mxfp8[bi],
+                        self.block_up_nvfp4[bi],
                         HIDDEN_SIZE as u32,
                         EXPERT_LATENT as u32,
+                        0,
                         false,
+                        true,
                     )?;
                 }
                 LinearMode::Multi4 => {
-                    // Wave 1: WideReadNorm // router_down
+                    // Wave 1: WideReadNorm // QuantNvfp4(SKIP_BUF) // exact BF16 512 router logits
                     self.push_k(
                         NcKernelId::WideReadNorm,
                         [max_b, 1, 1],
@@ -2532,16 +2633,39 @@ impl NemoChonkEngine {
                         },
                         false,
                     )?;
-                    self.push_bf16_linear(
-                        lin_mode,
-                        max_b,
-                        s + scratch::ROUTER_DOWN,
-                        s + scratch::SKIP_BUF,
-                        w + b.router_w,
-                        MOE_ROUTER_DOWN_DIM as u32,
-                        HIDDEN_SIZE as u32,
+                    self.push_k(
+                        NcKernelId::QuantNvfp4,
+                        [(HIDDEN_SIZE as u32).div_ceil(128), max_b, 1],
+                        [128, 1, 1],
+                        &PNcQuantMxfp4 {
+                            out_data: s + scratch::X_MXFP4_DATA,
+                            out_scales: s + scratch::X_MXFP4_SCALES,
+                            x: s + scratch::SKIP_BUF,
+                            batch_ptr: s + scratch::SCALAR_BATCH,
+                            k_in: HIDDEN_SIZE as u32,
+                            x_stride: HIDDEN_SIZE as u32,
+                            x_col_off: 0,
+                            _pad: 0,
+                        },
+                        false,
                     )?;
-                    // Wave 2: MoeRouterTopk10 // QuantNvfp4(X_BUF -> X_MXFP4)
+                    self.push_k(
+                        NcKernelId::Bf16TailStrided,
+                        [(NUM_EXPERTS as u32).div_ceil(8), max_b, 1],
+                        [256, 1, 1],
+                        &PNcBf16TailStrided {
+                            out: s + scratch::ROUTER_DOWN,
+                            x: s + scratch::SKIP_BUF,
+                            w: w + b.router_w,
+                            batch_ptr: s + scratch::SCALAR_BATCH,
+                            n_out: NUM_EXPERTS as u32,
+                            k_in: HIDDEN_SIZE as u32,
+                            out_stride: MOE_ROUTER_DOWN_DIM as u32,
+                            out_col_off: 0,
+                        },
+                        true,
+                    )?;
+                    // Wave 2: MoeRouterTopk10 // NVFP4 down_proj 768 latent rows (out_stride=1280)
                     self.push_k(
                         NcKernelId::MoeRouterTopk10,
                         [max_b, 1, 1],
@@ -2554,6 +2678,35 @@ impl NemoChonkEngine {
                             batch_ptr: s + scratch::SCALAR_BATCH,
                             routed_scale: hdr.routed_scale,
                             _pad: 0,
+                        },
+                        false,
+                    )?;
+                    self.push_nvfp4_linear(
+                        lin_mode,
+                        max_b,
+                        s + scratch::ROUTER_DOWN + ((NUM_EXPERTS as u64) * 4),
+                        s + scratch::SKIP_BUF,
+                        self.block_down_nvfp4[bi],
+                        EXPERT_LATENT as u32,
+                        HIDDEN_SIZE as u32,
+                        MOE_ROUTER_DOWN_DIM as u32,
+                        false,
+                        true,
+                    )?;
+                    // Wave 3: MoeGroupTiles(1 CTA) // QuantNvfp4(X_BUF -> X_MXFP4)
+                    self.push_k(
+                        NcKernelId::MoeGroupTiles,
+                        [1, 1, 1],
+                        [512, 1, 1],
+                        &PNcMoeGroupTiles {
+                            top_ids: s + scratch::TOP_IDS,
+                            csr_offsets: s + scratch::CSR_OFFSETS,
+                            csr_tok: s + scratch::CSR_TOK,
+                            csr_dst: s + scratch::CSR_DST,
+                            tile_meta: s + scratch::CSR_TILE_META,
+                            tile_off: s + scratch::CSR_TILE_OFF,
+                            num_tiles: s + scratch::CSR_NUM_TILES,
+                            batch_ptr: s + scratch::SCALAR_BATCH,
                         },
                         false,
                     )?;
@@ -2573,23 +2726,7 @@ impl NemoChonkEngine {
                         },
                         true,
                     )?;
-                    // Wave 3: MoeGroupTiles(1 CTA) // shared ffn_w1(Nvfp4GemmN32 + relu2)
-                    self.push_k(
-                        NcKernelId::MoeGroupTiles,
-                        [1, 1, 1],
-                        [512, 1, 1],
-                        &PNcMoeGroupTiles {
-                            top_ids: s + scratch::TOP_IDS,
-                            csr_offsets: s + scratch::CSR_OFFSETS,
-                            csr_tok: s + scratch::CSR_TOK,
-                            csr_dst: s + scratch::CSR_DST,
-                            tile_meta: s + scratch::CSR_TILE_META,
-                            tile_off: s + scratch::CSR_TILE_OFF,
-                            num_tiles: s + scratch::CSR_NUM_TILES,
-                            batch_ptr: s + scratch::SCALAR_BATCH,
-                        },
-                        false,
-                    )?;
+                    // Wave 3b: shared ffn_w1(Nvfp4GemmN32 + relu2)
                     self.push_nvfp4_linear_act(
                         lin_mode,
                         max_b,
@@ -2699,15 +2836,17 @@ impl NemoChonkEngine {
                         false,
                         true,
                     )?;
-                    self.push_mxfp8_linear(
+                    self.push_nvfp4_linear(
                         lin_mode,
                         max_b,
                         s + scratch::ROUTED_BUF,
                         s + scratch::NORMED_BUF,
-                        self.block_up_mxfp8[bi],
+                        self.block_up_nvfp4[bi],
                         HIDDEN_SIZE as u32,
                         EXPERT_LATENT as u32,
-                        false,
+                        0,
+                        true,
+                        true,
                     )?;
                 }
                 LinearMode::Gemm => {
@@ -2892,14 +3031,16 @@ impl NemoChonkEngine {
                         false,
                         true,
                     )?;
-                    self.push_mxfp8_linear(
+                    self.push_nvfp4_linear(
                         lin_mode,
                         max_b,
                         s + scratch::ROUTED_BUF,
                         s + scratch::NORMED_BUF,
-                        self.block_up_mxfp8[bi],
+                        self.block_up_nvfp4[bi],
                         HIDDEN_SIZE as u32,
                         EXPERT_LATENT as u32,
+                        0,
+                        true,
                         true,
                     )?;
                 }
@@ -3206,14 +3347,33 @@ impl NemoChonkEngine {
             },
             false,
         )?;
-        self.push_bf16_linear(
+        self.push_k(
+            NcKernelId::Bf16TailStrided,
+            [(NUM_EXPERTS as u32).div_ceil(8), 1, 1],
+            [256, 1, 1],
+            &PNcBf16TailStrided {
+                out: s + scratch::ROUTER_DOWN,
+                x: s + scratch::SKIP_BUF,
+                w: w + mtp.w_router_down,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+                n_out: NUM_EXPERTS as u32,
+                k_in: HIDDEN_SIZE as u32,
+                out_stride: MOE_ROUTER_DOWN_DIM as u32,
+                out_col_off: 0,
+            },
+            false,
+        )?;
+        self.push_nvfp4_linear(
             LinearMode::Decode1,
             1,
-            s + scratch::ROUTER_DOWN,
+            s + scratch::ROUTER_DOWN + ((NUM_EXPERTS as u64) * 4),
             s + scratch::SKIP_BUF,
-            w + mtp.w_router_down,
-            MOE_ROUTER_DOWN_DIM as u32,
+            self.mtp_down_nvfp4,
+            EXPERT_LATENT as u32,
             HIDDEN_SIZE as u32,
+            MOE_ROUTER_DOWN_DIM as u32,
+            false,
+            true,
         )?;
         // Wave 2: MoeRouterTopk10 // shared_w1
         self.push_k(
@@ -3306,14 +3466,17 @@ impl NemoChonkEngine {
             },
             true,
         )?;
-        self.push_bf16_linear(
+        self.push_nvfp4_linear(
             LinearMode::Decode1,
             1,
             s + scratch::ROUTED_BUF,
             s + scratch::NORMED_BUF,
-            w + mtp.up_proj,
+            self.mtp_up_nvfp4,
             HIDDEN_SIZE as u32,
             EXPERT_LATENT as u32,
+            0,
+            false,
+            true,
         )?;
         // Final residual update (keeps MTP_H_CUR ready for next step) + mtp_norm -> X_BUF for lm_head
         self.push_k(
@@ -3511,6 +3674,43 @@ impl NemoChonkEngine {
                         },
                         true,
                     )?;
+                } else if b.mixer_kind == MIXER_DSA {
+                    let wq_out = self.block_wq_nvfp4[bi];
+                    let wq_sc = wq_out + (DSA_QKV_DIM as u64) * ((HIDDEN_SIZE / 2) as u64);
+                    let wq_src = w + b.wq;
+                    let wq_src_sc = wq_src + (DSA_QKV_DIM as u64) * (HIDDEN_SIZE as u64);
+                    self.push_k(
+                        NcKernelId::QuantMxfp8ToNvfp4,
+                        [(DSA_QKV_DIM as u32).div_ceil(8).min(LM_HEAD_GRID), 1, 1],
+                        [256, 1, 1],
+                        &PNcQuantMxfp8ToNvfp4 {
+                            out_data: wq_out,
+                            out_scales: wq_sc,
+                            w_mxfp8_data: wq_src,
+                            w_mxfp8_scales: wq_src_sc,
+                            n_out: DSA_QKV_DIM as u32,
+                            k_in: HIDDEN_SIZE as u32,
+                        },
+                        true,
+                    )?;
+                    let wo_out = self.block_wo_nvfp4[bi];
+                    let wo_sc = wo_out + (HIDDEN_SIZE as u64) * (4096 / 2);
+                    let wo_src = w + b.wo;
+                    let wo_src_sc = wo_src + (HIDDEN_SIZE as u64) * 4096;
+                    self.push_k(
+                        NcKernelId::QuantMxfp8ToNvfp4,
+                        [(HIDDEN_SIZE as u32).div_ceil(8).min(LM_HEAD_GRID), 1, 1],
+                        [256, 1, 1],
+                        &PNcQuantMxfp8ToNvfp4 {
+                            out_data: wo_out,
+                            out_scales: wo_sc,
+                            w_mxfp8_data: wo_src,
+                            w_mxfp8_scales: wo_src_sc,
+                            n_out: HIDDEN_SIZE as u32,
+                            k_in: 4096,
+                        },
+                        true,
+                    )?;
                 }
                 if b.ffn_kind == FFN_DENSE {
                     let w1_out = self.block_ffn_w1_nvfp4[bi];
@@ -3602,10 +3802,10 @@ impl NemoChonkEngine {
                         },
                         true,
                     )?;
-                    let up_out = self.block_up_mxfp8[bi];
-                    let up_sc = up_out + (HIDDEN_SIZE as u64) * (EXPERT_LATENT as u64);
+                    let up_out = self.block_up_nvfp4[bi];
+                    let up_sc = up_out + (HIDDEN_SIZE as u64) * ((EXPERT_LATENT / 2) as u64);
                     self.push_k(
-                        NcKernelId::QuantBf16ToMxfp8,
+                        NcKernelId::QuantBf16ToNvfp4,
                         [(HIDDEN_SIZE as u32).div_ceil(8).min(LM_HEAD_GRID), 1, 1],
                         [256, 1, 1],
                         &PNcQuantBf16ToMxfp8 {
@@ -3646,6 +3846,35 @@ impl NemoChonkEngine {
                         true,
                     )?;
                 }
+                let mtp_down_sc = self.mtp_down_nvfp4 + (EXPERT_LATENT as u64) * ((HIDDEN_SIZE / 2) as u64);
+                let mtp_down_src = w + mtp.w_router_down + (NUM_EXPERTS as u64) * (HIDDEN_SIZE as u64) * 2;
+                self.push_k(
+                    NcKernelId::QuantBf16ToNvfp4,
+                    [(EXPERT_LATENT as u32).div_ceil(8).min(LM_HEAD_GRID), 1, 1],
+                    [256, 1, 1],
+                    &PNcQuantBf16ToMxfp8 {
+                        out_data: self.mtp_down_nvfp4,
+                        out_scales: mtp_down_sc,
+                        w_bf16: mtp_down_src,
+                        n_out: EXPERT_LATENT as u32,
+                        k_in: HIDDEN_SIZE as u32,
+                    },
+                    true,
+                )?;
+                let mtp_up_sc = self.mtp_up_nvfp4 + (HIDDEN_SIZE as u64) * ((EXPERT_LATENT / 2) as u64);
+                self.push_k(
+                    NcKernelId::QuantBf16ToNvfp4,
+                    [(HIDDEN_SIZE as u32).div_ceil(8).min(LM_HEAD_GRID), 1, 1],
+                    [256, 1, 1],
+                    &PNcQuantBf16ToMxfp8 {
+                        out_data: self.mtp_up_nvfp4,
+                        out_scales: mtp_up_sc,
+                        w_bf16: w + mtp.up_proj,
+                        n_out: HIDDEN_SIZE as u32,
+                        k_in: EXPERT_LATENT as u32,
+                    },
+                    true,
+                )?;
             }
             if self.lm_head_q2_va != 0 {
                 let lm_head_i8 = w + hdr.lm_head_off;
