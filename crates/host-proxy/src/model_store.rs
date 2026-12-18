@@ -16,7 +16,8 @@ use inference::ipc::{
     STEP_MODE_CACHE_EXPORT_CHUNK, STEP_MODE_CACHE_EXPORT_META, STEP_MODE_CACHE_IMPORT_BEGIN,
     STEP_MODE_CACHE_IMPORT_CHUNK, STEP_MODE_CACHE_INFO, STEP_MODE_CACHE_RESTORE,
     STEP_MODE_CACHE_SAVE, STEP_MODE_DF_DRAFT, STEP_MODE_DF_MASK_INIT, STEP_MODE_DF_VERIFY,
-    STEP_MODE_HIDRAFT_EXPORT, STEP_MODE_HIDRAFT_INSTALL, STEP_MODE_MB_DF_DRAFT,
+    STEP_MODE_EMBED_UPLOAD, STEP_MODE_HIDRAFT_EXPORT, STEP_MODE_HIDRAFT_INSTALL,
+    STEP_MODE_MB_DF_DRAFT, STEP_MODE_NC_SPEC4,
     STEP_MODE_MB_DF_VERIFY, STEP_MODE_MB_STEP, STEP_MODE_PF_EXEC, STEP_MODE_PF_STAGE,
     STEP_MODE_PREFILL, STEP_MODE_SAMPLE, STEP_MODE_SET_CLK_OFFSETS, STEP_MODE_SET_MROPE,
     STEP_MODE_SLOT_CACHE_RESTORE, STEP_MODE_SLOT_PREFILL, STEP_MODE_SLOT_RESET, STEP_MODE_VIS_EXEC,
@@ -549,6 +550,19 @@ impl MappedModel {
     #[inline]
     pub fn has_loop_adapter(&self) -> bool {
         self.header().is_some_and(|h| h.loop_adapter.present != 0)
+    }
+
+    /// Raw BF16 token embedding table slice (`vocab_size * hidden_size * 2` bytes).
+    #[inline]
+    pub fn embed_table_bytes(&self) -> &[u8] {
+        let len = self.vocab_size.saturating_mul(self.embed_bytes);
+        let end = self.embed_off.saturating_add(len);
+        let bytes = self.as_bytes();
+        if len > 0 && end <= bytes.len() {
+            &bytes[self.embed_off..end]
+        } else {
+            &[]
+        }
     }
 
     /// Copy one raw BF16 embedding row (`hidden_size * 2` bytes) for `tok_id`.
@@ -1090,6 +1104,32 @@ impl ShmClient {
 
             // Release Linux page cache for Region A immediately so host RAM stays minimal!
             model.release_backbone_page_cache();
+
+            // 2a. Stream BF16 tok_embeddings to GB202 GDDR7 for NemoChonk single-submit chained MTP.
+            if model.engine_kind() == EngineKind::NemoChonk && model.spec_draft_len() > 0 {
+                let emb = model.embed_table_bytes();
+                if !emb.is_empty() {
+                    let te = Instant::now();
+                    let etotal = emb.len();
+                    let mut eoff = 0usize;
+                    while eoff < etotal {
+                        let chunk = (etotal - eoff).min(BULK_CHUNK_MAX);
+                        self.bulk_mut(chunk).copy_from_slice(&emb[eoff..eoff + chunk]);
+                        let mut ep = PayloadWriter::new();
+                        ep.u32(chunk as u32)
+                            .u32(STEP_MODE_EMBED_UPLOAD)
+                            .u64(eoff as u64);
+                        let _ = self.rpc(MsgType::TokenStep, ep.as_slice(), Duration::from_secs(30))?;
+                        eoff += chunk;
+                    }
+                    let edt = te.elapsed().as_secs_f64().max(1e-6);
+                    eprintln!(
+                        "[load] {:.2} MiB BF16 tok_embeddings streamed to GB202 GDDR7 ({:.2} GiB/s)",
+                        (etotal as f64) / (1024.0 * 1024.0),
+                        (etotal as f64) / (1024.0 * 1024.0 * 1024.0) / edt,
+                    );
+                }
+            }
 
             // 2b. Optional Ring-0 ViT BF16 weights, streamed and freed immediately.
             if let Some(vpath) = vision_safetensors {
@@ -1968,6 +2008,25 @@ impl ShmClient {
             None
         };
         Ok((draft_ids, confs, dt_draft))
+    }
+
+    /// Single-RPC, single-GPU-submit fused 3-step MTP draft + verify4 + on-GPU rollback + MTP sync
+    /// for NemoChonk (zero host embedding lookups or PCIe bulk uploads!).
+    pub fn step_nc_spec4(&mut self, anchor: u32) -> Result<(Vec<u32>, u64), String> {
+        let mut dp = PayloadWriter::new();
+        dp.u32(anchor).u32(STEP_MODE_NC_SPEC4);
+        let resp = self.rpc(MsgType::TokenStep, dp.as_slice(), Duration::from_secs(30))?;
+        let rp = ReplySlice(resp.payload_slice());
+        if rp.len() < 28 {
+            return Err("truncated NcSpec4 reply".into());
+        }
+        let accept = (rp.u32_at(0) as usize).clamp(1, 4);
+        let mut toks = Vec::with_capacity(accept);
+        for i in 0..accept {
+            toks.push(rp.u32_at(4 + i * 4));
+        }
+        let gpu_ns = rp.u64_at(20);
+        Ok((toks, gpu_ns))
     }
 
     /// Find the longest cached strict prefix of `tokens` with matching `loop_depth` and length <= `max_len`.

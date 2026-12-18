@@ -534,6 +534,31 @@ impl ActiveEngine {
         }
     }
 
+    pub fn upload_embed_chunk(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        vram_off: u64,
+        data: &[u8],
+    ) -> Result<(), ExecError> {
+        match self {
+            Self::Qwen4(_) => Err(ExecError::MissingStaticInfo),
+            Self::NemoChonk(e) => e.upload_embed_chunk(bar0, bar1, vram_off, data),
+        }
+    }
+
+    pub fn step_nc_spec4(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        anchor_tok: u32,
+    ) -> Result<(u32, [u32; 4], u64), ExecError> {
+        match self {
+            Self::Qwen4(_) => Err(ExecError::MissingStaticInfo),
+            Self::NemoChonk(e) => e.step_nc_spec4(bar0, bar1, anchor_tok),
+        }
+    }
+
     pub fn stage_vis_patches(
         &mut self,
         bar0: &MmioRegion,

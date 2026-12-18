@@ -21,8 +21,8 @@ pub const FLAG_I8_LM_HEAD: u32 = 1 << 1;
 pub const FLAG_NATIVE_MXFP8: u32 = 1 << 2;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
-pub const KERNEL_VERSION: u32 = 8;
-pub const NUM_KERNELS: usize = 56;
+pub const KERNEL_VERSION: u32 = 9;
+pub const NUM_KERNELS: usize = 65;
 
 pub const HIDDEN_SIZE: usize = 3072;
 pub const VOCAB_SIZE: usize = 262_144;
@@ -39,7 +39,9 @@ pub const GDP_V_HEADS: usize = 24;
 pub const GDP_QK_DIM: usize = 128;
 pub const GDP_V_DIM: usize = 64;
 pub const GDP_HOUSEHOLDER: usize = 3;
-pub const GDP_QKVGBD_DIM: usize = 3072 + 9216 + 4608 + 1536 + 72 + 24; // 18,528
+pub const GDP_QKV_GATE_DIM: usize = 3072 + 9216 + 4608 + 1536; // 18,432 (MXFP4)
+pub const GDP_BETA_DECAY_DIM: usize = 72 + 24; // 96 (exact BF16)
+pub const GDP_QKVGBD_DIM: usize = GDP_QKV_GATE_DIM + GDP_BETA_DECAY_DIM; // 18,528
 pub const DSA_Q_HEADS: usize = 16;
 pub const DSA_KV_HEADS: usize = 1;
 pub const DSA_HEAD_DIM: usize = 256;
@@ -326,6 +328,15 @@ pub enum NcKernelId {
     LmHeadSample1Mxfp4 = 53,
     MoeMxfp4UpMulti = 54,
     MoeMxfp4DownMulti = 55,
+    QuantBf16ToMxfp4 = 56,
+    Mxfp4Matvec = 57,
+    Mxfp4MatvecMulti = 58,
+    Mxfp4Gemm = 59,
+    Bf16TailStrided = 60,
+    EmbedLookup = 61,
+    MtpStepCtrl = 62,
+    MtpCheckAccept = 63,
+    GdpRollback = 64,
 }
 
 impl NcKernelId {
@@ -340,6 +351,7 @@ impl NcKernelId {
                 | Self::Bf16ToF32
                 | Self::QuantBf16ToMxfp8
                 | Self::QuantI8ToMxfp4
+                | Self::QuantBf16ToMxfp4
                 | Self::MoeMxfp4UpDecode
                 | Self::MoeMxfp4DownDecode
         )
@@ -372,8 +384,12 @@ pub mod scratch {
     pub const SCALAR_SLOT_POS: u64 = SCALARS + 172;    // u32[16] (172..236)
     pub const SCALAR_SLOT_INV_TEMP: u64 = SCALARS + 236; // f32[16] (236..300)
     pub const SCALAR_SLOT_SEED: u64 = SCALARS + 304;   // u64[16] (304..432, 8B-aligned)
+    pub const SCALAR_DRAFT_IDS: u64 = SCALARS + 432;   // u32[4]  (432..448: [anchor, d0, d1, d2])
+    pub const SCALAR_ACCEPT: u64 = SCALARS + 448;      // u32     (448..452: accepted count 1..=4)
+    pub const SCALAR_NEED_ROLLBACK: u64 = SCALARS + 452; // u32   (452..456: snap_idx 0..3 or 0xFFFFFFFF)
 
     pub const EMBED_BF16: u64 = 0x0001_0000;        // 768 KiB [128, 3072] BF16
+    pub const MTP_EMBED_IN: u64 = 0x000D_0000;      // 6 KiB   [1, 3072] BF16 (MTP single-step input)
     pub const STREAMS: u64 = 0x0010_0000;           // 4.5 MiB [128, 3, 3072] FP32
     pub const X_BUF: u64 = 0x0058_0000;             // 1.5 MiB [128, 3072] FP32
     pub const SKIP_BUF: u64 = 0x0070_0000;          // 1.5 MiB [128, 3072] FP32
@@ -383,8 +399,8 @@ pub mod scratch {
     // Quantized activation buffers for MXFP8 & MXFP4 Tensor Core GEMMs
     pub const X_MXFP8_DATA: u64 = 0x00B8_0000;      // 1.5 MiB [128, 12288] FP8 E4M3
     pub const X_MXFP8_SCALES: u64 = 0x00D0_0000;    // 64 KiB  [128, 384] UE8M0
-    pub const X_MXFP4_DATA: u64 = 0x00D1_0000;      // 64 KiB  [128, 384] E2M1 (latent=768)
-    pub const X_MXFP4_SCALES: u64 = 0x00D2_0000;    // 8 KiB   [128, 24] UE8M0
+    pub const X_MXFP4_DATA: u64 = 0x00D1_0000;      // 512 KiB [128, 3072/2] E2M1 (GDP + MoE)
+    pub const X_MXFP4_SCALES: u64 = 0x00D9_0000;    // 64 KiB  [128, 96] UE8M0
 
     // Fused mixer projections + outputs (`B <= 128`):
     // - GDP: MIX_QKVGBD [128, 18528] FP32 (9.05 MiB)
@@ -1084,6 +1100,84 @@ pub struct PNcVisActOrCast {
     pub rows_ptr: u64,
     pub row_len: u32,
     pub mode: u32, // 0 = gelu_tanh FP32, 1 = FP32 -> BF16 cast
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcMxfp4Matvec {
+    pub out: u64,
+    pub x: u64,
+    pub w_data: u64,
+    pub w_scales: u64,
+    pub batch_ptr: u64,
+    pub n_out: u32,
+    pub k_in: u32,
+    pub out_stride: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcMxfp4Gemm {
+    pub out: u64,
+    pub x_data: u64,
+    pub x_scales: u64,
+    pub w_data: u64,
+    pub w_scales: u64,
+    pub batch_ptr: u64,
+    pub n_out: u32,
+    pub k_in: u32,
+    pub out_stride: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcBf16TailStrided {
+    pub out: u64,
+    pub x: u64,
+    pub w: u64,
+    pub batch_ptr: u64,
+    pub n_out: u32,
+    pub k_in: u32,
+    pub out_stride: u32,
+    pub out_col_off: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcEmbedLookup {
+    pub dst0: u64,
+    pub dst1: u64,
+    pub embed_table: u64,
+    pub tok_id_ptr: u64,
+    pub vocab_size: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcMtpStepCtrl {
+    pub scalars_base: u64,
+    pub step_idx: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcMtpCheckAccept {
+    pub scalars_base: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcGdpRollback {
+    pub dst_base: u64,
+    pub src_base: u64,
+    pub idx_ptr: u64,
+    pub stride_bytes: u64,
+    pub n_u4: u32,
+    pub mode: u32,
 }
 
 #[cfg(test)]

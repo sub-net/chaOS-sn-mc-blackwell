@@ -32,6 +32,8 @@ pub const STEP_MODE_CACHE_EVICT: u32 = 24;
 pub const STEP_MODE_SET_CLK_OFFSETS: u32 = 25;
 pub const STEP_MODE_HIDRAFT_EXPORT: u32 = 26;
 pub const STEP_MODE_HIDRAFT_INSTALL: u32 = 27;
+pub const STEP_MODE_EMBED_UPLOAD: u32 = 28;
+pub const STEP_MODE_NC_SPEC4: u32 = 29;
 
 /// Engine architecture booted inside the Ring-0 unikernel.
 #[repr(u32)]

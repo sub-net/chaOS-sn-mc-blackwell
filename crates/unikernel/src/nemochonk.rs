@@ -14,20 +14,21 @@ use chaos::pci::MmioRegion;
 use inference::nemochonk::{
     DENSE_INTER, DSA_IDX_KW_DIM, DSA_IK_ROW_BYTES, DSA_IK_SC_BYTES, DSA_KV_ROW_BYTES, DSA_QKV_DIM,
     DSA_TOKEN_ALL_LAYERS_BYTES, EXPERT_INTER, EXPERT_LATENT, FFN_DENSE, FFN_MOE,
-    GDP_LAYER_STATE_BYTES, GDP_QKVGBD_DIM, GDP_STATE_S_OFF, GDP_TOTAL_STATE_BYTES, HIDDEN_SIZE,
-    KernelMeta, LM_HEAD_GRID, MIXER_DSA, MIXER_GDP, MOE_ROUTER_DOWN_DIM, NC_MAX_ACTIVE_SLOTS,
-    NC_MAX_BATCH, NC_MAX_VERIFY_BATCH, NUM_BLOCKS, NUM_DSA_LAYERS, NUM_EXPERTS, NUM_KERNELS,
-    NcKernelId, NemoChonkHeader, PNcAddResidualNorm, PNcBf16Linear, PNcBf16ToF32,
-    PNcDsaIndexScoreBatch, PNcDsaMqaReduce, PNcDsaMqaSplitk, PNcDsaStoreFp8, PNcDsaTopk2048Batch,
-    PNcGdpConvSilu, PNcGdpConvSiluSnap, PNcGdpGatedNorm, PNcGdpRecur, PNcGdpRecurSnap, PNcInitWide,
+    GDP_BETA_DECAY_DIM, GDP_LAYER_STATE_BYTES, GDP_QKVGBD_DIM, GDP_QKV_GATE_DIM, GDP_STATE_S_OFF,
+    GDP_TOTAL_STATE_BYTES, HIDDEN_SIZE, KernelMeta, LM_HEAD_GRID, MIXER_DSA, MIXER_GDP,
+    MOE_ROUTER_DOWN_DIM, NC_MAX_ACTIVE_SLOTS, NC_MAX_BATCH, NC_MAX_VERIFY_BATCH, NUM_BLOCKS,
+    NUM_DSA_LAYERS, NUM_EXPERTS, NUM_KERNELS, NcKernelId, NemoChonkHeader, PNcAddResidualNorm,
+    PNcBf16Linear, PNcBf16TailStrided, PNcBf16ToF32, PNcDsaIndexScoreBatch, PNcDsaMqaReduce,
+    PNcDsaMqaSplitk, PNcDsaStoreFp8, PNcDsaTopk2048Batch, PNcEmbedLookup, PNcGdpConvSilu,
+    PNcGdpConvSiluSnap, PNcGdpGatedNorm, PNcGdpRecur, PNcGdpRecurSnap, PNcGdpRollback, PNcInitWide,
     PNcLayerNorm, PNcLmHeadSample1I8, PNcLmHeadSample2, PNcMbDsaIndexScore, PNcMbDsaMqaSplitk,
     PNcMbDsaStoreFp8, PNcMbDsaTopk2048, PNcMbGdpConvSilu, PNcMbGdpRecur, PNcMoeGroupTiles,
     PNcMoeMixNormBatch, PNcMoeMxfp4DownMulti, PNcMoeMxfp4DownTc, PNcMoeMxfp4UpMulti,
-    PNcMoeMxfp4UpTc, PNcMoeRouter, PNcMtpCombine, PNcMxfp8Gemm, PNcMxfp8Matvec,
-    PNcQuantBf16ToMxfp8, PNcQuantI8ToMxfp4, PNcQuantMxfp4, PNcQuantMxfp8, PNcRmsNormDual,
-    PNcVisActOrCast, PNcVisMha, PNcVisPatchMerge, PNcVisRmsNorm, PNcVisRope2d, PNcVisSwiglu,
-    PNcWideReadNorm, PNcWideReadNormDual, PNcWideReadNormRaw, PNcWideWrite, VOCAB_SIZE, nc_vis,
-    parse_kernel_bundle, scratch,
+    PNcMoeMxfp4UpTc, PNcMoeRouter, PNcMtpCheckAccept, PNcMtpCombine, PNcMtpStepCtrl, PNcMxfp4Gemm,
+    PNcMxfp4Matvec, PNcMxfp8Gemm, PNcMxfp8Matvec, PNcQuantBf16ToMxfp8, PNcQuantI8ToMxfp4,
+    PNcQuantMxfp4, PNcQuantMxfp8, PNcRmsNormDual, PNcVisActOrCast, PNcVisMha, PNcVisPatchMerge,
+    PNcVisRmsNorm, PNcVisRope2d, PNcVisSwiglu, PNcWideReadNorm, PNcWideReadNormDual,
+    PNcWideReadNormRaw, PNcWideWrite, VOCAB_SIZE, nc_vis, parse_kernel_bundle, scratch,
 };
 use inference::ipc::MAX_BATCH_SLOTS;
 
@@ -65,6 +66,12 @@ const fn sm_aligned_matvec_grid(n_out: u32) -> u32 {
 #[inline]
 const fn mxfp8_matrix_bytes(n_out: usize, k_in: usize) -> u64 {
     let raw = (n_out as u64) * ((k_in as u64) + ((k_in / 32) as u64));
+    (raw + 255) & !255
+}
+
+#[inline]
+const fn mxfp4_matrix_bytes(n_out: usize, k_in: usize) -> u64 {
+    let raw = (n_out as u64) * (((k_in / 2) as u64) + ((k_in / 32) as u64));
     (raw + 255) & !255
 }
 
@@ -142,14 +149,18 @@ pub struct NemoChonkEngine {
     // Pixtral 30-layer 1540px Ring-0 ViT state (allocated only when want_vision == true)
     vis_weights_va: u64,
     vis_scratch_va: u64,
-    // Boot-quantized MXFP8 dense shadows (32 GDP wq/wo + 28 MoE up_proj = ~1.96 GiB)
-    // and lossless MXFP4 MTP draft LM head (~398 MiB)
+    // Boot-quantized MXFP4 GDP shadows (32 GDP Q/K/V/Gate + wo = ~995 MiB)
+    // + MXFP8 MoE up_proj (68 MiB) + MXFP4 MTP draft LM head (~398 MiB)
+    // + VRAM-resident BF16 tok_embeddings (~1,536 MiB) for chained on-GPU MTP!
     boot_mxfp8_va: u64,
-    block_wq_mxfp8: [u64; NUM_BLOCKS],
-    block_wo_mxfp8: [u64; NUM_BLOCKS],
+    block_wq_mxfp4: [u64; NUM_BLOCKS],
+    block_wo_mxfp4: [u64; NUM_BLOCKS],
     block_up_mxfp8: [u64; NUM_BLOCKS],
     lm_head_mxfp4_va: u64,
     lm_head_mxfp4_scales_va: u64,
+    embed_va: u64,
+    embed_total_bytes: u64,
+    embed_uploaded: bool,
     // Pre-recorded GDDR7 hardware-chained QMD slices
     decode_body: GraphSlice,
     prefill_body: GraphSlice,
@@ -158,6 +169,12 @@ pub struct NemoChonkEngine {
     mb_decode_body: GraphSlice,
     mtp_draft_body: GraphSlice,
     mtp_sync_body: GraphSlice,
+    mtp_prep0: GraphSlice,
+    mtp_prep1: GraphSlice,
+    mtp_prep2: GraphSlice,
+    mtp_prep3: GraphSlice,
+    mtp_post_check: GraphSlice,
+    mtp_post_commit: GraphSlice,
     vis_encode_body: GraphSlice,
     lm_head_sample: GraphSlice,
     lm_head_sample_mtp: GraphSlice,
@@ -229,7 +246,7 @@ impl NemoChonkEngine {
         }
 
         kprintln!(
-            "[nc]   loaded {} sm_120a v8 kernels ({} B) @ {:#018x}, scratch @ {:#018x}",
+            "[nc]   loaded {} sm_120a v9 kernels ({} B) @ {:#018x}, scratch @ {:#018x}",
             NUM_KERNELS,
             kernel_bundle_bytes.len(),
             code_va,
@@ -264,11 +281,14 @@ impl NemoChonkEngine {
             vis_weights_va: 0,
             vis_scratch_va: 0,
             boot_mxfp8_va: 0,
-            block_wq_mxfp8: [0u64; NUM_BLOCKS],
-            block_wo_mxfp8: [0u64; NUM_BLOCKS],
+            block_wq_mxfp4: [0u64; NUM_BLOCKS],
+            block_wo_mxfp4: [0u64; NUM_BLOCKS],
             block_up_mxfp8: [0u64; NUM_BLOCKS],
             lm_head_mxfp4_va: 0,
             lm_head_mxfp4_scales_va: 0,
+            embed_va: 0,
+            embed_total_bytes: 0,
+            embed_uploaded: false,
             decode_body: GraphSlice::default(),
             prefill_body: GraphSlice::default(),
             verify4_body: GraphSlice::default(),
@@ -276,6 +296,12 @@ impl NemoChonkEngine {
             mb_decode_body: GraphSlice::default(),
             mtp_draft_body: GraphSlice::default(),
             mtp_sync_body: GraphSlice::default(),
+            mtp_prep0: GraphSlice::default(),
+            mtp_prep1: GraphSlice::default(),
+            mtp_prep2: GraphSlice::default(),
+            mtp_prep3: GraphSlice::default(),
+            mtp_post_check: GraphSlice::default(),
+            mtp_post_commit: GraphSlice::default(),
             vis_encode_body: GraphSlice::default(),
             lm_head_sample: GraphSlice::default(),
             lm_head_sample_mtp: GraphSlice::default(),
@@ -635,6 +661,99 @@ impl NemoChonkEngine {
         }
     }
 
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn push_mxfp4_linear(
+        &mut self,
+        mode: LinearMode,
+        max_b: u32,
+        out: u64,
+        x: u64,
+        w_base: u64,
+        n_out: u32,
+        k_in: u32,
+        out_stride: u32,
+        quantize_x: bool,
+        wait_after: bool,
+    ) -> Result<(), ExecError> {
+        let w_scales = w_base + (n_out as u64) * ((k_in / 2) as u64);
+        let s = self.scratch_va;
+        match mode {
+            LinearMode::Gemm => {
+                if quantize_x {
+                    self.push_k(
+                        NcKernelId::QuantMxfp4,
+                        [k_in.div_ceil(128), max_b, 1],
+                        [128, 1, 1],
+                        &PNcQuantMxfp4 {
+                            out_data: s + scratch::X_MXFP4_DATA,
+                            out_scales: s + scratch::X_MXFP4_SCALES,
+                            x,
+                            batch_ptr: s + scratch::SCALAR_BATCH,
+                            k_in,
+                            x_stride: k_in,
+                            x_col_off: 0,
+                            _pad: 0,
+                        },
+                        true,
+                    )?;
+                }
+                self.push_k(
+                    NcKernelId::Mxfp4Gemm,
+                    [n_out.div_ceil(64), max_b.div_ceil(32), 1],
+                    [128, 1, 1],
+                    &PNcMxfp4Gemm {
+                        out,
+                        x_data: s + scratch::X_MXFP4_DATA,
+                        x_scales: s + scratch::X_MXFP4_SCALES,
+                        w_data: w_base,
+                        w_scales,
+                        batch_ptr: s + scratch::SCALAR_BATCH,
+                        n_out,
+                        k_in,
+                        out_stride,
+                        _pad: 0,
+                    },
+                    wait_after,
+                )
+            }
+            LinearMode::Multi4 => self.push_k(
+                NcKernelId::Mxfp4MatvecMulti,
+                [sm_aligned_matvec_grid(n_out), max_b.div_ceil(4), 1],
+                [256, 1, 1],
+                &PNcMxfp4Matvec {
+                    out,
+                    x,
+                    w_data: w_base,
+                    w_scales,
+                    batch_ptr: s + scratch::SCALAR_BATCH,
+                    n_out,
+                    k_in,
+                    out_stride,
+                    _pad: 0,
+                },
+                wait_after,
+            ),
+            LinearMode::Decode1 => self.push_k(
+                NcKernelId::Mxfp4Matvec,
+                [sm_aligned_matvec_grid(n_out), max_b, 1],
+                [256, 1, 1],
+                &PNcMxfp4Matvec {
+                    out,
+                    x,
+                    w_data: w_base,
+                    w_scales,
+                    batch_ptr: s + scratch::SCALAR_BATCH,
+                    n_out,
+                    k_in,
+                    out_stride,
+                    _pad: 0,
+                },
+                wait_after,
+            ),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn init_model(
         &mut self,
@@ -667,32 +786,32 @@ impl NemoChonkEngine {
             let (_, weights_va) =
                 self.rt.alloc_vram_mapped_deferred(bar0, w_bytes, 2 * 1024 * 1024)?;
 
-            // Allocate boot-quantized MXFP8 shadow buffers for BF16 GDP wq/wo + MoE up_proj
-            // (~1.96 GiB total -> cuts 1.98 GB/step from decode/verify/prefill!)
-            let mut mxfp8_off = 0u64;
+            // Allocate boot-quantized MXFP4 GDP shadows (32 GDP Q/K/V/Gate + wo = ~995 MiB,
+            // saving ~1.0 GiB/step AND ~1.0 GiB VRAM vs MXFP8!) + MXFP8 MoE up_proj (68 MiB).
+            let mut boot_off = 0u64;
             let mut wq_offs = [0u64; NUM_BLOCKS];
             let mut wo_offs = [0u64; NUM_BLOCKS];
             let mut up_offs = [0u64; NUM_BLOCKS];
             for bi in 0..NUM_BLOCKS {
                 let b = &hdr.blocks[bi];
                 if b.mixer_kind == MIXER_GDP {
-                    wq_offs[bi] = mxfp8_off;
-                    mxfp8_off += mxfp8_matrix_bytes(GDP_QKVGBD_DIM, HIDDEN_SIZE);
-                    wo_offs[bi] = mxfp8_off;
-                    mxfp8_off += mxfp8_matrix_bytes(HIDDEN_SIZE, 1536);
+                    wq_offs[bi] = boot_off;
+                    boot_off += mxfp4_matrix_bytes(GDP_QKV_GATE_DIM, HIDDEN_SIZE);
+                    wo_offs[bi] = boot_off;
+                    boot_off += mxfp4_matrix_bytes(HIDDEN_SIZE, 1536);
                 }
                 if b.ffn_kind == FFN_MOE {
-                    up_offs[bi] = mxfp8_off;
-                    mxfp8_off += mxfp8_matrix_bytes(HIDDEN_SIZE, EXPERT_LATENT);
+                    up_offs[bi] = boot_off;
+                    boot_off += mxfp8_matrix_bytes(HIDDEN_SIZE, EXPERT_LATENT);
                 }
             }
             let (_, boot_mxfp8_va) =
-                self.rt.alloc_vram_mapped_deferred(bar0, mxfp8_off, 2 * 1024 * 1024)?;
+                self.rt.alloc_vram_mapped_deferred(bar0, boot_off, 2 * 1024 * 1024)?;
             for bi in 0..NUM_BLOCKS {
                 let b = &hdr.blocks[bi];
                 if b.mixer_kind == MIXER_GDP {
-                    self.block_wq_mxfp8[bi] = boot_mxfp8_va + wq_offs[bi];
-                    self.block_wo_mxfp8[bi] = boot_mxfp8_va + wo_offs[bi];
+                    self.block_wq_mxfp4[bi] = boot_mxfp8_va + wq_offs[bi];
+                    self.block_wo_mxfp4[bi] = boot_mxfp8_va + wo_offs[bi];
                 }
                 if b.ffn_kind == FFN_MOE {
                     self.block_up_mxfp8[bi] = boot_mxfp8_va + up_offs[bi];
@@ -715,6 +834,18 @@ impl NemoChonkEngine {
             };
             self.lm_head_mxfp4_va = lm_head_mxfp4_va;
             self.lm_head_mxfp4_scales_va = lm_head_mxfp4_scales_va;
+
+            // VRAM-resident BF16 tok_embeddings (~1,536 MiB) for single-submit chained 3-step MTP
+            if has_mtp && hdr.embed_total_bytes > 0 {
+                let (_, eva) = self.rt.alloc_vram_mapped_deferred(
+                    bar0,
+                    hdr.embed_total_bytes,
+                    2 * 1024 * 1024,
+                )?;
+                self.embed_va = eva;
+                self.embed_total_bytes = hdr.embed_total_bytes;
+                self.embed_uploaded = false;
+            }
 
             let dsa_layer_kv_bytes = ((max_seq as u64) * (DSA_KV_ROW_BYTES as u64) + 0xFFF) & !0xFFF;
             let dsa_layer_ik_bytes = ((max_seq as u64) * (DSA_IK_ROW_BYTES as u64) + 0xFFF) & !0xFFF;
@@ -883,6 +1014,26 @@ impl NemoChonkEngine {
         }
         self.rt
             .upload_vram_dma(bar0, bar1, self.vis_weights_va + vram_off, data)
+    }
+
+    pub fn upload_embed_chunk(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        vram_off: u64,
+        data: &[u8],
+    ) -> Result<(), ExecError> {
+        if self.embed_va == 0
+            || vram_off.saturating_add(data.len() as u64) > self.embed_total_bytes
+        {
+            return Err(ExecError::DmaOutOfMemory);
+        }
+        self.rt
+            .upload_vram_dma(bar0, bar1, self.embed_va + vram_off, data)?;
+        if vram_off.saturating_add(data.len() as u64) >= self.embed_total_bytes {
+            self.embed_uploaded = true;
+        }
+        Ok(())
     }
 
     pub fn stage_vis_patches(
@@ -1299,16 +1450,84 @@ impl NemoChonkEngine {
         // 2. Mixer
         if b.mixer_kind == MIXER_GDP {
             let st_base = self.gdp_slots_va + (b.mixer_idx as u64) * GDP_LAYER_STATE_BYTES;
-            self.push_mxfp8_linear(
-                lin_mode,
-                max_b,
-                s + scratch::MIX_QKVGBD,
-                s + scratch::X_BUF,
-                self.block_wq_mxfp8[bi],
-                GDP_QKVGBD_DIM as u32,
-                HIDDEN_SIZE as u32,
-                true,
-            )?;
+            let tail_w = w + b.wq + (GDP_QKV_GATE_DIM as u64) * (HIDDEN_SIZE as u64) * 2;
+            if lin_mode == LinearMode::Gemm {
+                // Wave: QuantMxfp4(X_BUF -> X_MXFP4) // exact BF16 Beta/Decay tail (96 rows)
+                self.push_k(
+                    NcKernelId::QuantMxfp4,
+                    [(HIDDEN_SIZE as u32).div_ceil(128), max_b, 1],
+                    [128, 1, 1],
+                    &PNcQuantMxfp4 {
+                        out_data: s + scratch::X_MXFP4_DATA,
+                        out_scales: s + scratch::X_MXFP4_SCALES,
+                        x: s + scratch::X_BUF,
+                        batch_ptr: s + scratch::SCALAR_BATCH,
+                        k_in: HIDDEN_SIZE as u32,
+                        x_stride: HIDDEN_SIZE as u32,
+                        x_col_off: 0,
+                        _pad: 0,
+                    },
+                    false,
+                )?;
+                self.push_k(
+                    NcKernelId::Bf16TailStrided,
+                    [(GDP_BETA_DECAY_DIM as u32).div_ceil(8), max_b, 1],
+                    [256, 1, 1],
+                    &PNcBf16TailStrided {
+                        out: s + scratch::MIX_QKVGBD,
+                        x: s + scratch::X_BUF,
+                        w: tail_w,
+                        batch_ptr: s + scratch::SCALAR_BATCH,
+                        n_out: GDP_BETA_DECAY_DIM as u32,
+                        k_in: HIDDEN_SIZE as u32,
+                        out_stride: GDP_QKVGBD_DIM as u32,
+                        out_col_off: GDP_QKV_GATE_DIM as u32,
+                    },
+                    true,
+                )?;
+                self.push_mxfp4_linear(
+                    lin_mode,
+                    max_b,
+                    s + scratch::MIX_QKVGBD,
+                    s + scratch::X_BUF,
+                    self.block_wq_mxfp4[bi],
+                    GDP_QKV_GATE_DIM as u32,
+                    HIDDEN_SIZE as u32,
+                    GDP_QKVGBD_DIM as u32,
+                    false,
+                    true,
+                )?;
+            } else {
+                // Decode1 / Multi4: overlap 12-CTA exact BF16 Beta/Decay tail with MXFP4 Q/K/V/Gate!
+                self.push_k(
+                    NcKernelId::Bf16TailStrided,
+                    [(GDP_BETA_DECAY_DIM as u32).div_ceil(8), max_b, 1],
+                    [256, 1, 1],
+                    &PNcBf16TailStrided {
+                        out: s + scratch::MIX_QKVGBD,
+                        x: s + scratch::X_BUF,
+                        w: tail_w,
+                        batch_ptr: s + scratch::SCALAR_BATCH,
+                        n_out: GDP_BETA_DECAY_DIM as u32,
+                        k_in: HIDDEN_SIZE as u32,
+                        out_stride: GDP_QKVGBD_DIM as u32,
+                        out_col_off: GDP_QKV_GATE_DIM as u32,
+                    },
+                    false,
+                )?;
+                self.push_mxfp4_linear(
+                    lin_mode,
+                    max_b,
+                    s + scratch::MIX_QKVGBD,
+                    s + scratch::X_BUF,
+                    self.block_wq_mxfp4[bi],
+                    GDP_QKV_GATE_DIM as u32,
+                    HIDDEN_SIZE as u32,
+                    GDP_QKVGBD_DIM as u32,
+                    false,
+                    true,
+                )?;
+            }
             if multi_slot {
                 self.push_k(
                     NcKernelId::MbGdpConvSilu,
@@ -1421,14 +1640,16 @@ impl NemoChonkEngine {
                 },
                 true,
             )?;
-            self.push_mxfp8_linear(
+            self.push_mxfp4_linear(
                 lin_mode,
                 max_b,
                 s + scratch::UPDATE_BUF,
                 s + scratch::MIX_Y,
-                self.block_wo_mxfp8[bi],
+                self.block_wo_mxfp4[bi],
                 HIDDEN_SIZE as u32,
                 1536,
+                0,
+                true,
                 true,
             )?;
         } else {
@@ -2433,7 +2654,7 @@ impl NemoChonkEngine {
                 h_cur: s + scratch::MTP_H_CUR,
                 h_last: s + scratch::MTP_H_LAST,
                 h_raw_batch: s + scratch::H_RAW_BUF,
-                embed_bf16: s + scratch::EMBED_BF16,
+                embed_bf16: s + scratch::MTP_EMBED_IN,
                 norm_h_w: w + mtp.mtp_norm_h,
                 norm_e_w: w + mtp.mtp_norm_e,
                 mode_ptr: s + scratch::SCALAR_MTP_MODE,
@@ -2893,8 +3114,10 @@ impl NemoChonkEngine {
         let w = self.weights_va;
         let s = self.scratch_va;
 
-        // 0. One-shot boot quantization on GPU (<8 ms):
-        //    - BF16 GDP wq/wo + MoE up_proj -> MXFP8 (saves 1.98 GB/step!)
+        // 0. One-shot boot quantization on GPU (<10 ms):
+        //    - BF16 32 GDP Q/K/V/Gate (18432 rows) + wo (3072x1536) -> MXFP4 (saves ~3.0 GB/step vs BF16,
+        //      and ~1.0 GB/step + 1.0 GiB VRAM vs MXFP8; 96 Beta/Decay rows stay exact BF16!)
+        //    - BF16 28 MoE up_proj -> MXFP8
         //    - INT8 lm_head -> MXFP4 draft copy (428 MiB, lossless MTP speedup!)
         {
             self.rt.begin_compute_batch();
@@ -2902,25 +3125,25 @@ impl NemoChonkEngine {
             for bi in 0..NUM_BLOCKS {
                 let b = &hdr.blocks[bi];
                 if b.mixer_kind == MIXER_GDP {
-                    let wq_out = self.block_wq_mxfp8[bi];
-                    let wq_sc = wq_out + (GDP_QKVGBD_DIM as u64) * (HIDDEN_SIZE as u64);
+                    let wq_out = self.block_wq_mxfp4[bi];
+                    let wq_sc = wq_out + (GDP_QKV_GATE_DIM as u64) * ((HIDDEN_SIZE / 2) as u64);
                     self.push_k(
-                        NcKernelId::QuantBf16ToMxfp8,
-                        [(GDP_QKVGBD_DIM as u32).div_ceil(8).min(LM_HEAD_GRID), 1, 1],
+                        NcKernelId::QuantBf16ToMxfp4,
+                        [(GDP_QKV_GATE_DIM as u32).div_ceil(8).min(LM_HEAD_GRID), 1, 1],
                         [256, 1, 1],
                         &PNcQuantBf16ToMxfp8 {
                             out_data: wq_out,
                             out_scales: wq_sc,
                             w_bf16: w + b.wq,
-                            n_out: GDP_QKVGBD_DIM as u32,
+                            n_out: GDP_QKV_GATE_DIM as u32,
                             k_in: HIDDEN_SIZE as u32,
                         },
                         true,
                     )?;
-                    let wo_out = self.block_wo_mxfp8[bi];
-                    let wo_sc = wo_out + (HIDDEN_SIZE as u64) * 1536;
+                    let wo_out = self.block_wo_mxfp4[bi];
+                    let wo_sc = wo_out + (HIDDEN_SIZE as u64) * (1536 / 2);
                     self.push_k(
-                        NcKernelId::QuantBf16ToMxfp8,
+                        NcKernelId::QuantBf16ToMxfp4,
                         [(HIDDEN_SIZE as u32).div_ceil(8).min(LM_HEAD_GRID), 1, 1],
                         [256, 1, 1],
                         &PNcQuantBf16ToMxfp8 {
@@ -2975,7 +3198,7 @@ impl NemoChonkEngine {
                 .rt
                 .submit_slices_and_wait(bar0, bar1, &[q_slice], 4_000_000_000)?;
             kprintln!(
-                "[nc]   boot-quant MXFP8 (32 GDP wq/wo + 28 MoE up) + MXFP4 (mtp lm_head) in {}us",
+                "[nc]   boot-quant MXFP4 (32 GDP Q/K/V/Gate+wo + mtp lm_head) + MXFP8 (28 MoE up) in {}us",
                 q_ns / 1000
             );
         }
@@ -3060,6 +3283,159 @@ impl NemoChonkEngine {
             )?;
             self.mtp_draft_body = self.record_mtp_draft(hdr)?;
             self.mtp_sync_body = self.record_mtp_sync(hdr, self.pf_max_batch as u32)?;
+
+            if self.embed_va != 0 {
+                let eb = (HIDDEN_SIZE * 2) as u64;
+                // prep0: EmbedLookup(DRAFT_IDS[0] -> MTP_EMBED_IN, EMBED_BF16[0])
+                let sp0 = self.begin_pdl_slice();
+                self.push_k(
+                    NcKernelId::EmbedLookup,
+                    [3, 1, 1],
+                    [256, 1, 1],
+                    &PNcEmbedLookup {
+                        dst0: s + scratch::MTP_EMBED_IN,
+                        dst1: s + scratch::EMBED_BF16,
+                        embed_table: self.embed_va,
+                        tok_id_ptr: s + scratch::SCALAR_DRAFT_IDS,
+                        vocab_size: VOCAB_SIZE as u32,
+                        _pad: 0,
+                    },
+                    true,
+                )?;
+                self.mtp_prep0 = self.end_pdl_slice(sp0)?;
+
+                // prep1: MtpStepCtrl(0) -> EmbedLookup(DRAFT_IDS[1] -> MTP_EMBED_IN, EMBED_BF16[1])
+                let sp1 = self.begin_pdl_slice();
+                self.push_k(
+                    NcKernelId::MtpStepCtrl,
+                    [1, 1, 1],
+                    [32, 1, 1],
+                    &PNcMtpStepCtrl {
+                        scalars_base: s + scratch::SCALARS,
+                        step_idx: 0,
+                        _pad: 0,
+                    },
+                    true,
+                )?;
+                self.push_k(
+                    NcKernelId::EmbedLookup,
+                    [3, 1, 1],
+                    [256, 1, 1],
+                    &PNcEmbedLookup {
+                        dst0: s + scratch::MTP_EMBED_IN,
+                        dst1: s + scratch::EMBED_BF16 + eb,
+                        embed_table: self.embed_va,
+                        tok_id_ptr: s + scratch::SCALAR_DRAFT_IDS + 4,
+                        vocab_size: VOCAB_SIZE as u32,
+                        _pad: 0,
+                    },
+                    true,
+                )?;
+                self.mtp_prep1 = self.end_pdl_slice(sp1)?;
+
+                // prep2: MtpStepCtrl(1) -> EmbedLookup(DRAFT_IDS[2] -> MTP_EMBED_IN, EMBED_BF16[2])
+                let sp2 = self.begin_pdl_slice();
+                self.push_k(
+                    NcKernelId::MtpStepCtrl,
+                    [1, 1, 1],
+                    [32, 1, 1],
+                    &PNcMtpStepCtrl {
+                        scalars_base: s + scratch::SCALARS,
+                        step_idx: 1,
+                        _pad: 0,
+                    },
+                    true,
+                )?;
+                self.push_k(
+                    NcKernelId::EmbedLookup,
+                    [3, 1, 1],
+                    [256, 1, 1],
+                    &PNcEmbedLookup {
+                        dst0: s + scratch::MTP_EMBED_IN,
+                        dst1: s + scratch::EMBED_BF16 + 2 * eb,
+                        embed_table: self.embed_va,
+                        tok_id_ptr: s + scratch::SCALAR_DRAFT_IDS + 8,
+                        vocab_size: VOCAB_SIZE as u32,
+                        _pad: 0,
+                    },
+                    true,
+                )?;
+                self.mtp_prep2 = self.end_pdl_slice(sp2)?;
+
+                // prep3: MtpStepCtrl(2 -> arms BATCH=4/SAMPLE_CNT=4) -> EmbedLookup(DRAFT_IDS[3] -> EMBED_BF16[3])
+                let sp3 = self.begin_pdl_slice();
+                self.push_k(
+                    NcKernelId::MtpStepCtrl,
+                    [1, 1, 1],
+                    [32, 1, 1],
+                    &PNcMtpStepCtrl {
+                        scalars_base: s + scratch::SCALARS,
+                        step_idx: 2,
+                        _pad: 0,
+                    },
+                    true,
+                )?;
+                self.push_k(
+                    NcKernelId::EmbedLookup,
+                    [3, 1, 1],
+                    [256, 1, 1],
+                    &PNcEmbedLookup {
+                        dst0: s + scratch::EMBED_BF16 + 3 * eb,
+                        dst1: 0,
+                        embed_table: self.embed_va,
+                        tok_id_ptr: s + scratch::SCALAR_DRAFT_IDS + 12,
+                        vocab_size: VOCAB_SIZE as u32,
+                        _pad: 0,
+                    },
+                    true,
+                )?;
+                self.mtp_prep3 = self.end_pdl_slice(sp3)?;
+
+                // post_check: MtpCheckAccept -> conditional GdpRollback(mode=0, 1.8 TB/s!)
+                let spc = self.begin_pdl_slice();
+                self.push_k(
+                    NcKernelId::MtpCheckAccept,
+                    [1, 1, 1],
+                    [32, 1, 1],
+                    &PNcMtpCheckAccept {
+                        scalars_base: s + scratch::SCALARS,
+                    },
+                    true,
+                )?;
+                self.push_k(
+                    NcKernelId::GdpRollback,
+                    [128, 1, 1],
+                    [256, 1, 1],
+                    &PNcGdpRollback {
+                        dst_base: self.active_gdp_va(0),
+                        src_base: self.gdp_snap_va,
+                        idx_ptr: s + scratch::SCALAR_NEED_ROLLBACK,
+                        stride_bytes: GDP_TOTAL_STATE_BYTES,
+                        n_u4: (GDP_TOTAL_STATE_BYTES / 16) as u32,
+                        mode: 0,
+                    },
+                    true,
+                )?;
+                self.mtp_post_check = self.end_pdl_slice(spc)?;
+
+                // post_commit: copy H_RAW_BUF[accept - 1] -> MTP_H_LAST AFTER mtp_sync_body!
+                let spm = self.begin_pdl_slice();
+                self.push_k(
+                    NcKernelId::GdpRollback,
+                    [1, 1, 1],
+                    [256, 1, 1],
+                    &PNcGdpRollback {
+                        dst_base: s + scratch::MTP_H_LAST,
+                        src_base: s + scratch::H_RAW_BUF,
+                        idx_ptr: s + scratch::SCALAR_ACCEPT,
+                        stride_bytes: MTP_H_BYTES,
+                        n_u4: (MTP_H_BYTES / 16) as u32,
+                        mode: 1,
+                    },
+                    true,
+                )?;
+                self.mtp_post_commit = self.end_pdl_slice(spm)?;
+            }
         }
 
         // 4b. Pixtral 30-layer Ring-0 ViT encode slice
@@ -3274,7 +3650,7 @@ impl NemoChonkEngine {
         } else {
             0
         };
-        let (mtp1_ns, ver4_ns) = if self.mtp_enabled {
+        let (mtp1_ns, ver4_ns, spec4_ns) = if self.mtp_enabled {
             self.write_mtp_scalars(bar0, bar1, 0, 1, 1)?;
             let m1 = self.rt.submit_slices_and_wait(
                 bar0,
@@ -3289,9 +3665,36 @@ impl NemoChonkEngine {
                 &[self.verify4_body, self.lm_head_sample_ver4],
                 2_000_000_000,
             )?;
-            (m1, v4)
+            let sp4 = if self.embed_va != 0 && self.embed_uploaded {
+                self.write_spec4_scalars(bar0, bar1, 1, 1)?;
+                self.rt.submit_slices_and_wait(
+                    bar0,
+                    bar1,
+                    &[
+                        self.mtp_prep0,
+                        self.mtp_draft_body,
+                        self.lm_head_sample_mtp,
+                        self.mtp_prep1,
+                        self.mtp_draft_body,
+                        self.lm_head_sample_mtp,
+                        self.mtp_prep2,
+                        self.mtp_draft_body,
+                        self.lm_head_sample_mtp,
+                        self.mtp_prep3,
+                        self.verify4_body,
+                        self.lm_head_sample_ver4,
+                        self.mtp_post_check,
+                        self.mtp_sync_body,
+                        self.mtp_post_commit,
+                    ],
+                    4_000_000_000,
+                )?
+            } else {
+                0
+            };
+            (m1, v4, sp4)
         } else {
-            (0, 0)
+            (0, 0, 0)
         };
         let total_gdp_bytes = (self.num_active_slots as u64) * GDP_TOTAL_STATE_BYTES;
         self.rt
@@ -3309,7 +3712,7 @@ impl NemoChonkEngine {
         let mb4_us = mb4_ns / 1000;
         let mb4_tps = if mb4_us > 0 { 4_000_000 / mb4_us } else { 0 };
         kprintln!(
-            "[nc]   READY v9 ({} QMDs) | dec1={}us ({} tok/s; body={}us head={}us) | pf{}={}us ({} tok/s) | mb4={}us ({} agg tok/s) | mtp1={}us ver4={}us",
+            "[nc]   READY v10 ({} QMDs) | dec1={}us ({} tok/s; body={}us head={}us) | pf{}={}us ({} tok/s) | mb4={}us ({} agg tok/s) | mtp1={}us ver4={}us spec4={}us",
             self.recorded_qmds,
             dec_us,
             tps,
@@ -3322,6 +3725,7 @@ impl NemoChonkEngine {
             mb4_tps,
             mtp1_ns / 1000,
             ver4_ns / 1000,
+            spec4_ns / 1000,
         );
         Ok(self.recorded_qmds)
     }
@@ -3555,7 +3959,7 @@ impl NemoChonkEngine {
         self.rt.upload_vram_dma(
             bar0,
             bar1,
-            self.scratch_va + scratch::EMBED_BF16,
+            self.scratch_va + scratch::MTP_EMBED_IN,
             &embed_bf16[..eb],
         )?;
         let mode = if step_idx == 0 { 1u32 } else { 0u32 };
@@ -3570,6 +3974,115 @@ impl NemoChonkEngine {
         let mut ids = [0u32; 7];
         ids[0] = tok;
         Ok((ids, [0u8; 7], dt_ns))
+    }
+
+    fn write_spec4_scalars(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        start_pos: u32,
+        anchor_tok: u32,
+    ) -> Result<(), ExecError> {
+        let slot = self.active_slots[0];
+        let mut pkt = [0u8; (scratch::SCALAR_NEED_ROLLBACK as usize) + 4];
+        pkt[scratch::SCALAR_POS as usize..scratch::SCALAR_POS as usize + 4]
+            .copy_from_slice(&start_pos.to_le_bytes());
+        pkt[scratch::SCALAR_BATCH as usize..scratch::SCALAR_BATCH as usize + 4]
+            .copy_from_slice(&1u32.to_le_bytes());
+        // MTP drafts are always greedy (`inv_temp = 0.0`); verify4 uses `SCALAR_SLOT_INV_TEMP`
+        pkt[scratch::SCALAR_INV_TEMP as usize..scratch::SCALAR_INV_TEMP as usize + 4]
+            .copy_from_slice(&0.0f32.to_le_bytes());
+        pkt[scratch::SCALAR_SEED as usize..scratch::SCALAR_SEED as usize + 8]
+            .copy_from_slice(&slot.rng_seed.to_le_bytes());
+        pkt[scratch::SCALAR_SAMPLE_CNT as usize..scratch::SCALAR_SAMPLE_CNT as usize + 4]
+            .copy_from_slice(&1u32.to_le_bytes());
+        pkt[scratch::SCALAR_SCORE_STRIDE as usize..scratch::SCALAR_SCORE_STRIDE as usize + 4]
+            .copy_from_slice(&self.max_seq_len.to_le_bytes());
+        pkt[scratch::SCALAR_ACTIVE_SLOT as usize..scratch::SCALAR_ACTIVE_SLOT as usize + 4]
+            .copy_from_slice(&0u32.to_le_bytes());
+        let mtp_pos = start_pos.saturating_sub(1);
+        pkt[scratch::SCALAR_MTP_POS as usize..scratch::SCALAR_MTP_POS as usize + 4]
+            .copy_from_slice(&mtp_pos.to_le_bytes());
+        pkt[scratch::SCALAR_MTP_MODE as usize..scratch::SCALAR_MTP_MODE as usize + 4]
+            .copy_from_slice(&1u32.to_le_bytes());
+        for r in 0..4usize {
+            let po = (scratch::SCALAR_SLOT_POS as usize) + r * 4;
+            pkt[po..po + 4].copy_from_slice(&(start_pos + r as u32).to_le_bytes());
+            let io = (scratch::SCALAR_SLOT_INV_TEMP as usize) + r * 4;
+            pkt[io..io + 4].copy_from_slice(&slot.inv_temp.to_le_bytes());
+            let so = (scratch::SCALAR_SLOT_SEED as usize) + r * 8;
+            pkt[so..so + 8].copy_from_slice(&slot.rng_seed.to_le_bytes());
+        }
+        let d0 = scratch::SCALAR_DRAFT_IDS as usize;
+        pkt[d0..d0 + 4].copy_from_slice(&anchor_tok.to_le_bytes());
+        self.rt
+            .upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)
+    }
+
+    /// Single-submit fused 3-step MTP draft + verify4 + on-GPU accept check + conditional
+    /// GDP rollback + MTP KV sync + MTP_H_LAST commit (1 GPU submit, 0 host embedding uploads!).
+    pub fn step_nc_spec4(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        anchor_tok: u32,
+    ) -> Result<(u32, [u32; 4], u64), ExecError> {
+        if !self.graph_ready || !self.mtp_enabled || !self.embed_uploaded || self.embed_va == 0 {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let start_pos = self.active_slots[0].pos;
+        if start_pos == 0 || start_pos.saturating_add(4) > self.max_seq_len {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        self.write_spec4_scalars(bar0, bar1, start_pos, anchor_tok)?;
+        let total_ns = self.rt.submit_slices_and_wait(
+            bar0,
+            bar1,
+            &[
+                self.mtp_prep0,
+                self.mtp_draft_body,
+                self.lm_head_sample_mtp,
+                self.mtp_prep1,
+                self.mtp_draft_body,
+                self.lm_head_sample_mtp,
+                self.mtp_prep2,
+                self.mtp_draft_body,
+                self.lm_head_sample_mtp,
+                self.mtp_prep3,
+                self.verify4_body,
+                self.lm_head_sample_ver4,
+                self.mtp_post_check,
+                self.mtp_sync_body,
+                self.mtp_post_commit,
+            ],
+            4_000_000_000,
+        )?;
+        let mut raw_toks = [0u8; 16];
+        let mut raw_acc = [0u8; 4];
+        self.rt.download_vram_dma(
+            bar0,
+            bar1,
+            self.scratch_va + scratch::SCALAR_OUT_TOK,
+            &mut raw_toks,
+        )?;
+        self.rt.download_vram_dma(
+            bar0,
+            bar1,
+            self.scratch_va + scratch::SCALAR_ACCEPT,
+            &mut raw_acc,
+        )?;
+        let accept = u32::from_le_bytes(raw_acc).clamp(1, 4);
+        let mut out_toks = [0u32; 4];
+        for r in 0..4 {
+            let v = u32::from_le_bytes(raw_toks[r * 4..r * 4 + 4].try_into().unwrap());
+            out_toks[r] = if (r as u32) < accept {
+                self.check_tok(0, v)
+            } else {
+                v & 0x7FFF_FFFF
+            };
+        }
+        self.active_slots[0].pos = start_pos.saturating_add(accept);
+        Ok((accept, out_toks, total_ns))
     }
 
     pub fn step_verify(

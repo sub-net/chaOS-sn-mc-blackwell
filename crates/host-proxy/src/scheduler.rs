@@ -910,6 +910,21 @@ impl Scheduler {
                     self.client.verify_draft_tokens(
                         &self.model, aj.prev2, aj.prev1, last_tok, &host_buf, host_k + 1, eos_id,
                     )
+                } else if self.model.engine_kind() == inference::ipc::EngineKind::NemoChonk
+                    && rem >= 4
+                    && seq_headroom >= 4
+                {
+                    // Single-RPC, single-GPU-submit chained 3-step MTP + verify4 + on-GPU rollback + sync!
+                    self.client.step_nc_spec4(last_tok).map(|(toks, dt_ns)| {
+                        let (mut p2, mut p1) = (aj.prev2, aj.prev1);
+                        let mut cur = last_tok;
+                        for &t in &toks {
+                            p2 = p1;
+                            p1 = cur;
+                            cur = t;
+                        }
+                        (toks, dt_ns, p2, p1)
+                    })
                 } else {
                     match self.client.draft_dflash2(&self.model, last_tok) {
                         Ok((df_ids, confs, dt_draft)) => {

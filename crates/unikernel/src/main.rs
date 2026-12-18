@@ -1597,6 +1597,59 @@ fn ipc_poll_loop(
                                     send_error(shm, msg.seq, 40);
                                 }
                             }
+                            inference::ipc::STEP_MODE_EMBED_UPLOAD => {
+                                let len = arg0 as usize;
+                                let vram_off = if p.len() >= 16 {
+                                    u64::from_le_bytes(p[8..16].try_into().unwrap())
+                                } else {
+                                    0
+                                };
+                                if let Some(bulk) = shm_bulk_slice(shm, len) {
+                                    match eng.upload_embed_chunk(
+                                        bar0,
+                                        bar1.as_ref(),
+                                        vram_off,
+                                        bulk,
+                                    ) {
+                                        Ok(()) => {
+                                            push_reply(
+                                                shm,
+                                                Message::new(MsgType::ModelAck, msg.seq, &[]),
+                                            );
+                                        }
+                                        Err(err) => {
+                                            kprintln!(
+                                                "[nc]   EmbedUpload@{:#x} failed: {:?}",
+                                                vram_off, err
+                                            );
+                                            send_error(shm, msg.seq, 51);
+                                        }
+                                    }
+                                } else {
+                                    send_error(shm, msg.seq, 52);
+                                }
+                            }
+                            inference::ipc::STEP_MODE_NC_SPEC4 => {
+                                match eng.step_nc_spec4(bar0, bar1.as_ref(), arg0) {
+                                    Ok((accept, toks, gpu_ns)) => {
+                                        let mut out = [0u8; 28];
+                                        out[0..4].copy_from_slice(&accept.to_le_bytes());
+                                        for i in 0..4 {
+                                            out[4 + i * 4..8 + i * 4]
+                                                .copy_from_slice(&toks[i].to_le_bytes());
+                                        }
+                                        out[20..28].copy_from_slice(&gpu_ns.to_le_bytes());
+                                        push_reply(
+                                            shm,
+                                            Message::new(MsgType::OutputToken, msg.seq, &out),
+                                        );
+                                    }
+                                    Err(err) => {
+                                        kprintln!("[nc]   NcSpec4 failed: {:?}", err);
+                                        send_error(shm, msg.seq, 53);
+                                    }
+                                }
+                            }
                             inference::ipc::STEP_MODE_VIS_STAGE => {
                                 let len = arg0 as usize;
                                 let byte_off = if p.len() >= 12 {
