@@ -22,6 +22,7 @@ use inference::nemochonk::{
     PNcDsaIndexScoreBatch, PNcDsaMqaReduce, PNcDsaMqaSplitk, PNcDsaStoreFp8,
     PNcDsaTopk2048Batch, PNcEmbedLookup, PNcGdpConvSilu, PNcGdpConvSiluPar, PNcGdpConvSiluSnap,
     PNcGdpGatedNorm, PNcGdpHistCommit, PNcGdpRecur, PNcGdpRecurSnap, PNcGdpRollback,
+    PNcGdpWyPrep, PNcGdpWyRecur,
     PNcGdpStatePack, PNcInitWide, PNcLayerNorm, PNcLmHeadSample1I8, PNcLmHeadSample2,
     PNcMbDsaIndexScore, PNcMbDsaMqaSplitk, PNcMbDsaStoreFp8, PNcMbDsaTopk2048, PNcMbGdpConvSilu,
     PNcMbGdpRecur, PNcMoeGroupTiles, PNcMoeMixNormBatch, PNcMoeMxfp4DownMulti, PNcMoeMxfp4DownTc,
@@ -1754,12 +1755,23 @@ impl NemoChonkEngine {
                     false,
                 )?;
                 self.push_k(
-                    NcKernelId::GdpRecur,
-                    [4, 24, 1],
-                    [512, 1, 1],
-                    &PNcGdpRecur {
-                        y: s + scratch::MIX_Y,
+                    NcKernelId::GdpWyPrep,
+                    [max_b.div_ceil(16), 24, 1],
+                    [256, 1, 1],
+                    &PNcGdpWyPrep {
+                        wy_buf: s + scratch::WY_SCRATCH,
                         qkvgbd: s + scratch::IDX_SCORES,
+                        batch_ptr: s + scratch::SCALAR_BATCH,
+                    },
+                    true,
+                )?;
+                self.push_k(
+                    NcKernelId::GdpWyRecur,
+                    [4, 24, 1],
+                    [128, 1, 1],
+                    &PNcGdpWyRecur {
+                        y: s + scratch::MIX_Y,
+                        wy_buf: s + scratch::WY_SCRATCH,
                         state_s: st_base + GDP_STATE_S_OFF,
                         active_slot_ptr: s + scratch::SCALAR_ACTIVE_SLOT,
                         slot_stride: GDP_TOTAL_STATE_BYTES,
@@ -3617,8 +3629,12 @@ impl NemoChonkEngine {
             }, true)?;
             let p_pf_conv = self.end_pdl_slice(k6)?;
             let k7 = self.begin_pdl_slice();
-            self.push_k(NcKernelId::GdpRecur, [4, 24, 1], [512, 1, 1], &PNcGdpRecur {
-                y: s + scratch::MIX_Y, qkvgbd: s + scratch::IDX_SCORES, state_s: st_gm + GDP_STATE_S_OFF,
+            self.push_k(NcKernelId::GdpWyPrep, [pf_b.div_ceil(16), 24, 1], [256, 1, 1], &PNcGdpWyPrep {
+                wy_buf: s + scratch::WY_SCRATCH, qkvgbd: s + scratch::IDX_SCORES,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+            }, true)?;
+            self.push_k(NcKernelId::GdpWyRecur, [4, 24, 1], [128, 1, 1], &PNcGdpWyRecur {
+                y: s + scratch::MIX_Y, wy_buf: s + scratch::WY_SCRATCH, state_s: st_gm + GDP_STATE_S_OFF,
                 active_slot_ptr: s + scratch::SCALAR_ACTIVE_SLOT, slot_stride: GDP_TOTAL_STATE_BYTES,
                 batch_ptr: s + scratch::SCALAR_BATCH,
             }, true)?;

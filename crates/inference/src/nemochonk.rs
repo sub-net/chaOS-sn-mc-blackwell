@@ -21,8 +21,8 @@ pub const FLAG_I8_LM_HEAD: u32 = 1 << 1;
 pub const FLAG_NATIVE_MXFP8: u32 = 1 << 2;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
-pub const KERNEL_VERSION: u32 = 15;
-pub const NUM_KERNELS: usize = 72;
+pub const KERNEL_VERSION: u32 = 16;
+pub const NUM_KERNELS: usize = 74;
 
 pub const HIDDEN_SIZE: usize = 3072;
 pub const VOCAB_SIZE: usize = 262_144;
@@ -348,6 +348,8 @@ pub enum NcKernelId {
     Mxfp8GemmN32 = 69,
     QuantNvfp4 = 70,
     QuantMxfp8ToNvfp4 = 71,
+    GdpWyPrep = 72,
+    GdpWyRecur = 73,
 }
 
 impl NcKernelId {
@@ -435,6 +437,8 @@ pub mod scratch {
     pub const MQA_SPLIT: u64 = 0x06D4_0000;         // 17.0 MiB [512, 2, 16, 258] or [1, 32, 16, 258] FP32
     // Large 256 MiB DSA indexer score buffer (`0x0E00_0000..0x1E00_0000`, supports B=512 at 256K / B=256 at 512K!)
     pub const IDX_SCORES: u64 = 0x0E00_0000;
+    // Chunk-16 WY GDP scratch (`56.3 MiB` for B=512), aliasing upper 192 MiB of `IDX_SCORES` during GDP layers
+    pub const WY_SCRATCH: u64 = IDX_SCORES + 0x0400_0000;
 
     // FFN / MoE scratch (`B <= 512`)
     pub const FFN_HIDDEN: u64 = 0x07E4_0000;        // 24.0 MiB [512, 12288] FP32
@@ -1239,6 +1243,25 @@ pub struct PNcQuantMxfp8ToNvfp4 {
 pub struct PNcGdpHistCommit {
     pub in_qkvgbd: u64,
     pub state_base: u64,
+    pub active_slot_ptr: u64,
+    pub slot_stride: u64,
+    pub batch_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcGdpWyPrep {
+    pub wy_buf: u64,
+    pub qkvgbd: u64,
+    pub batch_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcGdpWyRecur {
+    pub y: u64,
+    pub wy_buf: u64,
+    pub state_s: u64,
     pub active_slot_ptr: u64,
     pub slot_stride: u64,
     pub batch_ptr: u64,
