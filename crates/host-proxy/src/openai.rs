@@ -603,6 +603,36 @@ fn run_completion_stream(
                             if sse.send_delta(json!({"reasoning_content": piece})).is_err() {
                                 return None;
                             }
+                        } else if state.tokenizer.dialect() == ChatDialect::MistralV7 {
+                            if in_tool_call
+                                || cur_tok == TEKKEN_TOOL_CALLS
+                                || piece.contains("[TOOL_CALLS]")
+                                || ends_with_partial_tag(&piece, "[TOOL_CALLS]")
+                            {
+                                tool_call_buf.push_str(&piece);
+                                let mut prefix = String::new();
+                                let mut parsed = Vec::new();
+                                in_tool_call = drain_mistral_tool_calls(
+                                    &mut tool_call_buf,
+                                    &mut prefix,
+                                    &mut parsed,
+                                );
+                                if !prefix.is_empty()
+                                    && sse.send_delta(json!({"content": prefix})).is_err()
+                                {
+                                    return None;
+                                }
+                                for mut tc in parsed {
+                                    tc["id"] = json!(format!("call_chaos_{streamed_tool_calls}"));
+                                    tc["index"] = json!(streamed_tool_calls);
+                                    streamed_tool_calls += 1;
+                                    if sse.send_delta(json!({"tool_calls": [tc]})).is_err() {
+                                        return None;
+                                    }
+                                }
+                            } else if sse.send_delta(json!({"content": piece})).is_err() {
+                                return None;
+                            }
                         } else if in_tool_call || piece.contains("<tool_call>") {
                             in_tool_call = true;
                             tool_call_buf.push_str(&piece);
@@ -646,12 +676,24 @@ fn run_completion_stream(
             let _ = sse.send_delta(json!({"reasoning_content": tail_t}));
         }
         let mut flush_content = String::new();
-        if !tool_call_buf.is_empty() {
-            flush_content.push_str(&tool_call_buf);
-            tool_call_buf.clear();
-        }
-        if !tail_c.is_empty() {
-            flush_content.push_str(&tail_c);
+        if !tool_call_buf.is_empty() || !tail_c.is_empty() {
+            tool_call_buf.push_str(&tail_c);
+            if state.tokenizer.dialect() == ChatDialect::MistralV7 {
+                let (clean, parsed) = parse_mistral_tool_calls(&tool_call_buf);
+                if !clean.is_empty() {
+                    flush_content.push_str(&clean);
+                }
+                for mut tc in parsed {
+                    tc["id"] = json!(format!("call_chaos_{streamed_tool_calls}"));
+                    tc["index"] = json!(streamed_tool_calls);
+                    streamed_tool_calls += 1;
+                    let _ = sse.send_delta(json!({"tool_calls": [tc]}));
+                }
+                tool_call_buf.clear();
+            } else {
+                flush_content.push_str(&tool_call_buf);
+                tool_call_buf.clear();
+            }
         }
         if !flush_content.is_empty() {
             let _ = sse.send_delta(json!({"content": flush_content}));
@@ -821,9 +863,7 @@ fn build_tool_grammar_templates(
     tools: Option<&[Value]>,
     tokenizer: &Tokenizer,
 ) -> Vec<Vec<u32>> {
-    if tokenizer.dialect() != ChatDialect::Qwen4 {
-        return Vec::new();
-    }
+    let dialect = tokenizer.dialect();
     let Some(tools) = tools else {
         return Vec::new();
     };
@@ -853,33 +893,51 @@ fn build_tool_grammar_templates(
                 }
             }
         }
-        // Opening template: `<tool_call>\n<function=NAME>\n<parameter=FIRST_PARAM>\n` (or `</function>\n</tool_call>` if 0 params).
-        let mut open = vec![TOK_TOOL_CALL_START];
-        if let Some(&p0) = params.first() {
-            tokenizer.encode_ordinary(&format!("\n<function={name}>\n<parameter={p0}>\n"), &mut open);
-        } else {
-            tokenizer.encode_ordinary(&format!("\n<function={name}>\n</function>\n"), &mut open);
-            open.push(TOK_TOOL_CALL_END);
-        }
-        templates.push(open);
+        match dialect {
+            ChatDialect::Qwen4 => {
+                // Opening template: `<tool_call>\n<function=NAME>\n<parameter=FIRST_PARAM>\n` (or `</function>\n</tool_call>` if 0 params).
+                let mut open = vec![TOK_TOOL_CALL_START];
+                if let Some(&p0) = params.first() {
+                    tokenizer.encode_ordinary(&format!("\n<function={name}>\n<parameter={p0}>\n"), &mut open);
+                } else {
+                    tokenizer.encode_ordinary(&format!("\n<function={name}>\n</function>\n"), &mut open);
+                    open.push(TOK_TOOL_CALL_END);
+                }
+                templates.push(open);
 
-        // Parameter-to-parameter transition templates for multi-parameter tools.
-        for pair in params.windows(2) {
-            let mut trans = Vec::new();
-            tokenizer.encode_ordinary(
-                &format!("\n</parameter>\n<parameter={}>\n", pair[1]),
-                &mut trans,
-            );
-            if trans.len() >= 4 {
-                templates.push(trans);
+                // Parameter-to-parameter transition templates for multi-parameter tools.
+                for pair in params.windows(2) {
+                    let mut trans = Vec::new();
+                    tokenizer.encode_ordinary(
+                        &format!("\n</parameter>\n<parameter={}>\n", pair[1]),
+                        &mut trans,
+                    );
+                    if trans.len() >= 4 {
+                        templates.push(trans);
+                    }
+                }
+            }
+            ChatDialect::MistralV7 => {
+                // Opening template: `[TOOL_CALLS]NAME[ARGS]{"FIRST_PARAM":` (or `{}` if 0 params).
+                let mut open = vec![TEKKEN_TOOL_CALLS];
+                tokenizer.encode_ordinary(name, &mut open);
+                open.push(TEKKEN_ARGS);
+                if let Some(&p0) = params.first() {
+                    tokenizer.encode_ordinary(&format!("{{\"{p0}\":"), &mut open);
+                } else {
+                    tokenizer.encode_ordinary("{}", &mut open);
+                }
+                templates.push(open);
             }
         }
     }
-    // Shared closing template when a parameter ends and the tool call finishes.
-    let mut close = Vec::new();
-    tokenizer.encode_ordinary("\n</parameter>\n</function>\n", &mut close);
-    close.push(TOK_TOOL_CALL_END);
-    templates.push(close);
+    if dialect == ChatDialect::Qwen4 {
+        // Shared closing template when a parameter ends and the tool call finishes.
+        let mut close = Vec::new();
+        tokenizer.encode_ordinary("\n</parameter>\n</function>\n", &mut close);
+        close.push(TOK_TOOL_CALL_END);
+        templates.push(close);
+    }
     templates
 }
 
@@ -941,6 +999,104 @@ fn parse_qwen4_tool_calls(text: &str) -> (String, Vec<Value>) {
     (clean.trim().to_string(), calls)
 }
 
+/// Returns true if `s` ends with a non-empty strict prefix of `tag`.
+fn ends_with_partial_tag(s: &str, tag: &str) -> bool {
+    let sb = s.as_bytes();
+    let tb = tag.as_bytes();
+    let max_len = sb.len().min(tb.len().saturating_sub(1));
+    for len in 1..=max_len {
+        if sb.ends_with(&tb[..len]) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Incremental streaming parser for Mistral 5 Tekken v15 `[TOOL_CALLS]name[ARGS]{...}` blocks.
+/// Drains any completed prefix text into `out_prefix` and completed JSON tool calls into `out_calls`.
+/// Returns `true` when `buf` still holds an incomplete `[TOOL_CALLS]...` sequence that must stay buffered.
+fn drain_mistral_tool_calls(
+    buf: &mut String,
+    out_prefix: &mut String,
+    out_calls: &mut Vec<Value>,
+) -> bool {
+    loop {
+        if let Some(start) = buf.find("[TOOL_CALLS]") {
+            if start > 0 {
+                out_prefix.push_str(&buf[..start]);
+            }
+            let after = &buf[start + "[TOOL_CALLS]".len()..];
+            let Some(args_pos) = after.find("[ARGS]") else {
+                // Still streaming function name before `[ARGS]`.
+                *buf = buf[start..].to_string();
+                return true;
+            };
+            let fn_name = after[..args_pos].trim().to_string();
+            let after_args = &after[args_pos + "[ARGS]".len()..];
+            let trimmed = after_args.trim_start();
+            if trimmed.is_empty() {
+                *buf = buf[start..].to_string();
+                return true;
+            }
+            let mut de = serde_json::Deserializer::from_str(after_args).into_iter::<Value>();
+            match de.next() {
+                Some(Ok(val)) => {
+                    let consumed = de.byte_offset();
+                    out_calls.push(json!({
+                        "id": "",
+                        "type": "function",
+                        "function": {
+                            "name": fn_name,
+                            "arguments": val.to_string(),
+                        }
+                    }));
+                    *buf = after_args[consumed..].to_string();
+                    if buf.is_empty() {
+                        return false;
+                    }
+                    // Continue draining back-to-back `[TOOL_CALLS]...` blocks.
+                    continue;
+                }
+                Some(Err(e)) if e.is_eof() => {
+                    *buf = buf[start..].to_string();
+                    return true;
+                }
+                None => {
+                    *buf = buf[start..].to_string();
+                    return true;
+                }
+                Some(Err(_)) => {
+                    // Malformed non-JSON after `[ARGS]`: wait for next `[TOOL_CALLS]` or EOS flush.
+                    *buf = buf[start..].to_string();
+                    return true;
+                }
+            }
+        } else {
+            // Check if tail of `buf` is a partial `[TOOL_CALLS]` prefix.
+            let sb = buf.as_bytes();
+            let tb = b"[TOOL_CALLS]";
+            let max_len = sb.len().min(tb.len() - 1);
+            let mut hold = 0usize;
+            for len in (1..=max_len).rev() {
+                if sb.ends_with(&tb[..len]) {
+                    hold = len;
+                    break;
+                }
+            }
+            let emit_end = buf.len() - hold;
+            if emit_end > 0 {
+                out_prefix.push_str(&buf[..emit_end]);
+            }
+            if hold > 0 {
+                *buf = buf[emit_end..].to_string();
+                return true;
+            }
+            buf.clear();
+            return false;
+        }
+    }
+}
+
 /// Parse Mistral 5 Tekken v15 `[TOOL_CALLS]name[ARGS]{...}` blocks into OpenAI `tool_calls`.
 fn parse_mistral_tool_calls(text: &str) -> (String, Vec<Value>) {
     let mut calls = Vec::new();
@@ -981,4 +1137,33 @@ fn parse_mistral_tool_calls(text: &str) -> (String, Vec<Value>) {
     }
     clean.push_str(rest);
     (clean.trim().to_string(), calls)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_mistral_multi_tool_calls_exact() {
+        let raw = r#"[TOOL_CALLS]mem0_search[ARGS]{"query": "NemoChonk Nano 95B A7B", "top_k": 10}[TOOL_CALLS]skill_view[ARGS]{"name": "gpu02-llm"}"#;
+        let mut buf = String::new();
+        let mut all_prefix = String::new();
+        let mut all_calls = Vec::new();
+        // Feed 3-char chunks to stress partial tag and JSON boundaries.
+        for chunk in raw.as_bytes().chunks(3) {
+            buf.push_str(std::str::from_utf8(chunk).unwrap());
+            let mut p = String::new();
+            let mut c = Vec::new();
+            let _ = drain_mistral_tool_calls(&mut buf, &mut p, &mut c);
+            all_prefix.push_str(&p);
+            all_calls.extend(c);
+        }
+        assert!(buf.is_empty(), "leftover buf: {buf:?}");
+        assert!(all_prefix.is_empty(), "leaked prefix: {all_prefix:?}");
+        assert_eq!(all_calls.len(), 2);
+        assert_eq!(all_calls[0]["function"]["name"], "mem0_search");
+        assert_eq!(all_calls[1]["function"]["name"], "skill_view");
+        let a0: Value = serde_json::from_str(all_calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(a0["top_k"], 10);
+    }
 }
