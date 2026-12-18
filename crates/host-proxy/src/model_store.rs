@@ -244,7 +244,7 @@ impl MappedModel {
             embed_off: 0,
         };
         if len >= 8 && m.as_bytes()[0..8] == NEMOCHONK_MODEL_MAGIC {
-            let (emb_off, emb_len, vram_off, vram_len, hs, eb, vs) = match m.nc_header() {
+            let (emb_off, emb_len, vram_off, vram_len, hs, eb, vs, has_mtp) = match m.nc_header() {
                 Some(h) => (
                     h.embed_file_off as usize,
                     h.embed_total_bytes as usize,
@@ -253,6 +253,7 @@ impl MappedModel {
                     h.hidden_size as usize,
                     h.embed_bytes(),
                     h.vocab_size as usize,
+                    h.has_mtp(),
                 ),
                 None => {
                     return Err(format!(
@@ -272,7 +273,7 @@ impl MappedModel {
             }
             m.engine_kind = EngineKind::NemoChonk;
             m.has_ple = false;
-            m.spec_draft_len = 0;
+            m.spec_draft_len = if has_mtp { 3 } else { 0 };
             m.header_len = NemoChonkHeader::SIZE;
             m.hidden_size = hs;
             m.vram_file_off = vram_off;
@@ -1910,6 +1911,30 @@ impl ShmClient {
         anchor: u32,
     ) -> Result<([u32; 7], Option<[f32; 7]>, u64), String> {
         let embed_bytes = model.embed_bytes();
+        if model.engine_kind() == EngineKind::NemoChonk {
+            let depth = model.spec_draft_len().clamp(1, 7);
+            let mut draft_ids = [0u32; 7];
+            let mut total_ns = 0u64;
+            let mut cur_tok = anchor;
+            for step in 0..depth {
+                {
+                    let bulk = self.bulk_mut(embed_bytes);
+                    model.fill_embed_only(cur_tok, bulk);
+                }
+                let mut dp = PayloadWriter::new();
+                dp.u32(step as u32).u32(STEP_MODE_DF_DRAFT);
+                let dresp = self.rpc(MsgType::TokenStep, dp.as_slice(), Duration::from_secs(30))?;
+                let drp = ReplySlice(dresp.payload_slice());
+                if drp.len() < 36 {
+                    return Err("truncated NemoChonk MTP draft reply".into());
+                }
+                let tok = drp.u32_at(0);
+                draft_ids[step] = tok;
+                total_ns = total_ns.saturating_add(drp.u64_at(28));
+                cur_tok = tok;
+            }
+            return Ok((draft_ids, None, total_ns));
+        }
         {
             let bulk = self.bulk_mut(embed_bytes);
             model.fill_embed_only(anchor, bulk);

@@ -21,8 +21,8 @@ pub const FLAG_I8_LM_HEAD: u32 = 1 << 1;
 pub const FLAG_NATIVE_MXFP8: u32 = 1 << 2;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
-pub const KERNEL_VERSION: u32 = 3;
-pub const NUM_KERNELS: usize = 35;
+pub const KERNEL_VERSION: u32 = 4;
+pub const NUM_KERNELS: usize = 42;
 
 pub const HIDDEN_SIZE: usize = 3072;
 pub const VOCAB_SIZE: usize = 262_144;
@@ -95,9 +95,11 @@ pub const NC_MAX_BATCH: usize = 128;
 /// Stage-1 LM head grid size (`4 * 188` SMs on RTX PRO 6000 = zero tail wave).
 pub const LM_HEAD_GRID: u32 = 752;
 /// Maximum simultaneous tokens sampled in one `LmHeadSample1/2` pass (multi-batch / MTP verify).
-pub const NC_MAX_SAMPLE_BATCH: usize = 8;
+pub const NC_MAX_SAMPLE_BATCH: usize = 16;
 /// Maximum concurrent continuous-batching active slots.
 pub const NC_MAX_ACTIVE_SLOTS: usize = 8;
+/// Maximum speculative verify batch size (1 anchor + up to 15 drafts: 3 MTP + host suffix/grammar).
+pub const NC_MAX_VERIFY_BATCH: usize = 16;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -303,6 +305,13 @@ pub enum NcKernelId {
     MbDsaIndexScore = 32,
     MbDsaTopk2048 = 33,
     MbDsaMqaSplitk = 34,
+    WideReadNormRaw = 35,
+    MtpCombine = 36,
+    RmsNormDual = 37,
+    AddResidualNorm = 38,
+    GdpConvSiluSnap = 39,
+    GdpRecurSnap = 40,
+    LmHeadSample1I8Multi = 41,
 }
 
 pub type NcKernelBundle<'a> = crate::bundle::KernelBundle<'a, NUM_KERNELS>;
@@ -321,14 +330,16 @@ pub mod scratch {
     pub const SCALAR_BATCH: u64 = SCALARS + 4;      // u32 (1..=128)
     pub const SCALAR_INV_TEMP: u64 = SCALARS + 8;   // f32 (0.0 = greedy argmax)
     pub const SCALAR_SEED: u64 = SCALARS + 16;      // u64
-    pub const SCALAR_OUT_TOK: u64 = SCALARS + 24;   // u32[8] (bit 31 = non-finite sentinel)
-    pub const SCALAR_SAMPLE_CNT: u64 = SCALARS + 56;   // u32 (1..=8)
-    pub const SCALAR_SCORE_STRIDE: u64 = SCALARS + 60; // u32 (per-query stride in IDX_SCORES, >= max_seq)
-    pub const SCALAR_ACTIVE_SLOT: u64 = SCALARS + 64;  // u32 (active slot 0..7 for single-seq body)
-    pub const SCALAR_SLOT_IDS: u64 = SCALARS + 68;     // u32[8] (68..100)
-    pub const SCALAR_SLOT_POS: u64 = SCALARS + 100;    // u32[8] (100..132)
-    pub const SCALAR_SLOT_INV_TEMP: u64 = SCALARS + 132; // f32[8] (132..164)
-    pub const SCALAR_SLOT_SEED: u64 = SCALARS + 168;   // u64[8] (168..232, 8B-aligned)
+    pub const SCALAR_OUT_TOK: u64 = SCALARS + 24;   // u32[16] (24..88, bit 31 = non-finite sentinel)
+    pub const SCALAR_SAMPLE_CNT: u64 = SCALARS + 88;   // u32 (1..=16)
+    pub const SCALAR_SCORE_STRIDE: u64 = SCALARS + 92; // u32 (per-query stride in IDX_SCORES, >= max_seq)
+    pub const SCALAR_ACTIVE_SLOT: u64 = SCALARS + 96;  // u32 (active slot 0..7 for single-seq body)
+    pub const SCALAR_MTP_POS: u64 = SCALARS + 100;     // u32 (starting position for MTP 1-layer DSA)
+    pub const SCALAR_MTP_MODE: u64 = SCALARS + 104;    // u32 (0=draft from MTP_H_CUR, 1=draft from MTP_H_LAST, 2=batch sync)
+    pub const SCALAR_SLOT_IDS: u64 = SCALARS + 108;    // u32[16] (108..172)
+    pub const SCALAR_SLOT_POS: u64 = SCALARS + 172;    // u32[16] (172..236)
+    pub const SCALAR_SLOT_INV_TEMP: u64 = SCALARS + 236; // f32[16] (236..300)
+    pub const SCALAR_SLOT_SEED: u64 = SCALARS + 304;   // u64[16] (304..432, 8B-aligned)
 
     pub const EMBED_BF16: u64 = 0x0001_0000;        // 768 KiB [128, 3072] BF16
     pub const STREAMS: u64 = 0x0010_0000;           // 4.5 MiB [128, 3, 3072] FP32
@@ -377,12 +388,18 @@ pub mod scratch {
     pub const CSR_TILE_OFF: u64 = 0x0538_7000;      // 8 KiB [1024] u32 (start index in csr_tok/dst)
     pub const CSR_NUM_TILES: u64 = 0x0538_9000;     // 64 B  [1] u32
 
-    // Sampling stage 1/2 scratch (`LM_HEAD_GRID = 752` x `8` sample slots)
-    pub const SAMPLE_VALS: u64 = 0x0539_0000;       // 32 KiB [8, 752] f32
-    pub const SAMPLE_IDS: u64 = 0x0539_8000;        // 32 KiB [8, 752] u32
+    // Sampling stage 1/2 scratch (`LM_HEAD_GRID = 752` x `16` sample slots)
+    pub const SAMPLE_VALS: u64 = 0x0539_0000;       // 64 KiB [16, 752] f32
+    pub const SAMPLE_IDS: u64 = 0x053A_0000;        // 64 KiB [16, 752] u32
 
     // Host prefill staging buffer (`768 KiB` for `128 * 3072` BF16)
     pub const PF_STAGE_BF16: u64 = 0x0540_0000;
+
+    // MTP hidden states & projection scratch (`0x0550_0000..0x05A0_0000`, 5 MiB)
+    pub const H_RAW_BUF: u64 = 0x0550_0000;         // 1.5 MiB [128, 3072] FP32 (pre-final-norm readout)
+    pub const MTP_H_LAST: u64 = 0x0568_0000;        // 16 KiB  [3072] FP32 (last committed h_raw for slot 0)
+    pub const MTP_H_CUR: u64 = 0x0568_4000;         // 1.5 MiB [128, 3072] FP32 (MTP residual stream; ends 0x0580_4000)
+    pub const MTP_Z: u64 = 0x0588_0000;             // 3.0 MiB [128, 6144] FP32 (concat(norm_h(h), norm_e(e)))
 }
 
 // ---------------------------------------------------------------------------
@@ -788,6 +805,79 @@ pub struct PNcMbDsaMqaSplitk {
     pub batch_ptr: u64,
     pub n_splits: u32,
     pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcWideReadNormRaw {
+    pub out_x: u64,
+    pub out_raw: u64,
+    pub streams: u64,
+    pub read_logit: u64,
+    pub norm_w: u64,
+    pub batch_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcMtpCombine {
+    pub out_z: u64,       // f32[B, 6144]
+    pub h_cur: u64,       // f32[3072] (used when mode==0)
+    pub h_last: u64,      // f32[3072] (used when mode==1 or mode==2 r==0)
+    pub h_raw_batch: u64, // f32[B, 3072] (used when mode==2 r>0)
+    pub embed_bf16: u64,  // bf16[B, 3072]
+    pub norm_h_w: u64,    // f32[3072]
+    pub norm_e_w: u64,    // f32[3072]
+    pub mode_ptr: u64,    // u32 (0=draft_cur, 1=draft_last, 2=batch_sync)
+    pub batch_ptr: u64,   // u32
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcRmsNormDual {
+    pub out_x0: u64,
+    pub out_x1: u64,
+    pub x_in: u64,
+    pub norm_w0: u64,
+    pub norm_w1: u64,
+    pub batch_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcAddResidualNorm {
+    pub resid_io: u64,
+    pub out_norm: u64,
+    pub y: u64,
+    pub extra: u64, // 0 if none
+    pub norm_w: u64,
+    pub batch_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcGdpConvSiluSnap {
+    pub qkvgbd: u64,
+    pub conv_q_w: u64,
+    pub conv_k_w: u64,
+    pub conv_v_w: u64,
+    pub a_log: u64,
+    pub dt_bias: u64,
+    pub state_base: u64,
+    pub snap_base: u64,
+    pub snap_stride: u64,
+    pub batch_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcGdpRecurSnap {
+    pub y: u64,
+    pub qkvgbd: u64,
+    pub state_s: u64,
+    pub snap_s_base: u64,
+    pub snap_stride: u64,
+    pub batch_ptr: u64,
 }
 
 #[cfg(test)]

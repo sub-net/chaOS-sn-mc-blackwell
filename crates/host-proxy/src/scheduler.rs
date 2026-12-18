@@ -867,8 +867,7 @@ impl Scheduler {
             let eos_id = aj.job.eos_id;
 
             let max_spec_batch = self.spec_draft_len.saturating_add(1);
-            if self.use_dflash2
-                && self.spec_draft_len > 0
+            if self.spec_draft_len > 0
                 && rem >= 2
                 && (aj.committed_tokens.len() + max_spec_batch) < aj.slot_max_seq
             {
@@ -943,15 +942,15 @@ impl Scheduler {
                                     );
                                     if g_ext >= 2 {
                                         batch += g_ext;
-                                    } else if batch == 8 {
-                                        // Zero-cost suffix extension after full 7-draft DFlash2 row.
+                                    } else if batch == max_spec_batch {
+                                        // Zero-cost suffix extension after full on-GPU draft row.
                                         let (ext_k, _) = aj.drafter.propose_after(
-                                            &ctx,
+                                            &ctx[..batch],
                                             ext_cap,
-                                            &mut draft_15[7..7 + ext_cap],
+                                            &mut draft_15[n_d..n_d + ext_cap],
                                         );
                                         if ext_k >= 2 {
-                                            batch = 8 + ext_k;
+                                            batch += ext_k;
                                         }
                                     }
                                 }

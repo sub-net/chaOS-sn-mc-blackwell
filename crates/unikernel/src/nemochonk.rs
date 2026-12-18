@@ -16,14 +16,16 @@ use inference::nemochonk::{
     DSA_TOKEN_ALL_LAYERS_BYTES, EXPERT_INTER, EXPERT_LATENT, FFN_DENSE, FFN_MOE,
     GDP_LAYER_STATE_BYTES, GDP_QKVGBD_DIM, GDP_STATE_S_OFF, GDP_TOTAL_STATE_BYTES, HIDDEN_SIZE,
     KernelMeta, LM_HEAD_GRID, MIXER_DSA, MIXER_GDP, MOE_ROUTER_DOWN_DIM, NC_MAX_ACTIVE_SLOTS,
-    NC_MAX_BATCH, NUM_BLOCKS, NUM_DSA_LAYERS, NUM_EXPERTS, NUM_KERNELS, NcKernelId,
-    NemoChonkHeader, PNcBf16Linear, PNcClampedRelu2, PNcDsaIndexScoreBatch, PNcDsaMqaReduce,
-    PNcDsaMqaSplitk, PNcDsaStoreFp8, PNcDsaTopk2048Batch, PNcGdpConvSilu, PNcGdpGatedNorm,
-    PNcGdpRecur, PNcInitWide, PNcLayerNorm, PNcLmHeadSample1I8, PNcLmHeadSample2,
-    PNcMbDsaIndexScore, PNcMbDsaMqaSplitk, PNcMbDsaStoreFp8, PNcMbDsaTopk2048, PNcMbGdpConvSilu,
-    PNcMbGdpRecur, PNcMoeGroupTiles, PNcMoeMixNormBatch, PNcMoeMxfp4Decode, PNcMoeMxfp4DownTc,
-    PNcMoeMxfp4UpTc, PNcMoeRouter, PNcMxfp8Gemm, PNcMxfp8Matvec, PNcQuantMxfp4, PNcQuantMxfp8,
-    PNcWideReadNorm, PNcWideReadNormDual, PNcWideWrite, VOCAB_SIZE, parse_kernel_bundle, scratch,
+    NC_MAX_BATCH, NC_MAX_VERIFY_BATCH, NUM_BLOCKS, NUM_DSA_LAYERS, NUM_EXPERTS, NUM_KERNELS,
+    NcKernelId, NemoChonkHeader, PNcAddResidualNorm, PNcBf16Linear, PNcClampedRelu2,
+    PNcDsaIndexScoreBatch, PNcDsaMqaReduce, PNcDsaMqaSplitk, PNcDsaStoreFp8, PNcDsaTopk2048Batch,
+    PNcGdpConvSilu, PNcGdpConvSiluSnap, PNcGdpGatedNorm, PNcGdpRecur, PNcGdpRecurSnap, PNcInitWide,
+    PNcLayerNorm, PNcLmHeadSample1I8, PNcLmHeadSample2, PNcMbDsaIndexScore, PNcMbDsaMqaSplitk,
+    PNcMbDsaStoreFp8, PNcMbDsaTopk2048, PNcMbGdpConvSilu, PNcMbGdpRecur, PNcMoeGroupTiles,
+    PNcMoeMixNormBatch, PNcMoeMxfp4Decode, PNcMoeMxfp4DownTc, PNcMoeMxfp4UpTc, PNcMoeRouter,
+    PNcMtpCombine, PNcMxfp8Gemm, PNcMxfp8Matvec, PNcQuantMxfp4, PNcQuantMxfp8, PNcRmsNormDual,
+    PNcWideReadNorm, PNcWideReadNormDual, PNcWideReadNormRaw, PNcWideWrite, VOCAB_SIZE,
+    parse_kernel_bundle, scratch,
 };
 use inference::ipc::MAX_BATCH_SLOTS;
 
@@ -31,9 +33,12 @@ const DEFAULT_NC_MAX_SEQ: u32 = 131_072;
 const MAX_NC_MAX_SEQ: u32 = 1_048_576;
 const MAX_NC_PREFIX_SLOTS: usize = 8;
 const MQA_SPLITS_DECODE: u32 = 32;
+const MQA_SPLITS_VERIFY: u32 = 16;
 const MQA_SPLITS_MB: u32 = 8;
 const MQA_SPLITS_PREFILL: u32 = 4;
 const IDX_SCORES_BUDGET_BYTES: u64 = 32 * 1024 * 1024; // 32 MiB reserved for IDX_SCORES
+const MTP_H_BYTES: u64 = (HIDDEN_SIZE as u64) * 4;
+const MTP_H_SLOT_STRIDE: u64 = 16 * 1024;
 
 #[repr(C, align(8))]
 struct NcHeaderBuf([u8; NemoChonkHeader::SIZE]);
@@ -48,7 +53,10 @@ fn param_bytes<T: Copy>(v: &T) -> &[u8] {
 struct NcPrefixSlot {
     gdp_state_va: u64,
     dsa_va: u64,
+    mtp_dsa_va: u64,
+    mtp_h_va: u64,
     saved_pos: u32,
+    has_mtp_kv: bool,
     valid: bool,
 }
 
@@ -91,12 +99,21 @@ pub struct NemoChonkEngine {
     active_slots: [NcActiveSlot; NC_MAX_ACTIVE_SLOTS],
     prefix_slots: [NcPrefixSlot; MAX_NC_PREFIX_SLOTS],
     num_prefix_slots: usize,
+    // Native 1-layer MoE MTP speculative decoding state (slot 0)
+    mtp_enabled: bool,
+    mtp_dsa_va: u64,
+    gdp_snap_va: u64,
+    prefix_mtp_h_va: u64,
     // Pre-recorded GDDR7 hardware-chained QMD slices
     decode_body: GraphSlice,
     prefill_body: GraphSlice,
+    verify_body: GraphSlice,
     mb_decode_body: GraphSlice,
+    mtp_draft_body: GraphSlice,
+    mtp_sync_body: GraphSlice,
     lm_head_sample: GraphSlice,
     lm_head_sample_mb: GraphSlice,
+    lm_head_sample_ver: GraphSlice,
     graph_ready: bool,
     recorded_qmds: usize,
     gpu_fault_count: u64,
@@ -154,7 +171,7 @@ impl NemoChonkEngine {
         }
 
         kprintln!(
-            "[nc]   loaded {} sm_120a v3 kernels ({} B) @ {:#018x}, scratch @ {:#018x}",
+            "[nc]   loaded {} sm_120a v4 kernels ({} B) @ {:#018x}, scratch @ {:#018x}",
             NUM_KERNELS,
             kernel_bundle_bytes.len(),
             code_va,
@@ -182,11 +199,19 @@ impl NemoChonkEngine {
             active_slots: [NcActiveSlot::default(); NC_MAX_ACTIVE_SLOTS],
             prefix_slots: [NcPrefixSlot::default(); MAX_NC_PREFIX_SLOTS],
             num_prefix_slots: 0,
+            mtp_enabled: false,
+            mtp_dsa_va: 0,
+            gdp_snap_va: 0,
+            prefix_mtp_h_va: 0,
             decode_body: GraphSlice::default(),
             prefill_body: GraphSlice::default(),
+            verify_body: GraphSlice::default(),
             mb_decode_body: GraphSlice::default(),
+            mtp_draft_body: GraphSlice::default(),
+            mtp_sync_body: GraphSlice::default(),
             lm_head_sample: GraphSlice::default(),
             lm_head_sample_mb: GraphSlice::default(),
+            lm_head_sample_ver: GraphSlice::default(),
             graph_ready: false,
             recorded_qmds: 0,
             gpu_fault_count: 0,
@@ -460,9 +485,22 @@ impl NemoChonkEngine {
             let dsa_slot_bytes = (NUM_DSA_LAYERS as u64) * dsa_layer_stride;
             let per_slot_bytes = GDP_TOTAL_STATE_BYTES + dsa_slot_bytes;
 
-            // Reserve headroom for Pixtral ViT (~3.5 GiB) + MTP KV + 1 GiB safety margin
-            let reserve: u64 = 5 * 1024 * 1024 * 1024;
-            let max_affordable = (self.rt.free_vram_bytes().saturating_sub(reserve) / per_slot_bytes) as usize;
+            let has_mtp = hdr.has_mtp();
+            let mtp_extra = if has_mtp {
+                dsa_layer_stride
+                    + (NC_MAX_VERIFY_BATCH as u64) * GDP_TOTAL_STATE_BYTES
+                    + (MAX_NC_PREFIX_SLOTS as u64) * MTP_H_SLOT_STRIDE
+            } else {
+                0
+            };
+
+            // Reserve headroom for Pixtral ViT (~3.5 GiB) + 1 GiB safety margin
+            let reserve: u64 = (4 * 1024 + 512) * 1024 * 1024;
+            let max_affordable = (self
+                .rt
+                .free_vram_bytes()
+                .saturating_sub(reserve.saturating_add(mtp_extra))
+                / per_slot_bytes) as usize;
             let num_active_slots = max_affordable.clamp(1, NC_MAX_ACTIVE_SLOTS);
 
             let total_gdp_bytes = (num_active_slots as u64) * GDP_TOTAL_STATE_BYTES;
@@ -472,10 +510,29 @@ impl NemoChonkEngine {
             let (_, dsa_slots_va) =
                 self.rt.alloc_vram_mapped_deferred(bar0, total_dsa_bytes, 2 * 1024 * 1024)?;
 
+            let (mtp_dsa_va, gdp_snap_va, prefix_mtp_h_va) = if has_mtp {
+                let (_, mdsa) =
+                    self.rt.alloc_vram_mapped_deferred(bar0, dsa_layer_stride, 2 * 1024 * 1024)?;
+                let (_, gsnap) = self.rt.alloc_vram_mapped_deferred(
+                    bar0,
+                    (NC_MAX_VERIFY_BATCH as u64) * GDP_TOTAL_STATE_BYTES,
+                    2 * 1024 * 1024,
+                )?;
+                let (_, pmh) = self.rt.alloc_vram_mapped_deferred(
+                    bar0,
+                    (MAX_NC_PREFIX_SLOTS as u64) * MTP_H_SLOT_STRIDE,
+                    0x1000,
+                )?;
+                (mdsa, gsnap, pmh)
+            } else {
+                (0, 0, 0)
+            };
+
             // Allocate prefix cache slots from remaining VRAM while keeping reserve.
+            let per_prefix_bytes = per_slot_bytes + if has_mtp { dsa_layer_stride } else { 0 };
             let mut n_prefix = 0usize;
             while n_prefix < MAX_NC_PREFIX_SLOTS
-                && self.rt.free_vram_bytes() >= per_slot_bytes.saturating_add(reserve)
+                && self.rt.free_vram_bytes() >= per_prefix_bytes.saturating_add(reserve)
             {
                 let (_, pgdp) = self
                     .rt
@@ -483,10 +540,25 @@ impl NemoChonkEngine {
                 let (_, pdsa) = self
                     .rt
                     .alloc_vram_mapped_deferred(bar0, dsa_slot_bytes, 2 * 1024 * 1024)?;
+                let pmdsa = if has_mtp {
+                    let (_, va) = self
+                        .rt
+                        .alloc_vram_mapped_deferred(bar0, dsa_layer_stride, 2 * 1024 * 1024)?;
+                    va
+                } else {
+                    0
+                };
                 self.prefix_slots[n_prefix] = NcPrefixSlot {
                     gdp_state_va: pgdp,
                     dsa_va: pdsa,
+                    mtp_dsa_va: pmdsa,
+                    mtp_h_va: if has_mtp {
+                        prefix_mtp_h_va + (n_prefix as u64) * MTP_H_SLOT_STRIDE
+                    } else {
+                        0
+                    },
                     saved_pos: 0,
+                    has_mtp_kv: false,
                     valid: false,
                 };
                 n_prefix += 1;
@@ -504,6 +576,10 @@ impl NemoChonkEngine {
             self.dsa_layer_stride = dsa_layer_stride;
             self.num_active_slots = num_active_slots;
             self.num_prefix_slots = n_prefix;
+            self.mtp_enabled = has_mtp;
+            self.mtp_dsa_va = mtp_dsa_va;
+            self.gdp_snap_va = gdp_snap_va;
+            self.prefix_mtp_h_va = prefix_mtp_h_va;
             self.max_seq_len = max_seq;
             self.pf_max_batch = ((IDX_SCORES_BUDGET_BYTES / ((max_seq as u64) * 2)) as usize)
                 .clamp(1, NC_MAX_BATCH);
@@ -512,12 +588,12 @@ impl NemoChonkEngine {
                 .memset_vram_dma(bar0, bar1, gdp_slots_va, total_gdp_bytes, 0)?;
 
             kprintln!(
-                "[nc]   VRAM mapped v3 ({}blk/H={}/{}E/K={}/MTP={}): weights={} MiB | ActiveSlots={} ({}K)={} MiB | pf_max_b={} | PrefixSlots={} ({} MiB free)",
+                "[nc]   VRAM mapped v4 ({}blk/H={}/{}E/K={}/MTP={}): weights={} MiB | ActiveSlots={} ({}K)={} MiB | pf_max_b={} | PrefixSlots={} ({} MiB free)",
                 hdr.num_blocks,
                 hdr.hidden_size,
                 hdr.num_experts,
                 hdr.top_k,
-                hdr.has_mtp() as u8,
+                has_mtp as u8,
                 w_bytes / (1024 * 1024),
                 num_active_slots,
                 max_seq / 1024,
@@ -564,12 +640,14 @@ impl NemoChonkEngine {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_block(
         &mut self,
         hdr: &NemoChonkHeader,
         bi: usize,
         batched: bool,
         multi_slot: bool,
+        snap_gdp: bool,
         max_b: u32,
     ) -> Result<(), ExecError> {
         let b = &hdr.blocks[bi];
@@ -651,6 +729,40 @@ impl NemoChonkEngine {
                         state_s_base: st_base + GDP_STATE_S_OFF,
                         slot_stride: GDP_TOTAL_STATE_BYTES,
                         slot_ids_ptr: s + scratch::SCALAR_SLOT_IDS,
+                        batch_ptr: s + scratch::SCALAR_BATCH,
+                    },
+                    true,
+                )?;
+            } else if snap_gdp {
+                let snap_base = self.gdp_snap_va + (b.mixer_idx as u64) * GDP_LAYER_STATE_BYTES;
+                self.push_k(
+                    NcKernelId::GdpConvSiluSnap,
+                    [42, 1, 1],
+                    [128, 1, 1],
+                    &PNcGdpConvSiluSnap {
+                        qkvgbd: s + scratch::MIX_QKVGBD,
+                        conv_q_w: w + b.q_conv1d,
+                        conv_k_w: w + b.k_conv1d,
+                        conv_v_w: w + b.v_conv1d,
+                        a_log: w + b.a_log,
+                        dt_bias: w + b.dt_bias,
+                        state_base: st_base,
+                        snap_base,
+                        snap_stride: GDP_TOTAL_STATE_BYTES,
+                        batch_ptr: s + scratch::SCALAR_BATCH,
+                    },
+                    true,
+                )?;
+                self.push_k(
+                    NcKernelId::GdpRecurSnap,
+                    [8, 24, 1],
+                    [256, 1, 1],
+                    &PNcGdpRecurSnap {
+                        y: s + scratch::MIX_Y,
+                        qkvgbd: s + scratch::MIX_QKVGBD,
+                        state_s: st_base + GDP_STATE_S_OFF,
+                        snap_s_base: snap_base + GDP_STATE_S_OFF,
+                        snap_stride: GDP_TOTAL_STATE_BYTES,
                         batch_ptr: s + scratch::SCALAR_BATCH,
                     },
                     true,
@@ -810,6 +922,8 @@ impl NemoChonkEngine {
             )?;
             let n_splits = if multi_slot {
                 MQA_SPLITS_MB
+            } else if snap_gdp {
+                MQA_SPLITS_VERIFY
             } else if batched {
                 MQA_SPLITS_PREFILL
             } else {
@@ -1234,6 +1348,7 @@ impl NemoChonkEngine {
         hdr: &NemoChonkHeader,
         batched: bool,
         multi_slot: bool,
+        snap_gdp: bool,
         max_b: u32,
     ) -> Result<GraphSlice, ExecError> {
         let w = self.weights_va;
@@ -1251,17 +1366,484 @@ impl NemoChonkEngine {
             true,
         )?;
         for bi in 0..NUM_BLOCKS {
-            self.record_block(hdr, bi, batched, multi_slot, max_b)?;
+            self.record_block(hdr, bi, batched, multi_slot, snap_gdp, max_b)?;
         }
+        if !multi_slot && self.mtp_enabled {
+            self.push_k(
+                NcKernelId::WideReadNormRaw,
+                [max_b, 1, 1],
+                [256, 1, 1],
+                &PNcWideReadNormRaw {
+                    out_x: s + scratch::X_BUF,
+                    out_raw: s + scratch::H_RAW_BUF,
+                    streams: s + scratch::STREAMS,
+                    read_logit: w + hdr.readout_logit_off,
+                    norm_w: w + hdr.final_norm_off,
+                    batch_ptr: s + scratch::SCALAR_BATCH,
+                },
+                true,
+            )?;
+        } else {
+            self.push_k(
+                NcKernelId::WideReadNorm,
+                [max_b, 1, 1],
+                [256, 1, 1],
+                &PNcWideReadNorm {
+                    out_x: s + scratch::X_BUF,
+                    streams: s + scratch::STREAMS,
+                    read_logit: w + hdr.readout_logit_off,
+                    norm_w: w + hdr.final_norm_off,
+                    batch_ptr: s + scratch::SCALAR_BATCH,
+                },
+                true,
+            )?;
+        }
+        self.rt.end_chained_graph_slice(slice)
+    }
+
+    fn record_mtp_draft(&mut self, hdr: &NemoChonkHeader) -> Result<GraphSlice, ExecError> {
+        let mtp = &hdr.mtp;
+        let w = self.weights_va;
+        let s = self.scratch_va;
+        let kv_base = self.mtp_dsa_va;
+        let ik_base = kv_base + self.dsa_layer_kv_bytes;
+        let ik_sc_base = ik_base + self.dsa_layer_ik_bytes;
+
+        let slice = self.rt.begin_chained_graph_slice();
         self.push_k(
-            NcKernelId::WideReadNorm,
+            NcKernelId::MtpCombine,
+            [1, 1, 1],
+            [256, 1, 1],
+            &PNcMtpCombine {
+                out_z: s + scratch::MTP_Z,
+                h_cur: s + scratch::MTP_H_CUR,
+                h_last: s + scratch::MTP_H_LAST,
+                h_raw_batch: s + scratch::H_RAW_BUF,
+                embed_bf16: s + scratch::EMBED_BF16,
+                norm_h_w: w + mtp.mtp_norm_h,
+                norm_e_w: w + mtp.mtp_norm_e,
+                mode_ptr: s + scratch::SCALAR_MTP_MODE,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+            },
+            true,
+        )?;
+        self.push_mxfp8_linear(
+            false,
+            1,
+            s + scratch::MTP_H_CUR,
+            s + scratch::MTP_Z,
+            w + mtp.mtp_linear,
+            HIDDEN_SIZE as u32,
+            (2 * HIDDEN_SIZE) as u32,
+            false,
+        )?;
+        self.push_k(
+            NcKernelId::RmsNormDual,
+            [1, 1, 1],
+            [256, 1, 1],
+            &PNcRmsNormDual {
+                out_x0: s + scratch::X_BUF,
+                out_x1: s + scratch::SKIP_BUF,
+                x_in: s + scratch::MTP_H_CUR,
+                norm_w0: w + mtp.attn_norm,
+                norm_w1: w + mtp.sc_norm,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+            },
+            true,
+        )?;
+        // MTP Layer 0 DSA (single-slot, pos = SCALAR_MTP_POS)
+        self.push_mxfp8_linear(
+            false,
+            1,
+            s + scratch::MIX_QKVGBD,
+            s + scratch::X_BUF,
+            w + mtp.w_qkv,
+            DSA_QKV_DIM as u32,
+            HIDDEN_SIZE as u32,
+            false,
+        )?;
+        self.push_bf16_linear(
+            false,
+            1,
+            s + scratch::IDX_KW,
+            s + scratch::X_BUF,
+            w + mtp.w_idx_kw,
+            DSA_IDX_KW_DIM as u32,
+            HIDDEN_SIZE as u32,
+        )?;
+        self.push_k(
+            NcKernelId::LayerNorm,
+            [1, 1, 1],
+            [128, 1, 1],
+            &PNcLayerNorm {
+                out: s + scratch::IDX_IK,
+                x: s + scratch::IDX_KW,
+                w: w + mtp.idx_k_norm_w,
+                b: w + mtp.idx_k_norm_b,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+                dim: 128,
+                x_stride: DSA_IDX_KW_DIM as u32,
+            },
+            true,
+        )?;
+        self.push_k(
+            NcKernelId::DsaStoreFp8,
+            [1, 1, 1],
+            [160, 1, 1],
+            &PNcDsaStoreFp8 {
+                qkv: s + scratch::MIX_QKVGBD,
+                ik: s + scratch::IDX_IK,
+                kv_layer_base: kv_base,
+                ik_layer_base: ik_base,
+                ik_sc_layer_base: ik_sc_base,
+                active_slot_ptr: s + scratch::SCALAR_ACTIVE_SLOT,
+                slot_stride: 0,
+                pos_ptr: s + scratch::SCALAR_MTP_POS,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+            },
+            true,
+        )?;
+        self.push_k(
+            NcKernelId::LayerNorm,
+            [1, 1, 1],
+            [128, 1, 1],
+            &PNcLayerNorm {
+                out: s + scratch::IDX_TMP,
+                x: s + scratch::X_BUF,
+                w: w + mtp.idx_q_norm_w,
+                b: w + mtp.idx_q_norm_b,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+                dim: HIDDEN_SIZE as u32,
+                x_stride: HIDDEN_SIZE as u32,
+            },
+            true,
+        )?;
+        self.push_mxfp8_linear(
+            false,
+            1,
+            s + scratch::IDX_IQ,
+            s + scratch::IDX_TMP,
+            w + mtp.idx_wq_b,
+            512,
+            HIDDEN_SIZE as u32,
+            false,
+        )?;
+        self.push_k(
+            NcKernelId::DsaIndexScoreBatch,
+            [128, 1, 1],
+            [128, 1, 1],
+            &PNcDsaIndexScoreBatch {
+                scores_out: s + scratch::IDX_SCORES,
+                iq: s + scratch::IDX_IQ,
+                idx_kw: s + scratch::IDX_KW,
+                ik_layer_base: ik_base,
+                ik_sc_layer_base: ik_sc_base,
+                active_slot_ptr: s + scratch::SCALAR_ACTIVE_SLOT,
+                slot_stride: 0,
+                pos_ptr: s + scratch::SCALAR_MTP_POS,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+                score_stride_ptr: s + scratch::SCALAR_SCORE_STRIDE,
+            },
+            true,
+        )?;
+        self.push_k(
+            NcKernelId::DsaTopk2048Batch,
+            [1, 1, 1],
+            [512, 1, 1],
+            &PNcDsaTopk2048Batch {
+                topk_ids_out: s + scratch::IDX_TOPK_IDS,
+                scores_in: s + scratch::IDX_SCORES,
+                pos_ptr: s + scratch::SCALAR_MTP_POS,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+                score_stride_ptr: s + scratch::SCALAR_SCORE_STRIDE,
+            },
+            true,
+        )?;
+        self.push_k(
+            NcKernelId::DsaMqaSplitk,
+            [MQA_SPLITS_DECODE, 1, 1],
+            [512, 1, 1],
+            &PNcDsaMqaSplitk {
+                split_out: s + scratch::MQA_SPLIT,
+                qkv: s + scratch::MIX_QKVGBD,
+                kv_layer_base: kv_base,
+                active_slot_ptr: s + scratch::SCALAR_ACTIVE_SLOT,
+                slot_stride: 0,
+                topk_ids: s + scratch::IDX_TOPK_IDS,
+                pos_ptr: s + scratch::SCALAR_MTP_POS,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+                n_splits: MQA_SPLITS_DECODE,
+                _pad: 0,
+            },
+            true,
+        )?;
+        self.push_k(
+            NcKernelId::DsaMqaReduce,
+            [16, 1, 1],
+            [256, 1, 1],
+            &PNcDsaMqaReduce {
+                y_out: s + scratch::MIX_Y,
+                split_in: s + scratch::MQA_SPLIT,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+                n_splits: MQA_SPLITS_DECODE,
+                _pad: 0,
+            },
+            true,
+        )?;
+        self.push_mxfp8_linear(
+            false,
+            1,
+            s + scratch::UPDATE_BUF,
+            s + scratch::MIX_Y,
+            w + mtp.wo,
+            HIDDEN_SIZE as u32,
+            4096,
+            false,
+        )?;
+        // Residual + FFN norm
+        self.push_k(
+            NcKernelId::AddResidualNorm,
+            [1, 1, 1],
+            [256, 1, 1],
+            &PNcAddResidualNorm {
+                resid_io: s + scratch::MTP_H_CUR,
+                out_norm: s + scratch::X_BUF,
+                y: s + scratch::UPDATE_BUF,
+                extra: 0,
+                norm_w: w + mtp.ffn_norm,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+            },
+            true,
+        )?;
+        // Shared expert (MXFP8)
+        self.push_mxfp8_linear(
+            false,
+            1,
+            s + scratch::FFN_HIDDEN,
+            s + scratch::X_BUF,
+            w + mtp.shared_w1,
+            EXPERT_INTER as u32,
+            HIDDEN_SIZE as u32,
+            false,
+        )?;
+        self.push_k(
+            NcKernelId::ClampedRelu2,
+            [(EXPERT_INTER as u32).div_ceil(256), 1, 1],
+            [256, 1, 1],
+            &PNcClampedRelu2 {
+                x: s + scratch::FFN_HIDDEN,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+                row_len: EXPERT_INTER as u32,
+                _pad: 0,
+            },
+            true,
+        )?;
+        self.push_mxfp8_linear(
+            false,
+            1,
+            s + scratch::UPDATE_BUF,
+            s + scratch::FFN_HIDDEN,
+            w + mtp.shared_w2,
+            HIDDEN_SIZE as u32,
+            EXPERT_INTER as u32,
+            false,
+        )?;
+        // Shortcut MXFP4 MoE (reads pre-attention SKIP_BUF)
+        self.push_bf16_linear(
+            false,
+            1,
+            s + scratch::ROUTER_DOWN,
+            s + scratch::SKIP_BUF,
+            w + mtp.w_router_down,
+            MOE_ROUTER_DOWN_DIM as u32,
+            HIDDEN_SIZE as u32,
+        )?;
+        self.push_k(
+            NcKernelId::MoeRouterTopk10,
+            [1, 1, 1],
+            [32, 1, 1],
+            &PNcMoeRouter {
+                router_down: s + scratch::ROUTER_DOWN,
+                bias: w + mtp.router_bias,
+                ids_out: s + scratch::TOP_IDS,
+                weights_out: s + scratch::TOP_WEIGHTS,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+                routed_scale: hdr.routed_scale,
+                _pad: 0,
+            },
+            true,
+        )?;
+        self.push_k(
+            NcKernelId::MoeMxfp4UpDecode,
+            [(EXPERT_INTER as u32) / 8, 10, 1],
+            [256, 1, 1],
+            &PNcMoeMxfp4Decode {
+                out: s + scratch::MOE_MID_F32,
+                x: s + scratch::ROUTER_DOWN,
+                experts_base: w + mtp.experts_off,
+                top_ids: s + scratch::TOP_IDS,
+                x_col_off: NUM_EXPERTS as u32,
+                _pad: 0,
+            },
+            true,
+        )?;
+        self.push_k(
+            NcKernelId::MoeMxfp4DownDecode,
+            [(EXPERT_LATENT as u32) / 4, 10, 1],
+            [128, 1, 1],
+            &PNcMoeMxfp4Decode {
+                out: s + scratch::MOE_PARTIAL,
+                x: s + scratch::MOE_MID_F32,
+                experts_base: w + mtp.experts_off,
+                top_ids: s + scratch::TOP_IDS,
+                x_col_off: 0,
+                _pad: 0,
+            },
+            true,
+        )?;
+        self.push_k(
+            NcKernelId::MoeMixNormBatch,
+            [1, 1, 1],
+            [256, 1, 1],
+            &PNcMoeMixNormBatch {
+                out_normed: s + scratch::NORMED_BUF,
+                partial: s + scratch::MOE_PARTIAL,
+                top_weights: s + scratch::TOP_WEIGHTS,
+                latent_norm: w + mtp.latent_norm,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+            },
+            true,
+        )?;
+        self.push_bf16_linear(
+            false,
+            1,
+            s + scratch::ROUTED_BUF,
+            s + scratch::NORMED_BUF,
+            w + mtp.up_proj,
+            HIDDEN_SIZE as u32,
+            EXPERT_LATENT as u32,
+        )?;
+        // Final residual update (keeps MTP_H_CUR ready for next step) + mtp_norm -> X_BUF for lm_head
+        self.push_k(
+            NcKernelId::AddResidualNorm,
+            [1, 1, 1],
+            [256, 1, 1],
+            &PNcAddResidualNorm {
+                resid_io: s + scratch::MTP_H_CUR,
+                out_norm: s + scratch::X_BUF,
+                y: s + scratch::UPDATE_BUF,
+                extra: s + scratch::ROUTED_BUF,
+                norm_w: w + mtp.mtp_norm,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+            },
+            true,
+        )?;
+        self.rt.end_chained_graph_slice(slice)
+    }
+
+    /// Fast KV-only batched sync of MTP layer 0 (`B <= pf_max_batch`).
+    /// Since `n_layers == 1`, prefill and verify commits only need to store exact K/V/IK into `mtp_dsa_va`.
+    fn record_mtp_sync(
+        &mut self,
+        hdr: &NemoChonkHeader,
+        max_b: u32,
+    ) -> Result<GraphSlice, ExecError> {
+        let mtp = &hdr.mtp;
+        let w = self.weights_va;
+        let s = self.scratch_va;
+        let kv_base = self.mtp_dsa_va;
+        let ik_base = kv_base + self.dsa_layer_kv_bytes;
+        let ik_sc_base = ik_base + self.dsa_layer_ik_bytes;
+
+        let slice = self.rt.begin_chained_graph_slice();
+        self.push_k(
+            NcKernelId::MtpCombine,
             [max_b, 1, 1],
             [256, 1, 1],
-            &PNcWideReadNorm {
-                out_x: s + scratch::X_BUF,
-                streams: s + scratch::STREAMS,
-                read_logit: w + hdr.readout_logit_off,
-                norm_w: w + hdr.final_norm_off,
+            &PNcMtpCombine {
+                out_z: s + scratch::MTP_Z,
+                h_cur: s + scratch::MTP_H_CUR,
+                h_last: s + scratch::MTP_H_LAST,
+                h_raw_batch: s + scratch::H_RAW_BUF,
+                embed_bf16: s + scratch::EMBED_BF16,
+                norm_h_w: w + mtp.mtp_norm_h,
+                norm_e_w: w + mtp.mtp_norm_e,
+                mode_ptr: s + scratch::SCALAR_MTP_MODE,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+            },
+            true,
+        )?;
+        self.push_mxfp8_linear(
+            true,
+            max_b,
+            s + scratch::MTP_H_CUR,
+            s + scratch::MTP_Z,
+            w + mtp.mtp_linear,
+            HIDDEN_SIZE as u32,
+            (2 * HIDDEN_SIZE) as u32,
+            true,
+        )?;
+        self.push_k(
+            NcKernelId::RmsNormDual,
+            [max_b, 1, 1],
+            [256, 1, 1],
+            &PNcRmsNormDual {
+                out_x0: s + scratch::X_BUF,
+                out_x1: s + scratch::SKIP_BUF,
+                x_in: s + scratch::MTP_H_CUR,
+                norm_w0: w + mtp.attn_norm,
+                norm_w1: w + mtp.sc_norm,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+            },
+            true,
+        )?;
+        self.push_mxfp8_linear(
+            true,
+            max_b,
+            s + scratch::MIX_QKVGBD,
+            s + scratch::X_BUF,
+            w + mtp.w_qkv,
+            DSA_QKV_DIM as u32,
+            HIDDEN_SIZE as u32,
+            true,
+        )?;
+        self.push_bf16_linear(
+            true,
+            max_b,
+            s + scratch::IDX_KW,
+            s + scratch::X_BUF,
+            w + mtp.w_idx_kw,
+            DSA_IDX_KW_DIM as u32,
+            HIDDEN_SIZE as u32,
+        )?;
+        self.push_k(
+            NcKernelId::LayerNorm,
+            [max_b, 1, 1],
+            [128, 1, 1],
+            &PNcLayerNorm {
+                out: s + scratch::IDX_IK,
+                x: s + scratch::IDX_KW,
+                w: w + mtp.idx_k_norm_w,
+                b: w + mtp.idx_k_norm_b,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+                dim: 128,
+                x_stride: DSA_IDX_KW_DIM as u32,
+            },
+            true,
+        )?;
+        self.push_k(
+            NcKernelId::DsaStoreFp8,
+            [max_b, 1, 1],
+            [160, 1, 1],
+            &PNcDsaStoreFp8 {
+                qkv: s + scratch::MIX_QKVGBD,
+                ik: s + scratch::IDX_IK,
+                kv_layer_base: kv_base,
+                ik_layer_base: ik_base,
+                ik_sc_layer_base: ik_sc_base,
+                active_slot_ptr: s + scratch::SCALAR_ACTIVE_SLOT,
+                slot_stride: 0,
+                pos_ptr: s + scratch::SCALAR_MTP_POS,
                 batch_ptr: s + scratch::SCALAR_BATCH,
             },
             true,
@@ -1282,16 +1864,27 @@ impl NemoChonkEngine {
         self.recorded_qmds = 0;
 
         // 1. Solo decode body (B = 1, any active slot)
-        self.decode_body = self.record_body(hdr, false, false, 1)?;
+        self.decode_body = self.record_body(hdr, false, false, false, 1)?;
 
         // 2. Unified dense + sparse batched prefill body (B <= pf_max_batch, any active slot)
-        self.prefill_body = self.record_body(hdr, true, false, self.pf_max_batch as u32)?;
+        self.prefill_body = self.record_body(hdr, true, false, false, self.pf_max_batch as u32)?;
 
         // 3. Multi-slot continuous-batching decode body (B <= num_active_slots <= 8)
         let mb_max = self.num_active_slots as u32;
-        self.mb_decode_body = self.record_body(hdr, true, true, mb_max)?;
+        self.mb_decode_body = self.record_body(hdr, true, true, false, mb_max)?;
 
-        // 4. Per-row INT8 LM head slices: solo (`sample_cnt=1`) and multi-batch (`sample_cnt<=8`)
+        // 4. Speculative verify body (B <= 16, slot 0, per-token GDP snapshots) + MTP draft/sync
+        if self.mtp_enabled {
+            self.verify_body =
+                self.record_body(hdr, true, false, true, NC_MAX_VERIFY_BATCH as u32)?;
+            self.mtp_draft_body = self.record_mtp_draft(hdr)?;
+            self.mtp_sync_body = self.record_mtp_sync(hdr, self.pf_max_batch as u32)?;
+        }
+
+        // 5. Per-row INT8 LM head slices:
+        //    - solo (`sample_cnt=1`)
+        //    - multi-batch (`sample_cnt<=8`, 4-token shared weight read!)
+        //    - verify (`sample_cnt<=16`, 4-token shared weight read!)
         let lm_head_i8 = w + hdr.lm_head_off;
         let lm_head_scales = lm_head_i8 + ((VOCAB_SIZE as u64) * (HIDDEN_SIZE as u64));
 
@@ -1330,8 +1923,8 @@ impl NemoChonkEngine {
 
         let s_head_mb = self.rt.begin_chained_graph_slice();
         self.push_k(
-            NcKernelId::LmHeadSample1I8,
-            [LM_HEAD_GRID, mb_max, 1],
+            NcKernelId::LmHeadSample1I8Multi,
+            [LM_HEAD_GRID, mb_max.div_ceil(4), 1],
             [256, 1, 1],
             &PNcLmHeadSample1I8 {
                 vals_out: s + scratch::SAMPLE_VALS,
@@ -1361,10 +1954,45 @@ impl NemoChonkEngine {
         )?;
         self.lm_head_sample_mb = self.rt.end_chained_graph_slice(s_head_mb)?;
 
+        if self.mtp_enabled {
+            let s_head_ver = self.rt.begin_chained_graph_slice();
+            self.push_k(
+                NcKernelId::LmHeadSample1I8Multi,
+                [LM_HEAD_GRID, (NC_MAX_VERIFY_BATCH as u32).div_ceil(4), 1],
+                [256, 1, 1],
+                &PNcLmHeadSample1I8 {
+                    vals_out: s + scratch::SAMPLE_VALS,
+                    ids_out: s + scratch::SAMPLE_IDS,
+                    x_final: s + scratch::X_BUF,
+                    lm_head_i8,
+                    lm_head_scales,
+                    batch_ptr: s + scratch::SCALAR_BATCH,
+                    sample_cnt_ptr: s + scratch::SCALAR_SAMPLE_CNT,
+                    inv_temp_arr: s + scratch::SCALAR_SLOT_INV_TEMP,
+                    seed_arr: s + scratch::SCALAR_SLOT_SEED,
+                    pos_arr: s + scratch::SCALAR_SLOT_POS,
+                },
+                true,
+            )?;
+            self.push_k(
+                NcKernelId::LmHeadSample2,
+                [NC_MAX_VERIFY_BATCH as u32, 1, 1],
+                [256, 1, 1],
+                &PNcLmHeadSample2 {
+                    out_toks_ptr: s + scratch::SCALAR_OUT_TOK,
+                    vals_in: s + scratch::SAMPLE_VALS,
+                    ids_in: s + scratch::SAMPLE_IDS,
+                    sample_cnt_ptr: s + scratch::SCALAR_SAMPLE_CNT,
+                },
+                true,
+            )?;
+            self.lm_head_sample_ver = self.rt.end_chained_graph_slice(s_head_ver)?;
+        }
+
         self.rt.sync_graphs_to_vram(bar0, bar1)?;
         self.graph_ready = true;
 
-        // Boot profile: dec1 (body + head), pf128, mb4 (if >= 4 slots), then zero GDP state.
+        // Boot profile: dec1, pf128, mb4, mtp1, ver4, then zero state.
         self.write_solo_scalars(bar0, bar1, 0, 0, 1)?;
         let dec_body_ns = self
             .rt
@@ -1393,9 +2021,32 @@ impl NemoChonkEngine {
         } else {
             0
         };
+        let (mtp1_ns, ver4_ns) = if self.mtp_enabled {
+            self.write_mtp_scalars(bar0, bar1, 0, 1, 1)?;
+            let m1 = self.rt.submit_slices_and_wait(
+                bar0,
+                bar1,
+                &[self.mtp_draft_body, self.lm_head_sample],
+                2_000_000_000,
+            )?;
+            self.write_ver_scalars(bar0, bar1, 0, 4)?;
+            let v4 = self.rt.submit_slices_and_wait(
+                bar0,
+                bar1,
+                &[self.verify_body, self.lm_head_sample_ver],
+                2_000_000_000,
+            )?;
+            (m1, v4)
+        } else {
+            (0, 0)
+        };
         let total_gdp_bytes = (self.num_active_slots as u64) * GDP_TOTAL_STATE_BYTES;
         self.rt
             .memset_vram_dma(bar0, bar1, self.gdp_slots_va, total_gdp_bytes, 0)?;
+        if self.mtp_enabled {
+            self.rt
+                .memset_vram_dma(bar0, bar1, self.scratch_va + scratch::MTP_H_LAST, MTP_H_BYTES, 0)?;
+        }
         self.active_slots = [NcActiveSlot::default(); NC_MAX_ACTIVE_SLOTS];
 
         let dec_us = dec_ns / 1000;
@@ -1405,7 +2056,7 @@ impl NemoChonkEngine {
         let mb4_us = mb4_ns / 1000;
         let mb4_tps = if mb4_us > 0 { 4_000_000 / mb4_us } else { 0 };
         kprintln!(
-            "[nc]   READY v3 ({} QMDs) | dec1={}us ({} tok/s; body={}us head={}us) | pf{}={}us ({} tok/s) | mb4={}us ({} agg tok/s)",
+            "[nc]   READY v4 ({} QMDs) | dec1={}us ({} tok/s; body={}us head={}us) | pf{}={}us ({} tok/s) | mb4={}us ({} agg tok/s) | mtp1={}us ver4={}us",
             self.recorded_qmds,
             dec_us,
             tps,
@@ -1416,6 +2067,8 @@ impl NemoChonkEngine {
             pf_tps,
             mb4_us,
             mb4_tps,
+            mtp1_ns / 1000,
+            ver4_ns / 1000,
         );
         Ok(self.recorded_qmds)
     }
@@ -1429,14 +2082,49 @@ impl NemoChonkEngine {
         batch: u32,
     ) -> Result<(), ExecError> {
         let slot = self.active_slots[slot_id];
-        let mut pkt = [0u8; 68];
-        pkt[0..4].copy_from_slice(&pos.to_le_bytes());
-        pkt[4..8].copy_from_slice(&batch.to_le_bytes());
-        pkt[8..12].copy_from_slice(&slot.inv_temp.to_le_bytes());
-        pkt[16..24].copy_from_slice(&slot.rng_seed.to_le_bytes());
-        pkt[56..60].copy_from_slice(&1u32.to_le_bytes()); // sample_cnt = 1
-        pkt[60..64].copy_from_slice(&self.max_seq_len.to_le_bytes());
-        pkt[64..68].copy_from_slice(&(slot_id as u32).to_le_bytes());
+        let mut pkt = [0u8; (scratch::SCALAR_MTP_MODE as usize) + 4];
+        pkt[scratch::SCALAR_POS as usize..scratch::SCALAR_POS as usize + 4]
+            .copy_from_slice(&pos.to_le_bytes());
+        pkt[scratch::SCALAR_BATCH as usize..scratch::SCALAR_BATCH as usize + 4]
+            .copy_from_slice(&batch.to_le_bytes());
+        pkt[scratch::SCALAR_INV_TEMP as usize..scratch::SCALAR_INV_TEMP as usize + 4]
+            .copy_from_slice(&slot.inv_temp.to_le_bytes());
+        pkt[scratch::SCALAR_SEED as usize..scratch::SCALAR_SEED as usize + 8]
+            .copy_from_slice(&slot.rng_seed.to_le_bytes());
+        pkt[scratch::SCALAR_SAMPLE_CNT as usize..scratch::SCALAR_SAMPLE_CNT as usize + 4]
+            .copy_from_slice(&1u32.to_le_bytes());
+        pkt[scratch::SCALAR_SCORE_STRIDE as usize..scratch::SCALAR_SCORE_STRIDE as usize + 4]
+            .copy_from_slice(&self.max_seq_len.to_le_bytes());
+        pkt[scratch::SCALAR_ACTIVE_SLOT as usize..scratch::SCALAR_ACTIVE_SLOT as usize + 4]
+            .copy_from_slice(&(slot_id as u32).to_le_bytes());
+        self.rt
+            .upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)
+    }
+
+    fn write_mtp_scalars(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        mtp_pos: u32,
+        batch: u32,
+        mode: u32,
+    ) -> Result<(), ExecError> {
+        let mut pkt = [0u8; (scratch::SCALAR_MTP_MODE as usize) + 4];
+        pkt[scratch::SCALAR_POS as usize..scratch::SCALAR_POS as usize + 4]
+            .copy_from_slice(&mtp_pos.to_le_bytes());
+        pkt[scratch::SCALAR_BATCH as usize..scratch::SCALAR_BATCH as usize + 4]
+            .copy_from_slice(&batch.to_le_bytes());
+        // Greedy draft (inv_temp = 0.0, seed = 1)
+        pkt[scratch::SCALAR_SEED as usize..scratch::SCALAR_SEED as usize + 8]
+            .copy_from_slice(&1u64.to_le_bytes());
+        pkt[scratch::SCALAR_SAMPLE_CNT as usize..scratch::SCALAR_SAMPLE_CNT as usize + 4]
+            .copy_from_slice(&1u32.to_le_bytes());
+        pkt[scratch::SCALAR_SCORE_STRIDE as usize..scratch::SCALAR_SCORE_STRIDE as usize + 4]
+            .copy_from_slice(&self.max_seq_len.to_le_bytes());
+        pkt[scratch::SCALAR_MTP_POS as usize..scratch::SCALAR_MTP_POS as usize + 4]
+            .copy_from_slice(&mtp_pos.to_le_bytes());
+        pkt[scratch::SCALAR_MTP_MODE as usize..scratch::SCALAR_MTP_MODE as usize + 4]
+            .copy_from_slice(&mode.to_le_bytes());
         self.rt
             .upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)
     }
@@ -1448,16 +2136,57 @@ impl NemoChonkEngine {
         lane_slots: &[u32],
     ) -> Result<(), ExecError> {
         let b = lane_slots.len() as u32;
-        let mut pkt = [0u8; 232];
-        pkt[4..8].copy_from_slice(&b.to_le_bytes());
-        pkt[56..60].copy_from_slice(&b.to_le_bytes()); // sample_cnt = b
-        pkt[60..64].copy_from_slice(&self.max_seq_len.to_le_bytes());
+        let mut pkt = [0u8; (scratch::SCALAR_SLOT_SEED as usize) + 16 * 8];
+        pkt[scratch::SCALAR_BATCH as usize..scratch::SCALAR_BATCH as usize + 4]
+            .copy_from_slice(&b.to_le_bytes());
+        pkt[scratch::SCALAR_SAMPLE_CNT as usize..scratch::SCALAR_SAMPLE_CNT as usize + 4]
+            .copy_from_slice(&b.to_le_bytes());
+        pkt[scratch::SCALAR_SCORE_STRIDE as usize..scratch::SCALAR_SCORE_STRIDE as usize + 4]
+            .copy_from_slice(&self.max_seq_len.to_le_bytes());
+        let id_base = scratch::SCALAR_SLOT_IDS as usize;
+        let pos_base = scratch::SCALAR_SLOT_POS as usize;
+        let inv_base = scratch::SCALAR_SLOT_INV_TEMP as usize;
+        let seed_base = scratch::SCALAR_SLOT_SEED as usize;
         for (r, &sid) in lane_slots.iter().enumerate() {
             let st = self.active_slots[sid as usize];
-            pkt[68 + r * 4..72 + r * 4].copy_from_slice(&sid.to_le_bytes());
-            pkt[100 + r * 4..104 + r * 4].copy_from_slice(&st.pos.to_le_bytes());
-            pkt[132 + r * 4..136 + r * 4].copy_from_slice(&st.inv_temp.to_le_bytes());
-            pkt[168 + r * 8..176 + r * 8].copy_from_slice(&st.rng_seed.to_le_bytes());
+            pkt[id_base + r * 4..id_base + r * 4 + 4].copy_from_slice(&sid.to_le_bytes());
+            pkt[pos_base + r * 4..pos_base + r * 4 + 4].copy_from_slice(&st.pos.to_le_bytes());
+            pkt[inv_base + r * 4..inv_base + r * 4 + 4]
+                .copy_from_slice(&st.inv_temp.to_le_bytes());
+            pkt[seed_base + r * 8..seed_base + r * 8 + 8]
+                .copy_from_slice(&st.rng_seed.to_le_bytes());
+        }
+        self.rt
+            .upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)
+    }
+
+    fn write_ver_scalars(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        start_pos: u32,
+        batch: u32,
+    ) -> Result<(), ExecError> {
+        let st = self.active_slots[0];
+        let mut pkt = [0u8; (scratch::SCALAR_SLOT_SEED as usize) + 16 * 8];
+        pkt[scratch::SCALAR_POS as usize..scratch::SCALAR_POS as usize + 4]
+            .copy_from_slice(&start_pos.to_le_bytes());
+        pkt[scratch::SCALAR_BATCH as usize..scratch::SCALAR_BATCH as usize + 4]
+            .copy_from_slice(&batch.to_le_bytes());
+        pkt[scratch::SCALAR_SAMPLE_CNT as usize..scratch::SCALAR_SAMPLE_CNT as usize + 4]
+            .copy_from_slice(&batch.to_le_bytes());
+        pkt[scratch::SCALAR_SCORE_STRIDE as usize..scratch::SCALAR_SCORE_STRIDE as usize + 4]
+            .copy_from_slice(&self.max_seq_len.to_le_bytes());
+        let pos_base = scratch::SCALAR_SLOT_POS as usize;
+        let inv_base = scratch::SCALAR_SLOT_INV_TEMP as usize;
+        let seed_base = scratch::SCALAR_SLOT_SEED as usize;
+        for r in 0..(batch as usize) {
+            pkt[pos_base + r * 4..pos_base + r * 4 + 4]
+                .copy_from_slice(&(start_pos + r as u32).to_le_bytes());
+            pkt[inv_base + r * 4..inv_base + r * 4 + 4]
+                .copy_from_slice(&st.inv_temp.to_le_bytes());
+            pkt[seed_base + r * 8..seed_base + r * 8 + 8]
+                .copy_from_slice(&st.rng_seed.to_le_bytes());
         }
         self.rt
             .upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)
@@ -1500,7 +2229,7 @@ impl NemoChonkEngine {
         slot_id: usize,
         batch: u32,
         want_sample: bool,
-    ) -> Result<u64, ExecError> {
+    ) -> Result<(u32, u64), ExecError> {
         let pos = self.active_slots[slot_id].pos;
         self.write_solo_scalars(bar0, bar1, slot_id, pos, batch)?;
         let body = if batch == 1 {
@@ -1508,15 +2237,163 @@ impl NemoChonkEngine {
         } else {
             self.prefill_body
         };
-        let dt_ns = if want_sample {
+        let mut dt_ns = if want_sample {
             self.rt
                 .submit_slices_and_wait(bar0, bar1, &[body, self.lm_head_sample], 4_000_000_000)?
         } else {
             self.rt
                 .submit_slices_and_wait(bar0, bar1, &[body], 4_000_000_000)?
         };
+        let tok = if want_sample {
+            self.read_sampled_tok(bar0, bar1, slot_id)?
+        } else {
+            0
+        };
+        if self.mtp_enabled && slot_id == 0 {
+            if pos == 0 {
+                if batch >= 2 {
+                    self.write_mtp_scalars(bar0, bar1, 0, batch - 1, 3)?;
+                    dt_ns = dt_ns.saturating_add(self.rt.submit_slices_and_wait(
+                        bar0,
+                        bar1,
+                        &[self.mtp_sync_body],
+                        4_000_000_000,
+                    )?);
+                }
+            } else {
+                self.write_mtp_scalars(bar0, bar1, pos - 1, batch, 2)?;
+                dt_ns = dt_ns.saturating_add(self.rt.submit_slices_and_wait(
+                    bar0,
+                    bar1,
+                    &[self.mtp_sync_body],
+                    4_000_000_000,
+                )?);
+            }
+            let src_last = self.scratch_va + scratch::H_RAW_BUF + ((batch - 1) as u64) * MTP_H_BYTES;
+            self.rt.copy_vram_dma_batch(
+                bar0,
+                bar1,
+                &[(self.scratch_va + scratch::MTP_H_LAST, src_last, MTP_H_BYTES)],
+            )?;
+        }
         self.active_slots[slot_id].pos = pos.saturating_add(batch);
-        Ok(dt_ns)
+        Ok((tok, dt_ns))
+    }
+
+    pub fn step_draft(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        step_idx: u32,
+        embed_bf16: &[u8],
+    ) -> Result<([u32; 7], [u8; 7], u64), ExecError> {
+        let eb = self.embed_bytes();
+        if !self.graph_ready
+            || !self.mtp_enabled
+            || self.active_slots[0].pos == 0
+            || embed_bf16.len() < eb
+        {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let mtp_pos = (self.active_slots[0].pos - 1).saturating_add(step_idx);
+        if mtp_pos >= self.max_seq_len {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        self.rt.upload_vram_dma(
+            bar0,
+            bar1,
+            self.scratch_va + scratch::EMBED_BF16,
+            &embed_bf16[..eb],
+        )?;
+        let mode = if step_idx == 0 { 1u32 } else { 0u32 };
+        self.write_mtp_scalars(bar0, bar1, mtp_pos, 1, mode)?;
+        let dt_ns = self.rt.submit_slices_and_wait(
+            bar0,
+            bar1,
+            &[self.mtp_draft_body, self.lm_head_sample],
+            4_000_000_000,
+        )?;
+        let tok = self.read_sampled_tok(bar0, bar1, 0)?;
+        let mut ids = [0u32; 7];
+        ids[0] = tok;
+        Ok((ids, [0u8; 7], dt_ns))
+    }
+
+    pub fn step_verify(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        pairs_bytes: &[u8],
+        batch: u32,
+        draft_ids: &[u32; 15],
+    ) -> Result<(u32, [u32; 16], [u32; 26], u64), ExecError> {
+        let b = batch as usize;
+        let eb = self.embed_bytes();
+        if !self.graph_ready
+            || !self.mtp_enabled
+            || !(2..=NC_MAX_VERIFY_BATCH).contains(&b)
+            || pairs_bytes.len() < b * eb
+        {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let start_pos = self.active_slots[0].pos;
+        if start_pos.saturating_add(batch) > self.max_seq_len {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        self.rt.upload_vram_dma(
+            bar0,
+            bar1,
+            self.scratch_va + scratch::EMBED_BF16,
+            &pairs_bytes[..b * eb],
+        )?;
+        self.write_ver_scalars(bar0, bar1, start_pos, batch)?;
+        let mut total_ns = self.rt.submit_slices_and_wait(
+            bar0,
+            bar1,
+            &[self.verify_body, self.lm_head_sample_ver],
+            4_000_000_000,
+        )?;
+        let mut raw = [0u8; NC_MAX_VERIFY_BATCH * 4];
+        self.rt.download_vram_dma(
+            bar0,
+            bar1,
+            self.scratch_va + scratch::SCALAR_OUT_TOK,
+            &mut raw[..b * 4],
+        )?;
+        let mut out_toks = [0u32; 16];
+        for r in 0..b {
+            let v = u32::from_le_bytes(raw[r * 4..r * 4 + 4].try_into().unwrap());
+            out_toks[r] = self.check_tok(0, v);
+        }
+        let mut accept = 1usize;
+        while accept < b && out_toks[accept - 1] == draft_ids[accept - 1] {
+            accept += 1;
+        }
+        if accept < b {
+            let snap_va = self.gdp_snap_va + ((accept - 1) as u64) * GDP_TOTAL_STATE_BYTES;
+            self.rt.copy_vram_dma_batch(
+                bar0,
+                bar1,
+                &[(self.active_gdp_va(0), snap_va, GDP_TOTAL_STATE_BYTES)],
+            )?;
+        }
+        if start_pos > 0 {
+            self.write_mtp_scalars(bar0, bar1, start_pos - 1, accept as u32, 2)?;
+            total_ns = total_ns.saturating_add(self.rt.submit_slices_and_wait(
+                bar0,
+                bar1,
+                &[self.mtp_sync_body],
+                4_000_000_000,
+            )?);
+        }
+        let src_last = self.scratch_va + scratch::H_RAW_BUF + ((accept - 1) as u64) * MTP_H_BYTES;
+        self.rt.copy_vram_dma_batch(
+            bar0,
+            bar1,
+            &[(self.scratch_va + scratch::MTP_H_LAST, src_last, MTP_H_BYTES)],
+        )?;
+        self.active_slots[0].pos = start_pos.saturating_add(accept as u32);
+        Ok((accept as u32, out_toks, [0u32; 26], total_ns))
     }
 
     pub fn reset_active_slot(
@@ -1535,6 +2412,10 @@ impl NemoChonkEngine {
         let gdp_va = self.active_gdp_va(sid);
         self.rt
             .memset_vram_dma(bar0, bar1, gdp_va, GDP_TOTAL_STATE_BYTES, 0)?;
+        if sid == 0 && self.mtp_enabled {
+            self.rt
+                .memset_vram_dma(bar0, bar1, self.scratch_va + scratch::MTP_H_LAST, MTP_H_BYTES, 0)?;
+        }
         self.active_slots[sid] = NcActiveSlot {
             pos: 0,
             inv_temp: if temp > 1.0e-6 { 1.0 / temp } else { 0.0 },
@@ -1586,6 +2467,7 @@ impl NemoChonkEngine {
         }
         let mut done = 0usize;
         let mut total_ns = 0u64;
+        let mut tok = 0u32;
         while done < total {
             let chunk = (total - done).min(self.pf_max_batch);
             let is_last = done + chunk == total;
@@ -1595,20 +2477,17 @@ impl NemoChonkEngine {
                 self.scratch_va + scratch::EMBED_BF16,
                 &pairs_bytes[done * eb..(done + chunk) * eb],
             )?;
-            total_ns = total_ns.saturating_add(self.exec_slot_batch_in_embed(
+            let (t, dt) = self.exec_slot_batch_in_embed(
                 bar0,
                 bar1,
                 sid,
                 chunk as u32,
                 want_sample && is_last,
-            )?);
+            )?;
+            tok = t;
+            total_ns = total_ns.saturating_add(dt);
             done += chunk;
         }
-        let tok = if want_sample {
-            self.read_sampled_tok(bar0, bar1, sid)?
-        } else {
-            0
-        };
         Ok((tok, total_ns))
     }
 
@@ -1734,7 +2613,8 @@ impl NemoChonkEngine {
                 (tok_count as u64) * eb,
             )],
         )?;
-        self.exec_slot_batch_in_embed(bar0, bar1, sid, tok_count, false)
+        let (_, dt) = self.exec_slot_batch_in_embed(bar0, bar1, sid, tok_count, false)?;
+        Ok(dt)
     }
 
     pub fn save_prefix_slot_from_active(
@@ -1760,7 +2640,8 @@ impl NemoChonkEngine {
         let kv_copy = (pos as u64) * (DSA_KV_ROW_BYTES as u64);
         let ik_copy = (pos as u64) * (DSA_IK_ROW_BYTES as u64);
         let sc_copy = (pos as u64) * (DSA_IK_SC_BYTES as u64);
-        let mut ops = [(0u64, 0u64, 0u64); 1 + NUM_DSA_LAYERS * 3];
+        let mut ops = [(0u64, 0u64, 0u64); 1 + NUM_DSA_LAYERS * 3 + 4];
+        let mut n_ops = 1 + NUM_DSA_LAYERS * 3;
         ops[0] = (dst_gdp, src_gdp, GDP_TOTAL_STATE_BYTES);
         for d in 0..NUM_DSA_LAYERS {
             let loff = (d as u64) * self.dsa_layer_stride;
@@ -1770,10 +2651,27 @@ impl NemoChonkEngine {
             ops[1 + d * 3 + 1] = (dst_dsa + ik_off, src_dsa + ik_off, ik_copy);
             ops[1 + d * 3 + 2] = (dst_dsa + sc_off, src_dsa + sc_off, sc_copy);
         }
+        let save_mtp = self.mtp_enabled && aid == 0 && self.prefix_slots[idx].mtp_dsa_va != 0;
+        if save_mtp {
+            let dst_m = self.prefix_slots[idx].mtp_dsa_va;
+            let src_m = self.mtp_dsa_va;
+            let ik_off = self.dsa_layer_kv_bytes;
+            let sc_off = ik_off + self.dsa_layer_ik_bytes;
+            ops[n_ops] = (dst_m, src_m, kv_copy);
+            ops[n_ops + 1] = (dst_m + ik_off, src_m + ik_off, ik_copy);
+            ops[n_ops + 2] = (dst_m + sc_off, src_m + sc_off, sc_copy);
+            ops[n_ops + 3] = (
+                self.prefix_slots[idx].mtp_h_va,
+                self.scratch_va + scratch::MTP_H_LAST,
+                MTP_H_BYTES,
+            );
+            n_ops += 4;
+        }
         let t0 = chaos::time::now_ns();
-        self.rt.copy_vram_dma_batch(bar0, bar1, &ops)?;
+        self.rt.copy_vram_dma_batch(bar0, bar1, &ops[..n_ops])?;
         let dt = chaos::time::now_ns().saturating_sub(t0);
         self.prefix_slots[idx].saved_pos = pos;
+        self.prefix_slots[idx].has_mtp_kv = save_mtp;
         self.prefix_slots[idx].valid = true;
         Ok((pos, dt))
     }
@@ -1804,7 +2702,8 @@ impl NemoChonkEngine {
         let kv_copy = (slot.saved_pos as u64) * (DSA_KV_ROW_BYTES as u64);
         let ik_copy = (slot.saved_pos as u64) * (DSA_IK_ROW_BYTES as u64);
         let sc_copy = (slot.saved_pos as u64) * (DSA_IK_SC_BYTES as u64);
-        let mut ops = [(0u64, 0u64, 0u64); 1 + NUM_DSA_LAYERS * 3];
+        let mut ops = [(0u64, 0u64, 0u64); 1 + NUM_DSA_LAYERS * 3 + 4];
+        let mut n_ops = 1 + NUM_DSA_LAYERS * 3;
         ops[0] = (dst_gdp, slot.gdp_state_va, GDP_TOTAL_STATE_BYTES);
         for d in 0..NUM_DSA_LAYERS {
             let loff = (d as u64) * self.dsa_layer_stride;
@@ -1814,8 +2713,23 @@ impl NemoChonkEngine {
             ops[1 + d * 3 + 1] = (dst_dsa + ik_off, slot.dsa_va + ik_off, ik_copy);
             ops[1 + d * 3 + 2] = (dst_dsa + sc_off, slot.dsa_va + sc_off, sc_copy);
         }
+        if self.mtp_enabled && aid == 0 && slot.has_mtp_kv {
+            let src_m = slot.mtp_dsa_va;
+            let dst_m = self.mtp_dsa_va;
+            let ik_off = self.dsa_layer_kv_bytes;
+            let sc_off = ik_off + self.dsa_layer_ik_bytes;
+            ops[n_ops] = (dst_m, src_m, kv_copy);
+            ops[n_ops + 1] = (dst_m + ik_off, src_m + ik_off, ik_copy);
+            ops[n_ops + 2] = (dst_m + sc_off, src_m + sc_off, sc_copy);
+            ops[n_ops + 3] = (
+                self.scratch_va + scratch::MTP_H_LAST,
+                slot.mtp_h_va,
+                MTP_H_BYTES,
+            );
+            n_ops += 4;
+        }
         let t0 = chaos::time::now_ns();
-        self.rt.copy_vram_dma_batch(bar0, bar1, &ops)?;
+        self.rt.copy_vram_dma_batch(bar0, bar1, &ops[..n_ops])?;
         let dt = chaos::time::now_ns().saturating_sub(t0);
         self.active_slots[aid] = NcActiveSlot {
             pos: slot.saved_pos,

@@ -211,7 +211,7 @@ impl ActiveEngine {
     ) -> Result<([u32; 7], [u8; 7], u64), ExecError> {
         match self {
             Self::Qwen4(e) => e.step_draft(bar0, bar1, anchor_id, anchor_bf16),
-            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+            Self::NemoChonk(e) => e.step_draft(bar0, bar1, anchor_id, anchor_bf16),
         }
     }
 
@@ -225,7 +225,7 @@ impl ActiveEngine {
     ) -> Result<(u32, [u32; 16], [u32; 26], u64), ExecError> {
         match self {
             Self::Qwen4(e) => e.step_verify(bar0, bar1, pairs_bytes, batch, draft_ids),
-            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+            Self::NemoChonk(e) => e.step_verify(bar0, bar1, pairs_bytes, batch, draft_ids),
         }
     }
 
