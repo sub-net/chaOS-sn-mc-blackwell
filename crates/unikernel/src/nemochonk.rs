@@ -14,18 +14,18 @@ use chaos::pci::MmioRegion;
 use inference::nemochonk::{
     DENSE_INTER, DSA_IDX_KW_DIM, DSA_IK_ROW_BYTES, DSA_IK_SC_BYTES, DSA_KV_ROW_BYTES, DSA_QKV_DIM,
     DSA_TOKEN_ALL_LAYERS_BYTES, EXPERT_INTER, EXPERT_LATENT, FFN_DENSE, FFN_MOE,
-    GDP_BETA_DECAY_DIM, GDP_LAYER_STATE_BYTES, GDP_QKVGBD_DIM, GDP_QKV_GATE_DIM, GDP_STATE_S_OFF,
+    GDP_LAYER_STATE_BYTES, GDP_QKVGBD_DIM, GDP_STATE_S_OFF,
     GDP_TOTAL_STATE_BYTES, HIDDEN_SIZE, KernelMeta, LM_HEAD_GRID, MIXER_DSA, MIXER_GDP,
     MOE_ROUTER_DOWN_DIM, NC_MAX_ACTIVE_SLOTS, NC_MAX_BATCH, NC_MAX_VERIFY_BATCH, NUM_BLOCKS,
     NUM_DSA_LAYERS, NUM_EXPERTS, NUM_KERNELS, NcKernelId, NemoChonkHeader, PNcAddResidualNorm,
-    PNcBf16Linear, PNcBf16TailStrided, PNcBf16ToF32, PNcDsaIndexScoreBatch, PNcDsaMqaReduce,
+    PNcBf16Linear, PNcBf16ToF32, PNcDsaIndexScoreBatch, PNcDsaMqaReduce,
     PNcDsaMqaSplitk, PNcDsaStoreFp8, PNcDsaTopk2048Batch, PNcEmbedLookup, PNcGdpConvSilu,
     PNcGdpConvSiluSnap, PNcGdpGatedNorm, PNcGdpRecur, PNcGdpRecurSnap, PNcGdpRollback, PNcInitWide,
     PNcLayerNorm, PNcLmHeadSample1I8, PNcLmHeadSample2, PNcMbDsaIndexScore, PNcMbDsaMqaSplitk,
     PNcMbDsaStoreFp8, PNcMbDsaTopk2048, PNcMbGdpConvSilu, PNcMbGdpRecur, PNcMoeGroupTiles,
     PNcMoeMixNormBatch, PNcMoeMxfp4DownMulti, PNcMoeMxfp4DownTc, PNcMoeMxfp4UpMulti,
-    PNcMoeMxfp4UpTc, PNcMoeRouter, PNcMtpCheckAccept, PNcMtpCombine, PNcMtpStepCtrl, PNcMxfp4Gemm,
-    PNcMxfp4Matvec, PNcMxfp8Gemm, PNcMxfp8Matvec, PNcQuantBf16ToMxfp8, PNcQuantI8ToMxfp4,
+    PNcMoeMxfp4UpTc, PNcMoeRouter, PNcMtpCheckAccept, PNcMtpCombine, PNcMtpStepCtrl,
+    PNcMxfp8Gemm, PNcMxfp8Matvec, PNcQuantBf16ToMxfp8, PNcQuantI8ToMxfp4,
     PNcQuantMxfp4, PNcQuantMxfp8, PNcRmsNormDual, PNcVisActOrCast, PNcVisMha, PNcVisPatchMerge,
     PNcVisRmsNorm, PNcVisRope2d, PNcVisSwiglu, PNcWideReadNorm, PNcWideReadNormDual,
     PNcWideReadNormRaw, PNcWideWrite, VOCAB_SIZE, nc_vis, parse_kernel_bundle, scratch,
@@ -66,12 +66,6 @@ const fn sm_aligned_matvec_grid(n_out: u32) -> u32 {
 #[inline]
 const fn mxfp8_matrix_bytes(n_out: usize, k_in: usize) -> u64 {
     let raw = (n_out as u64) * ((k_in as u64) + ((k_in / 32) as u64));
-    (raw + 255) & !255
-}
-
-#[inline]
-const fn mxfp4_matrix_bytes(n_out: usize, k_in: usize) -> u64 {
-    let raw = (n_out as u64) * (((k_in / 2) as u64) + ((k_in / 32) as u64));
     (raw + 255) & !255
 }
 
@@ -149,12 +143,12 @@ pub struct NemoChonkEngine {
     // Pixtral 30-layer 1540px Ring-0 ViT state (allocated only when want_vision == true)
     vis_weights_va: u64,
     vis_scratch_va: u64,
-    // Boot-quantized MXFP4 GDP shadows (32 GDP Q/K/V/Gate + wo = ~995 MiB)
-    // + MXFP8 MoE up_proj (68 MiB) + MXFP4 MTP draft LM head (~398 MiB)
-    // + VRAM-resident BF16 tok_embeddings (~1,536 MiB) for chained on-GPU MTP!
+    // Boot-quantized MXFP8 GDP shadows (32 GDP wq/wo + 28 MoE up_proj = ~1.96 GiB;
+    // MXFP4 GDP failed accuracy gate with NaN after ~70 autoregressive decode steps)
+    // + MXFP4 MTP draft LM head (~398 MiB) + VRAM-resident BF16 tok_embeddings (~1,536 MiB).
     boot_mxfp8_va: u64,
-    block_wq_mxfp4: [u64; NUM_BLOCKS],
-    block_wo_mxfp4: [u64; NUM_BLOCKS],
+    block_wq_mxfp8: [u64; NUM_BLOCKS],
+    block_wo_mxfp8: [u64; NUM_BLOCKS],
     block_up_mxfp8: [u64; NUM_BLOCKS],
     lm_head_mxfp4_va: u64,
     lm_head_mxfp4_scales_va: u64,
@@ -281,8 +275,8 @@ impl NemoChonkEngine {
             vis_weights_va: 0,
             vis_scratch_va: 0,
             boot_mxfp8_va: 0,
-            block_wq_mxfp4: [0u64; NUM_BLOCKS],
-            block_wo_mxfp4: [0u64; NUM_BLOCKS],
+            block_wq_mxfp8: [0u64; NUM_BLOCKS],
+            block_wo_mxfp8: [0u64; NUM_BLOCKS],
             block_up_mxfp8: [0u64; NUM_BLOCKS],
             lm_head_mxfp4_va: 0,
             lm_head_mxfp4_scales_va: 0,
@@ -661,99 +655,6 @@ impl NemoChonkEngine {
         }
     }
 
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    fn push_mxfp4_linear(
-        &mut self,
-        mode: LinearMode,
-        max_b: u32,
-        out: u64,
-        x: u64,
-        w_base: u64,
-        n_out: u32,
-        k_in: u32,
-        out_stride: u32,
-        quantize_x: bool,
-        wait_after: bool,
-    ) -> Result<(), ExecError> {
-        let w_scales = w_base + (n_out as u64) * ((k_in / 2) as u64);
-        let s = self.scratch_va;
-        match mode {
-            LinearMode::Gemm => {
-                if quantize_x {
-                    self.push_k(
-                        NcKernelId::QuantMxfp4,
-                        [k_in.div_ceil(128), max_b, 1],
-                        [128, 1, 1],
-                        &PNcQuantMxfp4 {
-                            out_data: s + scratch::X_MXFP4_DATA,
-                            out_scales: s + scratch::X_MXFP4_SCALES,
-                            x,
-                            batch_ptr: s + scratch::SCALAR_BATCH,
-                            k_in,
-                            x_stride: k_in,
-                            x_col_off: 0,
-                            _pad: 0,
-                        },
-                        true,
-                    )?;
-                }
-                self.push_k(
-                    NcKernelId::Mxfp4Gemm,
-                    [n_out.div_ceil(64), max_b.div_ceil(32), 1],
-                    [128, 1, 1],
-                    &PNcMxfp4Gemm {
-                        out,
-                        x_data: s + scratch::X_MXFP4_DATA,
-                        x_scales: s + scratch::X_MXFP4_SCALES,
-                        w_data: w_base,
-                        w_scales,
-                        batch_ptr: s + scratch::SCALAR_BATCH,
-                        n_out,
-                        k_in,
-                        out_stride,
-                        _pad: 0,
-                    },
-                    wait_after,
-                )
-            }
-            LinearMode::Multi4 => self.push_k(
-                NcKernelId::Mxfp4MatvecMulti,
-                [sm_aligned_matvec_grid(n_out), max_b.div_ceil(4), 1],
-                [256, 1, 1],
-                &PNcMxfp4Matvec {
-                    out,
-                    x,
-                    w_data: w_base,
-                    w_scales,
-                    batch_ptr: s + scratch::SCALAR_BATCH,
-                    n_out,
-                    k_in,
-                    out_stride,
-                    _pad: 0,
-                },
-                wait_after,
-            ),
-            LinearMode::Decode1 => self.push_k(
-                NcKernelId::Mxfp4Matvec,
-                [sm_aligned_matvec_grid(n_out), max_b, 1],
-                [256, 1, 1],
-                &PNcMxfp4Matvec {
-                    out,
-                    x,
-                    w_data: w_base,
-                    w_scales,
-                    batch_ptr: s + scratch::SCALAR_BATCH,
-                    n_out,
-                    k_in,
-                    out_stride,
-                    _pad: 0,
-                },
-                wait_after,
-            ),
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn init_model(
         &mut self,
@@ -786,8 +687,7 @@ impl NemoChonkEngine {
             let (_, weights_va) =
                 self.rt.alloc_vram_mapped_deferred(bar0, w_bytes, 2 * 1024 * 1024)?;
 
-            // Allocate boot-quantized MXFP4 GDP shadows (32 GDP Q/K/V/Gate + wo = ~995 MiB,
-            // saving ~1.0 GiB/step AND ~1.0 GiB VRAM vs MXFP8!) + MXFP8 MoE up_proj (68 MiB).
+            // Allocate boot-quantized MXFP8 shadows for BF16 GDP wq/wo + MoE up_proj (~1.96 GiB)
             let mut boot_off = 0u64;
             let mut wq_offs = [0u64; NUM_BLOCKS];
             let mut wo_offs = [0u64; NUM_BLOCKS];
@@ -796,9 +696,9 @@ impl NemoChonkEngine {
                 let b = &hdr.blocks[bi];
                 if b.mixer_kind == MIXER_GDP {
                     wq_offs[bi] = boot_off;
-                    boot_off += mxfp4_matrix_bytes(GDP_QKV_GATE_DIM, HIDDEN_SIZE);
+                    boot_off += mxfp8_matrix_bytes(GDP_QKVGBD_DIM, HIDDEN_SIZE);
                     wo_offs[bi] = boot_off;
-                    boot_off += mxfp4_matrix_bytes(HIDDEN_SIZE, 1536);
+                    boot_off += mxfp8_matrix_bytes(HIDDEN_SIZE, 1536);
                 }
                 if b.ffn_kind == FFN_MOE {
                     up_offs[bi] = boot_off;
@@ -810,8 +710,8 @@ impl NemoChonkEngine {
             for bi in 0..NUM_BLOCKS {
                 let b = &hdr.blocks[bi];
                 if b.mixer_kind == MIXER_GDP {
-                    self.block_wq_mxfp4[bi] = boot_mxfp8_va + wq_offs[bi];
-                    self.block_wo_mxfp4[bi] = boot_mxfp8_va + wo_offs[bi];
+                    self.block_wq_mxfp8[bi] = boot_mxfp8_va + wq_offs[bi];
+                    self.block_wo_mxfp8[bi] = boot_mxfp8_va + wo_offs[bi];
                 }
                 if b.ffn_kind == FFN_MOE {
                     self.block_up_mxfp8[bi] = boot_mxfp8_va + up_offs[bi];
@@ -1450,84 +1350,16 @@ impl NemoChonkEngine {
         // 2. Mixer
         if b.mixer_kind == MIXER_GDP {
             let st_base = self.gdp_slots_va + (b.mixer_idx as u64) * GDP_LAYER_STATE_BYTES;
-            let tail_w = w + b.wq + (GDP_QKV_GATE_DIM as u64) * (HIDDEN_SIZE as u64) * 2;
-            if lin_mode == LinearMode::Gemm {
-                // Wave: QuantMxfp4(X_BUF -> X_MXFP4) // exact BF16 Beta/Decay tail (96 rows)
-                self.push_k(
-                    NcKernelId::QuantMxfp4,
-                    [(HIDDEN_SIZE as u32).div_ceil(128), max_b, 1],
-                    [128, 1, 1],
-                    &PNcQuantMxfp4 {
-                        out_data: s + scratch::X_MXFP4_DATA,
-                        out_scales: s + scratch::X_MXFP4_SCALES,
-                        x: s + scratch::X_BUF,
-                        batch_ptr: s + scratch::SCALAR_BATCH,
-                        k_in: HIDDEN_SIZE as u32,
-                        x_stride: HIDDEN_SIZE as u32,
-                        x_col_off: 0,
-                        _pad: 0,
-                    },
-                    false,
-                )?;
-                self.push_k(
-                    NcKernelId::Bf16TailStrided,
-                    [(GDP_BETA_DECAY_DIM as u32).div_ceil(8), max_b, 1],
-                    [256, 1, 1],
-                    &PNcBf16TailStrided {
-                        out: s + scratch::MIX_QKVGBD,
-                        x: s + scratch::X_BUF,
-                        w: tail_w,
-                        batch_ptr: s + scratch::SCALAR_BATCH,
-                        n_out: GDP_BETA_DECAY_DIM as u32,
-                        k_in: HIDDEN_SIZE as u32,
-                        out_stride: GDP_QKVGBD_DIM as u32,
-                        out_col_off: GDP_QKV_GATE_DIM as u32,
-                    },
-                    true,
-                )?;
-                self.push_mxfp4_linear(
-                    lin_mode,
-                    max_b,
-                    s + scratch::MIX_QKVGBD,
-                    s + scratch::X_BUF,
-                    self.block_wq_mxfp4[bi],
-                    GDP_QKV_GATE_DIM as u32,
-                    HIDDEN_SIZE as u32,
-                    GDP_QKVGBD_DIM as u32,
-                    false,
-                    true,
-                )?;
-            } else {
-                // Decode1 / Multi4: overlap 12-CTA exact BF16 Beta/Decay tail with MXFP4 Q/K/V/Gate!
-                self.push_k(
-                    NcKernelId::Bf16TailStrided,
-                    [(GDP_BETA_DECAY_DIM as u32).div_ceil(8), max_b, 1],
-                    [256, 1, 1],
-                    &PNcBf16TailStrided {
-                        out: s + scratch::MIX_QKVGBD,
-                        x: s + scratch::X_BUF,
-                        w: tail_w,
-                        batch_ptr: s + scratch::SCALAR_BATCH,
-                        n_out: GDP_BETA_DECAY_DIM as u32,
-                        k_in: HIDDEN_SIZE as u32,
-                        out_stride: GDP_QKVGBD_DIM as u32,
-                        out_col_off: GDP_QKV_GATE_DIM as u32,
-                    },
-                    false,
-                )?;
-                self.push_mxfp4_linear(
-                    lin_mode,
-                    max_b,
-                    s + scratch::MIX_QKVGBD,
-                    s + scratch::X_BUF,
-                    self.block_wq_mxfp4[bi],
-                    GDP_QKV_GATE_DIM as u32,
-                    HIDDEN_SIZE as u32,
-                    GDP_QKVGBD_DIM as u32,
-                    false,
-                    true,
-                )?;
-            }
+            self.push_mxfp8_linear(
+                lin_mode,
+                max_b,
+                s + scratch::MIX_QKVGBD,
+                s + scratch::X_BUF,
+                self.block_wq_mxfp8[bi],
+                GDP_QKVGBD_DIM as u32,
+                HIDDEN_SIZE as u32,
+                true,
+            )?;
             if multi_slot {
                 self.push_k(
                     NcKernelId::MbGdpConvSilu,
@@ -1640,16 +1472,14 @@ impl NemoChonkEngine {
                 },
                 true,
             )?;
-            self.push_mxfp4_linear(
+            self.push_mxfp8_linear(
                 lin_mode,
                 max_b,
                 s + scratch::UPDATE_BUF,
                 s + scratch::MIX_Y,
-                self.block_wo_mxfp4[bi],
+                self.block_wo_mxfp8[bi],
                 HIDDEN_SIZE as u32,
                 1536,
-                0,
-                true,
                 true,
             )?;
         } else {
@@ -3115,9 +2945,7 @@ impl NemoChonkEngine {
         let s = self.scratch_va;
 
         // 0. One-shot boot quantization on GPU (<10 ms):
-        //    - BF16 32 GDP Q/K/V/Gate (18432 rows) + wo (3072x1536) -> MXFP4 (saves ~3.0 GB/step vs BF16,
-        //      and ~1.0 GB/step + 1.0 GiB VRAM vs MXFP8; 96 Beta/Decay rows stay exact BF16!)
-        //    - BF16 28 MoE up_proj -> MXFP8
+        //    - BF16 32 GDP wq/wo + 28 MoE up_proj -> MXFP8 (lossless accuracy; saves 1.98 GB/step!)
         //    - INT8 lm_head -> MXFP4 draft copy (428 MiB, lossless MTP speedup!)
         {
             self.rt.begin_compute_batch();
@@ -3125,25 +2953,25 @@ impl NemoChonkEngine {
             for bi in 0..NUM_BLOCKS {
                 let b = &hdr.blocks[bi];
                 if b.mixer_kind == MIXER_GDP {
-                    let wq_out = self.block_wq_mxfp4[bi];
-                    let wq_sc = wq_out + (GDP_QKV_GATE_DIM as u64) * ((HIDDEN_SIZE / 2) as u64);
+                    let wq_out = self.block_wq_mxfp8[bi];
+                    let wq_sc = wq_out + (GDP_QKVGBD_DIM as u64) * (HIDDEN_SIZE as u64);
                     self.push_k(
-                        NcKernelId::QuantBf16ToMxfp4,
-                        [(GDP_QKV_GATE_DIM as u32).div_ceil(8).min(LM_HEAD_GRID), 1, 1],
+                        NcKernelId::QuantBf16ToMxfp8,
+                        [(GDP_QKVGBD_DIM as u32).div_ceil(8).min(LM_HEAD_GRID), 1, 1],
                         [256, 1, 1],
                         &PNcQuantBf16ToMxfp8 {
                             out_data: wq_out,
                             out_scales: wq_sc,
                             w_bf16: w + b.wq,
-                            n_out: GDP_QKV_GATE_DIM as u32,
+                            n_out: GDP_QKVGBD_DIM as u32,
                             k_in: HIDDEN_SIZE as u32,
                         },
                         true,
                     )?;
-                    let wo_out = self.block_wo_mxfp4[bi];
-                    let wo_sc = wo_out + (HIDDEN_SIZE as u64) * (1536 / 2);
+                    let wo_out = self.block_wo_mxfp8[bi];
+                    let wo_sc = wo_out + (HIDDEN_SIZE as u64) * 1536;
                     self.push_k(
-                        NcKernelId::QuantBf16ToMxfp4,
+                        NcKernelId::QuantBf16ToMxfp8,
                         [(HIDDEN_SIZE as u32).div_ceil(8).min(LM_HEAD_GRID), 1, 1],
                         [256, 1, 1],
                         &PNcQuantBf16ToMxfp8 {
@@ -3198,7 +3026,7 @@ impl NemoChonkEngine {
                 .rt
                 .submit_slices_and_wait(bar0, bar1, &[q_slice], 4_000_000_000)?;
             kprintln!(
-                "[nc]   boot-quant MXFP4 (32 GDP Q/K/V/Gate+wo + mtp lm_head) + MXFP8 (28 MoE up) in {}us",
+                "[nc]   boot-quant MXFP8 (32 GDP wq/wo + 28 MoE up) + MXFP4 (mtp lm_head) in {}us",
                 q_ns / 1000
             );
         }
