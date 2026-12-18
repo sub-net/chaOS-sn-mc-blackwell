@@ -17,29 +17,37 @@ use inference::nemochonk::{
     GDP_LAYER_STATE_BYTES, GDP_QKVGBD_DIM, GDP_STATE_S_OFF, GDP_TOTAL_STATE_BYTES, HIDDEN_SIZE,
     KernelMeta, LM_HEAD_GRID, MIXER_DSA, MIXER_GDP, MOE_ROUTER_DOWN_DIM, NC_MAX_ACTIVE_SLOTS,
     NC_MAX_BATCH, NC_MAX_VERIFY_BATCH, NUM_BLOCKS, NUM_DSA_LAYERS, NUM_EXPERTS, NUM_KERNELS,
-    NcKernelId, NemoChonkHeader, PNcAddResidualNorm, PNcBf16Linear, PNcBf16ToF32, PNcClampedRelu2,
+    NcKernelId, NemoChonkHeader, PNcAddResidualNorm, PNcBf16Linear, PNcBf16ToF32,
     PNcDsaIndexScoreBatch, PNcDsaMqaReduce, PNcDsaMqaSplitk, PNcDsaStoreFp8, PNcDsaTopk2048Batch,
     PNcGdpConvSilu, PNcGdpConvSiluSnap, PNcGdpGatedNorm, PNcGdpRecur, PNcGdpRecurSnap, PNcInitWide,
     PNcLayerNorm, PNcLmHeadSample1I8, PNcLmHeadSample2, PNcMbDsaIndexScore, PNcMbDsaMqaSplitk,
     PNcMbDsaStoreFp8, PNcMbDsaTopk2048, PNcMbGdpConvSilu, PNcMbGdpRecur, PNcMoeGroupTiles,
-    PNcMoeMixNormBatch, PNcMoeMxfp4Decode, PNcMoeMxfp4DownTc, PNcMoeMxfp4UpTc, PNcMoeRouter,
-    PNcMtpCombine, PNcMxfp8Gemm, PNcMxfp8Matvec, PNcQuantMxfp4, PNcQuantMxfp8, PNcRmsNormDual,
+    PNcMoeMixNormBatch, PNcMoeMxfp4DownMulti, PNcMoeMxfp4DownTc, PNcMoeMxfp4UpMulti,
+    PNcMoeMxfp4UpTc, PNcMoeRouter, PNcMtpCombine, PNcMxfp8Gemm, PNcMxfp8Matvec,
+    PNcQuantBf16ToMxfp8, PNcQuantI8ToMxfp4, PNcQuantMxfp4, PNcQuantMxfp8, PNcRmsNormDual,
     PNcVisActOrCast, PNcVisMha, PNcVisPatchMerge, PNcVisRmsNorm, PNcVisRope2d, PNcVisSwiglu,
     PNcWideReadNorm, PNcWideReadNormDual, PNcWideReadNormRaw, PNcWideWrite, VOCAB_SIZE, nc_vis,
     parse_kernel_bundle, scratch,
 };
 use inference::ipc::MAX_BATCH_SLOTS;
 
-const DEFAULT_NC_MAX_SEQ: u32 = 131_072;
+const DEFAULT_NC_MAX_SEQ: u32 = 262_144;
 const MAX_NC_MAX_SEQ: u32 = 1_048_576;
-const MAX_NC_PREFIX_SLOTS: usize = 8;
+const MAX_NC_PREFIX_SLOTS: usize = 16;
 const MQA_SPLITS_DECODE: u32 = 32;
 const MQA_SPLITS_VERIFY: u32 = 16;
 const MQA_SPLITS_MB: u32 = 8;
 const MQA_SPLITS_PREFILL: u32 = 4;
-const IDX_SCORES_BUDGET_BYTES: u64 = 32 * 1024 * 1024; // 32 MiB reserved for IDX_SCORES
+const IDX_SCORES_BUDGET_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB reserved for IDX_SCORES (B=128 at 512K!)
 const MTP_H_BYTES: u64 = (HIDDEN_SIZE as u64) * 4;
 const MTP_H_SLOT_STRIDE: u64 = 16 * 1024;
+const RELU2_FLAG: u32 = 0x8000_0000;
+
+#[inline]
+const fn mxfp8_matrix_bytes(n_out: usize, k_in: usize) -> u64 {
+    let raw = (n_out as u64) * ((k_in as u64) + ((k_in / 32) as u64));
+    (raw + 255) & !255
+}
 
 #[repr(C, align(8))]
 struct NcHeaderBuf([u8; NemoChonkHeader::SIZE]);
@@ -115,6 +123,14 @@ pub struct NemoChonkEngine {
     // Pixtral 30-layer 1540px Ring-0 ViT state (allocated only when want_vision == true)
     vis_weights_va: u64,
     vis_scratch_va: u64,
+    // Boot-quantized MXFP8 dense shadows (32 GDP wq/wo + 28 MoE up_proj = ~1.96 GiB)
+    // and lossless MXFP4 MTP draft LM head (~398 MiB)
+    boot_mxfp8_va: u64,
+    block_wq_mxfp8: [u64; NUM_BLOCKS],
+    block_wo_mxfp8: [u64; NUM_BLOCKS],
+    block_up_mxfp8: [u64; NUM_BLOCKS],
+    lm_head_mxfp4_va: u64,
+    lm_head_mxfp4_scales_va: u64,
     // Pre-recorded GDDR7 hardware-chained QMD slices
     decode_body: GraphSlice,
     prefill_body: GraphSlice,
@@ -125,6 +141,7 @@ pub struct NemoChonkEngine {
     mtp_sync_body: GraphSlice,
     vis_encode_body: GraphSlice,
     lm_head_sample: GraphSlice,
+    lm_head_sample_mtp: GraphSlice,
     lm_head_sample_mb: GraphSlice,
     lm_head_sample_ver: GraphSlice,
     graph_ready: bool,
@@ -223,6 +240,12 @@ impl NemoChonkEngine {
             prefix_mtp_h_va: 0,
             vis_weights_va: 0,
             vis_scratch_va: 0,
+            boot_mxfp8_va: 0,
+            block_wq_mxfp8: [0u64; NUM_BLOCKS],
+            block_wo_mxfp8: [0u64; NUM_BLOCKS],
+            block_up_mxfp8: [0u64; NUM_BLOCKS],
+            lm_head_mxfp4_va: 0,
+            lm_head_mxfp4_scales_va: 0,
             decode_body: GraphSlice::default(),
             prefill_body: GraphSlice::default(),
             verify4_body: GraphSlice::default(),
@@ -232,6 +255,7 @@ impl NemoChonkEngine {
             mtp_sync_body: GraphSlice::default(),
             vis_encode_body: GraphSlice::default(),
             lm_head_sample: GraphSlice::default(),
+            lm_head_sample_mtp: GraphSlice::default(),
             lm_head_sample_mb: GraphSlice::default(),
             lm_head_sample_ver: GraphSlice::default(),
             graph_ready: false,
@@ -420,7 +444,25 @@ impl NemoChonkEngine {
         k_in: u32,
         quantize_x: bool,
     ) -> Result<(), ExecError> {
+        self.push_mxfp8_linear_act(mode, max_b, out, x, w_base, n_out, k_in, quantize_x, false)
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn push_mxfp8_linear_act(
+        &mut self,
+        mode: LinearMode,
+        max_b: u32,
+        out: u64,
+        x: u64,
+        w_base: u64,
+        n_out: u32,
+        k_in: u32,
+        quantize_x: bool,
+        apply_relu2: bool,
+    ) -> Result<(), ExecError> {
         let w_scales = w_base + (n_out as u64) * (k_in as u64);
+        let k_in_flags = if apply_relu2 { k_in | RELU2_FLAG } else { k_in };
         let s = self.scratch_va;
         match mode {
             LinearMode::Gemm => {
@@ -454,7 +496,7 @@ impl NemoChonkEngine {
                         w_scales,
                         batch_ptr: s + scratch::SCALAR_BATCH,
                         n_out,
-                        k_in,
+                        k_in: k_in_flags,
                     },
                     true,
                 )
@@ -470,7 +512,7 @@ impl NemoChonkEngine {
                     w_scales,
                     batch_ptr: s + scratch::SCALAR_BATCH,
                     n_out,
-                    k_in,
+                    k_in: k_in_flags,
                 },
                 true,
             ),
@@ -485,7 +527,7 @@ impl NemoChonkEngine {
                     w_scales,
                     batch_ptr: s + scratch::SCALAR_BATCH,
                     n_out,
-                    k_in,
+                    k_in: k_in_flags,
                 },
                 true,
             ),
@@ -524,6 +566,55 @@ impl NemoChonkEngine {
             let (_, weights_va) =
                 self.rt.alloc_vram_mapped_deferred(bar0, w_bytes, 2 * 1024 * 1024)?;
 
+            // Allocate boot-quantized MXFP8 shadow buffers for BF16 GDP wq/wo + MoE up_proj
+            // (~1.96 GiB total -> cuts 1.98 GB/step from decode/verify/prefill!)
+            let mut mxfp8_off = 0u64;
+            let mut wq_offs = [0u64; NUM_BLOCKS];
+            let mut wo_offs = [0u64; NUM_BLOCKS];
+            let mut up_offs = [0u64; NUM_BLOCKS];
+            for bi in 0..NUM_BLOCKS {
+                let b = &hdr.blocks[bi];
+                if b.mixer_kind == MIXER_GDP {
+                    wq_offs[bi] = mxfp8_off;
+                    mxfp8_off += mxfp8_matrix_bytes(GDP_QKVGBD_DIM, HIDDEN_SIZE);
+                    wo_offs[bi] = mxfp8_off;
+                    mxfp8_off += mxfp8_matrix_bytes(HIDDEN_SIZE, 1536);
+                }
+                if b.ffn_kind == FFN_MOE {
+                    up_offs[bi] = mxfp8_off;
+                    mxfp8_off += mxfp8_matrix_bytes(HIDDEN_SIZE, EXPERT_LATENT);
+                }
+            }
+            let (_, boot_mxfp8_va) =
+                self.rt.alloc_vram_mapped_deferred(bar0, mxfp8_off, 2 * 1024 * 1024)?;
+            for bi in 0..NUM_BLOCKS {
+                let b = &hdr.blocks[bi];
+                if b.mixer_kind == MIXER_GDP {
+                    self.block_wq_mxfp8[bi] = boot_mxfp8_va + wq_offs[bi];
+                    self.block_wo_mxfp8[bi] = boot_mxfp8_va + wo_offs[bi];
+                }
+                if b.ffn_kind == FFN_MOE {
+                    self.block_up_mxfp8[bi] = boot_mxfp8_va + up_offs[bi];
+                }
+            }
+            self.boot_mxfp8_va = boot_mxfp8_va;
+
+            let has_mtp = hdr.has_mtp();
+            let (lm_head_mxfp4_va, lm_head_mxfp4_scales_va) = if has_mtp {
+                let data_bytes = (VOCAB_SIZE as u64) * ((HIDDEN_SIZE / 2) as u64);
+                let scale_bytes = (VOCAB_SIZE as u64) * ((HIDDEN_SIZE / 32) as u64);
+                let (_, va) = self.rt.alloc_vram_mapped_deferred(
+                    bar0,
+                    data_bytes + scale_bytes,
+                    2 * 1024 * 1024,
+                )?;
+                (va, va + data_bytes)
+            } else {
+                (0, 0)
+            };
+            self.lm_head_mxfp4_va = lm_head_mxfp4_va;
+            self.lm_head_mxfp4_scales_va = lm_head_mxfp4_scales_va;
+
             let dsa_layer_kv_bytes = ((max_seq as u64) * (DSA_KV_ROW_BYTES as u64) + 0xFFF) & !0xFFF;
             let dsa_layer_ik_bytes = ((max_seq as u64) * (DSA_IK_ROW_BYTES as u64) + 0xFFF) & !0xFFF;
             let dsa_layer_ik_sc_bytes = ((max_seq as u64) * (DSA_IK_SC_BYTES as u64) + 0xFFF) & !0xFFF;
@@ -531,7 +622,6 @@ impl NemoChonkEngine {
             let dsa_slot_bytes = (NUM_DSA_LAYERS as u64) * dsa_layer_stride;
             let per_slot_bytes = GDP_TOTAL_STATE_BYTES + dsa_slot_bytes;
 
-            let has_mtp = hdr.has_mtp();
             let mtp_extra = if has_mtp {
                 dsa_layer_stride
                     + (NC_MAX_VERIFY_BATCH as u64) * GDP_TOTAL_STATE_BYTES
@@ -1108,14 +1198,15 @@ impl NemoChonkEngine {
         // 2. Mixer
         if b.mixer_kind == MIXER_GDP {
             let st_base = self.gdp_slots_va + (b.mixer_idx as u64) * GDP_LAYER_STATE_BYTES;
-            self.push_bf16_linear(
+            self.push_mxfp8_linear(
                 lin_mode,
                 max_b,
                 s + scratch::MIX_QKVGBD,
                 s + scratch::X_BUF,
-                w + b.wq,
+                self.block_wq_mxfp8[bi],
                 GDP_QKVGBD_DIM as u32,
                 HIDDEN_SIZE as u32,
+                true,
             )?;
             if multi_slot {
                 self.push_k(
@@ -1229,14 +1320,15 @@ impl NemoChonkEngine {
                 },
                 true,
             )?;
-            self.push_bf16_linear(
+            self.push_mxfp8_linear(
                 lin_mode,
                 max_b,
                 s + scratch::UPDATE_BUF,
                 s + scratch::MIX_Y,
-                w + b.wo,
+                self.block_wo_mxfp8[bi],
                 HIDDEN_SIZE as u32,
                 1536,
+                true,
             )?;
         } else {
             debug_assert_eq!(b.mixer_kind, MIXER_DSA);
@@ -1503,7 +1595,7 @@ impl NemoChonkEngine {
                 },
                 true,
             )?;
-            self.push_mxfp8_linear(
+            self.push_mxfp8_linear_act(
                 lin_mode,
                 max_b,
                 s + scratch::FFN_HIDDEN,
@@ -1512,17 +1604,6 @@ impl NemoChonkEngine {
                 DENSE_INTER as u32,
                 HIDDEN_SIZE as u32,
                 true,
-            )?;
-            self.push_k(
-                NcKernelId::ClampedRelu2,
-                [(DENSE_INTER as u32).div_ceil(256), max_b, 1],
-                [256, 1, 1],
-                &PNcClampedRelu2 {
-                    x: s + scratch::FFN_HIDDEN,
-                    batch_ptr: s + scratch::SCALAR_BATCH,
-                    row_len: DENSE_INTER as u32,
-                    _pad: 0,
-                },
                 true,
             )?;
             self.push_mxfp8_linear(
@@ -1563,7 +1644,7 @@ impl NemoChonkEngine {
                 },
                 true,
             )?;
-            self.push_mxfp8_linear(
+            self.push_mxfp8_linear_act(
                 lin_mode,
                 max_b,
                 s + scratch::FFN_HIDDEN,
@@ -1572,17 +1653,6 @@ impl NemoChonkEngine {
                 EXPERT_INTER as u32,
                 HIDDEN_SIZE as u32,
                 true,
-            )?;
-            self.push_k(
-                NcKernelId::ClampedRelu2,
-                [(EXPERT_INTER as u32).div_ceil(256), max_b, 1],
-                [256, 1, 1],
-                &PNcClampedRelu2 {
-                    x: s + scratch::FFN_HIDDEN,
-                    batch_ptr: s + scratch::SCALAR_BATCH,
-                    row_len: EXPERT_INTER as u32,
-                    _pad: 0,
-                },
                 true,
             )?;
             self.push_mxfp8_linear(
@@ -1621,103 +1691,167 @@ impl NemoChonkEngine {
                 true,
             )?;
 
-            if !batched {
-                self.push_k(
-                    NcKernelId::MoeMxfp4UpDecode,
-                    [(EXPERT_INTER as u32) / 8, 10, 1],
-                    [256, 1, 1],
-                    &PNcMoeMxfp4Decode {
-                        out: s + scratch::MOE_MID_F32,
-                        x: s + scratch::ROUTER_DOWN,
-                        experts_base: w + b.experts_off,
-                        top_ids: s + scratch::TOP_IDS,
-                        x_col_off: NUM_EXPERTS as u32,
-                        _pad: 0,
-                    },
-                    true,
-                )?;
-                self.push_k(
-                    NcKernelId::MoeMxfp4DownDecode,
-                    [(EXPERT_LATENT as u32) / 4, 10, 1],
-                    [128, 1, 1],
-                    &PNcMoeMxfp4Decode {
-                        out: s + scratch::MOE_PARTIAL,
-                        x: s + scratch::MOE_MID_F32,
-                        experts_base: w + b.experts_off,
-                        top_ids: s + scratch::TOP_IDS,
-                        x_col_off: 0,
-                        _pad: 0,
-                    },
-                    true,
-                )?;
-            } else {
-                self.push_k(
-                    NcKernelId::QuantMxfp4,
-                    [(EXPERT_LATENT as u32).div_ceil(128), max_b, 1],
-                    [128, 1, 1],
-                    &PNcQuantMxfp4 {
-                        out_data: s + scratch::X_MXFP4_DATA,
-                        out_scales: s + scratch::X_MXFP4_SCALES,
-                        x: s + scratch::ROUTER_DOWN,
-                        batch_ptr: s + scratch::SCALAR_BATCH,
-                        k_in: EXPERT_LATENT as u32,
-                        x_stride: MOE_ROUTER_DOWN_DIM as u32,
-                        x_col_off: NUM_EXPERTS as u32,
-                        _pad: 0,
-                    },
-                    true,
-                )?;
-                self.push_k(
-                    NcKernelId::MoeGroupTiles,
-                    [1, 1, 1],
-                    [512, 1, 1],
-                    &PNcMoeGroupTiles {
-                        top_ids: s + scratch::TOP_IDS,
-                        csr_offsets: s + scratch::CSR_OFFSETS,
-                        csr_tok: s + scratch::CSR_TOK,
-                        csr_dst: s + scratch::CSR_DST,
-                        tile_meta: s + scratch::CSR_TILE_META,
-                        tile_off: s + scratch::CSR_TILE_OFF,
-                        num_tiles: s + scratch::CSR_NUM_TILES,
-                        batch_ptr: s + scratch::SCALAR_BATCH,
-                    },
-                    true,
-                )?;
-                let max_tiles: u32 = ((max_b * 10).min(NUM_EXPERTS as u32)) + (max_b * 10).div_ceil(32);
-                self.push_k(
-                    NcKernelId::MoeMxfp4UpTc,
-                    [(EXPERT_INTER as u32) / 64, max_tiles, 1],
-                    [128, 1, 1],
-                    &PNcMoeMxfp4UpTc {
-                        out_data: s + scratch::MOE_MID_MXFP4,
-                        out_scales: s + scratch::MOE_MID_SCALES,
-                        x_data: s + scratch::X_MXFP4_DATA,
-                        x_scales: s + scratch::X_MXFP4_SCALES,
-                        experts_base: w + b.experts_off,
-                        csr_tok: s + scratch::CSR_TOK,
-                        csr_dst: s + scratch::CSR_DST,
-                        tile_meta: s + scratch::CSR_TILE_META,
-                        tile_off: s + scratch::CSR_TILE_OFF,
-                        num_tiles: s + scratch::CSR_NUM_TILES,
-                    },
-                    true,
-                )?;
-                self.push_k(
-                    NcKernelId::MoeMxfp4DownTc,
-                    [(EXPERT_LATENT as u32) / 64, max_tiles, 1],
-                    [128, 1, 1],
-                    &PNcMoeMxfp4DownTc {
-                        partial_out: s + scratch::MOE_PARTIAL,
-                        mid_data: s + scratch::MOE_MID_MXFP4,
-                        mid_scales: s + scratch::MOE_MID_SCALES,
-                        experts_base: w + b.experts_off,
-                        csr_dst: s + scratch::CSR_DST,
-                        tile_meta: s + scratch::CSR_TILE_META,
-                        tile_off: s + scratch::CSR_TILE_OFF,
-                        num_tiles: s + scratch::CSR_NUM_TILES,
-                    },
-                    true,
-                )?;
+            match lin_mode {
+                LinearMode::Decode1 => {
+                    self.push_k(
+                        NcKernelId::MoeMxfp4UpMulti,
+                        [16, 10, 1],
+                        [256, 1, 1],
+                        &PNcMoeMxfp4UpMulti {
+                            mid_bf16: s + scratch::MOE_MID_BF16,
+                            x_in: s + scratch::ROUTER_DOWN,
+                            experts_base: w + b.experts_off,
+                            top_ids: s + scratch::TOP_IDS,
+                            csr_tok: 0,
+                            csr_dst: 0,
+                            tile_meta: 0,
+                            tile_off: 0,
+                            num_tiles: 0,
+                            x_stride: MOE_ROUTER_DOWN_DIM as u32,
+                            x_col_off: NUM_EXPERTS as u32,
+                        },
+                        true,
+                    )?;
+                    self.push_k(
+                        NcKernelId::MoeMxfp4DownMulti,
+                        [12, 10, 1],
+                        [256, 1, 1],
+                        &PNcMoeMxfp4DownMulti {
+                            partial_out: s + scratch::MOE_PARTIAL,
+                            mid_bf16: s + scratch::MOE_MID_BF16,
+                            experts_base: w + b.experts_off,
+                            top_ids: s + scratch::TOP_IDS,
+                            csr_dst: 0,
+                            tile_meta: 0,
+                            tile_off: 0,
+                            num_tiles: 0,
+                        },
+                        true,
+                    )?;
+                }
+                LinearMode::Multi4 => {
+                    self.push_k(
+                        NcKernelId::MoeGroupTiles,
+                        [1, 1, 1],
+                        [512, 1, 1],
+                        &PNcMoeGroupTiles {
+                            top_ids: s + scratch::TOP_IDS,
+                            csr_offsets: s + scratch::CSR_OFFSETS,
+                            csr_tok: s + scratch::CSR_TOK,
+                            csr_dst: s + scratch::CSR_DST,
+                            tile_meta: s + scratch::CSR_TILE_META,
+                            tile_off: s + scratch::CSR_TILE_OFF,
+                            num_tiles: s + scratch::CSR_NUM_TILES,
+                            batch_ptr: s + scratch::SCALAR_BATCH,
+                        },
+                        true,
+                    )?;
+                    let max_tiles: u32 = ((max_b * 10).min(NUM_EXPERTS as u32)) + (max_b * 10).div_ceil(32);
+                    self.push_k(
+                        NcKernelId::MoeMxfp4UpMulti,
+                        [16, max_tiles, 1],
+                        [256, 1, 1],
+                        &PNcMoeMxfp4UpMulti {
+                            mid_bf16: s + scratch::MOE_MID_BF16,
+                            x_in: s + scratch::ROUTER_DOWN,
+                            experts_base: w + b.experts_off,
+                            top_ids: s + scratch::TOP_IDS,
+                            csr_tok: s + scratch::CSR_TOK,
+                            csr_dst: s + scratch::CSR_DST,
+                            tile_meta: s + scratch::CSR_TILE_META,
+                            tile_off: s + scratch::CSR_TILE_OFF,
+                            num_tiles: s + scratch::CSR_NUM_TILES,
+                            x_stride: MOE_ROUTER_DOWN_DIM as u32,
+                            x_col_off: NUM_EXPERTS as u32,
+                        },
+                        true,
+                    )?;
+                    self.push_k(
+                        NcKernelId::MoeMxfp4DownMulti,
+                        [12, max_tiles, 1],
+                        [256, 1, 1],
+                        &PNcMoeMxfp4DownMulti {
+                            partial_out: s + scratch::MOE_PARTIAL,
+                            mid_bf16: s + scratch::MOE_MID_BF16,
+                            experts_base: w + b.experts_off,
+                            top_ids: s + scratch::TOP_IDS,
+                            csr_dst: s + scratch::CSR_DST,
+                            tile_meta: s + scratch::CSR_TILE_META,
+                            tile_off: s + scratch::CSR_TILE_OFF,
+                            num_tiles: s + scratch::CSR_NUM_TILES,
+                        },
+                        true,
+                    )?;
+                }
+                LinearMode::Gemm => {
+                    self.push_k(
+                        NcKernelId::QuantMxfp4,
+                        [(EXPERT_LATENT as u32).div_ceil(128), max_b, 1],
+                        [128, 1, 1],
+                        &PNcQuantMxfp4 {
+                            out_data: s + scratch::X_MXFP4_DATA,
+                            out_scales: s + scratch::X_MXFP4_SCALES,
+                            x: s + scratch::ROUTER_DOWN,
+                            batch_ptr: s + scratch::SCALAR_BATCH,
+                            k_in: EXPERT_LATENT as u32,
+                            x_stride: MOE_ROUTER_DOWN_DIM as u32,
+                            x_col_off: NUM_EXPERTS as u32,
+                            _pad: 0,
+                        },
+                        true,
+                    )?;
+                    self.push_k(
+                        NcKernelId::MoeGroupTiles,
+                        [1, 1, 1],
+                        [512, 1, 1],
+                        &PNcMoeGroupTiles {
+                            top_ids: s + scratch::TOP_IDS,
+                            csr_offsets: s + scratch::CSR_OFFSETS,
+                            csr_tok: s + scratch::CSR_TOK,
+                            csr_dst: s + scratch::CSR_DST,
+                            tile_meta: s + scratch::CSR_TILE_META,
+                            tile_off: s + scratch::CSR_TILE_OFF,
+                            num_tiles: s + scratch::CSR_NUM_TILES,
+                            batch_ptr: s + scratch::SCALAR_BATCH,
+                        },
+                        true,
+                    )?;
+                    let max_tiles: u32 = ((max_b * 10).min(NUM_EXPERTS as u32)) + (max_b * 10).div_ceil(32);
+                    self.push_k(
+                        NcKernelId::MoeMxfp4UpTc,
+                        [(EXPERT_INTER as u32) / 64, max_tiles, 1],
+                        [128, 1, 1],
+                        &PNcMoeMxfp4UpTc {
+                            out_data: s + scratch::MOE_MID_MXFP4,
+                            out_scales: s + scratch::MOE_MID_SCALES,
+                            x_data: s + scratch::X_MXFP4_DATA,
+                            x_scales: s + scratch::X_MXFP4_SCALES,
+                            experts_base: w + b.experts_off,
+                            csr_tok: s + scratch::CSR_TOK,
+                            csr_dst: s + scratch::CSR_DST,
+                            tile_meta: s + scratch::CSR_TILE_META,
+                            tile_off: s + scratch::CSR_TILE_OFF,
+                            num_tiles: s + scratch::CSR_NUM_TILES,
+                        },
+                        true,
+                    )?;
+                    self.push_k(
+                        NcKernelId::MoeMxfp4DownTc,
+                        [(EXPERT_LATENT as u32) / 64, max_tiles, 1],
+                        [128, 1, 1],
+                        &PNcMoeMxfp4DownTc {
+                            partial_out: s + scratch::MOE_PARTIAL,
+                            mid_data: s + scratch::MOE_MID_MXFP4,
+                            mid_scales: s + scratch::MOE_MID_SCALES,
+                            experts_base: w + b.experts_off,
+                            csr_dst: s + scratch::CSR_DST,
+                            tile_meta: s + scratch::CSR_TILE_META,
+                            tile_off: s + scratch::CSR_TILE_OFF,
+                            num_tiles: s + scratch::CSR_NUM_TILES,
+                        },
+                        true,
+                    )?;
+                }
             }
 
             self.push_k(
@@ -1733,14 +1867,15 @@ impl NemoChonkEngine {
                 },
                 true,
             )?;
-            self.push_bf16_linear(
+            self.push_mxfp8_linear(
                 lin_mode,
                 max_b,
                 s + scratch::ROUTED_BUF,
                 s + scratch::NORMED_BUF,
-                w + b.up_proj,
+                self.block_up_mxfp8[bi],
                 HIDDEN_SIZE as u32,
                 EXPERT_LATENT as u32,
+                true,
             )?;
             self.push_k(
                 NcKernelId::WideWrite,
@@ -2032,8 +2167,8 @@ impl NemoChonkEngine {
             },
             true,
         )?;
-        // Shared expert (MXFP8)
-        self.push_mxfp8_linear(
+        // Shared expert (MXFP8 with fused clamped_relu2)
+        self.push_mxfp8_linear_act(
             LinearMode::Decode1,
             1,
             s + scratch::FFN_HIDDEN,
@@ -2042,17 +2177,6 @@ impl NemoChonkEngine {
             EXPERT_INTER as u32,
             HIDDEN_SIZE as u32,
             false,
-        )?;
-        self.push_k(
-            NcKernelId::ClampedRelu2,
-            [(EXPERT_INTER as u32).div_ceil(256), 1, 1],
-            [256, 1, 1],
-            &PNcClampedRelu2 {
-                x: s + scratch::FFN_HIDDEN,
-                batch_ptr: s + scratch::SCALAR_BATCH,
-                row_len: EXPERT_INTER as u32,
-                _pad: 0,
-            },
             true,
         )?;
         self.push_mxfp8_linear(
@@ -2091,30 +2215,37 @@ impl NemoChonkEngine {
             true,
         )?;
         self.push_k(
-            NcKernelId::MoeMxfp4UpDecode,
-            [(EXPERT_INTER as u32) / 8, 10, 1],
+            NcKernelId::MoeMxfp4UpMulti,
+            [16, 10, 1],
             [256, 1, 1],
-            &PNcMoeMxfp4Decode {
-                out: s + scratch::MOE_MID_F32,
-                x: s + scratch::ROUTER_DOWN,
+            &PNcMoeMxfp4UpMulti {
+                mid_bf16: s + scratch::MOE_MID_BF16,
+                x_in: s + scratch::ROUTER_DOWN,
                 experts_base: w + mtp.experts_off,
                 top_ids: s + scratch::TOP_IDS,
+                csr_tok: 0,
+                csr_dst: 0,
+                tile_meta: 0,
+                tile_off: 0,
+                num_tiles: 0,
+                x_stride: MOE_ROUTER_DOWN_DIM as u32,
                 x_col_off: NUM_EXPERTS as u32,
-                _pad: 0,
             },
             true,
         )?;
         self.push_k(
-            NcKernelId::MoeMxfp4DownDecode,
-            [(EXPERT_LATENT as u32) / 4, 10, 1],
-            [128, 1, 1],
-            &PNcMoeMxfp4Decode {
-                out: s + scratch::MOE_PARTIAL,
-                x: s + scratch::MOE_MID_F32,
+            NcKernelId::MoeMxfp4DownMulti,
+            [12, 10, 1],
+            [256, 1, 1],
+            &PNcMoeMxfp4DownMulti {
+                partial_out: s + scratch::MOE_PARTIAL,
+                mid_bf16: s + scratch::MOE_MID_BF16,
                 experts_base: w + mtp.experts_off,
                 top_ids: s + scratch::TOP_IDS,
-                x_col_off: 0,
-                _pad: 0,
+                csr_dst: 0,
+                tile_meta: 0,
+                tile_off: 0,
+                num_tiles: 0,
             },
             true,
         )?;
@@ -2277,6 +2408,93 @@ impl NemoChonkEngine {
         let w = self.weights_va;
         let s = self.scratch_va;
 
+        // 0. One-shot boot quantization on GPU (<8 ms):
+        //    - BF16 GDP wq/wo + MoE up_proj -> MXFP8 (saves 1.98 GB/step!)
+        //    - INT8 lm_head -> MXFP4 draft copy (428 MiB, lossless MTP speedup!)
+        {
+            self.rt.begin_compute_batch();
+            let s_q = self.rt.begin_chained_graph_slice();
+            for bi in 0..NUM_BLOCKS {
+                let b = &hdr.blocks[bi];
+                if b.mixer_kind == MIXER_GDP {
+                    let wq_out = self.block_wq_mxfp8[bi];
+                    let wq_sc = wq_out + (GDP_QKVGBD_DIM as u64) * (HIDDEN_SIZE as u64);
+                    self.push_k(
+                        NcKernelId::QuantBf16ToMxfp8,
+                        [(GDP_QKVGBD_DIM as u32).div_ceil(8).min(LM_HEAD_GRID), 1, 1],
+                        [256, 1, 1],
+                        &PNcQuantBf16ToMxfp8 {
+                            out_data: wq_out,
+                            out_scales: wq_sc,
+                            w_bf16: w + b.wq,
+                            n_out: GDP_QKVGBD_DIM as u32,
+                            k_in: HIDDEN_SIZE as u32,
+                        },
+                        true,
+                    )?;
+                    let wo_out = self.block_wo_mxfp8[bi];
+                    let wo_sc = wo_out + (HIDDEN_SIZE as u64) * 1536;
+                    self.push_k(
+                        NcKernelId::QuantBf16ToMxfp8,
+                        [(HIDDEN_SIZE as u32).div_ceil(8).min(LM_HEAD_GRID), 1, 1],
+                        [256, 1, 1],
+                        &PNcQuantBf16ToMxfp8 {
+                            out_data: wo_out,
+                            out_scales: wo_sc,
+                            w_bf16: w + b.wo,
+                            n_out: HIDDEN_SIZE as u32,
+                            k_in: 1536,
+                        },
+                        true,
+                    )?;
+                }
+                if b.ffn_kind == FFN_MOE {
+                    let up_out = self.block_up_mxfp8[bi];
+                    let up_sc = up_out + (HIDDEN_SIZE as u64) * (EXPERT_LATENT as u64);
+                    self.push_k(
+                        NcKernelId::QuantBf16ToMxfp8,
+                        [(HIDDEN_SIZE as u32).div_ceil(8).min(LM_HEAD_GRID), 1, 1],
+                        [256, 1, 1],
+                        &PNcQuantBf16ToMxfp8 {
+                            out_data: up_out,
+                            out_scales: up_sc,
+                            w_bf16: w + b.up_proj,
+                            n_out: HIDDEN_SIZE as u32,
+                            k_in: EXPERT_LATENT as u32,
+                        },
+                        true,
+                    )?;
+                }
+            }
+            if self.mtp_enabled && self.lm_head_mxfp4_va != 0 {
+                let lm_head_i8 = w + hdr.lm_head_off;
+                let lm_head_scales = lm_head_i8 + ((VOCAB_SIZE as u64) * (HIDDEN_SIZE as u64));
+                self.push_k(
+                    NcKernelId::QuantI8ToMxfp4,
+                    [LM_HEAD_GRID, 1, 1],
+                    [256, 1, 1],
+                    &PNcQuantI8ToMxfp4 {
+                        out_data: self.lm_head_mxfp4_va,
+                        out_scales: self.lm_head_mxfp4_scales_va,
+                        w_i8: lm_head_i8,
+                        row_scales: lm_head_scales,
+                        n_out: VOCAB_SIZE as u32,
+                        k_in: HIDDEN_SIZE as u32,
+                    },
+                    true,
+                )?;
+            }
+            let q_slice = self.rt.end_chained_graph_slice(s_q)?;
+            self.rt.sync_graphs_to_vram(bar0, bar1)?;
+            let q_ns = self
+                .rt
+                .submit_slices_and_wait(bar0, bar1, &[q_slice], 4_000_000_000)?;
+            kprintln!(
+                "[nc]   boot-quant MXFP8 (32 GDP wq/wo + 28 MoE up) + MXFP4 (mtp lm_head) in {}us",
+                q_ns / 1000
+            );
+        }
+
         self.rt.begin_compute_batch();
         self.recorded_qmds = 0;
 
@@ -2418,6 +2636,40 @@ impl NemoChonkEngine {
                 true,
             )?;
             self.lm_head_sample_ver = self.rt.end_chained_graph_slice(s_head_ver)?;
+
+            // Lossless MXFP4 draft LM head for MTP (`sample_cnt=1`, ~255 us vs 490 us!)
+            let s_head_mtp = self.rt.begin_chained_graph_slice();
+            self.push_k(
+                NcKernelId::LmHeadSample1Mxfp4,
+                [LM_HEAD_GRID, 1, 1],
+                [256, 1, 1],
+                &PNcLmHeadSample1I8 {
+                    vals_out: s + scratch::SAMPLE_VALS,
+                    ids_out: s + scratch::SAMPLE_IDS,
+                    x_final: s + scratch::X_BUF,
+                    lm_head_i8: self.lm_head_mxfp4_va,
+                    lm_head_scales: self.lm_head_mxfp4_scales_va,
+                    batch_ptr: s + scratch::SCALAR_BATCH,
+                    sample_cnt_ptr: s + scratch::SCALAR_SAMPLE_CNT,
+                    inv_temp_arr: s + scratch::SCALAR_INV_TEMP,
+                    seed_arr: s + scratch::SCALAR_SEED,
+                    pos_arr: s + scratch::SCALAR_POS,
+                },
+                true,
+            )?;
+            self.push_k(
+                NcKernelId::LmHeadSample2,
+                [1, 1, 1],
+                [256, 1, 1],
+                &PNcLmHeadSample2 {
+                    out_toks_ptr: s + scratch::SCALAR_OUT_TOK,
+                    vals_in: s + scratch::SAMPLE_VALS,
+                    ids_in: s + scratch::SAMPLE_IDS,
+                    sample_cnt_ptr: s + scratch::SCALAR_SAMPLE_CNT,
+                },
+                true,
+            )?;
+            self.lm_head_sample_mtp = self.rt.end_chained_graph_slice(s_head_mtp)?;
         }
 
         self.rt.sync_graphs_to_vram(bar0, bar1)?;
@@ -2457,7 +2709,7 @@ impl NemoChonkEngine {
             let m1 = self.rt.submit_slices_and_wait(
                 bar0,
                 bar1,
-                &[self.mtp_draft_body, self.lm_head_sample],
+                &[self.mtp_draft_body, self.lm_head_sample_mtp],
                 2_000_000_000,
             )?;
             self.write_ver_scalars(bar0, bar1, 0, 4)?;
@@ -2487,7 +2739,7 @@ impl NemoChonkEngine {
         let mb4_us = mb4_ns / 1000;
         let mb4_tps = if mb4_us > 0 { 4_000_000 / mb4_us } else { 0 };
         kprintln!(
-            "[nc]   READY v6 ({} QMDs) | dec1={}us ({} tok/s; body={}us head={}us) | pf{}={}us ({} tok/s) | mb4={}us ({} agg tok/s) | mtp1={}us ver4={}us",
+            "[nc]   READY v7 ({} QMDs) | dec1={}us ({} tok/s; body={}us head={}us) | pf{}={}us ({} tok/s) | mb4={}us ({} agg tok/s) | mtp1={}us ver4={}us",
             self.recorded_qmds,
             dec_us,
             tps,
@@ -2741,7 +2993,7 @@ impl NemoChonkEngine {
         let dt_ns = self.rt.submit_slices_and_wait(
             bar0,
             bar1,
-            &[self.mtp_draft_body, self.lm_head_sample],
+            &[self.mtp_draft_body, self.lm_head_sample_mtp],
             4_000_000_000,
         )?;
         let tok = self.read_sampled_tok(bar0, bar1, 0)?;

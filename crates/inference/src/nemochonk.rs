@@ -21,8 +21,8 @@ pub const FLAG_I8_LM_HEAD: u32 = 1 << 1;
 pub const FLAG_NATIVE_MXFP8: u32 = 1 << 2;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
-pub const KERNEL_VERSION: u32 = 6;
-pub const NUM_KERNELS: usize = 51;
+pub const KERNEL_VERSION: u32 = 7;
+pub const NUM_KERNELS: usize = 56;
 
 pub const HIDDEN_SIZE: usize = 3072;
 pub const VOCAB_SIZE: usize = 262_144;
@@ -321,6 +321,11 @@ pub enum NcKernelId {
     VisActOrCast = 48,
     Bf16MatvecMulti = 49,
     Mxfp8MatvecMulti = 50,
+    QuantBf16ToMxfp8 = 51,
+    QuantI8ToMxfp4 = 52,
+    LmHeadSample1Mxfp4 = 53,
+    MoeMxfp4UpMulti = 54,
+    MoeMxfp4DownMulti = 55,
 }
 
 pub type NcKernelBundle<'a> = crate::bundle::KernelBundle<'a, NUM_KERNELS>;
@@ -330,9 +335,9 @@ pub fn parse_kernel_bundle(raw: &[u8]) -> Option<NcKernelBundle<'_>> {
     crate::bundle::KernelBundle::parse(raw, &KERNEL_MAGIC, KERNEL_VERSION)
 }
 
-/// Fixed offsets inside the Ring-0 NemoChonk activation scratch arena (`128 MiB`, sized for `B <= 128`).
+/// Fixed offsets inside the Ring-0 NemoChonk activation scratch arena (`256 MiB`, sized for `B <= 128` at up to `512K` context).
 pub mod scratch {
-    pub const ARENA_BYTES: u64 = 128 * 1024 * 1024;
+    pub const ARENA_BYTES: u64 = 256 * 1024 * 1024;
 
     pub const SCALARS: u64 = 0x0000_0000;
     pub const SCALAR_POS: u64 = SCALARS;            // u32 (starting position of current batch)
@@ -376,7 +381,8 @@ pub mod scratch {
     pub const IDX_IQ: u64 = 0x01B4_0000;            // 256 KiB [128, 512] FP32
     pub const IDX_TOPK_IDS: u64 = 0x01B8_0000;      // 1.0 MiB [128, 2048] u32
     pub const MQA_SPLIT: u64 = 0x01C8_0000;         // 8.5 MiB [128, 4, 16, 258] or [1, 16, 16, 258] FP32
-    pub const IDX_SCORES: u64 = 0x0250_0000;        // 32.0 MiB [128, 131072] u16 (ordered BF16 score keys)
+    // Large 128 MiB DSA indexer score buffer (`0x0800_0000..0x1000_0000`, supports B=128 at 512K!)
+    pub const IDX_SCORES: u64 = 0x0800_0000;
 
     // FFN / MoE scratch (`B <= 128`)
     pub const FFN_HIDDEN: u64 = 0x0450_0000;        // 6.0 MiB [128, 12288] FP32
@@ -384,8 +390,9 @@ pub mod scratch {
     pub const TOP_IDS: u64 = 0x04BA_0000;           // 8 KiB   [128, 10] u32
     pub const TOP_WEIGHTS: u64 = 0x04BA_4000;       // 8 KiB   [128, 10] FP32
     pub const NORMED_BUF: u64 = 0x04BB_0000;        // 384 KiB [128, 768] FP32
-    pub const MOE_MID_F32: u64 = 0x04C2_0000;       // 160 KiB [10, 4096] FP32 (decode B=1 only)
+    pub const MOE_MID_F32: u64 = 0x04C2_0000;       // 160 KiB [10, 4096] FP32 (legacy decode B=1)
     pub const MOE_MID_MXFP4: u64 = 0x04C8_0000;     // 2.66 MiB [1280, 2048] E2M1 (batched TC MoE)
+    pub const MOE_MID_BF16: u64 = MOE_MID_MXFP4;    // 640 KiB [80, 4096] BF16 (multi-token decode/verify MoE)
     pub const MOE_MID_SCALES: u64 = 0x04F4_0000;    // 160 KiB  [1280, 128] UE8M0
     pub const MOE_PARTIAL: u64 = 0x04F8_0000;       // 3.75 MiB [1280, 768] FP32
 
@@ -731,6 +738,56 @@ pub struct PNcMoeGroupTiles {
     pub tile_off: u64,
     pub num_tiles: u64,
     pub batch_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcQuantBf16ToMxfp8 {
+    pub out_data: u64,
+    pub out_scales: u64,
+    pub w_bf16: u64,
+    pub n_out: u32,
+    pub k_in: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcQuantI8ToMxfp4 {
+    pub out_data: u64,
+    pub out_scales: u64,
+    pub w_i8: u64,
+    pub row_scales: u64,
+    pub n_out: u32,
+    pub k_in: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcMoeMxfp4UpMulti {
+    pub mid_bf16: u64,
+    pub x_in: u64,
+    pub experts_base: u64,
+    pub top_ids: u64,
+    pub csr_tok: u64,
+    pub csr_dst: u64,
+    pub tile_meta: u64,
+    pub tile_off: u64,
+    pub num_tiles: u64,
+    pub x_stride: u32,
+    pub x_col_off: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcMoeMxfp4DownMulti {
+    pub partial_out: u64,
+    pub mid_bf16: u64,
+    pub experts_base: u64,
+    pub top_ids: u64,
+    pub csr_dst: u64,
+    pub tile_meta: u64,
+    pub tile_off: u64,
+    pub num_tiles: u64,
 }
 
 #[repr(C)]
