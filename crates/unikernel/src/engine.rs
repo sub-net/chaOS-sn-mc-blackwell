@@ -7,6 +7,7 @@ use chaos::pci::MmioRegion;
 use inference::ipc::{EngineKind, MAX_BATCH_SLOTS};
 use inference::qwen4::kernels::HiDraftXferEntry;
 
+use crate::glimmer::GlimmerEngine;
 use crate::nemochonk::NemoChonkEngine;
 use crate::qwen4::Qwen4Engine;
 
@@ -16,6 +17,7 @@ pub const DEFAULT_MAX_SEQ_LEN: u32 = crate::qwen4::DEFAULT_MAX_SEQ_LEN;
 pub enum ActiveEngine {
     Qwen4(Qwen4Engine),
     NemoChonk(NemoChonkEngine),
+    Glimmer(GlimmerEngine),
 }
 
 impl ActiveEngine {
@@ -39,6 +41,12 @@ impl ActiveEngine {
                 bar1,
                 kernel_bundle_bytes,
             )?)),
+            EngineKind::Glimmer => Ok(Self::Glimmer(GlimmerEngine::new(
+                rt,
+                bar0,
+                bar1,
+                kernel_bundle_bytes,
+            )?)),
         }
     }
 
@@ -47,6 +55,7 @@ impl ActiveEngine {
         match self {
             Self::Qwen4(_) => EngineKind::Qwen4,
             Self::NemoChonk(_) => EngineKind::NemoChonk,
+            Self::Glimmer(_) => EngineKind::Glimmer,
         }
     }
 
@@ -55,6 +64,7 @@ impl ActiveEngine {
         match self {
             Self::Qwen4(e) => &e.rt,
             Self::NemoChonk(e) => &e.rt,
+            Self::Glimmer(e) => &e.rt,
         }
     }
 
@@ -63,6 +73,7 @@ impl ActiveEngine {
         match self {
             Self::Qwen4(e) => &mut e.rt,
             Self::NemoChonk(e) => &mut e.rt,
+            Self::Glimmer(e) => &mut e.rt,
         }
     }
 
@@ -71,6 +82,7 @@ impl ActiveEngine {
         match self {
             Self::Qwen4(e) => e.embed_bytes(),
             Self::NemoChonk(e) => e.embed_bytes(),
+            Self::Glimmer(e) => e.embed_bytes(),
         }
     }
 
@@ -79,6 +91,7 @@ impl ActiveEngine {
         match self {
             Self::Qwen4(e) => e.pair_bytes(),
             Self::NemoChonk(e) => e.pair_bytes(),
+            Self::Glimmer(e) => e.pair_bytes(),
         }
     }
 
@@ -87,6 +100,7 @@ impl ActiveEngine {
         match self {
             Self::Qwen4(e) => e.vis_out_hidden(),
             Self::NemoChonk(e) => e.vis_out_hidden(),
+            Self::Glimmer(e) => e.vis_out_hidden(),
         }
     }
 
@@ -94,7 +108,7 @@ impl ActiveEngine {
     pub fn hidraft_page_bytes(&self) -> usize {
         match self {
             Self::Qwen4(e) => e.hidraft_page_bytes(),
-            Self::NemoChonk(_) => 0,
+            Self::NemoChonk(_) | Self::Glimmer(_) => 0,
         }
     }
 
@@ -102,6 +116,7 @@ impl ActiveEngine {
         match self {
             Self::Qwen4(e) => e.cache_info(),
             Self::NemoChonk(e) => e.cache_info(),
+            Self::Glimmer(e) => e.cache_info(),
         }
     }
 
@@ -135,6 +150,15 @@ impl ActiveEngine {
                 requested_loop_depth,
                 want_vision,
             ),
+            Self::Glimmer(e) => e.init_model(
+                bar0,
+                bar1,
+                dma,
+                hdr_bytes,
+                requested_max_seq,
+                requested_loop_depth,
+                want_vision,
+            ),
         }
     }
 
@@ -148,6 +172,7 @@ impl ActiveEngine {
         match self {
             Self::Qwen4(e) => e.upload_weight_chunk(bar0, bar1, vram_off, bytes),
             Self::NemoChonk(e) => e.upload_weight_chunk(bar0, bar1, vram_off, bytes),
+            Self::Glimmer(e) => e.upload_weight_chunk(bar0, bar1, vram_off, bytes),
         }
     }
 
@@ -162,6 +187,7 @@ impl ActiveEngine {
         match self {
             Self::Qwen4(e) => e.upload_weight_chunk_async(bar0, bar1, slot, vram_off, bytes),
             Self::NemoChonk(e) => e.upload_weight_chunk_async(bar0, bar1, slot, vram_off, bytes),
+            Self::Glimmer(e) => e.upload_weight_chunk_async(bar0, bar1, slot, vram_off, bytes),
         }
     }
 
@@ -173,6 +199,7 @@ impl ActiveEngine {
         match self {
             Self::Qwen4(e) => e.finalize_graph(bar0, bar1),
             Self::NemoChonk(e) => e.finalize_graph(bar0, bar1),
+            Self::Glimmer(e) => e.finalize_graph(bar0, bar1),
         }
     }
 
@@ -187,6 +214,7 @@ impl ActiveEngine {
         match self {
             Self::Qwen4(e) => e.reset_session(bar0, bar1, temp, seed, req_loop_depth),
             Self::NemoChonk(e) => e.reset_session(bar0, bar1, temp, seed, req_loop_depth),
+            Self::Glimmer(e) => e.reset_session(bar0, bar1, temp, seed, req_loop_depth),
         }
     }
 
@@ -198,7 +226,7 @@ impl ActiveEngine {
     ) -> Result<(), ExecError> {
         match self {
             Self::Qwen4(e) => e.set_df_mask(bar0, bar1, mask_bf16),
-            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+            Self::NemoChonk(_) | Self::Glimmer(_) => Err(ExecError::MissingStaticInfo),
         }
     }
 
@@ -212,6 +240,7 @@ impl ActiveEngine {
         match self {
             Self::Qwen4(e) => e.step_draft(bar0, bar1, anchor_id, anchor_bf16),
             Self::NemoChonk(e) => e.step_draft(bar0, bar1, anchor_id, anchor_bf16),
+            Self::Glimmer(_) => Err(ExecError::MissingStaticInfo),
         }
     }
 
@@ -226,6 +255,7 @@ impl ActiveEngine {
         match self {
             Self::Qwen4(e) => e.step_verify(bar0, bar1, pairs_bytes, batch, draft_ids),
             Self::NemoChonk(e) => e.step_verify(bar0, bar1, pairs_bytes, batch, draft_ids),
+            Self::Glimmer(e) => e.step_verify(bar0, bar1, pairs_bytes, batch, draft_ids),
         }
     }
 
@@ -239,6 +269,9 @@ impl ActiveEngine {
         match self {
             Self::Qwen4(e) => e.save_prefix_slot_from_active(bar0, bar1, slot_id, active_slot_id),
             Self::NemoChonk(e) => {
+                e.save_prefix_slot_from_active(bar0, bar1, slot_id, active_slot_id)
+            }
+            Self::Glimmer(e) => {
                 e.save_prefix_slot_from_active(bar0, bar1, slot_id, active_slot_id)
             }
         }
@@ -258,6 +291,9 @@ impl ActiveEngine {
             Self::NemoChonk(e) => {
                 e.restore_prefix_slot(bar0, bar1, slot_id, temp, seed, req_loop_depth)
             }
+            Self::Glimmer(e) => {
+                e.restore_prefix_slot(bar0, bar1, slot_id, temp, seed, req_loop_depth)
+            }
         }
     }
 
@@ -265,6 +301,7 @@ impl ActiveEngine {
         match self {
             Self::Qwen4(e) => e.export_prefix_meta(slot_id),
             Self::NemoChonk(e) => e.export_prefix_meta(slot_id),
+            Self::Glimmer(e) => e.export_prefix_meta(slot_id),
         }
     }
 
@@ -281,6 +318,7 @@ impl ActiveEngine {
             Self::NemoChonk(e) => {
                 e.export_prefix_chunk(bar0, bar1, slot_id, byte_offset, dst_buf)
             }
+            Self::Glimmer(e) => e.export_prefix_chunk(bar0, bar1, slot_id, byte_offset, dst_buf),
         }
     }
 
@@ -293,6 +331,7 @@ impl ActiveEngine {
         match self {
             Self::Qwen4(e) => e.import_prefix_begin(slot_id, saved_pos, use_t1),
             Self::NemoChonk(e) => e.import_prefix_begin(slot_id, saved_pos, use_t1),
+            Self::Glimmer(e) => e.import_prefix_begin(slot_id, saved_pos, use_t1),
         }
     }
 
@@ -313,6 +352,9 @@ impl ActiveEngine {
             Self::NemoChonk(e) => {
                 e.import_prefix_chunk(bar0, bar1, slot_id, byte_offset, src_buf, is_final)
             }
+            Self::Glimmer(e) => {
+                e.import_prefix_chunk(bar0, bar1, slot_id, byte_offset, src_buf, is_final)
+            }
         }
     }
 
@@ -320,6 +362,7 @@ impl ActiveEngine {
         match self {
             Self::Qwen4(e) => e.evict_prefix_slot(slot_id),
             Self::NemoChonk(e) => e.evict_prefix_slot(slot_id),
+            Self::Glimmer(e) => e.evict_prefix_slot(slot_id),
         }
     }
 
@@ -337,7 +380,7 @@ impl ActiveEngine {
             Self::Qwen4(e) => {
                 e.hidraft_export_pages(bar0, bar1, slot_id, start_page, num_pages, dst_buf)
             }
-            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+            Self::NemoChonk(_) | Self::Glimmer(_) => Err(ExecError::MissingStaticInfo),
         }
     }
 
@@ -351,7 +394,7 @@ impl ActiveEngine {
     ) -> Result<u64, ExecError> {
         match self {
             Self::Qwen4(e) => e.hidraft_install_pages(bar0, bar1, slot_id, entries_in, page_data),
-            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+            Self::NemoChonk(_) | Self::Glimmer(_) => Err(ExecError::MissingStaticInfo),
         }
     }
 
@@ -367,6 +410,9 @@ impl ActiveEngine {
         match self {
             Self::Qwen4(e) => e.reset_active_slot(bar0, bar1, slot_id, temp, seed, req_loop_depth),
             Self::NemoChonk(e) => {
+                e.reset_active_slot(bar0, bar1, slot_id, temp, seed, req_loop_depth)
+            }
+            Self::Glimmer(e) => {
                 e.reset_active_slot(bar0, bar1, slot_id, temp, seed, req_loop_depth)
             }
         }
@@ -402,6 +448,15 @@ impl ActiveEngine {
                 seed,
                 req_loop_depth,
             ),
+            Self::Glimmer(e) => e.restore_prefix_to_slot(
+                bar0,
+                bar1,
+                active_slot_id,
+                cache_slot_id,
+                temp,
+                seed,
+                req_loop_depth,
+            ),
         }
     }
 
@@ -416,6 +471,7 @@ impl ActiveEngine {
         match self {
             Self::Qwen4(e) => e.step_multi_batch(bar0, bar1, pairs_bytes, lane_slots, use_t1),
             Self::NemoChonk(e) => e.step_multi_batch(bar0, bar1, pairs_bytes, lane_slots, use_t1),
+            Self::Glimmer(e) => e.step_multi_batch(bar0, bar1, pairs_bytes, lane_slots, use_t1),
         }
     }
 
@@ -435,6 +491,9 @@ impl ActiveEngine {
             Self::NemoChonk(e) => {
                 e.step_slot_prefill(bar0, bar1, slot_id, pairs_bytes, token_count, want_sample)
             }
+            Self::Glimmer(e) => {
+                e.step_slot_prefill(bar0, bar1, slot_id, pairs_bytes, token_count, want_sample)
+            }
         }
     }
 
@@ -452,7 +511,7 @@ impl ActiveEngine {
             Self::Qwen4(e) => {
                 e.step_mb_df_draft(bar0, bar1, lane_slots, anchor_ids, anchors_bf16, k_blk)
             }
-            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+            Self::NemoChonk(_) | Self::Glimmer(_) => Err(ExecError::MissingStaticInfo),
         }
     }
 
@@ -479,7 +538,7 @@ impl ActiveEngine {
             Self::Qwen4(e) => {
                 e.step_mb_df_verify(bar0, bar1, lane_slots, pairs_bytes, draft_ids, k_blk, use_t1)
             }
-            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+            Self::NemoChonk(_) | Self::Glimmer(_) => Err(ExecError::MissingStaticInfo),
         }
     }
 
@@ -494,6 +553,7 @@ impl ActiveEngine {
         match self {
             Self::Qwen4(e) => e.stage_pf_pairs(bar0, bar1, tok_off, tok_count, pairs_bytes),
             Self::NemoChonk(e) => e.stage_pf_pairs(bar0, bar1, tok_off, tok_count, pairs_bytes),
+            Self::Glimmer(e) => e.stage_pf_pairs(bar0, bar1, tok_off, tok_count, pairs_bytes),
         }
     }
 
@@ -508,6 +568,7 @@ impl ActiveEngine {
         match self {
             Self::Qwen4(e) => e.exec_pf_large(bar0, bar1, tok_count, skip_df_commit, slot_id),
             Self::NemoChonk(e) => e.exec_pf_large(bar0, bar1, tok_count, skip_df_commit, slot_id),
+            Self::Glimmer(e) => e.exec_pf_large(bar0, bar1, tok_count, skip_df_commit, slot_id),
         }
     }
 
@@ -521,7 +582,7 @@ impl ActiveEngine {
     ) -> Result<(), ExecError> {
         match self {
             Self::Qwen4(e) => e.set_mrope(bar0, bar1, slot_id, rope_delta, pos_thw_bytes),
-            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+            Self::NemoChonk(_) | Self::Glimmer(_) => Err(ExecError::MissingStaticInfo),
         }
     }
 
@@ -535,6 +596,7 @@ impl ActiveEngine {
         match self {
             Self::Qwen4(e) => e.upload_vis_weight_chunk(bar0, bar1, vram_off, data),
             Self::NemoChonk(e) => e.upload_vis_weight_chunk(bar0, bar1, vram_off, data),
+            Self::Glimmer(_) => Err(ExecError::MissingStaticInfo),
         }
     }
 
@@ -546,7 +608,7 @@ impl ActiveEngine {
         data: &[u8],
     ) -> Result<(), ExecError> {
         match self {
-            Self::Qwen4(_) => Err(ExecError::MissingStaticInfo),
+            Self::Qwen4(_) | Self::Glimmer(_) => Err(ExecError::MissingStaticInfo),
             Self::NemoChonk(e) => e.upload_embed_chunk(bar0, bar1, vram_off, data),
         }
     }
@@ -559,8 +621,20 @@ impl ActiveEngine {
         depth: u32,
     ) -> Result<(u32, [u32; 8], u64), ExecError> {
         match self {
-            Self::Qwen4(_) => Err(ExecError::MissingStaticInfo),
+            Self::Qwen4(_) | Self::Glimmer(_) => Err(ExecError::MissingStaticInfo),
             Self::NemoChonk(e) => e.step_nc_spec(bar0, bar1, anchor_tok, depth),
+        }
+    }
+
+    pub fn step_gl_df16(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        anchor_tok: u32,
+    ) -> Result<(u32, [u32; 16], u64), ExecError> {
+        match self {
+            Self::Glimmer(e) => e.step_gl_df16(bar0, bar1, anchor_tok),
+            Self::Qwen4(_) | Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
         }
     }
 
@@ -572,7 +646,7 @@ impl ActiveEngine {
         anchors: &[u32],
     ) -> Result<([u8; 4], [u32; 16], u64), ExecError> {
         match self {
-            Self::Qwen4(_) => Err(ExecError::MissingStaticInfo),
+            Self::Qwen4(_) | Self::Glimmer(_) => Err(ExecError::MissingStaticInfo),
             Self::NemoChonk(e) => e.step_nc_mb_spec4(bar0, bar1, lane_slots, anchors),
         }
     }
@@ -587,6 +661,7 @@ impl ActiveEngine {
         match self {
             Self::Qwen4(e) => e.stage_vis_patches(bar0, bar1, byte_off, data),
             Self::NemoChonk(e) => e.stage_vis_patches(bar0, bar1, byte_off, data),
+            Self::Glimmer(_) => Err(ExecError::MissingStaticInfo),
         }
     }
 
@@ -601,6 +676,7 @@ impl ActiveEngine {
         match self {
             Self::Qwen4(e) => e.exec_vis_encode(bar0, bar1, grid_h, grid_w, out_buf),
             Self::NemoChonk(e) => e.exec_vis_encode(bar0, bar1, grid_h, grid_w, out_buf),
+            Self::Glimmer(_) => Err(ExecError::MissingStaticInfo),
         }
     }
 
@@ -615,6 +691,7 @@ impl ActiveEngine {
         match self {
             Self::Qwen4(e) => e.step_tokens(bar0, bar1, pairs_bytes, token_count, want_sample),
             Self::NemoChonk(e) => e.step_tokens(bar0, bar1, pairs_bytes, token_count, want_sample),
+            Self::Glimmer(e) => e.step_tokens(bar0, bar1, pairs_bytes, token_count, want_sample),
         }
     }
 
@@ -622,6 +699,7 @@ impl ActiveEngine {
         match self {
             Self::Qwen4(e) => e.shutdown(bar0, session),
             Self::NemoChonk(e) => e.shutdown(bar0, session),
+            Self::Glimmer(e) => e.shutdown(bar0, session),
         }
     }
 }

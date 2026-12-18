@@ -11,13 +11,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use chaos_ipc::{BULK_CHUNK_MAX, BULK_OFFSET, Message, MsgType, ShmLayout};
+use inference::glimmer::{GlimmerHeader, MODEL_MAGIC as GLIMMER_MODEL_MAGIC};
 use inference::ipc::{
     EngineKind, MAX_BATCH_SLOTS, PREFILL_MAX_BATCH, STEP_MODE_CACHE_EVICT,
     STEP_MODE_CACHE_EXPORT_CHUNK, STEP_MODE_CACHE_EXPORT_META, STEP_MODE_CACHE_IMPORT_BEGIN,
     STEP_MODE_CACHE_IMPORT_CHUNK, STEP_MODE_CACHE_INFO, STEP_MODE_CACHE_RESTORE,
     STEP_MODE_CACHE_SAVE, STEP_MODE_DF_DRAFT, STEP_MODE_DF_MASK_INIT, STEP_MODE_DF_VERIFY,
-    STEP_MODE_EMBED_UPLOAD, STEP_MODE_HIDRAFT_EXPORT, STEP_MODE_HIDRAFT_INSTALL,
-    STEP_MODE_MB_DF_DRAFT, STEP_MODE_NC_SPEC4,
+    STEP_MODE_EMBED_UPLOAD, STEP_MODE_GL_DF16, STEP_MODE_HIDRAFT_EXPORT,
+    STEP_MODE_HIDRAFT_INSTALL, STEP_MODE_MB_DF_DRAFT, STEP_MODE_NC_SPEC4,
     STEP_MODE_MB_DF_VERIFY, STEP_MODE_MB_STEP, STEP_MODE_PF_EXEC, STEP_MODE_PF_STAGE,
     STEP_MODE_PREFILL, STEP_MODE_SAMPLE, STEP_MODE_SET_CLK_OFFSETS, STEP_MODE_SET_MROPE,
     STEP_MODE_SLOT_CACHE_RESTORE, STEP_MODE_SLOT_PREFILL, STEP_MODE_SLOT_RESET, STEP_MODE_VIS_EXEC,
@@ -244,6 +245,56 @@ impl MappedModel {
             vocab_size: 0,
             embed_off: 0,
         };
+        if len >= 8 && m.as_bytes()[0..8] == GLIMMER_MODEL_MAGIC {
+            let (emb_off, emb_len, vram_off, vram_len, hs, eb, vs, has_df2) = match m.gl_header() {
+                Some(h) => (
+                    h.embed_file_off as usize,
+                    h.embed_total_bytes as usize,
+                    h.vram_file_off,
+                    h.vram_total_bytes,
+                    h.hidden_size as usize,
+                    h.embed_bytes(),
+                    h.vocab_size as usize,
+                    h.has_dflash2(),
+                ),
+                None => {
+                    return Err(format!(
+                        "{} does not contain a valid CHGL4NV4 GlimmerHeader",
+                        path.display()
+                    ));
+                }
+            };
+            if emb_off.saturating_add(emb_len) > len
+                || (vram_off as usize).saturating_add(vram_len as usize) > len
+            {
+                return Err(format!(
+                    "{} is truncated: file len={} < Region A/B end",
+                    path.display(),
+                    len
+                ));
+            }
+            m.engine_kind = EngineKind::Glimmer;
+            m.has_ple = false;
+            m.spec_draft_len = if has_df2 { 15 } else { 0 };
+            m.header_len = GlimmerHeader::SIZE;
+            m.hidden_size = hs;
+            m.vram_file_off = vram_off;
+            m.vram_total_bytes = vram_len;
+            m.embed_bytes = eb;
+            m.pair_bytes = eb;
+            m.vocab_size = vs;
+            m.embed_off = emb_off;
+            if emb_len > 0 {
+                unsafe {
+                    libc::madvise(
+                        m.ptr.add(emb_off) as *mut libc::c_void,
+                        emb_len,
+                        libc::MADV_WILLNEED,
+                    );
+                }
+            }
+            return Ok(m);
+        }
         if len >= 8 && m.as_bytes()[0..8] == NEMOCHONK_MODEL_MAGIC {
             let (emb_off, emb_len, vram_off, vram_len, hs, eb, vs, has_mtp) = match m.nc_header() {
                 Some(h) => (
@@ -402,6 +453,11 @@ impl MappedModel {
     #[inline]
     pub fn nc_header(&self) -> Option<&NemoChonkHeader> {
         NemoChonkHeader::from_bytes(self.as_bytes())
+    }
+
+    #[inline]
+    pub fn gl_header(&self) -> Option<&GlimmerHeader> {
+        GlimmerHeader::from_bytes(self.as_bytes())
     }
 
     #[inline]
@@ -1183,6 +1239,11 @@ impl ShmClient {
                     loop_depth.clamp(1, hdr.loop_adapter.num_passes)
                 };
             }
+        }
+        if let Some(gh) = model.gl_header()
+            && gh.has_dflash2()
+        {
+            has_df2 = true;
         }
         let (cache_slots, eff_max_seq, kv_tok_bytes) =
             self.query_cache_info().unwrap_or((0, max_seq_len, 512));
@@ -2027,6 +2088,25 @@ impl ShmClient {
             toks.push(rp.u32_at(4 + i * 4));
         }
         let gpu_ns = rp.u64_at(36);
+        Ok((toks, gpu_ns))
+    }
+
+    /// Single-RPC, single-GPU-submit fused DFlash-2 (`block_size=16`) draft + target verify +
+    /// accept + chained KV ring commit for Muse Glimmer 1.5 (zero host embedding lookups!).
+    pub fn step_gl_df16(&mut self, anchor: u32) -> Result<(Vec<u32>, u64), String> {
+        let mut dp = PayloadWriter::new();
+        dp.u32(anchor).u32(STEP_MODE_GL_DF16);
+        let resp = self.rpc(MsgType::TokenStep, dp.as_slice(), Duration::from_secs(30))?;
+        let rp = ReplySlice(resp.payload_slice());
+        if rp.len() < 76 {
+            return Err("truncated GlDf16 reply".into());
+        }
+        let accept = (rp.u32_at(0) as usize).clamp(1, 16);
+        let mut toks = Vec::with_capacity(accept);
+        for i in 0..accept {
+            toks.push(rp.u32_at(4 + i * 4));
+        }
+        let gpu_ns = rp.u64_at(68);
         Ok((toks, gpu_ns))
     }
 

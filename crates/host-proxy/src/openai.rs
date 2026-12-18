@@ -15,8 +15,9 @@ use crate::server::{
     ActiveRequestGuard, ServerState, peer_disconnected, unix_ts, write_error, write_json_response,
 };
 use crate::tokenizer::{
-    ChatDialect, ChatPart, StreamDecoder, TEKKEN_ARGS, TEKKEN_TOOL_CALLS, TOK_TOOL_CALL_END,
-    TOK_TOOL_CALL_START, Tokenizer,
+    ChatDialect, ChatPart, GLIMMER_EOM, GLIMMER_EOT, GLIMMER_MESSAGE, GLIMMER_START,
+    StreamDecoder, TEKKEN_ARGS, TEKKEN_TOOL_CALLS, TOK_TOOL_CALL_END, TOK_TOOL_CALL_START,
+    Tokenizer,
 };
 
 static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
@@ -88,6 +89,32 @@ fn append_assistant_tool_calls(dialect: ChatDialect, tool_calls: &[Value], out: 
                 out.push(RawPart::Text(name.to_string()));
                 out.push(RawPart::Special(TEKKEN_ARGS));
                 out.push(RawPart::Text(args_val.to_string()));
+            }
+            ChatDialect::MuseGlimmer => {
+                let mut body = String::new();
+                body.push_str("<atem:function_calls>\n<atem:invoke name=\"");
+                body.push_str(name);
+                body.push_str("\">\n");
+                if let Value::Object(map) = args_val {
+                    for (k, v) in map {
+                        body.push_str("<atem:parameter name=\"");
+                        body.push_str(&k);
+                        body.push_str("\">");
+                        match v {
+                            Value::String(s) => body.push_str(&s),
+                            Value::Bool(b) => body.push_str(if b { "true" } else { "false" }),
+                            Value::Null => body.push_str("null"),
+                            other => body.push_str(&other.to_string()),
+                        }
+                        body.push_str("</atem:parameter>\n");
+                    }
+                }
+                body.push_str("</atem:invoke>\n</atem:function_calls>");
+                out.push(RawPart::Special(GLIMMER_START));
+                out.push(RawPart::Text(format!("assistant to={name}")));
+                out.push(RawPart::Special(GLIMMER_MESSAGE));
+                out.push(RawPart::Text(body));
+                out.push(RawPart::Special(GLIMMER_EOM));
             }
             ChatDialect::Qwen4 => {
                 let mut body = String::new();
@@ -518,6 +545,13 @@ fn run_completion_stream(
     let mut dec_content = StreamDecoder::new();
     let mut full_think = String::new();
     let mut full_content = String::new();
+    // Muse Glimmer 1.5 recipient header state machine (`to=self|commentary|user|<tool>`).
+    let is_glimmer = state.tokenizer.dialect() == ChatDialect::MuseGlimmer;
+    // When thinking is enabled, prompt ends with `<|start|>assistant` (expecting header ` to=...<|message|>`).
+    // When thinking is disabled, prompt already ends with `<|start|>assistant to=user<|message|>`.
+    let mut gl_in_header = is_glimmer && prep.enable_thinking;
+    let mut gl_header_buf = String::new();
+    let mut gl_in_tool = false;
     let mut comp_tokens = 0u32;
     let mut decode_gpu_ns = 0u64;
     let mut spec_rounds = 0u32;
@@ -583,7 +617,92 @@ fn run_completion_stream(
                 spec_accepted += spec_acc_inc;
                 comp_tokens += 1;
 
-                if state.tokenizer.think_end_token_id() == Some(cur_tok) {
+                if is_glimmer {
+                    if cur_tok == GLIMMER_START {
+                        gl_in_header = true;
+                        gl_header_buf.clear();
+                    } else if cur_tok == GLIMMER_MESSAGE {
+                        let recip = gl_header_buf
+                            .trim()
+                            .rsplit_once("to=")
+                            .map(|(_, r)| r.trim().to_string())
+                            .unwrap_or_else(|| "user".to_string());
+                        gl_in_header = false;
+                        gl_header_buf.clear();
+                        match recip.as_str() {
+                            "self" => {
+                                in_think = true;
+                                gl_in_tool = false;
+                            }
+                            "user" | "commentary" => {
+                                in_think = false;
+                                gl_in_tool = false;
+                            }
+                            _ => {
+                                in_think = false;
+                                gl_in_tool = true;
+                                tool_call_buf.clear();
+                            }
+                        }
+                    } else if cur_tok == GLIMMER_EOM || cur_tok == GLIMMER_EOT {
+                        if gl_in_tool && !tool_call_buf.is_empty() {
+                            let (clean, parsed) = parse_glimmer_tool_calls(&tool_call_buf);
+                            if !clean.is_empty() {
+                                full_content.push_str(&clean);
+                                if prep.is_stream
+                                    && sse.send_delta(json!({"content": clean})).is_err()
+                                {
+                                    return None;
+                                }
+                            }
+                            for mut tc in parsed {
+                                tc["id"] = json!(format!("call_chaos_{streamed_tool_calls}"));
+                                tc["index"] = json!(streamed_tool_calls);
+                                streamed_tool_calls += 1;
+                                if prep.is_stream
+                                    && sse.send_delta(json!({"tool_calls": [tc]})).is_err()
+                                {
+                                    return None;
+                                }
+                            }
+                            if !prep.is_stream {
+                                full_content.push_str(&tool_call_buf);
+                            }
+                            tool_call_buf.clear();
+                        }
+                        in_think = false;
+                        gl_in_tool = false;
+                        gl_in_header = true;
+                        gl_header_buf.clear();
+                    } else if gl_in_header {
+                        let bytes = state.tokenizer.token_bytes(cur_tok);
+                        gl_header_buf.push_str(&String::from_utf8_lossy(bytes));
+                    } else {
+                        let bytes = state.tokenizer.token_bytes(cur_tok);
+                        if in_think {
+                            let s = dec_think.push(bytes);
+                            full_think.push_str(&s);
+                            if prep.is_stream
+                                && !s.is_empty()
+                                && sse.send_delta(json!({"reasoning_content": s})).is_err()
+                            {
+                                return None;
+                            }
+                        } else if gl_in_tool {
+                            let s = dec_content.push(bytes);
+                            tool_call_buf.push_str(&s);
+                        } else {
+                            let s = dec_content.push(bytes);
+                            full_content.push_str(&s);
+                            if prep.is_stream
+                                && !s.is_empty()
+                                && sse.send_delta(json!({"content": s})).is_err()
+                            {
+                                return None;
+                            }
+                        }
+                    }
+                } else if state.tokenizer.think_end_token_id() == Some(cur_tok) {
                     in_think = false;
                 } else if state.tokenizer.think_start_token_id() == Some(cur_tok) {
                     in_think = true;
@@ -783,6 +902,7 @@ fn finalize_completion_response(
         let (clean_content, tool_calls) = match state.tokenizer.dialect() {
             ChatDialect::Qwen4 => parse_qwen4_tool_calls(&out.full_content),
             ChatDialect::MistralV7 => parse_mistral_tool_calls(&out.full_content),
+            ChatDialect::MuseGlimmer => parse_glimmer_tool_calls(&out.full_content),
         };
         let final_finish = if !tool_calls.is_empty() && out.finish_reason == "stop" {
             "tool_calls"
@@ -894,6 +1014,29 @@ fn build_tool_grammar_templates(
             }
         }
         match dialect {
+            ChatDialect::MuseGlimmer => {
+                let mut open = Vec::new();
+                if let Some(&p0) = params.first() {
+                    tokenizer.encode_ordinary(
+                        &format!("<atem:function_calls>\n<atem:invoke name=\"{name}\">\n<atem:parameter name=\"{p0}\">"),
+                        &mut open,
+                    );
+                } else {
+                    tokenizer.encode_ordinary(
+                        &format!("<atem:function_calls>\n<atem:invoke name=\"{name}\">\n</atem:invoke>\n</atem:function_calls>"),
+                        &mut open,
+                    );
+                }
+                templates.push(open);
+                for pair in params.windows(2) {
+                    let mut trans = Vec::new();
+                    tokenizer.encode_ordinary(
+                        &format!("</atem:parameter>\n<atem:parameter name=\"{}\">", pair[1]),
+                        &mut trans,
+                    );
+                    templates.push(trans);
+                }
+            }
             ChatDialect::Qwen4 => {
                 // Opening template: `<tool_call>\n<function=NAME>\n<parameter=FIRST_PARAM>\n` (or `</function>\n</tool_call>` if 0 params).
                 let mut open = vec![TOK_TOOL_CALL_START];
@@ -1139,9 +1282,99 @@ fn parse_mistral_tool_calls(text: &str) -> (String, Vec<Value>) {
     (clean.trim().to_string(), calls)
 }
 
+/// Parse Meta Muse Glimmer 1.5 `<atem:function_calls><atem:invoke name="..."><atem:parameter name="...">...</atem:parameter></atem:invoke></atem:function_calls>` blocks.
+fn parse_glimmer_tool_calls(text: &str) -> (String, Vec<Value>) {
+    let mut calls = Vec::new();
+    let mut clean = String::new();
+    let mut rest = text;
+    let mut idx = 0usize;
+
+    while let Some(inv_start) = rest.find("<atem:invoke") {
+        // Strip surrounding `<atem:function_calls>` wrapper from preceding text.
+        let before = rest[..inv_start]
+            .replace("<atem:function_calls>", "")
+            .replace("</atem:function_calls>", "");
+        clean.push_str(&before);
+
+        let after_tag = &rest[inv_start + "<atem:invoke".len()..];
+        let Some(gt) = after_tag.find('>') else {
+            clean.push_str(&rest[inv_start..]);
+            return (clean.trim().to_string(), calls);
+        };
+        let attrs = &after_tag[..gt];
+        let fn_name = extract_xml_attr(attrs, "name").unwrap_or_default();
+        let body_start = &after_tag[gt + 1..];
+        let Some(inv_end) = body_start.find("</atem:invoke>") else {
+            clean.push_str(&rest[inv_start..]);
+            return (clean.trim().to_string(), calls);
+        };
+        let mut p_rest = &body_start[..inv_end];
+        let mut args_map = serde_json::Map::new();
+        while let Some(p_start) = p_rest.find("<atem:parameter") {
+            let pa = &p_rest[p_start + "<atem:parameter".len()..];
+            let Some(pgt) = pa.find('>') else { break };
+            let pattrs = &pa[..pgt];
+            let key = extract_xml_attr(pattrs, "name").unwrap_or_default();
+            let pval_start = &pa[pgt + 1..];
+            let Some(p_end) = pval_start.find("</atem:parameter>") else { break };
+            let raw_val = &pval_start[..p_end];
+            let parsed_val = serde_json::from_str::<Value>(raw_val)
+                .unwrap_or_else(|_| Value::String(raw_val.to_string()));
+            if !key.is_empty() {
+                args_map.insert(key, parsed_val);
+            }
+            p_rest = &pval_start[p_end + "</atem:parameter>".len()..];
+        }
+        if !fn_name.is_empty() {
+            calls.push(json!({
+                "id": format!("call_chaos_{idx}"),
+                "type": "function",
+                "function": {
+                    "name": fn_name,
+                    "arguments": Value::Object(args_map).to_string(),
+                }
+            }));
+            idx += 1;
+        }
+        rest = &body_start[inv_end + "</atem:invoke>".len()..];
+    }
+    let tail = rest
+        .replace("<atem:function_calls>", "")
+        .replace("</atem:function_calls>", "");
+    clean.push_str(&tail);
+    (clean.trim().to_string(), calls)
+}
+
+fn extract_xml_attr(attrs: &str, name: &str) -> Option<String> {
+    let needle = format!("{name}=\"");
+    let pos = attrs.find(&needle)?;
+    let val_start = &attrs[pos + needle.len()..];
+    let end = val_start.find('"')?;
+    Some(val_start[..end].to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_glimmer_atem_tool_calls_exact() {
+        let raw = r#"<atem:function_calls>
+<atem:invoke name="read_file">
+<atem:parameter name="path">/tmp/test.rs</atem:parameter>
+<atem:parameter name="limit">42</atem:parameter>
+<atem:parameter name="strict">true</atem:parameter>
+</atem:invoke>
+</atem:function_calls>"#;
+        let (clean, calls) = parse_glimmer_tool_calls(raw);
+        assert!(clean.is_empty(), "unexpected leftover: {clean:?}");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["function"]["name"], "read_file");
+        let args: Value = serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args["path"], "/tmp/test.rs");
+        assert_eq!(args["limit"], 42);
+        assert_eq!(args["strict"], true);
+    }
 
     #[test]
     fn stream_mistral_multi_tool_calls_exact() {

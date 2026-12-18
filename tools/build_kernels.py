@@ -239,6 +239,42 @@ NEMOCHONK_KERNEL_NAMES: list[str] = [
     "k_nc_bf16_tail_m4",
 ]
 
+# Canonical Muse Glimmer 1.5 30B kernel order — MUST match `GlKernelId` in `crates/inference/src/glimmer.rs`.
+GLIMMER_KERNEL_NAMES = [
+    "k_gl_embed_lookup_nvfp4",
+    "k_gl_bf16_to_f32_norm",
+    "k_gl_rms_norm",
+    "k_gl_post_norm_add_pre_norm",
+    "k_gl_tap_copy",
+    "k_gl_quant_nvfp4",
+    "k_gl_nvfp4_matvec",
+    "k_gl_nvfp4_gemm_n32",
+    "k_gl_nvfp4_gemm_pf",
+    "k_gl_swiglu_quant_nvfp4",
+    "k_gl_nvfp4_w4a16_gemm_b16",
+    "k_gl_qk_norm_rope_cache",
+    "k_gl_gqa_decode_splitk",
+    "k_gl_gqa_reduce_gate",
+    "k_gl_gqa_prefill",
+    "k_gl_mb_qk_norm_rope_cache",
+    "k_gl_mb_gqa_decode",
+    "k_gl_lm_head_sample1_nvfp4",
+    "k_gl_lm_head_sample2",
+    "k_gl_mb_lm_head_sample1_nvfp4",
+    "k_gl_df_init_block",
+    "k_gl_df_conv2_proj_pre",
+    "k_gl_df_conv2_post_add_norm",
+    "k_gl_df_qk_rope_ring",
+    "k_gl_df_window_gqa",
+    "k_gl_df_top16_stage1_nvfp4",
+    "k_gl_df_top16_stage2",
+    "k_gl_df_hidden_proj_bf16",
+    "k_gl_df_pair_scores",
+    "k_gl_df_select_walk",
+    "k_gl_df_check_accept",
+    "k_gl_kv_copy",
+]
+
 KERNEL_NAMES = QWEN4_KERNEL_NAMES
 
 TARGETS = {
@@ -253,6 +289,12 @@ TARGETS = {
         "version": 19,
         "kernels": NEMOCHONK_KERNEL_NAMES,
         "cubin": "nemochonk.cubin",
+    },
+    "glimmer": {
+        "magic": b"CHGLKERN",
+        "version": 1,
+        "kernels": GLIMMER_KERNEL_NAMES,
+        "cubin": "glimmer.cubin",
     },
 }
 

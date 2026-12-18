@@ -43,6 +43,7 @@ impl VisionBackend {
         match kind {
             EngineKind::Qwen4 => Some(Self::Qwen4Vl),
             EngineKind::NemoChonk => Some(Self::Pixtral1540),
+            EngineKind::Glimmer => None,
         }
     }
 

@@ -8,6 +8,7 @@
 //! (`ipv6` is disabled at compile time for a zero-network attack surface).
 
 mod engine;
+mod glimmer;
 mod nemochonk;
 mod qwen4;
 
@@ -106,7 +107,7 @@ fn load_nvidia_firmware(
 fn load_engine_kernels(ctx: &BootContext) -> Option<(EngineKind, &'static [u8])> {
     #[cfg(feature = "pvh")]
     if let Some(archive) = ctx.initrd {
-        for kind in [EngineKind::NemoChonk, EngineKind::Qwen4] {
+        for kind in [EngineKind::Glimmer, EngineKind::NemoChonk, EngineKind::Qwen4] {
             if let Some(bundle) = find_tar_entry(archive, kind.kernel_tar_name()) {
                 return Some((kind, bundle));
             }
@@ -1667,6 +1668,27 @@ fn ipc_poll_loop(
                                     Err(err) => {
                                         kprintln!("[nc]   NcSpec({}) failed: {:?}", depth, err);
                                         send_error(shm, msg.seq, 53);
+                                    }
+                                }
+                            }
+                            inference::ipc::STEP_MODE_GL_DF16 => {
+                                match eng.step_gl_df16(bar0, bar1.as_ref(), arg0) {
+                                    Ok((accept, toks, gpu_ns)) => {
+                                        let mut out = [0u8; 76];
+                                        out[0..4].copy_from_slice(&accept.to_le_bytes());
+                                        for i in 0..16 {
+                                            out[4 + i * 4..8 + i * 4]
+                                                .copy_from_slice(&toks[i].to_le_bytes());
+                                        }
+                                        out[68..76].copy_from_slice(&gpu_ns.to_le_bytes());
+                                        push_reply(
+                                            shm,
+                                            Message::new(MsgType::OutputToken, msg.seq, &out),
+                                        );
+                                    }
+                                    Err(err) => {
+                                        kprintln!("[gl]   GlDf16 failed: {:?}", err);
+                                        send_error(shm, msg.seq, 55);
                                     }
                                 }
                             }

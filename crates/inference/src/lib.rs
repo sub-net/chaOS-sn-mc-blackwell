@@ -4,6 +4,7 @@
 //! `sm_120a` kernel descriptor ABIs for bare-metal Blackwell inference.
 
 pub mod bundle;
+pub mod glimmer;
 pub mod ipc;
 pub mod nemochonk;
 pub mod qwen4;

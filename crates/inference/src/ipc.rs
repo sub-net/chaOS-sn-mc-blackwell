@@ -35,6 +35,7 @@ pub const STEP_MODE_HIDRAFT_INSTALL: u32 = 27;
 pub const STEP_MODE_EMBED_UPLOAD: u32 = 28;
 pub const STEP_MODE_NC_SPEC4: u32 = 29;
 pub const STEP_MODE_NC_MB_SPEC4: u32 = 30;
+pub const STEP_MODE_GL_DF16: u32 = 31;
 
 /// Engine architecture booted inside the Ring-0 unikernel.
 #[repr(u32)]
@@ -42,6 +43,7 @@ pub const STEP_MODE_NC_MB_SPEC4: u32 = 30;
 pub enum EngineKind {
     Qwen4 = 1,
     NemoChonk = 2,
+    Glimmer = 3,
 }
 
 impl EngineKind {
@@ -50,6 +52,7 @@ impl EngineKind {
         match v {
             1 => Some(Self::Qwen4),
             2 => Some(Self::NemoChonk),
+            3 => Some(Self::Glimmer),
             _ => None,
         }
     }
@@ -59,6 +62,7 @@ impl EngineKind {
         match self {
             Self::Qwen4 => "qwen4",
             Self::NemoChonk => "nemochonk",
+            Self::Glimmer => "glimmer",
         }
     }
 
@@ -67,6 +71,7 @@ impl EngineKind {
         match self {
             Self::Qwen4 => "qwen4_kernels.bin",
             Self::NemoChonk => "nemochonk_kernels.bin",
+            Self::Glimmer => "glimmer_kernels.bin",
         }
     }
 }

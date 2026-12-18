@@ -1,0 +1,2452 @@
+//! Bare-metal Ring-0 Meta Muse Glimmer 1.5 30B NVFP4 + DFlash-2 (`CHGL4NV4` v1) inference engine
+//! on `BlackwellRuntime` (`sm_120a`).
+//!
+//! Features:
+//! - 52-layer dense transformer: 39 SWA-2048 NeoX-RoPE (`theta=500,000`) + 13 Global NoPE layers.
+//! - Native QAD NVFP4 weights (bit-exact raw ModelOpt E2M1 + FP8 E4M3FN block-16 scales):
+//!   - Exact W4A16 on `B=1` decode, attention projections (`w_qkvg`, `w_o`), `embed_tokens`, `lm_head`,
+//!     and all 5 DFlash-2 drafter layers.
+//!   - Native Blackwell SM120a `OMMA.SF.16864.UE4M3` QAT W4A4 Tensor Cores on all 52 MLPs (`B > 1`)
+//!     and L2-swizzled prefill (`BM=64, BN=128`).
+//! - Single-RPC, single-GPU-submit fused DFlash-2 (`block_size=16`, 15 draft tokens/step) with
+//!   dynamic 2-tap group-16 convolutions, bidirectional window GQA, full-vocab W4A16 top-16,
+//!   bilinear `CandidateSelector`, on-GPU accept check, and chained DFlash-2 KV ring commit.
+
+use core::mem::size_of;
+
+use chaos::dma::DmaAllocator;
+use chaos::gb202::exec::ExecError;
+use chaos::gb202::runtime::{BlackwellRuntime, GraphSlice};
+use chaos::kprintln;
+use chaos::pci::MmioRegion;
+use inference::glimmer::{
+    DF_BLOCK_SIZE, DF_CONV_GROUPS, DF_KV_DIM, DF_NUM_DRAFTS, DF_NUM_LAYERS, DF_Q_DIM, DF_Q_HEADS,
+    DF_QKV_DIM, DF_RING_SLOT_BYTES, DF_SEL_RANK, DF_SWA_WINDOW, GATE_UP_DIM, GL_MAX_ACTIVE_SLOTS,
+    GL_MAX_BATCH, GLOBAL_TOK_KV_BYTES, GlKernelId, GlimmerHeader, HEAD_DIM, HIDDEN_SIZE,
+    INTERMEDIATE_SIZE, KERNEL_VERSION, KV_ROW_BYTES, KernelMeta, LAYER_KIND_GLOBAL, LAYER_KIND_SWA,
+    LM_HEAD_GRID, LOGIT_SOFTCAP, NUM_GLOBAL_LAYERS, NUM_KERNELS, NUM_LAYERS,
+    OUTPUT_MULTIPLIER, PGlBf16ToF32Norm, PGlDfCheckAccept, PGlDfConv2PostAddNorm,
+    PGlDfConv2ProjPre, PGlDfHiddenProjBf16, PGlDfInitBlock, PGlDfPairScores, PGlDfQkRopeRing,
+    PGlDfSelectWalk, PGlDfTop16Stage1, PGlDfTop16Stage2, PGlDfWindowGqa, PGlEmbedLookupNvfp4,
+    PGlGqaDecodeSplitk, PGlGqaPrefill, PGlGqaReduceGate, PGlKvCopy, PGlLmHeadSample1,
+    PGlLmHeadSample2, PGlMbGqaDecode, PGlMbLmHeadSample1, PGlMbQkNormRopeCache, PGlNvfp4Gemm,
+    PGlNvfp4Matvec, PGlNvfp4W4a16GemmB16, PGlPostNormAddPreNorm, PGlQkNormRopeCache,
+    PGlQuantNvfp4, PGlRmsNorm, PGlSwigluQuantNvfp4, PGlTapCopy, POST_NORM_EPS, Q_DIM, Q_HEADS,
+    QK_ATTN_SCALE, QKVG_DIM, RMS_NORM_EPS, ROPE_THETA, SWA_SLOT_KV_BYTES, SWA_WINDOW, VOCAB_SIZE,
+    parse_kernel_bundle, scratch,
+};
+use inference::ipc::MAX_BATCH_SLOTS;
+
+const DEFAULT_GL_MAX_SEQ_32G: u32 = 131_072;
+const DEFAULT_GL_MAX_SEQ_96G: u32 = 262_144;
+const MAX_GL_MAX_SEQ: u32 = 1_048_576;
+const MAX_GL_PREFIX_SLOTS: usize = 16;
+const GQA_SPLITS_DECODE: u32 = 16;
+const GQA_SPLITS_VERIFY: u32 = 8;
+
+/// `ln(500_000.0) / 128.0` for NeoX RoPE inv_freq (`exp(-2 * half * rope_inv_step)`).
+const ROPE_INV_STEP_500K: f32 = 0.102_519_28;
+
+#[inline]
+const fn sm_aligned_matvec_grid(n_out: u32) -> u32 {
+    // RTX 5090 has 170 SMs (`LM_HEAD_GRID = 680 = 4 * 170`).
+    let raw = n_out.div_ceil(8);
+    if raw <= 170 {
+        raw
+    } else if raw <= 220 {
+        170
+    } else if raw <= 510 {
+        340
+    } else if raw <= 600 {
+        510
+    } else {
+        LM_HEAD_GRID
+    }
+}
+
+#[repr(C, align(8))]
+struct GlHeaderBuf([u8; GlimmerHeader::SIZE]);
+static mut GL_HEADER_BUF: GlHeaderBuf = GlHeaderBuf([0u8; GlimmerHeader::SIZE]);
+
+#[inline]
+fn param_bytes<T: Copy>(v: &T) -> &[u8] {
+    unsafe { core::slice::from_raw_parts((v as *const T) as *const u8, size_of::<T>()) }
+}
+
+#[derive(Clone, Copy, Default)]
+struct GlPrefixSlot {
+    swa_va: u64,
+    global_va: u64,
+    df_ring_va: u64,
+    saved_pos: u32,
+    valid: bool,
+}
+
+#[derive(Clone, Copy)]
+struct GlActiveSlot {
+    pos: u32,
+    inv_temp: f32,
+    rng_seed: u64,
+    df_synced: bool,
+}
+
+impl Default for GlActiveSlot {
+    fn default() -> Self {
+        Self {
+            pos: 0,
+            inv_temp: 0.0,
+            rng_seed: 1,
+            df_synced: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BodyKind {
+    Decode1,
+    Verify16,
+    Prefill,
+    MultiBatch,
+}
+
+pub struct GlimmerEngine {
+    pub rt: BlackwellRuntime,
+    kernels_meta: [KernelMeta; NUM_KERNELS],
+    kernel_vas: [u64; NUM_KERNELS],
+    header: Option<&'static GlimmerHeader>,
+    max_seq_len: u32,
+    weights_va: u64,
+    weights_bytes: u64,
+    scratch_va: u64,
+    // Active KV slots:
+    //   swa_slots_va:    [num_active_slots][39 SWA layers][2048][1024 B]
+    //   global_slots_va: [num_active_slots][13 Global layers][max_seq_len][1024 B]
+    swa_slots_va: u64,
+    global_slots_va: u64,
+    global_layer_bytes: u64,
+    global_slot_bytes: u64,
+    // DFlash-2 FP8 E4M3FN context KV ring (slot 0): [5 layers][2048][2112 B] = ~20.6 MiB
+    df_ring_va: u64,
+    df_ring_layer_bytes: u64,
+    df_enabled: bool,
+    num_active_slots: usize,
+    active_slots: [GlActiveSlot; GL_MAX_ACTIVE_SLOTS],
+    prefix_slots: [GlPrefixSlot; MAX_GL_PREFIX_SLOTS],
+    num_prefix_slots: usize,
+    // Precompiled QMD graphs
+    g_decode1: GraphSlice,
+    g_decode1_nosample: GraphSlice,
+    g_verify16: GraphSlice,
+    g_prefill_nosample: GraphSlice,
+    g_prefill_sample: GraphSlice,
+    g_mb_decode: GraphSlice,
+    g_df_commit_b16: GraphSlice,
+    g_df_commit_pf: GraphSlice,
+    g_df16_spec: GraphSlice,
+    // PDL recording state
+    pdl_active: bool,
+    pdl_prev_slot: Option<usize>,
+    pdl_next_latch: u32,
+    recorded_qmds: usize,
+}
+
+impl GlimmerEngine {
+    #[inline]
+    pub fn embed_bytes(&self) -> usize {
+        self.header.map_or(HIDDEN_SIZE * 2, |h| h.embed_bytes())
+    }
+
+    #[inline]
+    pub fn pair_bytes(&self) -> usize {
+        self.embed_bytes()
+    }
+
+    #[inline]
+    pub fn vis_out_hidden(&self) -> usize {
+        0
+    }
+
+    #[inline]
+    fn swa_layer_va(&self, slot: usize, swa_idx: u32) -> u64 {
+        self.swa_slots_va
+            + (slot as u64) * SWA_SLOT_KV_BYTES
+            + (swa_idx as u64) * ((SWA_WINDOW * KV_ROW_BYTES) as u64)
+    }
+
+    #[inline]
+    fn global_layer_va(&self, slot: usize, global_idx: u32) -> u64 {
+        self.global_slots_va
+            + (slot as u64) * self.global_slot_bytes
+            + (global_idx as u64) * self.global_layer_bytes
+    }
+
+    pub fn new(
+        mut rt: BlackwellRuntime,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        kernel_bundle_bytes: &[u8],
+    ) -> Result<Self, ExecError> {
+        let bundle = parse_kernel_bundle(kernel_bundle_bytes).ok_or(ExecError::MissingStaticInfo)?;
+        let code_alloc_sz = (((kernel_bundle_bytes.len() as u64) + 0xFFF) & !0xFFF) + 0x1000;
+        let (_code_pa, code_va) = rt.alloc_vram_mapped_deferred(bar0, code_alloc_sz, 0x1000)?;
+        let (_scr_pa, scratch_va) =
+            rt.alloc_vram_mapped_deferred(bar0, scratch::ARENA_BYTES, 2 * 1024 * 1024)?;
+        rt.flush_mmu(bar0)?;
+
+        rt.upload_vram_dma(bar0, bar1, code_va, kernel_bundle_bytes)?;
+        rt.memset_vram_dma(bar0, bar1, scratch_va, scratch::ARENA_BYTES, 0)?;
+
+        let mut kernel_vas = [0u64; NUM_KERNELS];
+        for (i, entry) in bundle.entries.iter().enumerate() {
+            kernel_vas[i] = code_va + (entry.code_offset as u64);
+        }
+
+        kprintln!(
+            "[gl]   loaded {} sm_120a v{} kernels ({} B) @ {:#018x}, scratch @ {:#018x}",
+            NUM_KERNELS,
+            KERNEL_VERSION,
+            kernel_bundle_bytes.len(),
+            code_va,
+            scratch_va
+        );
+
+        let eng = Self {
+            rt,
+            kernels_meta: bundle.entries,
+            kernel_vas,
+            header: None,
+            max_seq_len: DEFAULT_GL_MAX_SEQ_32G,
+            weights_va: 0,
+            weights_bytes: 0,
+            scratch_va,
+            swa_slots_va: 0,
+            global_slots_va: 0,
+            global_layer_bytes: 0,
+            global_slot_bytes: 0,
+            df_ring_va: 0,
+            df_ring_layer_bytes: (DF_SWA_WINDOW * inference::glimmer::DF_KV_ROW_BYTES) as u64,
+            df_enabled: false,
+            num_active_slots: 1,
+            active_slots: [GlActiveSlot::default(); GL_MAX_ACTIVE_SLOTS],
+            prefix_slots: [GlPrefixSlot::default(); MAX_GL_PREFIX_SLOTS],
+            num_prefix_slots: 0,
+            g_decode1: GraphSlice::default(),
+            g_decode1_nosample: GraphSlice::default(),
+            g_verify16: GraphSlice::default(),
+            g_prefill_nosample: GraphSlice::default(),
+            g_prefill_sample: GraphSlice::default(),
+            g_mb_decode: GraphSlice::default(),
+            g_df_commit_b16: GraphSlice::default(),
+            g_df_commit_pf: GraphSlice::default(),
+            g_df16_spec: GraphSlice::default(),
+            pdl_active: false,
+            pdl_prev_slot: None,
+            pdl_next_latch: 1,
+            recorded_qmds: 0,
+        };
+        Ok(eng)
+    }
+
+    #[inline]
+    fn begin_pdl_slice(&mut self) -> usize {
+        self.pdl_prev_slot = None;
+        self.pdl_active = true;
+        self.rt.begin_chained_graph_slice()
+    }
+
+    #[inline]
+    fn end_pdl_slice(&mut self, start: usize) -> Result<GraphSlice, ExecError> {
+        self.pdl_prev_slot = None;
+        self.pdl_active = false;
+        self.rt.end_chained_graph_slice(start)
+    }
+
+    #[inline]
+    fn push_k<T: Copy>(
+        &mut self,
+        id: GlKernelId,
+        grid: [u32; 3],
+        block: [u16; 3],
+        params: &T,
+        wait_after: bool,
+    ) -> Result<(), ExecError> {
+        let idx = id as usize;
+        let meta = self.kernels_meta[idx];
+        let wave_was_open = self.rt.is_wave_open();
+        let slot = self.rt.push_kernel(
+            self.kernel_vas[idx],
+            grid,
+            block,
+            meta.regs,
+            meta.smem_bytes,
+            meta.barriers,
+            param_bytes(params),
+            wait_after,
+        )?;
+        self.rt.set_slot_program_prefetch(slot, self.kernel_vas[idx], meta.code_size);
+        if self.pdl_active {
+            if !wave_was_open && wait_after {
+                if let Some(prev) = self.pdl_prev_slot
+                    && id.is_pdl_consumer()
+                {
+                    let latch_id = self.pdl_next_latch;
+                    self.pdl_next_latch = self.pdl_next_latch.wrapping_add(1).max(1);
+                    self.rt.set_pdl_edge(prev, slot, latch_id, true);
+                }
+                self.pdl_prev_slot = Some(slot);
+            } else {
+                self.pdl_prev_slot = None;
+            }
+        }
+        self.recorded_qmds += 1;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn init_model(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        _dma: &mut DmaAllocator,
+        hdr_bytes: &[u8],
+        requested_max_seq: u32,
+        _requested_loop_depth: u32,
+        _want_vision: bool,
+    ) -> Result<(), ExecError> {
+        if hdr_bytes.len() < GlimmerHeader::SIZE {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let hdr: &'static GlimmerHeader = unsafe {
+            let ptr = (&raw mut GL_HEADER_BUF) as *mut u8;
+            core::ptr::copy_nonoverlapping(hdr_bytes.as_ptr(), ptr, GlimmerHeader::SIZE);
+            let slice = core::slice::from_raw_parts(ptr as *const u8, GlimmerHeader::SIZE);
+            GlimmerHeader::from_bytes(slice).ok_or(ExecError::MissingStaticInfo)?
+        };
+        self.header = Some(hdr);
+        self.weights_bytes = hdr.vram_total_bytes;
+        self.df_enabled = hdr.has_dflash2();
+
+        let free_before = self.rt.free_vram_bytes();
+        let default_max_seq = if free_before >= 48 * (1u64 << 30) {
+            DEFAULT_GL_MAX_SEQ_96G
+        } else {
+            DEFAULT_GL_MAX_SEQ_32G
+        };
+        let req_seq = if requested_max_seq == 0 {
+            default_max_seq
+        } else {
+            requested_max_seq.clamp(4096, MAX_GL_MAX_SEQ)
+        };
+        let max_seq = (req_seq + 255) & !255;
+        self.max_seq_len = max_seq;
+
+        let (_w_pa, weights_va) =
+            self.rt.alloc_vram_mapped_deferred(bar0, hdr.vram_total_bytes, 2 * 1024 * 1024)?;
+        self.weights_va = weights_va;
+
+        self.global_layer_bytes = (max_seq as u64) * (KV_ROW_BYTES as u64);
+        self.global_slot_bytes = (NUM_GLOBAL_LAYERS as u64) * self.global_layer_bytes;
+        let per_slot_kv_bytes = SWA_SLOT_KV_BYTES + self.global_slot_bytes;
+
+        // Allocate DFlash-2 FP8 ring for slot 0 (~20.6 MiB)
+        if self.df_enabled {
+            let (_df_pa, df_va) =
+                self.rt.alloc_vram_mapped_deferred(bar0, DF_RING_SLOT_BYTES, 2 * 1024 * 1024)?;
+            self.df_ring_va = df_va;
+        }
+
+        // Budget remaining VRAM for active continuous-batch slots + prefix cache slots
+        let free_now = self.rt.free_vram_bytes();
+        let reserve = 384 * 1024 * 1024u64;
+        let usable = free_now.saturating_sub(reserve);
+
+        let target_active = if free_before >= 48 * (1u64 << 30) { 8usize } else { 4usize };
+        let max_active_fit = (usable / per_slot_kv_bytes).max(1) as usize;
+        let num_active = target_active.min(max_active_fit).min(GL_MAX_ACTIVE_SLOTS);
+        self.num_active_slots = num_active;
+
+        let swa_total = (num_active as u64) * SWA_SLOT_KV_BYTES;
+        let global_total = (num_active as u64) * self.global_slot_bytes;
+        let (_swa_pa, swa_va) =
+            self.rt.alloc_vram_mapped_deferred(bar0, swa_total, 2 * 1024 * 1024)?;
+        let (_glb_pa, glb_va) =
+            self.rt.alloc_vram_mapped_deferred(bar0, global_total, 2 * 1024 * 1024)?;
+        self.swa_slots_va = swa_va;
+        self.global_slots_va = glb_va;
+
+        // Allocate prefix cache slots from remaining VRAM
+        let per_prefix_bytes = per_slot_kv_bytes + if self.df_enabled { DF_RING_SLOT_BYTES } else { 0 };
+        let rem_for_prefix = self.rt.free_vram_bytes().saturating_sub(reserve);
+        let n_prefix = ((rem_for_prefix / per_prefix_bytes) as usize).min(MAX_GL_PREFIX_SLOTS);
+        self.num_prefix_slots = n_prefix;
+        for slot in self.prefix_slots.iter_mut().take(n_prefix) {
+            let (_p1, swa_p) =
+                self.rt.alloc_vram_mapped_deferred(bar0, SWA_SLOT_KV_BYTES, 2 * 1024 * 1024)?;
+            let (_p2, glb_p) =
+                self.rt.alloc_vram_mapped_deferred(bar0, self.global_slot_bytes, 2 * 1024 * 1024)?;
+            let df_p = if self.df_enabled {
+                let (_p3, dv) =
+                    self.rt.alloc_vram_mapped_deferred(bar0, DF_RING_SLOT_BYTES, 2 * 1024 * 1024)?;
+                dv
+            } else {
+                0
+            };
+            *slot = GlPrefixSlot {
+                swa_va: swa_p,
+                global_va: glb_p,
+                df_ring_va: df_p,
+                saved_pos: 0,
+                valid: false,
+            };
+        }
+
+        self.rt.flush_mmu(bar0)?;
+        // Initialize constant batch scalars (16 and 15) in scratch
+        self.rt.upload_vram_dma(
+            bar0,
+            bar1,
+            self.scratch_va + scratch::SCALAR_DF_BATCH_16,
+            &(DF_BLOCK_SIZE as u32).to_le_bytes(),
+        )?;
+        self.rt.upload_vram_dma(
+            bar0,
+            bar1,
+            self.scratch_va + scratch::SCALAR_DF_BATCH_15,
+            &(DF_NUM_DRAFTS as u32).to_le_bytes(),
+        )?;
+
+        kprintln!(
+            "[gl]   init_model OK: weights={} MiB, max_seq={}, active_slots={}, prefix_slots={}, dflash2={}, vram_free={} MiB",
+            hdr.vram_total_bytes >> 20,
+            self.max_seq_len,
+            self.num_active_slots,
+            self.num_prefix_slots,
+            self.df_enabled,
+            self.rt.free_vram_bytes() >> 20
+        );
+        Ok(())
+    }
+
+    pub fn upload_weight_chunk(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        vram_off: u64,
+        bytes: &[u8],
+    ) -> Result<(), ExecError> {
+        self.rt.upload_vram_dma(bar0, bar1, self.weights_va + vram_off, bytes)
+    }
+
+    pub fn upload_weight_chunk_async(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot: usize,
+        vram_off: u64,
+        bytes: &[u8],
+    ) -> Result<(), ExecError> {
+        let _ = self.rt.submit_upload_vram_dma_async(
+            bar0,
+            bar1,
+            slot,
+            self.weights_va + vram_off,
+            bytes,
+        )?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Graph recording helpers
+    // -----------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_target_layers(
+        &mut self,
+        hdr: &GlimmerHeader,
+        kind: BodyKind,
+        max_b: u32,
+        batch_ptr: u64,
+        pos_ptr: u64,
+        capture_taps: bool,
+    ) -> Result<(), ExecError> {
+        let wb = self.weights_va;
+        let sb = self.scratch_va;
+
+        // Initial layer-0 input_layernorm (pre-centered +1.0)
+        self.push_k(
+            GlKernelId::RmsNorm,
+            [max_b, 1, 1],
+            [256, 1, 1],
+            &PGlRmsNorm {
+                out_f32: sb + scratch::NORM_OUT,
+                x_f32: sb + scratch::RES,
+                w_f32: wb + hdr.layers[0].in_norm,
+                batch_ptr,
+                hidden_size: HIDDEN_SIZE as u32,
+                eps: RMS_NORM_EPS,
+            },
+            true,
+        )?;
+
+        for li in 0..NUM_LAYERS {
+            let l = &hdr.layers[li];
+            let is_swa = u32::from(l.layer_kind == LAYER_KIND_SWA);
+            let (kv_va, slot_kv_stride) = if l.layer_kind == LAYER_KIND_SWA {
+                (self.swa_layer_va(0, l.kv_layer_idx), SWA_SLOT_KV_BYTES)
+            } else {
+                debug_assert_eq!(l.layer_kind, LAYER_KIND_GLOBAL);
+                (self.global_layer_va(0, l.kv_layer_idx), self.global_slot_bytes)
+            };
+
+            // 1. Attention QKVG projection [8704, 6656]
+            match kind {
+                BodyKind::Decode1 => {
+                    self.push_k(
+                        GlKernelId::Nvfp4Matvec,
+                        [sm_aligned_matvec_grid(QKVG_DIM as u32), 1, 1],
+                        [256, 1, 1],
+                        &PGlNvfp4Matvec {
+                            out_f32: sb + scratch::QKVG_OUT,
+                            x_f32: sb + scratch::NORM_OUT,
+                            w_data: wb + l.w_qkvg_data,
+                            w_scales: wb + l.w_qkvg_scale,
+                            batch_ptr,
+                            n_out: QKVG_DIM as u32,
+                            k_in: HIDDEN_SIZE as u32,
+                            w_s2: l.w_qkvg_s2,
+                            out_stride: QKVG_DIM as u32,
+                        },
+                        true,
+                    )?;
+                }
+                BodyKind::Verify16 | BodyKind::MultiBatch => {
+                    // Exact W4A16 NVFP4 x FP16 HMMA.16816 (matches Meta's W4A16_NVFP4 recipe!)
+                    self.push_k(
+                        GlKernelId::Nvfp4W4a16GemmB16,
+                        [(QKVG_DIM as u32).div_ceil(16), 1, 1],
+                        [128, 1, 1],
+                        &PGlNvfp4W4a16GemmB16 {
+                            out_f32: sb + scratch::QKVG_OUT,
+                            x_f32: sb + scratch::NORM_OUT,
+                            w_data: wb + l.w_qkvg_data,
+                            w_scales: wb + l.w_qkvg_scale,
+                            batch_ptr,
+                            n_out: QKVG_DIM as u32,
+                            k_in: HIDDEN_SIZE as u32,
+                            w_s2: l.w_qkvg_s2,
+                            out_stride: QKVG_DIM as u32,
+                        },
+                        true,
+                    )?;
+                }
+                BodyKind::Prefill => {
+                    self.push_k(
+                        GlKernelId::QuantNvfp4,
+                        [max_b, 1, 1],
+                        [256, 1, 1],
+                        &PGlQuantNvfp4 {
+                            out_data: sb + scratch::ACT_NVFP4_DATA,
+                            out_scales: sb + scratch::ACT_NVFP4_SC,
+                            out_s2: sb + scratch::ACT_NVFP4_S2,
+                            x_f32: sb + scratch::NORM_OUT,
+                            batch_ptr,
+                            k_in: HIDDEN_SIZE as u32,
+                            x_stride: HIDDEN_SIZE as u32,
+                        },
+                        true,
+                    )?;
+                    self.push_k(
+                        GlKernelId::Nvfp4GemmPf,
+                        [(QKVG_DIM as u32).div_ceil(128), max_b.div_ceil(64), 1],
+                        [256, 1, 1],
+                        &PGlNvfp4Gemm {
+                            out_f32: sb + scratch::QKVG_OUT,
+                            x_data: sb + scratch::ACT_NVFP4_DATA,
+                            x_scales: sb + scratch::ACT_NVFP4_SC,
+                            x_s2: sb + scratch::ACT_NVFP4_S2,
+                            w_data: wb + l.w_qkvg_data,
+                            w_scales: wb + l.w_qkvg_scale,
+                            batch_ptr,
+                            n_out: QKVG_DIM as u32,
+                            k_in: HIDDEN_SIZE as u32,
+                            w_s2: l.w_qkvg_s2,
+                            out_stride: QKVG_DIM as u32,
+                        },
+                        true,
+                    )?;
+                }
+            }
+
+            // 2. QK RMSNorm + optional RoPE (SWA only) + BF16 KV store + GQA + sigmoid(Gate)
+            match kind {
+                BodyKind::Decode1 | BodyKind::Verify16 => {
+                    let splits = if kind == BodyKind::Decode1 {
+                        GQA_SPLITS_DECODE
+                    } else {
+                        GQA_SPLITS_VERIFY
+                    };
+                    self.push_k(
+                        GlKernelId::QkNormRopeCache,
+                        [34, max_b, 1],
+                        [128, 1, 1],
+                        &PGlQkNormRopeCache {
+                            q_rot_out: sb + scratch::Q_ROT,
+                            kv_cache_layer: kv_va,
+                            qkvg_in: sb + scratch::QKVG_OUT,
+                            pos_ptr,
+                            batch_ptr,
+                            active_slot_ptr: sb + scratch::SCALAR_ACTIVE_SLOT,
+                            slot_kv_stride,
+                            is_swa,
+                            swa_window: SWA_WINDOW as u32,
+                            rope_inv_step: ROPE_INV_STEP_500K,
+                            eps: RMS_NORM_EPS,
+                        },
+                        true,
+                    )?;
+                    self.push_k(
+                        GlKernelId::GqaDecodeSplitk,
+                        [Q_HEADS as u32, splits, max_b],
+                        [128, 1, 1],
+                        &PGlGqaDecodeSplitk {
+                            partial_out: sb + scratch::SPLITK_PARTIAL,
+                            q_rot: sb + scratch::Q_ROT,
+                            kv_cache_layer: kv_va,
+                            pos_ptr,
+                            batch_ptr,
+                            active_slot_ptr: sb + scratch::SCALAR_ACTIVE_SLOT,
+                            slot_kv_stride,
+                            is_swa,
+                            swa_window: SWA_WINDOW as u32,
+                            num_splits: splits,
+                            attn_scale: QK_ATTN_SCALE,
+                        },
+                        true,
+                    )?;
+                    self.push_k(
+                        GlKernelId::GqaReduceGate,
+                        [Q_HEADS as u32, max_b, 1],
+                        [128, 1, 1],
+                        &PGlGqaReduceGate {
+                            attn_out: sb + scratch::ATTN_OUT,
+                            partial_in: sb + scratch::SPLITK_PARTIAL,
+                            qkvg_in: sb + scratch::QKVG_OUT,
+                            batch_ptr,
+                            num_splits: splits,
+                            _pad: 0,
+                        },
+                        true,
+                    )?;
+                }
+                BodyKind::Prefill => {
+                    self.push_k(
+                        GlKernelId::QkNormRopeCache,
+                        [34, max_b, 1],
+                        [128, 1, 1],
+                        &PGlQkNormRopeCache {
+                            q_rot_out: sb + scratch::Q_ROT,
+                            kv_cache_layer: kv_va,
+                            qkvg_in: sb + scratch::QKVG_OUT,
+                            pos_ptr,
+                            batch_ptr,
+                            active_slot_ptr: sb + scratch::SCALAR_ACTIVE_SLOT,
+                            slot_kv_stride,
+                            is_swa,
+                            swa_window: SWA_WINDOW as u32,
+                            rope_inv_step: ROPE_INV_STEP_500K,
+                            eps: RMS_NORM_EPS,
+                        },
+                        true,
+                    )?;
+                    self.push_k(
+                        GlKernelId::GqaPrefill,
+                        [Q_HEADS as u32, max_b, 1],
+                        [128, 1, 1],
+                        &PGlGqaPrefill {
+                            attn_out: sb + scratch::ATTN_OUT,
+                            q_rot: sb + scratch::Q_ROT,
+                            kv_cache_layer: kv_va,
+                            qkvg_in: sb + scratch::QKVG_OUT,
+                            pos_ptr,
+                            batch_ptr,
+                            active_slot_ptr: sb + scratch::SCALAR_ACTIVE_SLOT,
+                            slot_kv_stride,
+                            is_swa,
+                            swa_window: SWA_WINDOW as u32,
+                            attn_scale: QK_ATTN_SCALE,
+                            _pad: 0,
+                        },
+                        true,
+                    )?;
+                }
+                BodyKind::MultiBatch => {
+                    self.push_k(
+                        GlKernelId::MbQkNormRopeCache,
+                        [34, max_b, 1],
+                        [128, 1, 1],
+                        &PGlMbQkNormRopeCache {
+                            q_rot_out: sb + scratch::Q_ROT,
+                            kv_cache_layer: kv_va,
+                            qkvg_in: sb + scratch::QKVG_OUT,
+                            slot_ids_ptr: sb + scratch::SCALAR_SLOT_IDS,
+                            slot_pos_ptr: sb + scratch::SCALAR_SLOT_POS,
+                            batch_ptr,
+                            slot_kv_stride,
+                            is_swa,
+                            swa_window: SWA_WINDOW as u32,
+                            rope_inv_step: ROPE_INV_STEP_500K,
+                            eps: RMS_NORM_EPS,
+                        },
+                        true,
+                    )?;
+                    self.push_k(
+                        GlKernelId::MbGqaDecode,
+                        [Q_HEADS as u32, max_b, 1],
+                        [128, 1, 1],
+                        &PGlMbGqaDecode {
+                            attn_out: sb + scratch::ATTN_OUT,
+                            q_rot: sb + scratch::Q_ROT,
+                            kv_cache_layer: kv_va,
+                            qkvg_in: sb + scratch::QKVG_OUT,
+                            slot_ids_ptr: sb + scratch::SCALAR_SLOT_IDS,
+                            slot_pos_ptr: sb + scratch::SCALAR_SLOT_POS,
+                            batch_ptr,
+                            slot_kv_stride,
+                            is_swa,
+                            swa_window: SWA_WINDOW as u32,
+                            attn_scale: QK_ATTN_SCALE,
+                            _pad: 0,
+                        },
+                        true,
+                    )?;
+                }
+            }
+
+            // 3. o_proj [6656, 4096]
+            match kind {
+                BodyKind::Decode1 => {
+                    self.push_k(
+                        GlKernelId::Nvfp4Matvec,
+                        [sm_aligned_matvec_grid(HIDDEN_SIZE as u32), 1, 1],
+                        [256, 1, 1],
+                        &PGlNvfp4Matvec {
+                            out_f32: sb + scratch::DELTA,
+                            x_f32: sb + scratch::ATTN_OUT,
+                            w_data: wb + l.w_o_data,
+                            w_scales: wb + l.w_o_scale,
+                            batch_ptr,
+                            n_out: HIDDEN_SIZE as u32,
+                            k_in: Q_DIM as u32,
+                            w_s2: l.w_o_s2,
+                            out_stride: HIDDEN_SIZE as u32,
+                        },
+                        true,
+                    )?;
+                }
+                BodyKind::Verify16 | BodyKind::MultiBatch => {
+                    self.push_k(
+                        GlKernelId::Nvfp4W4a16GemmB16,
+                        [(HIDDEN_SIZE as u32).div_ceil(16), 1, 1],
+                        [128, 1, 1],
+                        &PGlNvfp4W4a16GemmB16 {
+                            out_f32: sb + scratch::DELTA,
+                            x_f32: sb + scratch::ATTN_OUT,
+                            w_data: wb + l.w_o_data,
+                            w_scales: wb + l.w_o_scale,
+                            batch_ptr,
+                            n_out: HIDDEN_SIZE as u32,
+                            k_in: Q_DIM as u32,
+                            w_s2: l.w_o_s2,
+                            out_stride: HIDDEN_SIZE as u32,
+                        },
+                        true,
+                    )?;
+                }
+                BodyKind::Prefill => {
+                    self.push_k(
+                        GlKernelId::QuantNvfp4,
+                        [max_b, 1, 1],
+                        [256, 1, 1],
+                        &PGlQuantNvfp4 {
+                            out_data: sb + scratch::ACT_NVFP4_DATA,
+                            out_scales: sb + scratch::ACT_NVFP4_SC,
+                            out_s2: sb + scratch::ACT_NVFP4_S2,
+                            x_f32: sb + scratch::ATTN_OUT,
+                            batch_ptr,
+                            k_in: Q_DIM as u32,
+                            x_stride: Q_DIM as u32,
+                        },
+                        true,
+                    )?;
+                    self.push_k(
+                        GlKernelId::Nvfp4GemmPf,
+                        [(HIDDEN_SIZE as u32).div_ceil(128), max_b.div_ceil(64), 1],
+                        [256, 1, 1],
+                        &PGlNvfp4Gemm {
+                            out_f32: sb + scratch::DELTA,
+                            x_data: sb + scratch::ACT_NVFP4_DATA,
+                            x_scales: sb + scratch::ACT_NVFP4_SC,
+                            x_s2: sb + scratch::ACT_NVFP4_S2,
+                            w_data: wb + l.w_o_data,
+                            w_scales: wb + l.w_o_scale,
+                            batch_ptr,
+                            n_out: HIDDEN_SIZE as u32,
+                            k_in: Q_DIM as u32,
+                            w_s2: l.w_o_s2,
+                            out_stride: HIDDEN_SIZE as u32,
+                        },
+                        true,
+                    )?;
+                }
+            }
+
+            // 4. Fused post_attention_layernorm (eps=1e-8) + residual add + pre_feedforward_layernorm (eps=1e-5)
+            self.push_k(
+                GlKernelId::PostNormAddPreNorm,
+                [max_b, 1, 1],
+                [256, 1, 1],
+                &PGlPostNormAddPreNorm {
+                    res_inout: sb + scratch::RES,
+                    h_out: sb + scratch::NORM_OUT,
+                    delta_in: sb + scratch::DELTA,
+                    w_post: wb + l.post_attn_norm,
+                    w_pre: wb + l.pre_ffn_norm,
+                    batch_ptr,
+                    hidden_size: HIDDEN_SIZE as u32,
+                    eps_post: POST_NORM_EPS,
+                    eps_pre: RMS_NORM_EPS,
+                    write_h_out: 1,
+                },
+                true,
+            )?;
+
+            // 5. MLP gate_up [39936, 6656] + SwiGLU + down [6656, 19968]
+            match kind {
+                BodyKind::Decode1 => {
+                    self.push_k(
+                        GlKernelId::Nvfp4Matvec,
+                        [sm_aligned_matvec_grid(GATE_UP_DIM as u32), 1, 1],
+                        [256, 1, 1],
+                        &PGlNvfp4Matvec {
+                            out_f32: sb + scratch::GATE_UP_OUT,
+                            x_f32: sb + scratch::NORM_OUT,
+                            w_data: wb + l.w_gu_data,
+                            w_scales: wb + l.w_gu_scale,
+                            batch_ptr,
+                            n_out: GATE_UP_DIM as u32,
+                            k_in: HIDDEN_SIZE as u32,
+                            w_s2: l.w_gu_s2,
+                            out_stride: GATE_UP_DIM as u32,
+                        },
+                        true,
+                    )?;
+                    self.push_k(
+                        GlKernelId::SwigluQuantNvfp4,
+                        [1, 1, 1],
+                        [256, 1, 1],
+                        &PGlSwigluQuantNvfp4 {
+                            out_f32: sb + scratch::FFN_ACT,
+                            out_data: sb + scratch::ACT_NVFP4_DATA,
+                            out_scales: sb + scratch::ACT_NVFP4_SC,
+                            out_s2: sb + scratch::ACT_NVFP4_S2,
+                            gate_up_f32: sb + scratch::GATE_UP_OUT,
+                            batch_ptr,
+                            inter_size: INTERMEDIATE_SIZE as u32,
+                            write_nvfp4: 0,
+                        },
+                        true,
+                    )?;
+                    self.push_k(
+                        GlKernelId::Nvfp4Matvec,
+                        [sm_aligned_matvec_grid(HIDDEN_SIZE as u32), 1, 1],
+                        [256, 1, 1],
+                        &PGlNvfp4Matvec {
+                            out_f32: sb + scratch::DELTA,
+                            x_f32: sb + scratch::FFN_ACT,
+                            w_data: wb + l.w_down_data,
+                            w_scales: wb + l.w_down_scale,
+                            batch_ptr,
+                            n_out: HIDDEN_SIZE as u32,
+                            k_in: INTERMEDIATE_SIZE as u32,
+                            w_s2: l.w_down_s2,
+                            out_stride: HIDDEN_SIZE as u32,
+                        },
+                        true,
+                    )?;
+                }
+                BodyKind::Verify16 | BodyKind::MultiBatch => {
+                    // Exact QAT W4A4 NVFP4 Tensor Cores (OMMA.SF.16864.UE4M3) for all 52 MLPs!
+                    self.push_k(
+                        GlKernelId::QuantNvfp4,
+                        [max_b, 1, 1],
+                        [256, 1, 1],
+                        &PGlQuantNvfp4 {
+                            out_data: sb + scratch::ACT_NVFP4_DATA,
+                            out_scales: sb + scratch::ACT_NVFP4_SC,
+                            out_s2: sb + scratch::ACT_NVFP4_S2,
+                            x_f32: sb + scratch::NORM_OUT,
+                            batch_ptr,
+                            k_in: HIDDEN_SIZE as u32,
+                            x_stride: HIDDEN_SIZE as u32,
+                        },
+                        true,
+                    )?;
+                    self.push_k(
+                        GlKernelId::Nvfp4GemmN32,
+                        [(GATE_UP_DIM as u32).div_ceil(32), 1, 1],
+                        [128, 1, 1],
+                        &PGlNvfp4Gemm {
+                            out_f32: sb + scratch::GATE_UP_OUT,
+                            x_data: sb + scratch::ACT_NVFP4_DATA,
+                            x_scales: sb + scratch::ACT_NVFP4_SC,
+                            x_s2: sb + scratch::ACT_NVFP4_S2,
+                            w_data: wb + l.w_gu_data,
+                            w_scales: wb + l.w_gu_scale,
+                            batch_ptr,
+                            n_out: GATE_UP_DIM as u32,
+                            k_in: HIDDEN_SIZE as u32,
+                            w_s2: l.w_gu_s2,
+                            out_stride: GATE_UP_DIM as u32,
+                        },
+                        true,
+                    )?;
+                    self.push_k(
+                        GlKernelId::SwigluQuantNvfp4,
+                        [max_b, 1, 1],
+                        [256, 1, 1],
+                        &PGlSwigluQuantNvfp4 {
+                            out_f32: sb + scratch::FFN_ACT,
+                            out_data: sb + scratch::ACT_NVFP4_DATA,
+                            out_scales: sb + scratch::ACT_NVFP4_SC,
+                            out_s2: sb + scratch::ACT_NVFP4_S2,
+                            gate_up_f32: sb + scratch::GATE_UP_OUT,
+                            batch_ptr,
+                            inter_size: INTERMEDIATE_SIZE as u32,
+                            write_nvfp4: 1,
+                        },
+                        true,
+                    )?;
+                    self.push_k(
+                        GlKernelId::Nvfp4GemmN32,
+                        [(HIDDEN_SIZE as u32).div_ceil(32), 1, 1],
+                        [128, 1, 1],
+                        &PGlNvfp4Gemm {
+                            out_f32: sb + scratch::DELTA,
+                            x_data: sb + scratch::ACT_NVFP4_DATA,
+                            x_scales: sb + scratch::ACT_NVFP4_SC,
+                            x_s2: sb + scratch::ACT_NVFP4_S2,
+                            w_data: wb + l.w_down_data,
+                            w_scales: wb + l.w_down_scale,
+                            batch_ptr,
+                            n_out: HIDDEN_SIZE as u32,
+                            k_in: INTERMEDIATE_SIZE as u32,
+                            w_s2: l.w_down_s2,
+                            out_stride: HIDDEN_SIZE as u32,
+                        },
+                        true,
+                    )?;
+                }
+                BodyKind::Prefill => {
+                    self.push_k(
+                        GlKernelId::QuantNvfp4,
+                        [max_b, 1, 1],
+                        [256, 1, 1],
+                        &PGlQuantNvfp4 {
+                            out_data: sb + scratch::ACT_NVFP4_DATA,
+                            out_scales: sb + scratch::ACT_NVFP4_SC,
+                            out_s2: sb + scratch::ACT_NVFP4_S2,
+                            x_f32: sb + scratch::NORM_OUT,
+                            batch_ptr,
+                            k_in: HIDDEN_SIZE as u32,
+                            x_stride: HIDDEN_SIZE as u32,
+                        },
+                        true,
+                    )?;
+                    self.push_k(
+                        GlKernelId::Nvfp4GemmPf,
+                        [(GATE_UP_DIM as u32).div_ceil(128), max_b.div_ceil(64), 1],
+                        [256, 1, 1],
+                        &PGlNvfp4Gemm {
+                            out_f32: sb + scratch::GATE_UP_OUT,
+                            x_data: sb + scratch::ACT_NVFP4_DATA,
+                            x_scales: sb + scratch::ACT_NVFP4_SC,
+                            x_s2: sb + scratch::ACT_NVFP4_S2,
+                            w_data: wb + l.w_gu_data,
+                            w_scales: wb + l.w_gu_scale,
+                            batch_ptr,
+                            n_out: GATE_UP_DIM as u32,
+                            k_in: HIDDEN_SIZE as u32,
+                            w_s2: l.w_gu_s2,
+                            out_stride: GATE_UP_DIM as u32,
+                        },
+                        true,
+                    )?;
+                    self.push_k(
+                        GlKernelId::SwigluQuantNvfp4,
+                        [max_b, 1, 1],
+                        [256, 1, 1],
+                        &PGlSwigluQuantNvfp4 {
+                            out_f32: sb + scratch::FFN_ACT,
+                            out_data: sb + scratch::ACT_NVFP4_DATA,
+                            out_scales: sb + scratch::ACT_NVFP4_SC,
+                            out_s2: sb + scratch::ACT_NVFP4_S2,
+                            gate_up_f32: sb + scratch::GATE_UP_OUT,
+                            batch_ptr,
+                            inter_size: INTERMEDIATE_SIZE as u32,
+                            write_nvfp4: 1,
+                        },
+                        true,
+                    )?;
+                    self.push_k(
+                        GlKernelId::Nvfp4GemmPf,
+                        [(HIDDEN_SIZE as u32).div_ceil(128), max_b.div_ceil(64), 1],
+                        [256, 1, 1],
+                        &PGlNvfp4Gemm {
+                            out_f32: sb + scratch::DELTA,
+                            x_data: sb + scratch::ACT_NVFP4_DATA,
+                            x_scales: sb + scratch::ACT_NVFP4_SC,
+                            x_s2: sb + scratch::ACT_NVFP4_S2,
+                            w_data: wb + l.w_down_data,
+                            w_scales: wb + l.w_down_scale,
+                            batch_ptr,
+                            n_out: HIDDEN_SIZE as u32,
+                            k_in: INTERMEDIATE_SIZE as u32,
+                            w_s2: l.w_down_s2,
+                            out_stride: HIDDEN_SIZE as u32,
+                        },
+                        true,
+                    )?;
+                }
+            }
+
+            // 6. Fused post_feedforward_layernorm (eps=1e-8) + residual add + next input_layernorm (or final norm!)
+            let next_norm_va = if li + 1 < NUM_LAYERS {
+                wb + hdr.layers[li + 1].in_norm
+            } else {
+                wb + hdr.final_norm_off
+            };
+            self.push_k(
+                GlKernelId::PostNormAddPreNorm,
+                [max_b, 1, 1],
+                [256, 1, 1],
+                &PGlPostNormAddPreNorm {
+                    res_inout: sb + scratch::RES,
+                    h_out: sb + scratch::NORM_OUT,
+                    delta_in: sb + scratch::DELTA,
+                    w_post: wb + l.post_ffn_norm,
+                    w_pre: next_norm_va,
+                    batch_ptr,
+                    hidden_size: HIDDEN_SIZE as u32,
+                    eps_post: POST_NORM_EPS,
+                    eps_pre: RMS_NORM_EPS,
+                    write_h_out: 1,
+                },
+                true,
+            )?;
+
+            // 7. Capture DFlash-2 tap right after completed target layer `li in [1, 13, 25, 37, 49]`
+            if capture_taps && self.df_enabled {
+                for (slot_idx, &tl) in hdr.dflash2.target_layers.iter().enumerate() {
+                    if li as u32 == tl {
+                        self.push_k(
+                            GlKernelId::TapCopy,
+                            [max_b, 1, 1],
+                            [256, 1, 1],
+                            &PGlTapCopy {
+                                taps_out: sb + scratch::DF_TAPS,
+                                res_in: sb + scratch::RES,
+                                batch_ptr,
+                                slot_idx: slot_idx as u32,
+                                hidden_size: HIDDEN_SIZE as u32,
+                            },
+                            true,
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn record_lm_head_sample(
+        &mut self,
+        hdr: &GlimmerHeader,
+        batch_ptr: u64,
+        max_sample_cnt: u32,
+        is_mb: bool,
+    ) -> Result<(), ExecError> {
+        let wb = self.weights_va;
+        let sb = self.scratch_va;
+        if is_mb {
+            self.push_k(
+                GlKernelId::MbLmHeadSample1Nvfp4,
+                [LM_HEAD_GRID, max_sample_cnt, 1],
+                [256, 1, 1],
+                &PGlMbLmHeadSample1 {
+                    out_vals: sb + scratch::SAMPLE_VALS,
+                    out_ids: sb + scratch::SAMPLE_IDS,
+                    x_f32: sb + scratch::NORM_OUT,
+                    w_data: wb + hdr.lm_head_data_off,
+                    w_scales: wb + hdr.lm_head_scale_off,
+                    batch_ptr,
+                    inv_temp_arr: sb + scratch::SCALAR_SLOT_INV_TEMP,
+                    seed_arr: sb + scratch::SCALAR_SLOT_SEED,
+                    w_s2: hdr.lm_head_s2,
+                    out_mult: OUTPUT_MULTIPLIER,
+                    softcap: LOGIT_SOFTCAP,
+                    vocab_size: VOCAB_SIZE as u32,
+                    hidden_size: HIDDEN_SIZE as u32,
+                    grid_x: LM_HEAD_GRID,
+                },
+                true,
+            )?;
+        } else {
+            self.push_k(
+                GlKernelId::LmHeadSample1Nvfp4,
+                [LM_HEAD_GRID, max_sample_cnt, 1],
+                [256, 1, 1],
+                &PGlLmHeadSample1 {
+                    out_vals: sb + scratch::SAMPLE_VALS,
+                    out_ids: sb + scratch::SAMPLE_IDS,
+                    x_f32: sb + scratch::NORM_OUT,
+                    w_data: wb + hdr.lm_head_data_off,
+                    w_scales: wb + hdr.lm_head_scale_off,
+                    batch_ptr,
+                    sample_cnt_ptr: sb + scratch::SCALAR_SAMPLE_CNT,
+                    inv_temp_ptr: sb + scratch::SCALAR_INV_TEMP,
+                    seed_ptr: sb + scratch::SCALAR_SEED,
+                    w_s2: hdr.lm_head_s2,
+                    out_mult: OUTPUT_MULTIPLIER,
+                    softcap: LOGIT_SOFTCAP,
+                    vocab_size: VOCAB_SIZE as u32,
+                    hidden_size: HIDDEN_SIZE as u32,
+                    grid_x: LM_HEAD_GRID,
+                },
+                true,
+            )?;
+        }
+        self.push_k(
+            GlKernelId::LmHeadSample2,
+            [max_sample_cnt, 1, 1],
+            [256, 1, 1],
+            &PGlLmHeadSample2 {
+                out_tok: sb + scratch::SCALAR_OUT_TOK,
+                in_vals: sb + scratch::SAMPLE_VALS,
+                in_ids: sb + scratch::SAMPLE_IDS,
+                sample_cnt_ptr: if is_mb { batch_ptr } else { sb + scratch::SCALAR_SAMPLE_CNT },
+                grid_x: LM_HEAD_GRID,
+                _pad: 0,
+            },
+            true,
+        )
+    }
+
+    /// Record DFlash-2 context projection (`DF_TAPS -> fc -> hidden_norm -> 5L k/v -> FP8 ring`).
+    fn record_df_commit_ops(
+        &mut self,
+        hdr: &GlimmerHeader,
+        batch_ptr: u64,
+        pos_ptr: u64,
+        max_b: u32,
+        use_pf_gemm: bool,
+    ) -> Result<(), ExecError> {
+        let wb = self.weights_va;
+        let sb = self.scratch_va;
+        let dfh = &hdr.dflash2;
+        let taps_k = (HIDDEN_SIZE * 5) as u32;
+
+        if use_pf_gemm {
+            self.push_k(
+                GlKernelId::QuantNvfp4,
+                [max_b, 1, 1],
+                [256, 1, 1],
+                &PGlQuantNvfp4 {
+                    out_data: sb + scratch::ACT_NVFP4_DATA,
+                    out_scales: sb + scratch::ACT_NVFP4_SC,
+                    out_s2: sb + scratch::ACT_NVFP4_S2,
+                    x_f32: sb + scratch::DF_TAPS,
+                    batch_ptr,
+                    k_in: taps_k,
+                    x_stride: taps_k,
+                },
+                true,
+            )?;
+            self.push_k(
+                GlKernelId::Nvfp4GemmPf,
+                [(HIDDEN_SIZE as u32).div_ceil(128), max_b.div_ceil(64), 1],
+                [256, 1, 1],
+                &PGlNvfp4Gemm {
+                    out_f32: sb + scratch::DF_CTX,
+                    x_data: sb + scratch::ACT_NVFP4_DATA,
+                    x_scales: sb + scratch::ACT_NVFP4_SC,
+                    x_s2: sb + scratch::ACT_NVFP4_S2,
+                    w_data: wb + dfh.fc_data,
+                    w_scales: wb + dfh.fc_scale,
+                    batch_ptr,
+                    n_out: HIDDEN_SIZE as u32,
+                    k_in: taps_k,
+                    w_s2: dfh.fc_s2,
+                    out_stride: HIDDEN_SIZE as u32,
+                },
+                true,
+            )?;
+        } else {
+            self.push_k(
+                GlKernelId::Nvfp4W4a16GemmB16,
+                [(HIDDEN_SIZE as u32).div_ceil(16), 1, 1],
+                [128, 1, 1],
+                &PGlNvfp4W4a16GemmB16 {
+                    out_f32: sb + scratch::DF_CTX,
+                    x_f32: sb + scratch::DF_TAPS,
+                    w_data: wb + dfh.fc_data,
+                    w_scales: wb + dfh.fc_scale,
+                    batch_ptr,
+                    n_out: HIDDEN_SIZE as u32,
+                    k_in: taps_k,
+                    w_s2: dfh.fc_s2,
+                    out_stride: HIDDEN_SIZE as u32,
+                },
+                true,
+            )?;
+        }
+
+        // In-place hidden_norm on DF_CTX
+        self.push_k(
+            GlKernelId::RmsNorm,
+            [max_b, 1, 1],
+            [256, 1, 1],
+            &PGlRmsNorm {
+                out_f32: sb + scratch::DF_CTX,
+                x_f32: sb + scratch::DF_CTX,
+                w_f32: wb + dfh.hidden_norm,
+                batch_ptr,
+                hidden_size: HIDDEN_SIZE as u32,
+                eps: RMS_NORM_EPS,
+            },
+            true,
+        )?;
+
+        if use_pf_gemm {
+            self.push_k(
+                GlKernelId::QuantNvfp4,
+                [max_b, 1, 1],
+                [256, 1, 1],
+                &PGlQuantNvfp4 {
+                    out_data: sb + scratch::ACT_NVFP4_DATA,
+                    out_scales: sb + scratch::ACT_NVFP4_SC,
+                    out_s2: sb + scratch::ACT_NVFP4_S2,
+                    x_f32: sb + scratch::DF_CTX,
+                    batch_ptr,
+                    k_in: HIDDEN_SIZE as u32,
+                    x_stride: HIDDEN_SIZE as u32,
+                },
+                true,
+            )?;
+        }
+
+        // For each of 5 DFlash-2 layers: project K|V (rows 4096..6144 of w_qkv) and commit to FP8 ring
+        let kv_row_data_off = (DF_Q_DIM as u64) * ((HIDDEN_SIZE / 2) as u64);
+        let kv_row_scale_off = (DF_Q_DIM as u64) * ((HIDDEN_SIZE / 16) as u64);
+        let kv_out = (2 * DF_KV_DIM) as u32; // 2048
+
+        for dl in 0..DF_NUM_LAYERS {
+            let dlo = &dfh.layers[dl];
+            let ring_va = self.df_ring_va + (dl as u64) * self.df_ring_layer_bytes;
+            if use_pf_gemm {
+                self.push_k(
+                    GlKernelId::Nvfp4GemmPf,
+                    [kv_out.div_ceil(128), max_b.div_ceil(64), 1],
+                    [256, 1, 1],
+                    &PGlNvfp4Gemm {
+                        out_f32: sb + scratch::DF_QKV,
+                        x_data: sb + scratch::ACT_NVFP4_DATA,
+                        x_scales: sb + scratch::ACT_NVFP4_SC,
+                        x_s2: sb + scratch::ACT_NVFP4_S2,
+                        w_data: wb + dlo.w_qkv_data + kv_row_data_off,
+                        w_scales: wb + dlo.w_qkv_scale + kv_row_scale_off,
+                        batch_ptr,
+                        n_out: kv_out,
+                        k_in: HIDDEN_SIZE as u32,
+                        w_s2: dlo.w_qkv_s2,
+                        out_stride: kv_out,
+                    },
+                    true,
+                )?;
+            } else {
+                self.push_k(
+                    GlKernelId::Nvfp4W4a16GemmB16,
+                    [kv_out.div_ceil(16), 1, 1],
+                    [128, 1, 1],
+                    &PGlNvfp4W4a16GemmB16 {
+                        out_f32: sb + scratch::DF_QKV,
+                        x_f32: sb + scratch::DF_CTX,
+                        w_data: wb + dlo.w_qkv_data + kv_row_data_off,
+                        w_scales: wb + dlo.w_qkv_scale + kv_row_scale_off,
+                        batch_ptr,
+                        n_out: kv_out,
+                        k_in: HIDDEN_SIZE as u32,
+                        w_s2: dlo.w_qkv_s2,
+                        out_stride: kv_out,
+                    },
+                    true,
+                )?;
+            }
+            self.push_k(
+                GlKernelId::DfQkRopeRing,
+                [40, max_b, 1],
+                [128, 1, 1],
+                &PGlDfQkRopeRing {
+                    q_rot_out: sb + scratch::DF_Q_ROT,
+                    k_blk_out: sb + scratch::DF_K_BLK,
+                    v_blk_out: sb + scratch::DF_V_BLK,
+                    ring_layer: ring_va,
+                    qkv_in: sb + scratch::DF_QKV,
+                    q_norm_w: wb + dlo.q_norm,
+                    k_norm_w: wb + dlo.k_norm,
+                    pos_ptr,
+                    batch_ptr,
+                    commit_only: 1,
+                    qkv_stride: kv_out,
+                    rope_inv_step: ROPE_INV_STEP_500K,
+                    eps: RMS_NORM_EPS,
+                },
+                true,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Record the full single-submit DFlash-2 (`block_size=16`) draft + target verify + accept + ring commit graph!
+    fn record_df16_spec_graph(&mut self, hdr: &GlimmerHeader) -> Result<GraphSlice, ExecError> {
+        let wb = self.weights_va;
+        let sb = self.scratch_va;
+        let dfh = &hdr.dflash2;
+        let b16_ptr = sb + scratch::SCALAR_DF_BATCH_16;
+        let pos_ptr = sb + scratch::SCALAR_POS;
+        let start = self.begin_pdl_slice();
+
+        // 1. Initialize DF_X[0..15] from raw un-normed GPU NVFP4 embed_tokens
+        self.push_k(
+            GlKernelId::DfInitBlock,
+            [DF_BLOCK_SIZE as u32, 1, 1],
+            [256, 1, 1],
+            &PGlDfInitBlock {
+                x_out: sb + scratch::DF_X,
+                anchor_ptr: sb + scratch::SCALAR_DF_ANCHOR,
+                embed_data: wb + hdr.embed_data_off,
+                embed_scales: wb + hdr.embed_scale_off,
+                embed_s2: hdr.embed_s2,
+                mask_token_id: dfh.mask_token_id,
+                hidden_size: HIDDEN_SIZE as u32,
+                block_size: DF_BLOCK_SIZE as u32,
+            },
+            true,
+        )?;
+
+        // Initial layer-0 RMSNorm
+        self.push_k(
+            GlKernelId::RmsNorm,
+            [DF_BLOCK_SIZE as u32, 1, 1],
+            [256, 1, 1],
+            &PGlRmsNorm {
+                out_f32: sb + scratch::DF_XN,
+                x_f32: sb + scratch::DF_X,
+                w_f32: wb + dfh.layers[0].in_norm,
+                batch_ptr: b16_ptr,
+                hidden_size: HIDDEN_SIZE as u32,
+                eps: RMS_NORM_EPS,
+            },
+            true,
+        )?;
+
+        // 2. Five DFlash-2 layers (exact W4A16 NVFP4 + 2-tap group-16 dynamic convs + bidirectional window GQA)
+        for dl in 0..DF_NUM_LAYERS {
+            let dlo = &dfh.layers[dl];
+            let ring_va = self.df_ring_va + (dl as u64) * self.df_ring_layer_bytes;
+
+            // Attention sublayer
+            self.push_k(
+                GlKernelId::DfConv2ProjPre,
+                [DF_CONV_GROUPS as u32, 1, 1],
+                [256, 1, 1],
+                &PGlDfConv2ProjPre {
+                    conv_out: sb + scratch::DF_CONV_OUT,
+                    coeff_out: sb + scratch::DF_CONV_COEFF,
+                    x_in: sb + scratch::DF_XN,
+                    proj_bf16: wb + dlo.attn_conv_proj,
+                    base_bf16: wb + dlo.attn_conv_base,
+                    hidden_size: HIDDEN_SIZE as u32,
+                    block_size: DF_BLOCK_SIZE as u32,
+                },
+                true,
+            )?;
+            self.push_k(
+                GlKernelId::Nvfp4W4a16GemmB16,
+                [(DF_QKV_DIM as u32).div_ceil(16), 1, 1],
+                [128, 1, 1],
+                &PGlNvfp4W4a16GemmB16 {
+                    out_f32: sb + scratch::DF_QKV,
+                    x_f32: sb + scratch::DF_CONV_OUT,
+                    w_data: wb + dlo.w_qkv_data,
+                    w_scales: wb + dlo.w_qkv_scale,
+                    batch_ptr: b16_ptr,
+                    n_out: DF_QKV_DIM as u32,
+                    k_in: HIDDEN_SIZE as u32,
+                    w_s2: dlo.w_qkv_s2,
+                    out_stride: DF_QKV_DIM as u32,
+                },
+                true,
+            )?;
+            self.push_k(
+                GlKernelId::DfQkRopeRing,
+                [40, DF_BLOCK_SIZE as u32, 1],
+                [128, 1, 1],
+                &PGlDfQkRopeRing {
+                    q_rot_out: sb + scratch::DF_Q_ROT,
+                    k_blk_out: sb + scratch::DF_K_BLK,
+                    v_blk_out: sb + scratch::DF_V_BLK,
+                    ring_layer: ring_va,
+                    qkv_in: sb + scratch::DF_QKV,
+                    q_norm_w: wb + dlo.q_norm,
+                    k_norm_w: wb + dlo.k_norm,
+                    pos_ptr,
+                    batch_ptr: b16_ptr,
+                    commit_only: 0,
+                    qkv_stride: DF_QKV_DIM as u32,
+                    rope_inv_step: ROPE_INV_STEP_500K,
+                    eps: RMS_NORM_EPS,
+                },
+                true,
+            )?;
+            self.push_k(
+                GlKernelId::DfWindowGqa,
+                [DF_Q_HEADS as u32, DF_BLOCK_SIZE as u32, 1],
+                [128, 1, 1],
+                &PGlDfWindowGqa {
+                    attn_out: sb + scratch::DF_ATTN_OUT,
+                    q_rot: sb + scratch::DF_Q_ROT,
+                    k_blk: sb + scratch::DF_K_BLK,
+                    v_blk: sb + scratch::DF_V_BLK,
+                    ring_layer: ring_va,
+                    ctx_len_ptr: sb + scratch::SCALAR_DF_CTX_LEN,
+                    block_size: DF_BLOCK_SIZE as u32,
+                    _pad: 0,
+                },
+                true,
+            )?;
+            self.push_k(
+                GlKernelId::Nvfp4W4a16GemmB16,
+                [(HIDDEN_SIZE as u32).div_ceil(16), 1, 1],
+                [128, 1, 1],
+                &PGlNvfp4W4a16GemmB16 {
+                    out_f32: sb + scratch::DF_SUB_OUT,
+                    x_f32: sb + scratch::DF_ATTN_OUT,
+                    w_data: wb + dlo.w_o_data,
+                    w_scales: wb + dlo.w_o_scale,
+                    batch_ptr: b16_ptr,
+                    n_out: HIDDEN_SIZE as u32,
+                    k_in: DF_Q_DIM as u32,
+                    w_s2: dlo.w_o_s2,
+                    out_stride: HIDDEN_SIZE as u32,
+                },
+                true,
+            )?;
+            self.push_k(
+                GlKernelId::DfConv2PostAddNorm,
+                [DF_BLOCK_SIZE as u32, 1, 1],
+                [256, 1, 1],
+                &PGlDfConv2PostAddNorm {
+                    res_inout: sb + scratch::DF_X,
+                    h_out: sb + scratch::DF_XN,
+                    sub_in: sb + scratch::DF_SUB_OUT,
+                    coeff_in: sb + scratch::DF_CONV_COEFF,
+                    base_bf16: wb + dlo.attn_conv_base,
+                    norm_w: wb + dlo.post_attn_norm,
+                    hidden_size: HIDDEN_SIZE as u32,
+                    block_size: DF_BLOCK_SIZE as u32,
+                    eps: RMS_NORM_EPS,
+                    write_h_out: 1,
+                },
+                true,
+            )?;
+
+            // MLP sublayer
+            self.push_k(
+                GlKernelId::DfConv2ProjPre,
+                [DF_CONV_GROUPS as u32, 1, 1],
+                [256, 1, 1],
+                &PGlDfConv2ProjPre {
+                    conv_out: sb + scratch::DF_CONV_OUT,
+                    coeff_out: sb + scratch::DF_CONV_COEFF,
+                    x_in: sb + scratch::DF_XN,
+                    proj_bf16: wb + dlo.mlp_conv_proj,
+                    base_bf16: wb + dlo.mlp_conv_base,
+                    hidden_size: HIDDEN_SIZE as u32,
+                    block_size: DF_BLOCK_SIZE as u32,
+                },
+                true,
+            )?;
+            self.push_k(
+                GlKernelId::Nvfp4W4a16GemmB16,
+                [(GATE_UP_DIM as u32).div_ceil(16), 1, 1],
+                [128, 1, 1],
+                &PGlNvfp4W4a16GemmB16 {
+                    out_f32: sb + scratch::DF_GATE_UP,
+                    x_f32: sb + scratch::DF_CONV_OUT,
+                    w_data: wb + dlo.w_gu_data,
+                    w_scales: wb + dlo.w_gu_scale,
+                    batch_ptr: b16_ptr,
+                    n_out: GATE_UP_DIM as u32,
+                    k_in: HIDDEN_SIZE as u32,
+                    w_s2: dlo.w_gu_s2,
+                    out_stride: GATE_UP_DIM as u32,
+                },
+                true,
+            )?;
+            self.push_k(
+                GlKernelId::SwigluQuantNvfp4,
+                [DF_BLOCK_SIZE as u32, 1, 1],
+                [256, 1, 1],
+                &PGlSwigluQuantNvfp4 {
+                    out_f32: sb + scratch::DF_FFN_ACT,
+                    out_data: sb + scratch::ACT_NVFP4_DATA,
+                    out_scales: sb + scratch::ACT_NVFP4_SC,
+                    out_s2: sb + scratch::ACT_NVFP4_S2,
+                    gate_up_f32: sb + scratch::DF_GATE_UP,
+                    batch_ptr: b16_ptr,
+                    inter_size: INTERMEDIATE_SIZE as u32,
+                    write_nvfp4: 0,
+                },
+                true,
+            )?;
+            self.push_k(
+                GlKernelId::Nvfp4W4a16GemmB16,
+                [(HIDDEN_SIZE as u32).div_ceil(16), 1, 1],
+                [128, 1, 1],
+                &PGlNvfp4W4a16GemmB16 {
+                    out_f32: sb + scratch::DF_SUB_OUT,
+                    x_f32: sb + scratch::DF_FFN_ACT,
+                    w_data: wb + dlo.w_down_data,
+                    w_scales: wb + dlo.w_down_scale,
+                    batch_ptr: b16_ptr,
+                    n_out: HIDDEN_SIZE as u32,
+                    k_in: INTERMEDIATE_SIZE as u32,
+                    w_s2: dlo.w_down_s2,
+                    out_stride: HIDDEN_SIZE as u32,
+                },
+                true,
+            )?;
+            let next_norm = if dl + 1 < DF_NUM_LAYERS {
+                wb + dfh.layers[dl + 1].in_norm
+            } else {
+                wb + dfh.final_norm
+            };
+            self.push_k(
+                GlKernelId::DfConv2PostAddNorm,
+                [DF_BLOCK_SIZE as u32, 1, 1],
+                [256, 1, 1],
+                &PGlDfConv2PostAddNorm {
+                    res_inout: sb + scratch::DF_X,
+                    h_out: sb + scratch::DF_XN,
+                    sub_in: sb + scratch::DF_SUB_OUT,
+                    coeff_in: sb + scratch::DF_CONV_COEFF,
+                    base_bf16: wb + dlo.mlp_conv_base,
+                    norm_w: next_norm,
+                    hidden_size: HIDDEN_SIZE as u32,
+                    block_size: DF_BLOCK_SIZE as u32,
+                    eps: RMS_NORM_EPS,
+                    write_h_out: 1,
+                },
+                true,
+            )?;
+        }
+
+        // 3. Full-vocab W4A16 top-16 + CandidateSelector bilinear transition walk (slots 1..=15)
+        let df_xn_slots = sb + scratch::DF_XN + (HIDDEN_SIZE as u64) * 4;
+        self.push_k(
+            GlKernelId::DfTop16Stage1Nvfp4,
+            [LM_HEAD_GRID, DF_NUM_DRAFTS as u32, 1],
+            [256, 1, 1],
+            &PGlDfTop16Stage1 {
+                out_vals: sb + scratch::DF_TOP16_STAGE1_VAL,
+                out_ids: sb + scratch::DF_TOP16_STAGE1_ID,
+                x_f32: df_xn_slots,
+                w_data: wb + hdr.lm_head_data_off,
+                w_scales: wb + hdr.lm_head_scale_off,
+                w_s2: hdr.lm_head_s2,
+                out_mult: OUTPUT_MULTIPLIER,
+                softcap: LOGIT_SOFTCAP,
+                vocab_size: VOCAB_SIZE as u32,
+                hidden_size: HIDDEN_SIZE as u32,
+                num_slots: DF_NUM_DRAFTS as u32,
+                grid_x: LM_HEAD_GRID,
+                _pad: 0,
+            },
+            true,
+        )?;
+        self.push_k(
+            GlKernelId::DfTop16Stage2,
+            [DF_NUM_DRAFTS as u32, 1, 1],
+            [256, 1, 1],
+            &PGlDfTop16Stage2 {
+                out_vals: sb + scratch::DF_CAND_VAL,
+                out_ids: sb + scratch::DF_CAND_ID,
+                in_vals: sb + scratch::DF_TOP16_STAGE1_VAL,
+                in_ids: sb + scratch::DF_TOP16_STAGE1_ID,
+                num_slots: DF_NUM_DRAFTS as u32,
+                grid_x: LM_HEAD_GRID,
+            },
+            true,
+        )?;
+        self.push_k(
+            GlKernelId::DfHiddenProjBf16,
+            [(DF_SEL_RANK as u32).div_ceil(8), DF_NUM_DRAFTS as u32, 1],
+            [256, 1, 1],
+            &PGlDfHiddenProjBf16 {
+                out_f32: sb + scratch::DF_SEL_H,
+                x_f32: df_xn_slots,
+                w_bf16: wb + dfh.sel_hidden_proj,
+                num_slots: DF_NUM_DRAFTS as u32,
+                hidden_size: HIDDEN_SIZE as u32,
+                rank: DF_SEL_RANK as u32,
+                _pad: 0,
+            },
+            true,
+        )?;
+        self.push_k(
+            GlKernelId::DfPairScores,
+            [DF_NUM_DRAFTS as u32, 16, 1],
+            [256, 1, 1],
+            &PGlDfPairScores {
+                scores_out: sb + scratch::DF_PAIR_SCORES,
+                cand_vals: sb + scratch::DF_CAND_VAL,
+                cand_ids: sb + scratch::DF_CAND_ID,
+                sel_h: sb + scratch::DF_SEL_H,
+                pred_cb_bf16: wb + dfh.sel_pred_codebook,
+                succ_cb_bf16: wb + dfh.sel_succ_codebook,
+                anchor_ptr: sb + scratch::SCALAR_DF_ANCHOR,
+                num_slots: DF_NUM_DRAFTS as u32,
+                rank: DF_SEL_RANK as u32,
+            },
+            true,
+        )?;
+        self.push_k(
+            GlKernelId::DfSelectWalk,
+            [1, 1, 1],
+            [32, 1, 1],
+            &PGlDfSelectWalk {
+                draft_ids_out: sb + scratch::SCALAR_DRAFT_IDS,
+                scores_in: sb + scratch::DF_PAIR_SCORES,
+                cand_ids: sb + scratch::DF_CAND_ID,
+                anchor_ptr: sb + scratch::SCALAR_DF_ANCHOR,
+                num_slots: DF_NUM_DRAFTS as u32,
+                _pad: 0,
+            },
+            true,
+        )?;
+
+        // 4. Target B=16 verification directly from on-GPU SCALAR_DRAFT_IDS[0..15] (normed embeddings!)
+        self.push_k(
+            GlKernelId::EmbedLookupNvfp4,
+            [DF_BLOCK_SIZE as u32, 1, 1],
+            [256, 1, 1],
+            &PGlEmbedLookupNvfp4 {
+                out_f32: sb + scratch::RES,
+                tok_ids: sb + scratch::SCALAR_DRAFT_IDS,
+                w_data: wb + hdr.embed_data_off,
+                w_scales: wb + hdr.embed_scale_off,
+                batch_ptr: b16_ptr,
+                w_s2: hdr.embed_s2,
+                apply_norm: 1,
+                hidden_size: HIDDEN_SIZE as u32,
+                vocab_size: VOCAB_SIZE as u32,
+            },
+            true,
+        )?;
+        self.record_target_layers(hdr, BodyKind::Verify16, DF_BLOCK_SIZE as u32, b16_ptr, pos_ptr, true)?;
+        self.record_lm_head_sample(hdr, b16_ptr, DF_BLOCK_SIZE as u32, false)?;
+
+        // 5. On-GPU accept check + chained DFlash-2 KV ring commit for accepted tokens!
+        self.push_k(
+            GlKernelId::DfCheckAccept,
+            [1, 1, 1],
+            [32, 1, 1],
+            &PGlDfCheckAccept {
+                draft_ids: sb + scratch::SCALAR_DRAFT_IDS,
+                target_out_tok: sb + scratch::SCALAR_OUT_TOK,
+                pos_ptr: sb + scratch::SCALAR_POS,
+                accept_out: sb + scratch::SCALAR_DF_ACCEPT,
+                anchor_out: sb + scratch::SCALAR_DF_ANCHOR,
+                commit_b_out: sb + scratch::SCALAR_DF_COMMIT_B,
+                commit_pos_out: sb + scratch::SCALAR_DF_COMMIT_POS,
+                ctx_len_inout: sb + scratch::SCALAR_DF_CTX_LEN,
+                block_size: DF_BLOCK_SIZE as u32,
+                _pad: 0,
+            },
+            true,
+        )?;
+        self.record_df_commit_ops(
+            hdr,
+            sb + scratch::SCALAR_DF_COMMIT_B,
+            sb + scratch::SCALAR_DF_COMMIT_POS,
+            DF_BLOCK_SIZE as u32,
+            false,
+        )?;
+
+        self.end_pdl_slice(start)
+    }
+
+    pub fn finalize_graph(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+    ) -> Result<usize, ExecError> {
+        let hdr = self.header.ok_or(ExecError::MissingStaticInfo)?;
+        let sb = self.scratch_va;
+        let b_ptr = sb + scratch::SCALAR_BATCH;
+        let pos_ptr = sb + scratch::SCALAR_POS;
+        self.recorded_qmds = 0;
+
+        // 1. Solo B=1 decode (with sampling)
+        {
+            let start = self.begin_pdl_slice();
+            self.push_k(
+                GlKernelId::Bf16ToF32Norm,
+                [1, 1, 1],
+                [256, 1, 1],
+                &PGlBf16ToF32Norm {
+                    out_f32: sb + scratch::RES,
+                    in_bf16: sb + scratch::EMBED_BF16,
+                    batch_ptr: b_ptr,
+                    apply_norm: 1,
+                    hidden_size: HIDDEN_SIZE as u32,
+                },
+                true,
+            )?;
+            self.record_target_layers(hdr, BodyKind::Decode1, 1, b_ptr, pos_ptr, self.df_enabled)?;
+            self.record_lm_head_sample(hdr, b_ptr, 1, false)?;
+            self.g_decode1 = self.end_pdl_slice(start)?;
+        }
+
+        // 2. Solo B=1 no-sample (prefill single token)
+        {
+            let start = self.begin_pdl_slice();
+            self.push_k(
+                GlKernelId::Bf16ToF32Norm,
+                [1, 1, 1],
+                [256, 1, 1],
+                &PGlBf16ToF32Norm {
+                    out_f32: sb + scratch::RES,
+                    in_bf16: sb + scratch::EMBED_BF16,
+                    batch_ptr: b_ptr,
+                    apply_norm: 1,
+                    hidden_size: HIDDEN_SIZE as u32,
+                },
+                true,
+            )?;
+            self.record_target_layers(hdr, BodyKind::Decode1, 1, b_ptr, pos_ptr, self.df_enabled)?;
+            self.g_decode1_nosample = self.end_pdl_slice(start)?;
+        }
+
+        // 3. Host-draft verify (B <= 16)
+        {
+            let start = self.begin_pdl_slice();
+            self.push_k(
+                GlKernelId::Bf16ToF32Norm,
+                [16, 1, 1],
+                [256, 1, 1],
+                &PGlBf16ToF32Norm {
+                    out_f32: sb + scratch::RES,
+                    in_bf16: sb + scratch::EMBED_BF16,
+                    batch_ptr: b_ptr,
+                    apply_norm: 1,
+                    hidden_size: HIDDEN_SIZE as u32,
+                },
+                true,
+            )?;
+            self.record_target_layers(hdr, BodyKind::Verify16, 16, b_ptr, pos_ptr, self.df_enabled)?;
+            self.record_lm_head_sample(hdr, b_ptr, 16, false)?;
+            self.g_verify16 = self.end_pdl_slice(start)?;
+        }
+
+        // 4. Prefill (B <= 512, no sample + sample)
+        {
+            let start = self.begin_pdl_slice();
+            self.push_k(
+                GlKernelId::Bf16ToF32Norm,
+                [GL_MAX_BATCH as u32, 1, 1],
+                [256, 1, 1],
+                &PGlBf16ToF32Norm {
+                    out_f32: sb + scratch::RES,
+                    in_bf16: sb + scratch::EMBED_BF16,
+                    batch_ptr: b_ptr,
+                    apply_norm: 1,
+                    hidden_size: HIDDEN_SIZE as u32,
+                },
+                true,
+            )?;
+            self.record_target_layers(
+                hdr,
+                BodyKind::Prefill,
+                GL_MAX_BATCH as u32,
+                b_ptr,
+                pos_ptr,
+                self.df_enabled,
+            )?;
+            self.g_prefill_nosample = self.end_pdl_slice(start)?;
+        }
+        {
+            let start = self.begin_pdl_slice();
+            self.push_k(
+                GlKernelId::Bf16ToF32Norm,
+                [GL_MAX_BATCH as u32, 1, 1],
+                [256, 1, 1],
+                &PGlBf16ToF32Norm {
+                    out_f32: sb + scratch::RES,
+                    in_bf16: sb + scratch::EMBED_BF16,
+                    batch_ptr: b_ptr,
+                    apply_norm: 1,
+                    hidden_size: HIDDEN_SIZE as u32,
+                },
+                true,
+            )?;
+            self.record_target_layers(
+                hdr,
+                BodyKind::Prefill,
+                GL_MAX_BATCH as u32,
+                b_ptr,
+                pos_ptr,
+                self.df_enabled,
+            )?;
+            self.record_lm_head_sample(hdr, b_ptr, 1, false)?;
+            self.g_prefill_sample = self.end_pdl_slice(start)?;
+        }
+
+        // 5. Continuous multi-batch decode (L <= 8)
+        {
+            let start = self.begin_pdl_slice();
+            self.push_k(
+                GlKernelId::Bf16ToF32Norm,
+                [MAX_BATCH_SLOTS as u32, 1, 1],
+                [256, 1, 1],
+                &PGlBf16ToF32Norm {
+                    out_f32: sb + scratch::RES,
+                    in_bf16: sb + scratch::EMBED_BF16,
+                    batch_ptr: b_ptr,
+                    apply_norm: 1,
+                    hidden_size: HIDDEN_SIZE as u32,
+                },
+                true,
+            )?;
+            self.record_target_layers(
+                hdr,
+                BodyKind::MultiBatch,
+                MAX_BATCH_SLOTS as u32,
+                b_ptr,
+                pos_ptr,
+                false,
+            )?;
+            self.record_lm_head_sample(hdr, b_ptr, MAX_BATCH_SLOTS as u32, true)?;
+            self.g_mb_decode = self.end_pdl_slice(start)?;
+        }
+
+        // 6. DFlash-2 standalone context commit graphs + fused B=16 spec graph
+        if self.df_enabled {
+            let s1 = self.begin_pdl_slice();
+            self.record_df_commit_ops(
+                hdr,
+                sb + scratch::SCALAR_DF_COMMIT_B,
+                sb + scratch::SCALAR_DF_COMMIT_POS,
+                16,
+                false,
+            )?;
+            self.g_df_commit_b16 = self.end_pdl_slice(s1)?;
+
+            let s2 = self.begin_pdl_slice();
+            self.record_df_commit_ops(
+                hdr,
+                sb + scratch::SCALAR_DF_COMMIT_B,
+                sb + scratch::SCALAR_DF_COMMIT_POS,
+                GL_MAX_BATCH as u32,
+                true,
+            )?;
+            self.g_df_commit_pf = self.end_pdl_slice(s2)?;
+
+            self.g_df16_spec = self.record_df16_spec_graph(hdr)?;
+        }
+
+        self.rt.sync_graphs_to_vram(bar0, bar1)?;
+        kprintln!(
+            "[gl]   finalize_graph OK: {} QMDs compiled (dflash2={})",
+            self.recorded_qmds,
+            self.df_enabled
+        );
+        Ok(self.recorded_qmds)
+    }
+
+    // -----------------------------------------------------------------------
+    // Runtime execution
+    // -----------------------------------------------------------------------
+
+    fn upload_single_scalars(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot_id: usize,
+        pos: u32,
+        batch: u32,
+        sample_cnt: u32,
+    ) -> Result<(), ExecError> {
+        let s = self.active_slots[slot_id];
+        let mut buf = [0u8; 100];
+        buf[0..4].copy_from_slice(&pos.to_le_bytes());
+        buf[4..8].copy_from_slice(&batch.to_le_bytes());
+        buf[8..12].copy_from_slice(&s.inv_temp.to_le_bytes());
+        buf[16..24].copy_from_slice(&s.rng_seed.to_le_bytes());
+        buf[88..92].copy_from_slice(&sample_cnt.to_le_bytes());
+        buf[92..96].copy_from_slice(&(slot_id as u32).to_le_bytes());
+        buf[96..100].copy_from_slice(&pos.to_le_bytes()); // SCALAR_DF_CTX_LEN
+        self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &buf)
+    }
+
+    fn run_df_commit(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        commit_pos: u32,
+        commit_b: u32,
+    ) -> Result<u64, ExecError> {
+        if !self.df_enabled || commit_b == 0 {
+            return Ok(0);
+        }
+        let mut buf = [0u8; 8];
+        buf[0..4].copy_from_slice(&commit_b.to_le_bytes());
+        buf[4..8].copy_from_slice(&commit_pos.to_le_bytes());
+        self.rt.upload_vram_dma(
+            bar0,
+            bar1,
+            self.scratch_va + scratch::SCALAR_DF_COMMIT_B,
+            &buf,
+        )?;
+        let g = if commit_b <= 16 {
+            self.g_df_commit_b16
+        } else {
+            self.g_df_commit_pf
+        };
+        let dt = self.rt.submit_slices_and_wait(bar0, bar1, &[g], 2_000_000_000)?;
+        let new_ctx = commit_pos + commit_b;
+        self.rt.upload_vram_dma(
+            bar0,
+            bar1,
+            self.scratch_va + scratch::SCALAR_DF_CTX_LEN,
+            &new_ctx.to_le_bytes(),
+        )?;
+        Ok(dt)
+    }
+
+    pub fn reset_session(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        temp: f32,
+        seed: u64,
+        req_loop_depth: u32,
+    ) -> Result<(), ExecError> {
+        self.reset_active_slot(bar0, bar1, 0, temp, seed, req_loop_depth)
+    }
+
+    pub fn reset_active_slot(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot_id: u32,
+        temp: f32,
+        seed: u64,
+        _req_loop_depth: u32,
+    ) -> Result<(), ExecError> {
+        let sid = (slot_id as usize).min(self.num_active_slots.saturating_sub(1));
+        self.active_slots[sid] = GlActiveSlot {
+            pos: 0,
+            inv_temp: if temp > 1e-6 { 1.0 / temp } else { 0.0 },
+            rng_seed: if seed == 0 { 1 } else { seed },
+            df_synced: true,
+        };
+        if sid == 0 {
+            self.rt.upload_vram_dma(
+                bar0,
+                bar1,
+                self.scratch_va + scratch::SCALAR_DF_CTX_LEN,
+                &0u32.to_le_bytes(),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn step_tokens(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        pairs_bytes: &[u8],
+        token_count: u32,
+        want_sample: bool,
+    ) -> Result<(u32, u64), ExecError> {
+        self.step_slot_prefill(bar0, bar1, 0, pairs_bytes, token_count, want_sample)
+    }
+
+    pub fn step_slot_prefill(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot_id: u32,
+        pairs_bytes: &[u8],
+        token_count: u32,
+        want_sample: bool,
+    ) -> Result<(u32, u64), ExecError> {
+        let sid = (slot_id as usize).min(self.num_active_slots.saturating_sub(1));
+        let n = token_count as usize;
+        if n == 0 || n > GL_MAX_BATCH {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let pos = self.active_slots[sid].pos;
+        if pos + token_count > self.max_seq_len {
+            return Err(ExecError::MissingStaticInfo);
+        }
+
+        self.rt.upload_vram_dma(
+            bar0,
+            bar1,
+            self.scratch_va + scratch::EMBED_BF16,
+            &pairs_bytes[..n * self.embed_bytes()],
+        )?;
+        self.upload_single_scalars(bar0, bar1, sid, pos, token_count, u32::from(want_sample))?;
+
+        let g = if token_count == 1 {
+            if want_sample {
+                self.g_decode1
+            } else {
+                self.g_decode1_nosample
+            }
+        } else if want_sample {
+            self.g_prefill_sample
+        } else {
+            self.g_prefill_nosample
+        };
+        let mut dt = self.rt.submit_slices_and_wait(bar0, bar1, &[g], 3_000_000_000)?;
+        self.active_slots[sid].pos = pos + token_count;
+        self.active_slots[sid].rng_seed = self.active_slots[sid].rng_seed.wrapping_add(1);
+
+        if sid == 0 && self.df_enabled {
+            dt += self.run_df_commit(bar0, bar1, pos, token_count)?;
+            self.active_slots[0].df_synced = true;
+        }
+
+        let tok = if want_sample {
+            let mut out = [0u8; 4];
+            self.rt.download_vram_dma(
+                bar0,
+                bar1,
+                self.scratch_va + scratch::SCALAR_OUT_TOK,
+                &mut out,
+            )?;
+            u32::from_le_bytes(out)
+        } else {
+            0
+        };
+        Ok((tok, dt))
+    }
+
+    pub fn stage_pf_pairs(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        tok_off: u32,
+        tok_count: u32,
+        pairs_bytes: &[u8],
+    ) -> Result<(), ExecError> {
+        let eb = self.embed_bytes();
+        let off = (tok_off as u64) * (eb as u64);
+        let len = (tok_count as usize) * eb;
+        if (tok_off as usize) + (tok_count as usize) > GL_MAX_BATCH || pairs_bytes.len() < len {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        self.rt.upload_vram_dma(
+            bar0,
+            bar1,
+            self.scratch_va + scratch::EMBED_BF16 + off,
+            &pairs_bytes[..len],
+        )
+    }
+
+    pub fn exec_pf_large(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        tok_count: u32,
+        skip_df_commit: bool,
+        slot_id: u32,
+    ) -> Result<u64, ExecError> {
+        let sid = (slot_id as usize).min(self.num_active_slots.saturating_sub(1));
+        if tok_count == 0 || (tok_count as usize) > GL_MAX_BATCH {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let pos = self.active_slots[sid].pos;
+        if pos + tok_count > self.max_seq_len {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        self.upload_single_scalars(bar0, bar1, sid, pos, tok_count, 0)?;
+        let mut dt = self
+            .rt
+            .submit_slices_and_wait(bar0, bar1, &[self.g_prefill_nosample], 3_000_000_000)?;
+        self.active_slots[sid].pos = pos + tok_count;
+        if sid == 0 && self.df_enabled && !skip_df_commit {
+            dt += self.run_df_commit(bar0, bar1, pos, tok_count)?;
+            self.active_slots[0].df_synced = true;
+        }
+        Ok(dt)
+    }
+
+    /// Single-RPC, single-GPU-submit fused DFlash-2 (`block_size=16`) draft + target verify +
+    /// accept + chained KV ring commit on slot 0. Zero host embedding lookups!
+    pub fn step_gl_df16(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        anchor_tok: u32,
+    ) -> Result<(u32, [u32; 16], u64), ExecError> {
+        if !self.df_enabled {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let pos = self.active_slots[0].pos;
+        if pos + (DF_BLOCK_SIZE as u32) > self.max_seq_len {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let s0 = self.active_slots[0];
+        let mut buf = [0u8; 108];
+        buf[0..4].copy_from_slice(&pos.to_le_bytes());
+        buf[4..8].copy_from_slice(&(DF_BLOCK_SIZE as u32).to_le_bytes());
+        buf[8..12].copy_from_slice(&s0.inv_temp.to_le_bytes());
+        buf[16..24].copy_from_slice(&s0.rng_seed.to_le_bytes());
+        buf[88..92].copy_from_slice(&(DF_BLOCK_SIZE as u32).to_le_bytes()); // SCALAR_SAMPLE_CNT
+        buf[92..96].copy_from_slice(&0u32.to_le_bytes()); // SCALAR_ACTIVE_SLOT
+        buf[96..100].copy_from_slice(&pos.to_le_bytes()); // SCALAR_DF_CTX_LEN
+        buf[104..108].copy_from_slice(&anchor_tok.to_le_bytes()); // SCALAR_DF_ANCHOR
+        self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &buf)?;
+
+        let dt = self.rt.submit_slices_and_wait(bar0, bar1, &[self.g_df16_spec], 3_000_000_000)?;
+
+        let mut res = [0u8; 104];
+        self.rt.download_vram_dma(
+            bar0,
+            bar1,
+            self.scratch_va + scratch::SCALAR_OUT_TOK,
+            &mut res[..80],
+        )?;
+        let mut out_toks = [0u32; 16];
+        for i in 0..16 {
+            out_toks[i] = u32::from_le_bytes(res[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        let accept = u32::from_le_bytes(res[76..80].try_into().unwrap()).clamp(1, 16);
+        self.active_slots[0].pos = pos + accept;
+        self.active_slots[0].rng_seed = self.active_slots[0].rng_seed.wrapping_add(16);
+        Ok((accept, out_toks, dt))
+    }
+
+    pub fn step_verify(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        pairs_bytes: &[u8],
+        batch: u32,
+        draft_ids: &[u32; 15],
+    ) -> Result<(u32, [u32; 16], [u32; 26], u64), ExecError> {
+        let b = (batch as usize).clamp(1, 16);
+        let pos = self.active_slots[0].pos;
+        if pos + (b as u32) > self.max_seq_len {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        self.rt.upload_vram_dma(
+            bar0,
+            bar1,
+            self.scratch_va + scratch::EMBED_BF16,
+            &pairs_bytes[..b * self.embed_bytes()],
+        )?;
+        self.upload_single_scalars(bar0, bar1, 0, pos, b as u32, b as u32)?;
+        let mut dt = self.rt.submit_slices_and_wait(bar0, bar1, &[self.g_verify16], 3_000_000_000)?;
+
+        let mut raw = [0u8; 64];
+        self.rt.download_vram_dma(
+            bar0,
+            bar1,
+            self.scratch_va + scratch::SCALAR_OUT_TOK,
+            &mut raw,
+        )?;
+        let mut target_toks = [0u32; 16];
+        for i in 0..b {
+            target_toks[i] = u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        let mut accept = 1usize;
+        for i in 0..b.saturating_sub(1) {
+            if target_toks[i] == draft_ids[i] {
+                accept += 1;
+            } else {
+                break;
+            }
+        }
+        self.active_slots[0].pos = pos + (accept as u32);
+        self.active_slots[0].rng_seed = self.active_slots[0].rng_seed.wrapping_add(b as u64);
+        if self.df_enabled {
+            dt += self.run_df_commit(bar0, bar1, pos, accept as u32)?;
+        }
+        Ok((accept as u32, target_toks, [0u32; 26], dt))
+    }
+
+    pub fn step_multi_batch(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        pairs_bytes: &[u8],
+        lane_slots: &[u32],
+        _use_t1: bool,
+    ) -> Result<([u32; MAX_BATCH_SLOTS], u64), ExecError> {
+        let l = lane_slots.len();
+        if l == 0 || l > MAX_BATCH_SLOTS {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let eb = self.embed_bytes();
+        self.rt.upload_vram_dma(
+            bar0,
+            bar1,
+            self.scratch_va + scratch::EMBED_BF16,
+            &pairs_bytes[..l * eb],
+        )?;
+
+        let mut s_ids = [0u32; 16];
+        let mut s_pos = [0u32; 16];
+        let mut s_invt = [0f32; 16];
+        let mut s_seed = [0u64; 16];
+        for (i, &sid_u) in lane_slots.iter().enumerate() {
+            let sid = (sid_u as usize).min(self.num_active_slots.saturating_sub(1));
+            s_ids[i] = sid as u32;
+            s_pos[i] = self.active_slots[sid].pos;
+            s_invt[i] = self.active_slots[sid].inv_temp;
+            s_seed[i] = self.active_slots[sid].rng_seed;
+        }
+
+        self.rt.upload_vram_dma(
+            bar0,
+            bar1,
+            self.scratch_va + scratch::SCALAR_BATCH,
+            &(l as u32).to_le_bytes(),
+        )?;
+        let mut meta = [0u8; 320]; // 128..448
+        for i in 0..16 {
+            meta[i * 4..i * 4 + 4].copy_from_slice(&s_ids[i].to_le_bytes());
+            meta[64 + i * 4..64 + i * 4 + 4].copy_from_slice(&s_pos[i].to_le_bytes());
+            meta[128 + i * 4..128 + i * 4 + 4].copy_from_slice(&s_invt[i].to_le_bytes());
+            meta[192 + i * 8..192 + i * 8 + 8].copy_from_slice(&s_seed[i].to_le_bytes());
+        }
+        self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_SLOT_IDS, &meta)?;
+
+        let dt = self.rt.submit_slices_and_wait(bar0, bar1, &[self.g_mb_decode], 3_000_000_000)?;
+        let mut raw = [0u8; MAX_BATCH_SLOTS * 4];
+        self.rt.download_vram_dma(
+            bar0,
+            bar1,
+            self.scratch_va + scratch::SCALAR_OUT_TOK,
+            &mut raw,
+        )?;
+        let mut out = [0u32; MAX_BATCH_SLOTS];
+        for (i, &sid_u) in lane_slots.iter().enumerate() {
+            out[i] = u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
+            let sid = (sid_u as usize).min(self.num_active_slots.saturating_sub(1));
+            self.active_slots[sid].pos += 1;
+            self.active_slots[sid].rng_seed = self.active_slots[sid].rng_seed.wrapping_add(1);
+        }
+        Ok((out, dt))
+    }
+
+    // -----------------------------------------------------------------------
+    // Prefix cache save / restore (fast on-GPU DMA copy)
+    // -----------------------------------------------------------------------
+
+    pub fn cache_info(&self) -> (u32, u32, u32, u32, u32, u32, u32) {
+        (
+            self.num_prefix_slots as u32,
+            self.max_seq_len,
+            GLOBAL_TOK_KV_BYTES as u32,
+            self.max_seq_len,
+            self.num_active_slots as u32,
+            GL_MAX_BATCH as u32,
+            self.max_seq_len,
+        )
+    }
+
+    pub fn save_prefix_slot_from_active(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot_id: u32,
+        active_slot_id: u32,
+    ) -> Result<(u32, u64), ExecError> {
+        let ps = slot_id as usize;
+        let asid = active_slot_id as usize;
+        if ps >= self.num_prefix_slots || asid >= self.num_active_slots {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let pos = self.active_slots[asid].pos;
+        let dst_swa = self.prefix_slots[ps].swa_va;
+        let dst_glb = self.prefix_slots[ps].global_va;
+        let dst_df = self.prefix_slots[ps].df_ring_va;
+        let src_swa = self.swa_slots_va + (asid as u64) * SWA_SLOT_KV_BYTES;
+        let src_glb = self.global_slots_va + (asid as u64) * self.global_slot_bytes;
+
+        let t0 = chaos::time::now_ns();
+        let mut ops = [(0u64, 0u64, 0u64); 16];
+        let mut n_ops = 0usize;
+        ops[n_ops] = (dst_swa, src_swa, SWA_SLOT_KV_BYTES);
+        n_ops += 1;
+        let used_layer_bytes = ((pos as u64) * (KV_ROW_BYTES as u64)).min(self.global_layer_bytes);
+        if used_layer_bytes > 0 {
+            for g in 0..NUM_GLOBAL_LAYERS {
+                let loff = (g as u64) * self.global_layer_bytes;
+                ops[n_ops] = (dst_glb + loff, src_glb + loff, used_layer_bytes);
+                n_ops += 1;
+            }
+        }
+        if self.df_enabled && asid == 0 && dst_df != 0 {
+            ops[n_ops] = (dst_df, self.df_ring_va, DF_RING_SLOT_BYTES);
+            n_ops += 1;
+        }
+        self.rt.copy_vram_dma_batch(bar0, bar1, &ops[..n_ops])?;
+        self.prefix_slots[ps].saved_pos = pos;
+        self.prefix_slots[ps].valid = true;
+        Ok((pos, chaos::time::now_ns().saturating_sub(t0)))
+    }
+
+    pub fn restore_prefix_slot(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot_id: u32,
+        temp: f32,
+        seed: u64,
+        req_loop_depth: u32,
+    ) -> Result<(u32, u64), ExecError> {
+        self.restore_prefix_to_slot(bar0, bar1, 0, slot_id, temp, seed, req_loop_depth)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore_prefix_to_slot(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        active_slot_id: u32,
+        cache_slot_id: u32,
+        temp: f32,
+        seed: u64,
+        _req_loop_depth: u32,
+    ) -> Result<(u32, u64), ExecError> {
+        let ps = cache_slot_id as usize;
+        let asid = active_slot_id as usize;
+        if ps >= self.num_prefix_slots || asid >= self.num_active_slots || !self.prefix_slots[ps].valid {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let pos = self.prefix_slots[ps].saved_pos;
+        let src_swa = self.prefix_slots[ps].swa_va;
+        let src_glb = self.prefix_slots[ps].global_va;
+        let src_df = self.prefix_slots[ps].df_ring_va;
+        let dst_swa = self.swa_slots_va + (asid as u64) * SWA_SLOT_KV_BYTES;
+        let dst_glb = self.global_slots_va + (asid as u64) * self.global_slot_bytes;
+
+        let t0 = chaos::time::now_ns();
+        let mut ops = [(0u64, 0u64, 0u64); 16];
+        let mut n_ops = 0usize;
+        ops[n_ops] = (dst_swa, src_swa, SWA_SLOT_KV_BYTES);
+        n_ops += 1;
+        let used_layer_bytes = ((pos as u64) * (KV_ROW_BYTES as u64)).min(self.global_layer_bytes);
+        if used_layer_bytes > 0 {
+            for g in 0..NUM_GLOBAL_LAYERS {
+                let loff = (g as u64) * self.global_layer_bytes;
+                ops[n_ops] = (dst_glb + loff, src_glb + loff, used_layer_bytes);
+                n_ops += 1;
+            }
+        }
+        if self.df_enabled && asid == 0 && src_df != 0 {
+            ops[n_ops] = (self.df_ring_va, src_df, DF_RING_SLOT_BYTES);
+            n_ops += 1;
+        }
+        self.rt.copy_vram_dma_batch(bar0, bar1, &ops[..n_ops])?;
+        if self.df_enabled && asid == 0 && src_df != 0 {
+            self.rt.upload_vram_dma(
+                bar0,
+                bar1,
+                self.scratch_va + scratch::SCALAR_DF_CTX_LEN,
+                &pos.to_le_bytes(),
+            )?;
+        }
+        self.active_slots[asid] = GlActiveSlot {
+            pos,
+            inv_temp: if temp > 1e-6 { 1.0 / temp } else { 0.0 },
+            rng_seed: if seed == 0 { 1 } else { seed },
+            df_synced: asid == 0,
+        };
+        Ok((pos, chaos::time::now_ns().saturating_sub(t0)))
+    }
+
+    pub fn evict_prefix_slot(&mut self, slot_id: u32) -> Result<u32, ExecError> {
+        let ps = slot_id as usize;
+        if ps >= self.num_prefix_slots {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let was = u32::from(self.prefix_slots[ps].valid);
+        self.prefix_slots[ps].valid = false;
+        self.prefix_slots[ps].saved_pos = 0;
+        Ok(was)
+    }
+
+    pub fn export_prefix_meta(&self, _slot_id: u32) -> Result<(u32, bool, u64), ExecError> {
+        Err(ExecError::MissingStaticInfo)
+    }
+
+    pub fn export_prefix_chunk(
+        &mut self,
+        _bar0: &MmioRegion,
+        _bar1: Option<&MmioRegion>,
+        _slot_id: u32,
+        _byte_offset: u64,
+        _dst_buf: &mut [u8],
+    ) -> Result<(u32, u64), ExecError> {
+        Err(ExecError::MissingStaticInfo)
+    }
+
+    pub fn import_prefix_begin(
+        &mut self,
+        _slot_id: u32,
+        _saved_pos: u32,
+        _use_t1: bool,
+    ) -> Result<(u64, u32), ExecError> {
+        Err(ExecError::MissingStaticInfo)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn import_prefix_chunk(
+        &mut self,
+        _bar0: &MmioRegion,
+        _bar1: Option<&MmioRegion>,
+        _slot_id: u32,
+        _byte_offset: u64,
+        _src_buf: &[u8],
+        _is_final: bool,
+    ) -> Result<(u32, u64), ExecError> {
+        Err(ExecError::MissingStaticInfo)
+    }
+
+    pub fn shutdown(self, bar0: &MmioRegion, session: &mut chaos::gb202::gsp::GspSession) {
+        self.rt.shutdown(bar0, session);
+    }
+}
+
+#[allow(dead_code)]
+const _UNUSED_CONSTS: (usize, f32, u64) = (HEAD_DIM, ROPE_THETA, GLOBAL_TOK_KV_BYTES);
+#[allow(dead_code)]
+const _UNUSED_KV_COPY: usize = size_of::<PGlKvCopy>();
