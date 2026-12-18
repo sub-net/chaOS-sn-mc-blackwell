@@ -21,8 +21,8 @@ pub const FLAG_I8_LM_HEAD: u32 = 1 << 1;
 pub const FLAG_NATIVE_MXFP8: u32 = 1 << 2;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
-pub const KERNEL_VERSION: u32 = 9;
-pub const NUM_KERNELS: usize = 65;
+pub const KERNEL_VERSION: u32 = 10;
+pub const NUM_KERNELS: usize = 67;
 
 pub const HIDDEN_SIZE: usize = 3072;
 pub const VOCAB_SIZE: usize = 262_144;
@@ -84,6 +84,10 @@ pub const GDP_STATE_S_OFF: u64 = GDP_CONV_V_OFF + GDP_CONV_V_BYTES;
 pub const GDP_STATE_S_BYTES: u64 = (24 * 64 * 128 * 4) as u64; // 786,432
 pub const GDP_LAYER_STATE_BYTES: u64 = 991_232; // round_up_4k(989,184)
 pub const GDP_TOTAL_STATE_BYTES: u64 = (NUM_GDP_LAYERS as u64) * GDP_LAYER_STATE_BYTES; // 31,719,424 B
+/// FP8 E4M3 compressed GDP prefix state per layer: exact FP32 conv hist (202,752 B)
+/// + FP8 E4M3 S[24,64,128] (196,608 B) + FP32 row scales (6,144 B) = 405,504 B (exact 4 KiB multiple!).
+pub const GDP_PREFIX_LAYER_BYTES: u64 = 405_504;
+pub const GDP_PREFIX_TOTAL_BYTES: u64 = (NUM_GDP_LAYERS as u64) * GDP_PREFIX_LAYER_BYTES; // 12,976,128 B (~12.38 MiB)
 
 pub const MIXER_GDP: u32 = 0;
 pub const MIXER_DSA: u32 = 1;
@@ -337,6 +341,8 @@ pub enum NcKernelId {
     MtpStepCtrl = 62,
     MtpCheckAccept = 63,
     GdpRollback = 64,
+    GdpStatePackFp8 = 65,
+    GdpStateUnpackFp8 = 66,
 }
 
 impl NcKernelId {
@@ -354,6 +360,8 @@ impl NcKernelId {
                 | Self::QuantBf16ToMxfp4
                 | Self::MoeMxfp4UpDecode
                 | Self::MoeMxfp4DownDecode
+                | Self::GdpStatePackFp8
+                | Self::GdpStateUnpackFp8
         )
     }
 }
@@ -387,6 +395,8 @@ pub mod scratch {
     pub const SCALAR_DRAFT_IDS: u64 = SCALARS + 432;   // u32[4]  (432..448: [anchor, d0, d1, d2])
     pub const SCALAR_ACCEPT: u64 = SCALARS + 448;      // u32     (448..452: accepted count 1..=4)
     pub const SCALAR_NEED_ROLLBACK: u64 = SCALARS + 452; // u32   (452..456: snap_idx 0..3 or 0xFFFFFFFF)
+    pub const SCALAR_GDP_PACK_DST: u64 = SCALARS + 456; // u64    (456..464: indirect dst VA for FP8 pack/unpack)
+    pub const SCALAR_GDP_PACK_SRC: u64 = SCALARS + 464; // u64    (464..472: indirect src VA for FP8 pack/unpack)
 
     pub const EMBED_BF16: u64 = 0x0001_0000;        // 768 KiB [128, 3072] BF16
     pub const MTP_EMBED_IN: u64 = 0x000D_0000;      // 6 KiB   [1, 3072] BF16 (MTP single-step input)
@@ -1178,6 +1188,13 @@ pub struct PNcGdpRollback {
     pub stride_bytes: u64,
     pub n_u4: u32,
     pub mode: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcGdpStatePack {
+    pub dst_va_ptr: u64,
+    pub src_va_ptr: u64,
 }
 
 #[cfg(test)]

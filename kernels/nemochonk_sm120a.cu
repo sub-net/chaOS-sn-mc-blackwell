@@ -1098,6 +1098,67 @@ __device__ __forceinline__ void nc_convolve_head(
     }
 }
 
+template <int N, int D>
+__device__ __forceinline__ void nc_convolve_head_seq(
+    int head, int lane, float* qkvgbd, int col_off, float* hist_base, const float* taps,
+    uint32_t B, bool do_decay, float neg_exp_a, float dtb, bool do_beta, int head_idx
+) {
+    constexpr int J = D / 32;
+    float4 t_reg[J];
+    float ha[J], hb[J], hc[J];
+    float* h0 = hist_base;
+    float* h1 = hist_base + N;
+    float* h2 = hist_base + 2 * N;
+#pragma unroll
+    for (int j = 0; j < J; ++j) {
+        const int i = head * D + lane + j * 32;
+        t_reg[j] = __ldg(reinterpret_cast<const float4*>(taps) + i);
+        ha[j] = h0[i];
+        hb[j] = h1[i];
+        hc[j] = h2[i];
+    }
+
+#pragma unroll 1
+    for (uint32_t r = 0u; r < B; ++r) {
+        float* row = qkvgbd + (size_t)r * NC_GDP_QKVGBD;
+        float* input = row + col_off;
+        float x[J];
+        float ss = 0.0f;
+#pragma unroll
+        for (int j = 0; j < J; ++j) {
+            const int i = head * D + lane + j * 32;
+            const float d = input[i];
+            const float4 t = t_reg[j];
+            const float f = fmaf(t.w, d, fmaf(t.z, hc[j], fmaf(t.y, hb[j], t.x * ha[j])));
+            ha[j] = hb[j];
+            hb[j] = hc[j];
+            hc[j] = d;
+            x[j] = f * nc_sigmoid(f);
+            ss = fmaf(x[j], x[j], ss);
+        }
+        const float norm = (D == 128) ? rsqrtf(nc_warp_sum(ss) + 1.0e-6f) : 1.0f;
+#pragma unroll
+        for (int j = 0; j < J; ++j) {
+            input[head * D + lane + j * 32] = x[j] * norm;
+        }
+        if (do_decay && lane == 0) {
+            const float dt = row[18504 + head_idx] + dtb;
+            const float sp = (dt > 20.0f) ? dt : log1pf(__expf(dt));
+            row[18504 + head_idx] = __expf(neg_exp_a * sp);
+        } else if (do_beta && lane == 0) {
+            row[18432 + head_idx] = nc_sigmoid(row[18432 + head_idx]);
+        }
+    }
+
+#pragma unroll
+    for (int j = 0; j < J; ++j) {
+        const int i = head * D + lane + j * 32;
+        h0[i] = ha[j];
+        h1[i] = hb[j];
+        h2[i] = hc[j];
+    }
+}
+
 extern "C" __global__ void k_nc_gdp_conv_silu(
     float* __restrict__ qkvgbd,
     const float* __restrict__ conv_q_w,
@@ -1115,36 +1176,30 @@ extern "C" __global__ void k_nc_gdp_conv_silu(
     const int lane = (int)(threadIdx.x & 31u);
     if (head >= 168) return;
     const uint32_t B = *batch_ptr;
+    if (B == 0u) return;
     uint8_t* sb = state_base + (uint64_t)(*active_slot_ptr) * slot_stride;
     float* hist_q = reinterpret_cast<float*>(sb + NC_GDP_CONV_Q_OFF);
     float* hist_k = reinterpret_cast<float*>(sb + NC_GDP_CONV_K_OFF);
     float* hist_v = reinterpret_cast<float*>(sb + NC_GDP_CONV_V_OFF);
 
-    for (uint32_t r = 0; r < B; ++r) {
-        float* row = qkvgbd + (size_t)r * NC_GDP_QKVGBD;
-        if (head < 24) {
-            nc_convolve_head<3072, 128>(head, lane, row + 0, hist_q, conv_q_w);
-            if (lane == 0) {
-                const float dt = row[18504 + head] + dt_bias[head];
-                const float sp = (dt > 20.0f) ? dt : log1pf(__expf(dt));
-                row[18504 + head] = __expf(-__expf(a_log[head]) * sp);
-            }
-        } else if (head < 96) {
-            const int kh = head - 24;
-            nc_convolve_head<9216, 128>(kh, lane, row + 3072, hist_k, conv_k_w);
-            if (lane == 0) {
-                row[18432 + kh] = nc_sigmoid(row[18432 + kh]);
-            }
-        } else {
-            const int vh = head - 96;
-            nc_convolve_head<4608, 64>(vh, lane, row + 12288, hist_v, conv_v_w);
-        }
+    if (head < 24) {
+        const float neg_exp_a = (lane == 0) ? -__expf(__ldg(a_log + head)) : 0.0f;
+        const float dtb = (lane == 0) ? __ldg(dt_bias + head) : 0.0f;
+        nc_convolve_head_seq<3072, 128>(head, lane, qkvgbd, 0, hist_q, conv_q_w, B, true, neg_exp_a, dtb, false, head);
+    } else if (head < 96) {
+        const int kh = head - 24;
+        nc_convolve_head_seq<9216, 128>(kh, lane, qkvgbd, 3072, hist_k, conv_k_w, B, false, 0.0f, 0.0f, true, kh);
+    } else {
+        const int vh = head - 96;
+        nc_convolve_head_seq<4608, 64>(vh, lane, qkvgbd, 12288, hist_v, conv_v_w, B, false, 0.0f, 0.0f, false, vh);
     }
 }
 
 // ---------------------------------------------------------------------------
 // [11] k_nc_gdp_recur: grid=(8, 24), block=256 (8 warps/CTA = 192 CTAs on 188 SMs!)
-//      Caches q[128] and k[3][128] in shared memory across all 8 warps (`8x` fewer global loads!).
+//      4-token micro-chunked 2-stage cp.async double-buffered recurrence:
+//      17.5 KiB smem -> 4 CTAs/SM, 8x fewer CTA barriers (256 -> 32 for B=128),
+//      full DRAM overlap for q/k/v/gate!
 // ---------------------------------------------------------------------------
 extern "C" __global__ void __launch_bounds__(256, 4) k_nc_gdp_recur(
     float* __restrict__ y,
@@ -1155,11 +1210,12 @@ extern "C" __global__ void __launch_bounds__(256, 4) k_nc_gdp_recur(
     const uint32_t* __restrict__ batch_ptr
 ) {
     nc_pdl_wait();
-    __shared__ float sm_q[128];
-    __shared__ float sm_k[3][128];
-    __shared__ float sm_v[3][8];
-    __shared__ float sm_beta[3];
-    __shared__ float sm_g;
+    __shared__ __align__(16) float sm_q[2][4][128];     // 4,096 B
+    __shared__ __align__(16) float sm_k[2][4][3][128];  // 12,288 B
+    __shared__ __align__(16) float sm_v[2][4][3][8];    // 768 B
+    __shared__ __align__(16) float sm_gt[2][4][8];      // 256 B
+    __shared__ float sm_beta[2][4][3];                  // 96 B
+    __shared__ float sm_g[2][4];                        // 32 B
 
     const int h = (int)blockIdx.y;
     const int vc_base = (int)(blockIdx.x * 8u);
@@ -1168,6 +1224,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) k_nc_gdp_recur(
     const int lane = tid & 31;
     const int vc = vc_base + warp;
     const uint32_t B = *batch_ptr;
+    if (B == 0u) return;
 
     float* s_base = reinterpret_cast<float*>(
         reinterpret_cast<uint8_t*>(state_s) + (uint64_t)(*active_slot_ptr) * slot_stride);
@@ -1176,53 +1233,115 @@ extern "C" __global__ void __launch_bounds__(256, 4) k_nc_gdp_recur(
 #pragma unroll
     for (int i = 0; i < 4; ++i) s[i] = s_row[lane + i * 32];
 
-    for (uint32_t r = 0; r < B; ++r) {
-        const float* row = qkvgbd + (size_t)r * NC_GDP_QKVGBD;
-        // Cooperatively load q[128] (tid 0..127) and k[0..2][128] (256 threads x 2 passes = 512 floats)
-        if (tid < 128) {
-            sm_q[tid] = row[h * 128 + tid];
-            sm_k[0][tid] = row[3072 + (h * 3 + 0) * 128 + tid];
-        } else {
-            const int u = tid - 128;
-            sm_k[1][u] = row[3072 + (h * 3 + 1) * 128 + u];
-            sm_k[2][u] = row[3072 + (h * 3 + 2) * 128 + u];
+    auto issue_chunk = [&](uint32_t stg, uint32_t r_base) {
+#pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            const uint32_t idx = (uint32_t)(pass * 256 + tid); // 0..511
+            const uint32_t t = idx >> 7;                       // 0..3
+            const uint32_t vec = (idx >> 5) & 3u;              // 0=q, 1..3=k0..2
+            const uint32_t f4 = idx & 31u;                     // 0..31
+            const bool pred = (r_base + t) < B;
+            const float* row = qkvgbd + (size_t)(pred ? (r_base + t) : 0u) * NC_GDP_QKVGBD;
+            const float* gptr = (vec == 0u)
+                ? (row + h * 128 + f4 * 4u)
+                : (row + 3072 + (h * 3 + (int)(vec - 1u)) * 128 + f4 * 4u);
+            float* sptr = (vec == 0u)
+                ? &sm_q[stg][t][f4 * 4u]
+                : &sm_k[stg][t][vec - 1u][f4 * 4u];
+            nc_cp_async_ca_16(nc_smem_u32addr(sptr), gptr, pred);
         }
         if (tid < 24) {
-            const int stp = tid >> 3;
-            const int c = tid & 7;
-            sm_v[stp][c] = row[12288 + (h * 3 + stp) * 64 + vc_base + c];
+            const uint32_t t = (uint32_t)tid / 6u;
+            const uint32_t rem = (uint32_t)tid - t * 6u;
+            const uint32_t stp = rem >> 1;
+            const uint32_t h4 = (rem & 1u) << 2;
+            const bool pred = (r_base + t) < B;
+            const float* row = qkvgbd + (size_t)(pred ? (r_base + t) : 0u) * NC_GDP_QKVGBD;
+            nc_cp_async_ca_16(
+                nc_smem_u32addr(&sm_v[stg][t][stp][h4]),
+                row + 12288 + (h * 3 + (int)stp) * 64 + vc_base + h4,
+                pred);
+        } else if (tid < 32) {
+            const uint32_t u = (uint32_t)(tid - 24);
+            const uint32_t t = u >> 1;
+            const uint32_t h4 = (u & 1u) << 2;
+            const bool pred = (r_base + t) < B;
+            const float* row = qkvgbd + (size_t)(pred ? (r_base + t) : 0u) * NC_GDP_QKVGBD;
+            nc_cp_async_ca_16(
+                nc_smem_u32addr(&sm_gt[stg][t][h4]),
+                row + 16896 + h * 64 + vc_base + h4,
+                pred);
         }
-        if (tid < 3) sm_beta[tid] = row[18432 + h * 3 + tid];
-        if (tid == 0) sm_g = row[18504 + h];
-        __syncthreads();
+        nc_cp_async_commit();
+    };
 
-        const float g = sm_g;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) s[i] *= g;
-
-#pragma unroll
-        for (int step = 0; step < 3; ++step) {
-            float kv[4];
-            float pred = 0.0f;
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                kv[i] = sm_k[step][lane + i * 32];
-                pred = fmaf(s[i], kv[i], pred);
+    auto load_scalars = [&](uint32_t stg, uint32_t r_base) {
+        if (tid < 12) {
+            const uint32_t t = (uint32_t)tid / 3u;
+            const uint32_t stp = (uint32_t)tid - t * 3u;
+            if (r_base + t < B) {
+                sm_beta[stg][t][stp] = __ldg(qkvgbd + (size_t)(r_base + t) * NC_GDP_QKVGBD + 18432 + h * 3 + (int)stp);
             }
-            const float delta = (sm_v[step][warp] - nc_warp_sum(pred)) * sm_beta[step];
-#pragma unroll
-            for (int i = 0; i < 4; ++i) s[i] = fmaf(delta, kv[i], s[i]);
+        } else if (tid < 16) {
+            const uint32_t t = (uint32_t)(tid - 12);
+            if (r_base + t < B) {
+                sm_g[stg][t] = __ldg(qkvgbd + (size_t)(r_base + t) * NC_GDP_QKVGBD + 18504 + h);
+            }
+        }
+    };
+
+    const uint32_t n_chunks = (B + 3u) >> 2;
+    issue_chunk(0u, 0u);
+    load_scalars(0u, 0u);
+    nc_cp_async_wait_group<0>();
+    __syncthreads();
+
+#pragma unroll 1
+    for (uint32_t c = 0u; c < n_chunks; ++c) {
+        const uint32_t cur = c & 1u;
+        const uint32_t nxt = cur ^ 1u;
+        const bool has_next = (c + 1u) < n_chunks;
+        if (has_next) {
+            issue_chunk(nxt, (c + 1u) << 2);
         }
 
-        float out_v = 0.0f;
+        const uint32_t r_base = c << 2;
+        const uint32_t cnt = (B - r_base < 4u) ? (B - r_base) : 4u;
+#pragma unroll 1
+        for (uint32_t t = 0u; t < cnt; ++t) {
+            const float g = sm_g[cur][t];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) out_v = fmaf(s[i], sm_q[lane + i * 32], out_v);
-        out_v = nc_warp_sum(out_v) * 0.08838834764831845f; // rsqrt(128)
-        if (lane == 0) {
-            const float gt = row[16896 + h * 64 + vc];
-            y[((size_t)r * 24 + h) * 64 + vc] = out_v * gt * nc_sigmoid(gt);
+            for (int i = 0; i < 4; ++i) s[i] *= g;
+
+#pragma unroll
+            for (int step = 0; step < 3; ++step) {
+                float kv[4];
+                float pred = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    kv[i] = sm_k[cur][t][step][lane + i * 32];
+                    pred = fmaf(s[i], kv[i], pred);
+                }
+                const float delta = (sm_v[cur][t][step][warp] - nc_warp_sum(pred)) * sm_beta[cur][t][step];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) s[i] = fmaf(delta, kv[i], s[i]);
+            }
+
+            float out_v = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) out_v = fmaf(s[i], sm_q[cur][t][lane + i * 32], out_v);
+            out_v = nc_warp_sum(out_v) * 0.08838834764831845f; // rsqrt(128)
+            if (lane == 0) {
+                const float gt = sm_gt[cur][t][warp];
+                y[((size_t)(r_base + t) * 24 + h) * 64 + vc] = out_v * gt * nc_sigmoid(gt);
+            }
         }
-        __syncthreads();
+
+        if (has_next) {
+            load_scalars(nxt, (c + 1u) << 2);
+            nc_cp_async_wait_group<0>();
+            __syncthreads();
+        }
     }
 
 #pragma unroll
@@ -5371,5 +5490,111 @@ extern "C" __global__ void k_nc_gdp_rollback(
     const uint32_t step = gridDim.x * blockDim.x;
     for (uint32_t i = tid; i < n_u4; i += step) {
         dst[i] = src[i];
+    }
+}
+
+// ---------------------------------------------------------------------------
+// [65] k_nc_gdp_state_pack_fp8: Compress 32-layer GDP active state (30.25 MiB)
+//      into prefix cache slot (12.375 MiB): exact FP32 conv hist (202,752 B/layer)
+//      + per-row FP8 E4M3 S[24,64,128] (196,608 B) + FP32 scales (6,144 B) = 405,504 B/layer.
+//      grid=(752, 1, 1), block=256 (8 warps/CTA). Indirect dst/src VA pointers!
+// ---------------------------------------------------------------------------
+static constexpr uint64_t NC_GDP_ACTIVE_LAYER_BYTES = 991232ull;
+static constexpr uint64_t NC_GDP_PREFIX_LAYER_BYTES = 405504ull;
+static constexpr uint64_t NC_GDP_HIST_BYTES = 202752ull; // 12,672 uint4s/layer
+static constexpr uint64_t NC_GDP_PREFIX_SCALES_OFF = 399360ull;
+
+extern "C" __global__ void __launch_bounds__(256, 4) k_nc_gdp_state_pack_fp8(
+    const uint64_t* __restrict__ dst_va_ptr,
+    const uint64_t* __restrict__ src_va_ptr
+) {
+    uint8_t* dst_base = reinterpret_cast<uint8_t*>(*dst_va_ptr);
+    const uint8_t* src_base = reinterpret_cast<const uint8_t*>(*src_va_ptr);
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t gtid = blockIdx.x * 256u + tid;
+    const uint32_t gstep = gridDim.x * 256u;
+
+    // 1. Copy exact FP32 conv histories (32 layers x 12,672 uint4 = 405,504 uint4)
+    constexpr uint32_t HIST_U4 = 12672u;
+    constexpr uint32_t TOTAL_HIST_U4 = 32u * HIST_U4;
+    for (uint32_t idx = gtid; idx < TOTAL_HIST_U4; idx += gstep) {
+        const uint32_t layer = idx / HIST_U4;
+        const uint32_t off = idx - layer * HIST_U4;
+        const uint4* src_h = reinterpret_cast<const uint4*>(src_base + (uint64_t)layer * NC_GDP_ACTIVE_LAYER_BYTES);
+        uint4* dst_h = reinterpret_cast<uint4*>(dst_base + (uint64_t)layer * NC_GDP_PREFIX_LAYER_BYTES);
+        dst_h[off] = src_h[off];
+    }
+
+    // 2. Pack S[32, 24*64, 128] FP32 -> per-row FP8 E4M3 + FP32 scale (1 warp = 1 row of 128 floats)
+    constexpr uint32_t ROWS_PER_LAYER = 1536u;
+    constexpr uint32_t TOTAL_ROWS = 32u * ROWS_PER_LAYER;
+    const uint32_t gwarp = blockIdx.x * 8u + warp;
+    const uint32_t wstep = gridDim.x * 8u;
+    for (uint32_t gr = gwarp; gr < TOTAL_ROWS; gr += wstep) {
+        const uint32_t layer = gr / ROWS_PER_LAYER;
+        const uint32_t r = gr - layer * ROWS_PER_LAYER;
+        const float4* s_in = reinterpret_cast<const float4*>(
+            src_base + (uint64_t)layer * NC_GDP_ACTIVE_LAYER_BYTES + NC_GDP_HIST_BYTES) + (size_t)r * 32u;
+        const float4 v = s_in[lane];
+        const float amax = nc_warp_max(fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+        const float sc = (amax > 1.0e-30f) ? (amax * (1.0f / 448.0f)) : 1.0f;
+        const float inv = (amax > 1.0e-30f) ? (448.0f / amax) : 0.0f;
+        const uint32_t packed = nc_f32x4_to_e4m3x4(make_float4(v.x * inv, v.y * inv, v.z * inv, v.w * inv));
+        uint32_t* s_out = reinterpret_cast<uint32_t*>(
+            dst_base + (uint64_t)layer * NC_GDP_PREFIX_LAYER_BYTES + NC_GDP_HIST_BYTES) + (size_t)r * 32u;
+        s_out[lane] = packed;
+        if (lane == 0u) {
+            reinterpret_cast<float*>(
+                dst_base + (uint64_t)layer * NC_GDP_PREFIX_LAYER_BYTES + NC_GDP_PREFIX_SCALES_OFF)[r] = sc;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// [66] k_nc_gdp_state_unpack_fp8: Decompress prefix GDP slot (12.375 MiB)
+//      back into active FP32 GDP slot (30.25 MiB).
+//      grid=(752, 1, 1), block=256 (8 warps/CTA). Indirect dst/src VA pointers!
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(256, 4) k_nc_gdp_state_unpack_fp8(
+    const uint64_t* __restrict__ dst_va_ptr,
+    const uint64_t* __restrict__ src_va_ptr
+) {
+    uint8_t* dst_base = reinterpret_cast<uint8_t*>(*dst_va_ptr);
+    const uint8_t* src_base = reinterpret_cast<const uint8_t*>(*src_va_ptr);
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t gtid = blockIdx.x * 256u + tid;
+    const uint32_t gstep = gridDim.x * 256u;
+
+    constexpr uint32_t HIST_U4 = 12672u;
+    constexpr uint32_t TOTAL_HIST_U4 = 32u * HIST_U4;
+    for (uint32_t idx = gtid; idx < TOTAL_HIST_U4; idx += gstep) {
+        const uint32_t layer = idx / HIST_U4;
+        const uint32_t off = idx - layer * HIST_U4;
+        const uint4* src_h = reinterpret_cast<const uint4*>(src_base + (uint64_t)layer * NC_GDP_PREFIX_LAYER_BYTES);
+        uint4* dst_h = reinterpret_cast<uint4*>(dst_base + (uint64_t)layer * NC_GDP_ACTIVE_LAYER_BYTES);
+        dst_h[off] = src_h[off];
+    }
+
+    constexpr uint32_t ROWS_PER_LAYER = 1536u;
+    constexpr uint32_t TOTAL_ROWS = 32u * ROWS_PER_LAYER;
+    const uint32_t gwarp = blockIdx.x * 8u + warp;
+    const uint32_t wstep = gridDim.x * 8u;
+    for (uint32_t gr = gwarp; gr < TOTAL_ROWS; gr += wstep) {
+        const uint32_t layer = gr / ROWS_PER_LAYER;
+        const uint32_t r = gr - layer * ROWS_PER_LAYER;
+        const uint32_t* s_in = reinterpret_cast<const uint32_t*>(
+            src_base + (uint64_t)layer * NC_GDP_PREFIX_LAYER_BYTES + NC_GDP_HIST_BYTES) + (size_t)r * 32u;
+        const float sc = __ldg(reinterpret_cast<const float*>(
+            src_base + (uint64_t)layer * NC_GDP_PREFIX_LAYER_BYTES + NC_GDP_PREFIX_SCALES_OFF) + r);
+        const float4 v = nc_e4m3x4_f32(s_in[lane]);
+        float4* s_out = reinterpret_cast<float4*>(
+            dst_base + (uint64_t)layer * NC_GDP_ACTIVE_LAYER_BYTES + NC_GDP_HIST_BYTES) + (size_t)r * 32u;
+        s_out[lane] = make_float4(v.x * sc, v.y * sc, v.z * sc, v.w * sc);
     }
 }

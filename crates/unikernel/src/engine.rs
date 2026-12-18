@@ -264,7 +264,7 @@ impl ActiveEngine {
     pub fn export_prefix_meta(&self, slot_id: u32) -> Result<(u32, bool, u64), ExecError> {
         match self {
             Self::Qwen4(e) => e.export_prefix_meta(slot_id),
-            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+            Self::NemoChonk(e) => e.export_prefix_meta(slot_id),
         }
     }
 
@@ -278,7 +278,9 @@ impl ActiveEngine {
     ) -> Result<(u32, u64), ExecError> {
         match self {
             Self::Qwen4(e) => e.export_prefix_chunk(bar0, bar1, slot_id, byte_offset, dst_buf),
-            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+            Self::NemoChonk(e) => {
+                e.export_prefix_chunk(bar0, bar1, slot_id, byte_offset, dst_buf)
+            }
         }
     }
 
@@ -290,7 +292,7 @@ impl ActiveEngine {
     ) -> Result<(u64, u32), ExecError> {
         match self {
             Self::Qwen4(e) => e.import_prefix_begin(slot_id, saved_pos, use_t1),
-            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+            Self::NemoChonk(e) => e.import_prefix_begin(slot_id, saved_pos, use_t1),
         }
     }
 
@@ -308,7 +310,9 @@ impl ActiveEngine {
             Self::Qwen4(e) => {
                 e.import_prefix_chunk(bar0, bar1, slot_id, byte_offset, src_buf, is_final)
             }
-            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+            Self::NemoChonk(e) => {
+                e.import_prefix_chunk(bar0, bar1, slot_id, byte_offset, src_buf, is_final)
+            }
         }
     }
 

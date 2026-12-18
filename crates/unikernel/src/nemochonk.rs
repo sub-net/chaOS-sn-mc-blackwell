@@ -14,13 +14,14 @@ use chaos::pci::MmioRegion;
 use inference::nemochonk::{
     DENSE_INTER, DSA_IDX_KW_DIM, DSA_IK_ROW_BYTES, DSA_IK_SC_BYTES, DSA_KV_ROW_BYTES, DSA_QKV_DIM,
     DSA_TOKEN_ALL_LAYERS_BYTES, EXPERT_INTER, EXPERT_LATENT, FFN_DENSE, FFN_MOE,
-    GDP_LAYER_STATE_BYTES, GDP_QKVGBD_DIM, GDP_STATE_S_OFF,
+    GDP_LAYER_STATE_BYTES, GDP_PREFIX_TOTAL_BYTES, GDP_QKVGBD_DIM, GDP_STATE_S_OFF,
     GDP_TOTAL_STATE_BYTES, HIDDEN_SIZE, KernelMeta, LM_HEAD_GRID, MIXER_DSA, MIXER_GDP,
     MOE_ROUTER_DOWN_DIM, NC_MAX_ACTIVE_SLOTS, NC_MAX_BATCH, NC_MAX_VERIFY_BATCH, NUM_BLOCKS,
     NUM_DSA_LAYERS, NUM_EXPERTS, NUM_KERNELS, NcKernelId, NemoChonkHeader, PNcAddResidualNorm,
     PNcBf16Linear, PNcBf16ToF32, PNcDsaIndexScoreBatch, PNcDsaMqaReduce,
     PNcDsaMqaSplitk, PNcDsaStoreFp8, PNcDsaTopk2048Batch, PNcEmbedLookup, PNcGdpConvSilu,
-    PNcGdpConvSiluSnap, PNcGdpGatedNorm, PNcGdpRecur, PNcGdpRecurSnap, PNcGdpRollback, PNcInitWide,
+    PNcGdpConvSiluSnap, PNcGdpGatedNorm, PNcGdpRecur, PNcGdpRecurSnap, PNcGdpRollback,
+    PNcGdpStatePack, PNcInitWide,
     PNcLayerNorm, PNcLmHeadSample1I8, PNcLmHeadSample2, PNcMbDsaIndexScore, PNcMbDsaMqaSplitk,
     PNcMbDsaStoreFp8, PNcMbDsaTopk2048, PNcMbGdpConvSilu, PNcMbGdpRecur, PNcMoeGroupTiles,
     PNcMoeMixNormBatch, PNcMoeMxfp4DownMulti, PNcMoeMxfp4DownTc, PNcMoeMxfp4UpMulti,
@@ -161,6 +162,10 @@ pub struct NemoChonkEngine {
     verify4_body: GraphSlice,
     verify_body: GraphSlice,
     mb_decode_body: GraphSlice,
+    mb_decode_gemm_body: GraphSlice,
+    mb_gemm_preferred: bool,
+    gdp_pack_fp8_slice: GraphSlice,
+    gdp_unpack_fp8_slice: GraphSlice,
     mtp_draft_body: GraphSlice,
     mtp_sync_body: GraphSlice,
     mtp_prep0: GraphSlice,
@@ -240,7 +245,7 @@ impl NemoChonkEngine {
         }
 
         kprintln!(
-            "[nc]   loaded {} sm_120a v9 kernels ({} B) @ {:#018x}, scratch @ {:#018x}",
+            "[nc]   loaded {} sm_120a v10 kernels ({} B) @ {:#018x}, scratch @ {:#018x}",
             NUM_KERNELS,
             kernel_bundle_bytes.len(),
             code_va,
@@ -288,6 +293,10 @@ impl NemoChonkEngine {
             verify4_body: GraphSlice::default(),
             verify_body: GraphSlice::default(),
             mb_decode_body: GraphSlice::default(),
+            mb_decode_gemm_body: GraphSlice::default(),
+            mb_gemm_preferred: false,
+            gdp_pack_fp8_slice: GraphSlice::default(),
+            gdp_unpack_fp8_slice: GraphSlice::default(),
             mtp_draft_body: GraphSlice::default(),
             mtp_sync_body: GraphSlice::default(),
             mtp_prep0: GraphSlice::default(),
@@ -797,14 +806,16 @@ impl NemoChonkEngine {
             };
 
             // Allocate prefix cache slots from remaining VRAM while keeping reserve.
-            let per_prefix_bytes = per_slot_bytes + if has_mtp { dsa_layer_stride } else { 0 };
+            // GDP prefix state is FP8 E4M3 compressed (`12.38 MiB` vs `30.25 MiB` active FP32!).
+            let per_prefix_bytes =
+                GDP_PREFIX_TOTAL_BYTES + dsa_slot_bytes + if has_mtp { dsa_layer_stride } else { 0 };
             let mut n_prefix = 0usize;
             while n_prefix < MAX_NC_PREFIX_SLOTS
                 && self.rt.free_vram_bytes() >= per_prefix_bytes.saturating_add(reserve)
             {
                 let (_, pgdp) = self
                     .rt
-                    .alloc_vram_mapped_deferred(bar0, GDP_TOTAL_STATE_BYTES, 2 * 1024 * 1024)?;
+                    .alloc_vram_mapped_deferred(bar0, GDP_PREFIX_TOTAL_BYTES, 2 * 1024 * 1024)?;
                 let (_, pdsa) = self
                     .rt
                     .alloc_vram_mapped_deferred(bar0, dsa_slot_bytes, 2 * 1024 * 1024)?;
@@ -3093,9 +3104,44 @@ impl NemoChonkEngine {
         self.prefill_body =
             self.record_body(hdr, LinearMode::Gemm, false, false, self.pf_max_batch as u32)?;
 
-        // 3. Multi-slot continuous-batching decode body (B <= 8; 4-token-shared persistent matvecs!)
+        // 3. Multi-slot continuous-batching decode bodies:
+        //    - `mb_decode_body` (`Multi4`, B <= 4): 4-token-shared persistent matvecs
+        //    - `mb_decode_gemm_body` (`Gemm`, B = 5..8): Tensor Core QMMA/OMMA reads weights ONCE!
         let mb_max = self.num_active_slots as u32;
         self.mb_decode_body = self.record_body(hdr, LinearMode::Multi4, true, false, mb_max)?;
+        if mb_max >= 5 {
+            self.mb_decode_gemm_body =
+                self.record_body(hdr, LinearMode::Gemm, true, false, mb_max)?;
+        }
+
+        // 3b. Indirect-pointer FP8 E4M3 GDP prefix state pack / unpack slices (1 QMD each, ~24us!)
+        {
+            let sp = self.rt.begin_chained_graph_slice();
+            self.push_k(
+                NcKernelId::GdpStatePackFp8,
+                [LM_HEAD_GRID, 1, 1],
+                [256, 1, 1],
+                &PNcGdpStatePack {
+                    dst_va_ptr: s + scratch::SCALAR_GDP_PACK_DST,
+                    src_va_ptr: s + scratch::SCALAR_GDP_PACK_SRC,
+                },
+                true,
+            )?;
+            self.gdp_pack_fp8_slice = self.rt.end_chained_graph_slice(sp)?;
+
+            let su = self.rt.begin_chained_graph_slice();
+            self.push_k(
+                NcKernelId::GdpStateUnpackFp8,
+                [LM_HEAD_GRID, 1, 1],
+                [256, 1, 1],
+                &PNcGdpStatePack {
+                    dst_va_ptr: s + scratch::SCALAR_GDP_PACK_DST,
+                    src_va_ptr: s + scratch::SCALAR_GDP_PACK_SRC,
+                },
+                true,
+            )?;
+            self.gdp_unpack_fp8_slice = self.rt.end_chained_graph_slice(su)?;
+        }
 
         // 4. Speculative verify bodies:
         //    - `verify4_body` (`B <= 4`): 4-token-shared persistent matvecs (hot path for MTP depth-3!)
@@ -3478,6 +3524,27 @@ impl NemoChonkEngine {
         } else {
             0
         };
+        let (mb8_m4_ns, mb8_gemm_ns) = if self.num_active_slots >= 8 {
+            let slots = [0u32, 1, 2, 3, 4, 5, 6, 7];
+            self.write_mb_scalars(bar0, bar1, &slots)?;
+            let m4 = self.rt.submit_slices_and_wait(
+                bar0,
+                bar1,
+                &[self.mb_decode_body, self.lm_head_sample_mb],
+                2_000_000_000,
+            )?;
+            let gm = self.rt.submit_slices_and_wait(
+                bar0,
+                bar1,
+                &[self.mb_decode_gemm_body, self.lm_head_sample_mb],
+                2_000_000_000,
+            )?;
+            self.mb_gemm_preferred = gm > 0 && gm < m4;
+            (m4, gm)
+        } else {
+            self.mb_gemm_preferred = false;
+            (0, 0)
+        };
         let (mtp1_ns, ver4_ns, spec4_ns) = if self.mtp_enabled {
             self.write_mtp_scalars(bar0, bar1, 0, 1, 1)?;
             let m1 = self.rt.submit_slices_and_wait(
@@ -3539,8 +3606,10 @@ impl NemoChonkEngine {
         let pf_tps = if pf_us > 0 { ((pf_b as u64) * 1_000_000) / pf_us } else { 0 };
         let mb4_us = mb4_ns / 1000;
         let mb4_tps = if mb4_us > 0 { 4_000_000 / mb4_us } else { 0 };
+        let mb8_best_us = mb8_m4_ns.min(mb8_gemm_ns) / 1000;
+        let mb8_tps = if mb8_best_us > 0 { 8_000_000 / mb8_best_us } else { 0 };
         kprintln!(
-            "[nc]   READY v10 ({} QMDs) | dec1={}us ({} tok/s; body={}us head={}us) | pf{}={}us ({} tok/s) | mb4={}us ({} agg tok/s) | mtp1={}us ver4={}us spec4={}us",
+            "[nc]   READY v11 ({} QMDs) | dec1={}us ({} tok/s; body={}us head={}us) | pf{}={}us ({} tok/s) | mb4={}us ({}) mb8={}us/{}us ({} agg, gemm={}) | mtp1={}us ver4={}us spec4={}us",
             self.recorded_qmds,
             dec_us,
             tps,
@@ -3551,6 +3620,10 @@ impl NemoChonkEngine {
             pf_tps,
             mb4_us,
             mb4_tps,
+            mb8_m4_ns / 1000,
+            mb8_gemm_ns / 1000,
+            mb8_tps,
+            self.mb_gemm_preferred,
             mtp1_ns / 1000,
             ver4_ns / 1000,
             spec4_ns / 1000,
@@ -4137,10 +4210,15 @@ impl NemoChonkEngine {
             &pairs_bytes[..b * eb],
         )?;
         self.write_mb_scalars(bar0, bar1, lane_slots)?;
+        let body_slice = if b >= 5 && self.mb_gemm_preferred {
+            self.mb_decode_gemm_body
+        } else {
+            self.mb_decode_body
+        };
         let dt_ns = self.rt.submit_slices_and_wait(
             bar0,
             bar1,
-            &[self.mb_decode_body, self.lm_head_sample_mb],
+            &[body_slice, self.lm_head_sample_mb],
             4_000_000_000,
         )?;
         for &sid in lane_slots {
@@ -4216,6 +4294,68 @@ impl NemoChonkEngine {
         Ok(dt)
     }
 
+    fn exec_gdp_fp8_transfer(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        dst_va: u64,
+        src_va: u64,
+        unpack: bool,
+    ) -> Result<(), ExecError> {
+        let mut ptrs = [0u8; 16];
+        ptrs[0..8].copy_from_slice(&dst_va.to_le_bytes());
+        ptrs[8..16].copy_from_slice(&src_va.to_le_bytes());
+        self.rt.upload_vram_dma(
+            bar0,
+            bar1,
+            self.scratch_va + scratch::SCALAR_GDP_PACK_DST,
+            &ptrs,
+        )?;
+        let slice = if unpack {
+            self.gdp_unpack_fp8_slice
+        } else {
+            self.gdp_pack_fp8_slice
+        };
+        let _ = self.rt.submit_slices_and_wait(bar0, bar1, &[slice], 2_000_000_000)?;
+        Ok(())
+    }
+
+    fn prefix_slot_regions(
+        &self,
+        slot: NcPrefixSlot,
+    ) -> ([(u64, u64); 1 + NUM_DSA_LAYERS * 3 + 4], usize, u64) {
+        let pos = slot.saved_pos as u64;
+        let kv_copy = pos * (DSA_KV_ROW_BYTES as u64);
+        let ik_copy = pos * (DSA_IK_ROW_BYTES as u64);
+        let sc_copy = pos * (DSA_IK_SC_BYTES as u64);
+        let mut regions = [(0u64, 0u64); 1 + NUM_DSA_LAYERS * 3 + 4];
+        regions[0] = (slot.gdp_state_va, GDP_PREFIX_TOTAL_BYTES);
+        let mut n = 1usize;
+        for d in 0..NUM_DSA_LAYERS {
+            let loff = (d as u64) * self.dsa_layer_stride;
+            let ik_off = loff + self.dsa_layer_kv_bytes;
+            let sc_off = ik_off + self.dsa_layer_ik_bytes;
+            regions[n] = (slot.dsa_va + loff, kv_copy);
+            regions[n + 1] = (slot.dsa_va + ik_off, ik_copy);
+            regions[n + 2] = (slot.dsa_va + sc_off, sc_copy);
+            n += 3;
+        }
+        if slot.has_mtp_kv && slot.mtp_dsa_va != 0 {
+            let ik_off = self.dsa_layer_kv_bytes;
+            let sc_off = ik_off + self.dsa_layer_ik_bytes;
+            regions[n] = (slot.mtp_dsa_va, kv_copy);
+            regions[n + 1] = (slot.mtp_dsa_va + ik_off, ik_copy);
+            regions[n + 2] = (slot.mtp_dsa_va + sc_off, sc_copy);
+            regions[n + 3] = (slot.mtp_h_va, MTP_H_BYTES);
+            n += 4;
+        }
+        let mut total = 0u64;
+        for &(_, len) in &regions[..n] {
+            total += len;
+        }
+        (regions, n, total)
+    }
+
     pub fn save_prefix_slot_from_active(
         &mut self,
         bar0: &MmioRegion,
@@ -4239,16 +4379,15 @@ impl NemoChonkEngine {
         let kv_copy = (pos as u64) * (DSA_KV_ROW_BYTES as u64);
         let ik_copy = (pos as u64) * (DSA_IK_ROW_BYTES as u64);
         let sc_copy = (pos as u64) * (DSA_IK_SC_BYTES as u64);
-        let mut ops = [(0u64, 0u64, 0u64); 1 + NUM_DSA_LAYERS * 3 + 4];
-        let mut n_ops = 1 + NUM_DSA_LAYERS * 3;
-        ops[0] = (dst_gdp, src_gdp, GDP_TOTAL_STATE_BYTES);
+        let mut ops = [(0u64, 0u64, 0u64); NUM_DSA_LAYERS * 3 + 4];
+        let mut n_ops = NUM_DSA_LAYERS * 3;
         for d in 0..NUM_DSA_LAYERS {
             let loff = (d as u64) * self.dsa_layer_stride;
             let ik_off = loff + self.dsa_layer_kv_bytes;
             let sc_off = ik_off + self.dsa_layer_ik_bytes;
-            ops[1 + d * 3] = (dst_dsa + loff, src_dsa + loff, kv_copy);
-            ops[1 + d * 3 + 1] = (dst_dsa + ik_off, src_dsa + ik_off, ik_copy);
-            ops[1 + d * 3 + 2] = (dst_dsa + sc_off, src_dsa + sc_off, sc_copy);
+            ops[d * 3] = (dst_dsa + loff, src_dsa + loff, kv_copy);
+            ops[d * 3 + 1] = (dst_dsa + ik_off, src_dsa + ik_off, ik_copy);
+            ops[d * 3 + 2] = (dst_dsa + sc_off, src_dsa + sc_off, sc_copy);
         }
         let save_mtp = self.mtp_enabled && aid == 0 && self.prefix_slots[idx].mtp_dsa_va != 0;
         if save_mtp {
@@ -4267,6 +4406,7 @@ impl NemoChonkEngine {
             n_ops += 4;
         }
         let t0 = chaos::time::now_ns();
+        self.exec_gdp_fp8_transfer(bar0, bar1, dst_gdp, src_gdp, false)?;
         self.rt.copy_vram_dma_batch(bar0, bar1, &ops[..n_ops])?;
         let dt = chaos::time::now_ns().saturating_sub(t0);
         self.prefix_slots[idx].saved_pos = pos;
@@ -4301,16 +4441,15 @@ impl NemoChonkEngine {
         let kv_copy = (slot.saved_pos as u64) * (DSA_KV_ROW_BYTES as u64);
         let ik_copy = (slot.saved_pos as u64) * (DSA_IK_ROW_BYTES as u64);
         let sc_copy = (slot.saved_pos as u64) * (DSA_IK_SC_BYTES as u64);
-        let mut ops = [(0u64, 0u64, 0u64); 1 + NUM_DSA_LAYERS * 3 + 4];
-        let mut n_ops = 1 + NUM_DSA_LAYERS * 3;
-        ops[0] = (dst_gdp, slot.gdp_state_va, GDP_TOTAL_STATE_BYTES);
+        let mut ops = [(0u64, 0u64, 0u64); NUM_DSA_LAYERS * 3 + 4];
+        let mut n_ops = NUM_DSA_LAYERS * 3;
         for d in 0..NUM_DSA_LAYERS {
             let loff = (d as u64) * self.dsa_layer_stride;
             let ik_off = loff + self.dsa_layer_kv_bytes;
             let sc_off = ik_off + self.dsa_layer_ik_bytes;
-            ops[1 + d * 3] = (dst_dsa + loff, slot.dsa_va + loff, kv_copy);
-            ops[1 + d * 3 + 1] = (dst_dsa + ik_off, slot.dsa_va + ik_off, ik_copy);
-            ops[1 + d * 3 + 2] = (dst_dsa + sc_off, slot.dsa_va + sc_off, sc_copy);
+            ops[d * 3] = (dst_dsa + loff, slot.dsa_va + loff, kv_copy);
+            ops[d * 3 + 1] = (dst_dsa + ik_off, slot.dsa_va + ik_off, ik_copy);
+            ops[d * 3 + 2] = (dst_dsa + sc_off, slot.dsa_va + sc_off, sc_copy);
         }
         if self.mtp_enabled && aid == 0 && slot.has_mtp_kv {
             let src_m = slot.mtp_dsa_va;
@@ -4328,6 +4467,7 @@ impl NemoChonkEngine {
             n_ops += 4;
         }
         let t0 = chaos::time::now_ns();
+        self.exec_gdp_fp8_transfer(bar0, bar1, dst_gdp, slot.gdp_state_va, true)?;
         self.rt.copy_vram_dma_batch(bar0, bar1, &ops[..n_ops])?;
         let dt = chaos::time::now_ns().saturating_sub(t0);
         self.active_slots[aid] = NcActiveSlot {
@@ -4336,6 +4476,132 @@ impl NemoChonkEngine {
             rng_seed: seed.max(1),
         };
         Ok((slot.saved_pos, dt))
+    }
+
+    pub fn export_prefix_meta(&self, slot_id: u32) -> Result<(u32, bool, u64), ExecError> {
+        let idx = slot_id as usize;
+        if !self.graph_ready || idx >= self.num_prefix_slots {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let slot = self.prefix_slots[idx];
+        if !slot.valid || slot.saved_pos == 0 {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let (_, _, total_bytes) = self.prefix_slot_regions(slot);
+        Ok((slot.saved_pos, slot.has_mtp_kv, total_bytes))
+    }
+
+    pub fn export_prefix_chunk(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot_id: u32,
+        byte_offset: u64,
+        dst_buf: &mut [u8],
+    ) -> Result<(u32, u64), ExecError> {
+        let idx = slot_id as usize;
+        let (_, _, total_bytes) = self.export_prefix_meta(slot_id)?;
+        let chunk_len = dst_buf.len() as u64;
+        if chunk_len == 0
+            || chunk_len > 8 * 1024 * 1024
+            || byte_offset.checked_add(chunk_len).is_none_or(|e| e > total_bytes)
+        {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let slot = self.prefix_slots[idx];
+        let (regions, n_regions, _) = self.prefix_slot_regions(slot);
+        let byte_end = byte_offset + chunk_len;
+        let t0 = chaos::time::now_ns();
+        let mut cursor = 0u64;
+        for &(va, len) in &regions[..n_regions] {
+            if len == 0 {
+                continue;
+            }
+            let ov_s = cursor.max(byte_offset);
+            let ov_e = (cursor + len).min(byte_end);
+            if ov_s < ov_e {
+                let lo = (ov_s - byte_offset) as usize;
+                let hi = (ov_e - byte_offset) as usize;
+                self.rt
+                    .download_vram_dma(bar0, bar1, va + (ov_s - cursor), &mut dst_buf[lo..hi])?;
+            }
+            cursor += len;
+        }
+        let dt_ns = chaos::time::now_ns().saturating_sub(t0);
+        Ok((dst_buf.len() as u32, dt_ns))
+    }
+
+    pub fn import_prefix_begin(
+        &mut self,
+        slot_id: u32,
+        saved_pos: u32,
+        use_t1: bool,
+    ) -> Result<(u64, u32), ExecError> {
+        let idx = slot_id as usize;
+        if !self.graph_ready
+            || idx >= self.num_prefix_slots
+            || saved_pos == 0
+            || saved_pos > self.max_seq_len
+        {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let has_mtp_kv = use_t1 && self.mtp_enabled && self.prefix_slots[idx].mtp_dsa_va != 0;
+        self.prefix_slots[idx].saved_pos = saved_pos;
+        self.prefix_slots[idx].has_mtp_kv = has_mtp_kv;
+        self.prefix_slots[idx].valid = false;
+        let (_, _, total_bytes) = self.prefix_slot_regions(self.prefix_slots[idx]);
+        Ok((total_bytes, 0))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn import_prefix_chunk(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot_id: u32,
+        byte_offset: u64,
+        src_buf: &[u8],
+        is_final: bool,
+    ) -> Result<(u32, u64), ExecError> {
+        let idx = slot_id as usize;
+        if !self.graph_ready || idx >= self.num_prefix_slots {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let slot = self.prefix_slots[idx];
+        if slot.valid || slot.saved_pos == 0 {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let (regions, n_regions, total_bytes) = self.prefix_slot_regions(slot);
+        let chunk_len = src_buf.len() as u64;
+        if chunk_len == 0
+            || chunk_len > 8 * 1024 * 1024
+            || byte_offset.checked_add(chunk_len).is_none_or(|e| e > total_bytes)
+            || (is_final && byte_offset + chunk_len != total_bytes)
+        {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let byte_end = byte_offset + chunk_len;
+        let t0 = chaos::time::now_ns();
+        let mut cursor = 0u64;
+        for &(va, len) in &regions[..n_regions] {
+            if len == 0 {
+                continue;
+            }
+            let ov_s = cursor.max(byte_offset);
+            let ov_e = (cursor + len).min(byte_end);
+            if ov_s < ov_e {
+                let lo = (ov_s - byte_offset) as usize;
+                let hi = (ov_e - byte_offset) as usize;
+                self.rt
+                    .upload_vram_dma(bar0, bar1, va + (ov_s - cursor), &src_buf[lo..hi])?;
+            }
+            cursor += len;
+        }
+        if is_final {
+            self.prefix_slots[idx].valid = true;
+        }
+        let dt_ns = chaos::time::now_ns().saturating_sub(t0);
+        Ok((src_buf.len() as u32, dt_ns))
     }
 
     pub fn restore_prefix_slot(
