@@ -25,7 +25,7 @@ use inference::nemochonk::{
     PNcMoeMxfp4UpTc, PNcMoeRouter, PNcMxfp8Gemm, PNcMxfp8Matvec, PNcQuantMxfp4, PNcQuantMxfp8,
     PNcWideReadNorm, PNcWideReadNormDual, PNcWideWrite, VOCAB_SIZE, parse_kernel_bundle, scratch,
 };
-use inference::qwen4::kernels::MAX_BATCH_SLOTS;
+use inference::ipc::MAX_BATCH_SLOTS;
 
 const DEFAULT_NC_MAX_SEQ: u32 = 131_072;
 const MAX_NC_MAX_SEQ: u32 = 1_048_576;
