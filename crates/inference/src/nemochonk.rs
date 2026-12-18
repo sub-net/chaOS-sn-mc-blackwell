@@ -21,8 +21,8 @@ pub const FLAG_I8_LM_HEAD: u32 = 1 << 1;
 pub const FLAG_NATIVE_MXFP8: u32 = 1 << 2;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
-pub const KERNEL_VERSION: u32 = 5;
-pub const NUM_KERNELS: usize = 49;
+pub const KERNEL_VERSION: u32 = 6;
+pub const NUM_KERNELS: usize = 51;
 
 pub const HIDDEN_SIZE: usize = 3072;
 pub const VOCAB_SIZE: usize = 262_144;
@@ -319,6 +319,8 @@ pub enum NcKernelId {
     VisSwiglu = 46,
     VisPatchMerge = 47,
     VisActOrCast = 48,
+    Bf16MatvecMulti = 49,
+    Mxfp8MatvecMulti = 50,
 }
 
 pub type NcKernelBundle<'a> = crate::bundle::KernelBundle<'a, NUM_KERNELS>;

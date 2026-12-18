@@ -78,6 +78,13 @@ impl Default for NcActiveSlot {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinearMode {
+    Decode1,
+    Multi4,
+    Gemm,
+}
+
 pub struct NemoChonkEngine {
     pub rt: BlackwellRuntime,
     kernels_meta: [KernelMeta; NUM_KERNELS],
@@ -111,6 +118,7 @@ pub struct NemoChonkEngine {
     // Pre-recorded GDDR7 hardware-chained QMD slices
     decode_body: GraphSlice,
     prefill_body: GraphSlice,
+    verify4_body: GraphSlice,
     verify_body: GraphSlice,
     mb_decode_body: GraphSlice,
     mtp_draft_body: GraphSlice,
@@ -181,7 +189,7 @@ impl NemoChonkEngine {
         }
 
         kprintln!(
-            "[nc]   loaded {} sm_120a v5 kernels ({} B) @ {:#018x}, scratch @ {:#018x}",
+            "[nc]   loaded {} sm_120a v6 kernels ({} B) @ {:#018x}, scratch @ {:#018x}",
             NUM_KERNELS,
             kernel_bundle_bytes.len(),
             code_va,
@@ -217,6 +225,7 @@ impl NemoChonkEngine {
             vis_scratch_va: 0,
             decode_body: GraphSlice::default(),
             prefill_body: GraphSlice::default(),
+            verify4_body: GraphSlice::default(),
             verify_body: GraphSlice::default(),
             mb_decode_body: GraphSlice::default(),
             mtp_draft_body: GraphSlice::default(),
@@ -354,9 +363,10 @@ impl NemoChonkEngine {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn push_bf16_linear(
         &mut self,
-        batched: bool,
+        mode: LinearMode,
         max_b: u32,
         out: u64,
         x: u64,
@@ -372,29 +382,36 @@ impl NemoChonkEngine {
             n_out,
             k_in,
         };
-        if batched {
-            self.push_k(
+        match mode {
+            LinearMode::Gemm => self.push_k(
                 NcKernelId::Bf16Gemm,
                 [n_out.div_ceil(64), max_b.div_ceil(32), 1],
                 [128, 1, 1],
                 &p,
                 true,
-            )
-        } else {
-            self.push_k(
-                NcKernelId::Bf16Matvec,
-                [n_out.div_ceil(8), max_b, 1],
+            ),
+            LinearMode::Multi4 => self.push_k(
+                NcKernelId::Bf16MatvecMulti,
+                [n_out.div_ceil(8).min(LM_HEAD_GRID), max_b.div_ceil(4), 1],
                 [256, 1, 1],
                 &p,
                 true,
-            )
+            ),
+            LinearMode::Decode1 => self.push_k(
+                NcKernelId::Bf16Matvec,
+                [n_out.div_ceil(8).min(LM_HEAD_GRID), max_b, 1],
+                [256, 1, 1],
+                &p,
+                true,
+            ),
         }
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn push_mxfp8_linear(
         &mut self,
-        batched: bool,
+        mode: LinearMode,
         max_b: u32,
         out: u64,
         x: u64,
@@ -405,45 +422,46 @@ impl NemoChonkEngine {
     ) -> Result<(), ExecError> {
         let w_scales = w_base + (n_out as u64) * (k_in as u64);
         let s = self.scratch_va;
-        if batched {
-            if quantize_x {
+        match mode {
+            LinearMode::Gemm => {
+                if quantize_x {
+                    self.push_k(
+                        NcKernelId::QuantMxfp8,
+                        [k_in.div_ceil(128), max_b, 1],
+                        [128, 1, 1],
+                        &PNcQuantMxfp8 {
+                            out_data: s + scratch::X_MXFP8_DATA,
+                            out_scales: s + scratch::X_MXFP8_SCALES,
+                            x,
+                            batch_ptr: s + scratch::SCALAR_BATCH,
+                            k_in,
+                            x_stride: k_in,
+                            x_col_off: 0,
+                            _pad: 0,
+                        },
+                        true,
+                    )?;
+                }
                 self.push_k(
-                    NcKernelId::QuantMxfp8,
-                    [k_in.div_ceil(128), max_b, 1],
+                    NcKernelId::Mxfp8Gemm,
+                    [n_out.div_ceil(64), max_b.div_ceil(32), 1],
                     [128, 1, 1],
-                    &PNcQuantMxfp8 {
-                        out_data: s + scratch::X_MXFP8_DATA,
-                        out_scales: s + scratch::X_MXFP8_SCALES,
-                        x,
+                    &PNcMxfp8Gemm {
+                        out,
+                        x_data: s + scratch::X_MXFP8_DATA,
+                        x_scales: s + scratch::X_MXFP8_SCALES,
+                        w_data: w_base,
+                        w_scales,
                         batch_ptr: s + scratch::SCALAR_BATCH,
+                        n_out,
                         k_in,
-                        x_stride: k_in,
-                        x_col_off: 0,
-                        _pad: 0,
                     },
                     true,
-                )?;
+                )
             }
-            self.push_k(
-                NcKernelId::Mxfp8Gemm,
-                [n_out.div_ceil(64), max_b.div_ceil(32), 1],
-                [128, 1, 1],
-                &PNcMxfp8Gemm {
-                    out,
-                    x_data: s + scratch::X_MXFP8_DATA,
-                    x_scales: s + scratch::X_MXFP8_SCALES,
-                    w_data: w_base,
-                    w_scales,
-                    batch_ptr: s + scratch::SCALAR_BATCH,
-                    n_out,
-                    k_in,
-                },
-                true,
-            )
-        } else {
-            self.push_k(
-                NcKernelId::Mxfp8Matvec,
-                [n_out.div_ceil(8), max_b, 1],
+            LinearMode::Multi4 => self.push_k(
+                NcKernelId::Mxfp8MatvecMulti,
+                [n_out.div_ceil(8).min(LM_HEAD_GRID), max_b.div_ceil(4), 1],
                 [256, 1, 1],
                 &PNcMxfp8Matvec {
                     out,
@@ -455,7 +473,22 @@ impl NemoChonkEngine {
                     k_in,
                 },
                 true,
-            )
+            ),
+            LinearMode::Decode1 => self.push_k(
+                NcKernelId::Mxfp8Matvec,
+                [n_out.div_ceil(8).min(LM_HEAD_GRID), max_b, 1],
+                [256, 1, 1],
+                &PNcMxfp8Matvec {
+                    out,
+                    x,
+                    w_data: w_base,
+                    w_scales,
+                    batch_ptr: s + scratch::SCALAR_BATCH,
+                    n_out,
+                    k_in,
+                },
+                true,
+            ),
         }
     }
 
@@ -1028,11 +1061,12 @@ impl NemoChonkEngine {
         &mut self,
         hdr: &NemoChonkHeader,
         bi: usize,
-        batched: bool,
+        lin_mode: LinearMode,
         multi_slot: bool,
         snap_gdp: bool,
         max_b: u32,
     ) -> Result<(), ExecError> {
+        let batched = lin_mode != LinearMode::Decode1;
         let b = &hdr.blocks[bi];
         let w = self.weights_va;
         let s = self.scratch_va;
@@ -1075,7 +1109,7 @@ impl NemoChonkEngine {
         if b.mixer_kind == MIXER_GDP {
             let st_base = self.gdp_slots_va + (b.mixer_idx as u64) * GDP_LAYER_STATE_BYTES;
             self.push_bf16_linear(
-                batched,
+                lin_mode,
                 max_b,
                 s + scratch::MIX_QKVGBD,
                 s + scratch::X_BUF,
@@ -1196,7 +1230,7 @@ impl NemoChonkEngine {
                 true,
             )?;
             self.push_bf16_linear(
-                batched,
+                lin_mode,
                 max_b,
                 s + scratch::UPDATE_BUF,
                 s + scratch::MIX_Y,
@@ -1208,7 +1242,7 @@ impl NemoChonkEngine {
             debug_assert_eq!(b.mixer_kind, MIXER_DSA);
             let (kv_base, ik_base, ik_sc_base) = self.dsa_layer_bases_slot0(b.mixer_idx);
             self.push_mxfp8_linear(
-                batched,
+                lin_mode,
                 max_b,
                 s + scratch::MIX_QKVGBD,
                 s + scratch::X_BUF,
@@ -1218,7 +1252,7 @@ impl NemoChonkEngine {
                 true,
             )?;
             self.push_bf16_linear(
-                batched,
+                lin_mode,
                 max_b,
                 s + scratch::IDX_KW,
                 s + scratch::X_BUF,
@@ -1294,7 +1328,7 @@ impl NemoChonkEngine {
                 true,
             )?;
             self.push_mxfp8_linear(
-                batched,
+                lin_mode,
                 max_b,
                 s + scratch::IDX_IQ,
                 s + scratch::IDX_TMP,
@@ -1427,7 +1461,7 @@ impl NemoChonkEngine {
                 true,
             )?;
             self.push_mxfp8_linear(
-                batched,
+                lin_mode,
                 max_b,
                 s + scratch::UPDATE_BUF,
                 s + scratch::MIX_Y,
@@ -1470,7 +1504,7 @@ impl NemoChonkEngine {
                 true,
             )?;
             self.push_mxfp8_linear(
-                batched,
+                lin_mode,
                 max_b,
                 s + scratch::FFN_HIDDEN,
                 s + scratch::X_BUF,
@@ -1492,7 +1526,7 @@ impl NemoChonkEngine {
                 true,
             )?;
             self.push_mxfp8_linear(
-                batched,
+                lin_mode,
                 max_b,
                 s + scratch::UPDATE_BUF,
                 s + scratch::FFN_HIDDEN,
@@ -1530,7 +1564,7 @@ impl NemoChonkEngine {
                 true,
             )?;
             self.push_mxfp8_linear(
-                batched,
+                lin_mode,
                 max_b,
                 s + scratch::FFN_HIDDEN,
                 s + scratch::X_BUF,
@@ -1552,7 +1586,7 @@ impl NemoChonkEngine {
                 true,
             )?;
             self.push_mxfp8_linear(
-                batched,
+                lin_mode,
                 max_b,
                 s + scratch::UPDATE_BUF,
                 s + scratch::FFN_HIDDEN,
@@ -1563,7 +1597,7 @@ impl NemoChonkEngine {
             )?;
 
             self.push_bf16_linear(
-                batched,
+                lin_mode,
                 max_b,
                 s + scratch::ROUTER_DOWN,
                 s + scratch::SKIP_BUF,
@@ -1700,7 +1734,7 @@ impl NemoChonkEngine {
                 true,
             )?;
             self.push_bf16_linear(
-                batched,
+                lin_mode,
                 max_b,
                 s + scratch::ROUTED_BUF,
                 s + scratch::NORMED_BUF,
@@ -1729,7 +1763,7 @@ impl NemoChonkEngine {
     fn record_body(
         &mut self,
         hdr: &NemoChonkHeader,
-        batched: bool,
+        lin_mode: LinearMode,
         multi_slot: bool,
         snap_gdp: bool,
         max_b: u32,
@@ -1749,7 +1783,7 @@ impl NemoChonkEngine {
             true,
         )?;
         for bi in 0..NUM_BLOCKS {
-            self.record_block(hdr, bi, batched, multi_slot, snap_gdp, max_b)?;
+            self.record_block(hdr, bi, lin_mode, multi_slot, snap_gdp, max_b)?;
         }
         if !multi_slot && self.mtp_enabled {
             self.push_k(
@@ -1811,7 +1845,7 @@ impl NemoChonkEngine {
             true,
         )?;
         self.push_mxfp8_linear(
-            false,
+            LinearMode::Decode1,
             1,
             s + scratch::MTP_H_CUR,
             s + scratch::MTP_Z,
@@ -1836,7 +1870,7 @@ impl NemoChonkEngine {
         )?;
         // MTP Layer 0 DSA (single-slot, pos = SCALAR_MTP_POS)
         self.push_mxfp8_linear(
-            false,
+            LinearMode::Decode1,
             1,
             s + scratch::MIX_QKVGBD,
             s + scratch::X_BUF,
@@ -1846,7 +1880,7 @@ impl NemoChonkEngine {
             false,
         )?;
         self.push_bf16_linear(
-            false,
+            LinearMode::Decode1,
             1,
             s + scratch::IDX_KW,
             s + scratch::X_BUF,
@@ -1902,7 +1936,7 @@ impl NemoChonkEngine {
             true,
         )?;
         self.push_mxfp8_linear(
-            false,
+            LinearMode::Decode1,
             1,
             s + scratch::IDX_IQ,
             s + scratch::IDX_TMP,
@@ -1974,7 +2008,7 @@ impl NemoChonkEngine {
             true,
         )?;
         self.push_mxfp8_linear(
-            false,
+            LinearMode::Decode1,
             1,
             s + scratch::UPDATE_BUF,
             s + scratch::MIX_Y,
@@ -2000,7 +2034,7 @@ impl NemoChonkEngine {
         )?;
         // Shared expert (MXFP8)
         self.push_mxfp8_linear(
-            false,
+            LinearMode::Decode1,
             1,
             s + scratch::FFN_HIDDEN,
             s + scratch::X_BUF,
@@ -2022,7 +2056,7 @@ impl NemoChonkEngine {
             true,
         )?;
         self.push_mxfp8_linear(
-            false,
+            LinearMode::Decode1,
             1,
             s + scratch::UPDATE_BUF,
             s + scratch::FFN_HIDDEN,
@@ -2033,7 +2067,7 @@ impl NemoChonkEngine {
         )?;
         // Shortcut MXFP4 MoE (reads pre-attention SKIP_BUF)
         self.push_bf16_linear(
-            false,
+            LinearMode::Decode1,
             1,
             s + scratch::ROUTER_DOWN,
             s + scratch::SKIP_BUF,
@@ -2098,7 +2132,7 @@ impl NemoChonkEngine {
             true,
         )?;
         self.push_bf16_linear(
-            false,
+            LinearMode::Decode1,
             1,
             s + scratch::ROUTED_BUF,
             s + scratch::NORMED_BUF,
@@ -2157,7 +2191,7 @@ impl NemoChonkEngine {
             true,
         )?;
         self.push_mxfp8_linear(
-            true,
+            LinearMode::Gemm,
             max_b,
             s + scratch::MTP_H_CUR,
             s + scratch::MTP_Z,
@@ -2181,7 +2215,7 @@ impl NemoChonkEngine {
             true,
         )?;
         self.push_mxfp8_linear(
-            true,
+            LinearMode::Gemm,
             max_b,
             s + scratch::MIX_QKVGBD,
             s + scratch::X_BUF,
@@ -2191,7 +2225,7 @@ impl NemoChonkEngine {
             true,
         )?;
         self.push_bf16_linear(
-            true,
+            LinearMode::Gemm,
             max_b,
             s + scratch::IDX_KW,
             s + scratch::X_BUF,
@@ -2246,20 +2280,29 @@ impl NemoChonkEngine {
         self.rt.begin_compute_batch();
         self.recorded_qmds = 0;
 
-        // 1. Solo decode body (B = 1, any active slot)
-        self.decode_body = self.record_body(hdr, false, false, false, 1)?;
+        // 1. Solo decode body (B = 1, any active slot; persistent matvecs)
+        self.decode_body = self.record_body(hdr, LinearMode::Decode1, false, false, 1)?;
 
-        // 2. Unified dense + sparse batched prefill body (B <= pf_max_batch, any active slot)
-        self.prefill_body = self.record_body(hdr, true, false, false, self.pf_max_batch as u32)?;
+        // 2. Unified dense + sparse batched prefill body (B <= pf_max_batch, Tensor Core GEMM)
+        self.prefill_body =
+            self.record_body(hdr, LinearMode::Gemm, false, false, self.pf_max_batch as u32)?;
 
-        // 3. Multi-slot continuous-batching decode body (B <= num_active_slots <= 8)
+        // 3. Multi-slot continuous-batching decode body (B <= 8; 4-token-shared persistent matvecs!)
         let mb_max = self.num_active_slots as u32;
-        self.mb_decode_body = self.record_body(hdr, true, true, false, mb_max)?;
+        self.mb_decode_body = self.record_body(hdr, LinearMode::Multi4, true, false, mb_max)?;
 
-        // 4. Speculative verify body (B <= 16, slot 0, per-token GDP snapshots) + MTP draft/sync
+        // 4. Speculative verify bodies:
+        //    - `verify4_body` (`B <= 4`): 4-token-shared persistent matvecs (hot path for MTP depth-3!)
+        //    - `verify_body` (`B <= 16`): Tensor Core GEMM (for host suffix/grammar drafts B=5..16)
         if self.mtp_enabled {
-            self.verify_body =
-                self.record_body(hdr, true, false, true, NC_MAX_VERIFY_BATCH as u32)?;
+            self.verify4_body = self.record_body(hdr, LinearMode::Multi4, false, true, 4)?;
+            self.verify_body = self.record_body(
+                hdr,
+                LinearMode::Gemm,
+                false,
+                true,
+                NC_MAX_VERIFY_BATCH as u32,
+            )?;
             self.mtp_draft_body = self.record_mtp_draft(hdr)?;
             self.mtp_sync_body = self.record_mtp_sync(hdr, self.pf_max_batch as u32)?;
         }
@@ -2421,7 +2464,7 @@ impl NemoChonkEngine {
             let v4 = self.rt.submit_slices_and_wait(
                 bar0,
                 bar1,
-                &[self.verify_body, self.lm_head_sample_ver],
+                &[self.verify4_body, self.lm_head_sample_ver],
                 2_000_000_000,
             )?;
             (m1, v4)
@@ -2444,7 +2487,7 @@ impl NemoChonkEngine {
         let mb4_us = mb4_ns / 1000;
         let mb4_tps = if mb4_us > 0 { 4_000_000 / mb4_us } else { 0 };
         kprintln!(
-            "[nc]   READY v4 ({} QMDs) | dec1={}us ({} tok/s; body={}us head={}us) | pf{}={}us ({} tok/s) | mb4={}us ({} agg tok/s) | mtp1={}us ver4={}us",
+            "[nc]   READY v6 ({} QMDs) | dec1={}us ({} tok/s; body={}us head={}us) | pf{}={}us ({} tok/s) | mb4={}us ({} agg tok/s) | mtp1={}us ver4={}us",
             self.recorded_qmds,
             dec_us,
             tps,
@@ -2735,10 +2778,15 @@ impl NemoChonkEngine {
             &pairs_bytes[..b * eb],
         )?;
         self.write_ver_scalars(bar0, bar1, start_pos, batch)?;
+        let vbody = if batch <= 4 {
+            self.verify4_body
+        } else {
+            self.verify_body
+        };
         let mut total_ns = self.rt.submit_slices_and_wait(
             bar0,
             bar1,
-            &[self.verify_body, self.lm_head_sample_ver],
+            &[vbody, self.lm_head_sample_ver],
             4_000_000_000,
         )?;
         let mut raw = [0u8; NC_MAX_VERIFY_BATCH * 4];

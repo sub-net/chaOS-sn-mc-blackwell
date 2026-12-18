@@ -204,6 +204,8 @@ NEMOCHONK_KERNEL_NAMES: list[str] = [
     "k_nc_vis_swiglu",
     "k_nc_vis_patch_merge",
     "k_nc_vis_act_or_cast",
+    "k_nc_bf16_matvec_multi",
+    "k_nc_mxfp8_matvec_multi",
 ]
 
 KERNEL_NAMES = QWEN4_KERNEL_NAMES
@@ -217,7 +219,7 @@ TARGETS = {
     },
     "nemochonk": {
         "magic": b"CHNCKERN",
-        "version": 5,
+        "version": 6,
         "kernels": NEMOCHONK_KERNEL_NAMES,
         "cubin": "nemochonk.cubin",
     },
