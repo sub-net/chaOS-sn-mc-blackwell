@@ -3268,7 +3268,9 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_lm_head_sample1_i8_mul
     if (s0 >= sample_cnt) return;
     const uint32_t s_cnt = (sample_cnt - s0 < 4u) ? (sample_cnt - s0) : 4u;
 
-    __shared__ __align__(16) uint16_t s_x[4][NC_WIDTH]; // 24,576 B (24 KiB -> 2 CTAs/SM!)
+    __shared__ __align__(16) __half s_x[4][NC_WIDTH]; // 24 KiB (normalized to [-1, 1] -> native __hfma2!)
+    __shared__ float s_wmax[4][8];
+    __shared__ float s_xsc[4];
     __shared__ float s_best_v[4][8];
     __shared__ uint32_t s_best_i[4][8];
 
@@ -3281,16 +3283,40 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_lm_head_sample1_i8_mul
         const uint32_t s_idx = s0 + k;
         const uint32_t row_tok = (B >= sample_cnt) ? (B - sample_cnt + s_idx) : 0u;
         const float4* xr4 = reinterpret_cast<const float4*>(x_final + (size_t)row_tok * NC_WIDTH);
+        float lm = 0.0f;
+        for (uint32_t i = tid; i < (uint32_t)(NC_WIDTH / 4); i += 256u) {
+            float4 v = xr4[i];
+            lm = fmaxf(lm, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+        }
+        lm = nc_warp_max(lm);
+        if (lane == 0u) s_wmax[k][warp] = lm;
+    }
+    __syncthreads();
+    if (tid < s_cnt) {
+        float m = 0.0f;
+        for (int w = 0; w < 8; ++w) m = fmaxf(m, s_wmax[tid][w]);
+        s_xsc[tid] = (m > 0.0f) ? m : 1.0f;
+    }
+    __syncthreads();
+    for (uint32_t k = 0; k < s_cnt; ++k) {
+        const float inv = 1.0f / s_xsc[k];
+        const uint32_t s_idx = s0 + k;
+        const uint32_t row_tok = (B >= sample_cnt) ? (B - sample_cnt + s_idx) : 0u;
+        const float4* xr4 = reinterpret_cast<const float4*>(x_final + (size_t)row_tok * NC_WIDTH);
         uint2* sx2 = reinterpret_cast<uint2*>(s_x[k]);
         for (uint32_t i = tid; i < (uint32_t)(NC_WIDTH / 4); i += 256u) {
             float4 v = xr4[i];
-            uint32_t p0 = ((uint32_t)nc_f32_to_bf16_rn(v.x)) | (((uint32_t)nc_f32_to_bf16_rn(v.y)) << 16);
-            uint32_t p1 = ((uint32_t)nc_f32_to_bf16_rn(v.z)) | (((uint32_t)nc_f32_to_bf16_rn(v.w)) << 16);
-            sx2[i] = make_uint2(p0, p1);
+            __half2 h0 = __floats2half2_rn(v.x * inv, v.y * inv);
+            __half2 h1 = __floats2half2_rn(v.z * inv, v.w * inv);
+            sx2[i] = make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
         }
     }
     __syncthreads();
 
+    const float xsc0 = s_xsc[0];
+    const float xsc1 = (s_cnt > 1u) ? s_xsc[1] : 1.0f;
+    const float xsc2 = (s_cnt > 2u) ? s_xsc[2] : 1.0f;
+    const float xsc3 = (s_cnt > 3u) ? s_xsc[3] : 1.0f;
     float inv_t[4];
     uint64_t sd[4];
     uint32_t ps[4];
@@ -3322,42 +3348,40 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_lm_head_sample1_i8_mul
         for (uint32_t it = 0; it < 6u; ++it) {
             const uint32_t i = it * 32u + lane;
             const uint4 wv = nc_ld_v4_evict(w_row + i, pol);
-            // Unpack 16 int8 -> 4x float4 ONCE, reuse across all `s_cnt` tokens!
-            float4 wf0 = make_float4((float)(int8_t)(wv.x & 0xFFu), (float)(int8_t)((wv.x >> 8) & 0xFFu),
-                                     (float)(int8_t)((wv.x >> 16) & 0xFFu), (float)(int8_t)((wv.x >> 24) & 0xFFu));
-            float4 wf1 = make_float4((float)(int8_t)(wv.y & 0xFFu), (float)(int8_t)((wv.y >> 8) & 0xFFu),
-                                     (float)(int8_t)((wv.y >> 16) & 0xFFu), (float)(int8_t)((wv.y >> 24) & 0xFFu));
-            float4 wf2 = make_float4((float)(int8_t)(wv.z & 0xFFu), (float)(int8_t)((wv.z >> 8) & 0xFFu),
-                                     (float)(int8_t)((wv.z >> 16) & 0xFFu), (float)(int8_t)((wv.z >> 24) & 0xFFu));
-            float4 wf3 = make_float4((float)(int8_t)(wv.w & 0xFFu), (float)(int8_t)((wv.w >> 8) & 0xFFu),
-                                     (float)(int8_t)((wv.w >> 16) & 0xFFu), (float)(int8_t)((wv.w >> 24) & 0xFFu));
+            // Unpack 16 int8 -> 8x half2 ONCE, reuse across all `s_cnt` tokens via __hfma2!
+            __half2 wh0 = __floats2half2_rn((float)(int8_t)(wv.x & 0xFFu), (float)(int8_t)((wv.x >> 8) & 0xFFu));
+            __half2 wh1 = __floats2half2_rn((float)(int8_t)((wv.x >> 16) & 0xFFu), (float)(int8_t)((wv.x >> 24) & 0xFFu));
+            __half2 wh2 = __floats2half2_rn((float)(int8_t)(wv.y & 0xFFu), (float)(int8_t)((wv.y >> 8) & 0xFFu));
+            __half2 wh3 = __floats2half2_rn((float)(int8_t)((wv.y >> 16) & 0xFFu), (float)(int8_t)((wv.y >> 24) & 0xFFu));
+            __half2 wh4 = __floats2half2_rn((float)(int8_t)(wv.z & 0xFFu), (float)(int8_t)((wv.z >> 8) & 0xFFu));
+            __half2 wh5 = __floats2half2_rn((float)(int8_t)((wv.z >> 16) & 0xFFu), (float)(int8_t)((wv.z >> 24) & 0xFFu));
+            __half2 wh6 = __floats2half2_rn((float)(int8_t)(wv.w & 0xFFu), (float)(int8_t)((wv.w >> 8) & 0xFFu));
+            __half2 wh7 = __floats2half2_rn((float)(int8_t)((wv.w >> 16) & 0xFFu), (float)(int8_t)((wv.w >> 24) & 0xFFu));
 
-#define NC_DOT_SX_BF16(K_IDX, ACC_VAR) do {                                                \
-                const uint4 xv = *reinterpret_cast<const uint4*>(&s_x[K_IDX][i * 16u]);    \
-                const uint4 xv2 = *reinterpret_cast<const uint4*>(&s_x[K_IDX][i * 16u + 8u]); \
-                float2 a0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.x)); \
-                float2 a1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.y)); \
-                float2 a2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.z)); \
-                float2 a3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.w)); \
-                ACC_VAR = fmaf(wf0.x, a0.x, fmaf(wf0.y, a0.y, fmaf(wf0.z, a1.x, fmaf(wf0.w, a1.y, ACC_VAR)))); \
-                ACC_VAR = fmaf(wf1.x, a2.x, fmaf(wf1.y, a2.y, fmaf(wf1.z, a3.x, fmaf(wf1.w, a3.y, ACC_VAR)))); \
-                float2 b0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv2.x)); \
-                float2 b1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv2.y)); \
-                float2 b2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv2.z)); \
-                float2 b3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv2.w)); \
-                ACC_VAR = fmaf(wf2.x, b0.x, fmaf(wf2.y, b0.y, fmaf(wf2.z, b1.x, fmaf(wf2.w, b1.y, ACC_VAR)))); \
-                ACC_VAR = fmaf(wf3.x, b2.x, fmaf(wf3.y, b2.y, fmaf(wf3.z, b3.x, fmaf(wf3.w, b3.y, ACC_VAR)))); \
+#define NC_DOT_SX_H2(K_IDX, ACC_VAR) do {                                                  \
+                const uint4 xv0 = reinterpret_cast<const uint4*>(s_x[K_IDX])[i * 2u];      \
+                const uint4 xv1 = reinterpret_cast<const uint4*>(s_x[K_IDX])[i * 2u + 1u]; \
+                __half2 ha = __hmul2(wh0, *reinterpret_cast<const __half2*>(&xv0.x));      \
+                ha = __hfma2(wh1, *reinterpret_cast<const __half2*>(&xv0.y), ha);          \
+                ha = __hfma2(wh2, *reinterpret_cast<const __half2*>(&xv0.z), ha);          \
+                ha = __hfma2(wh3, *reinterpret_cast<const __half2*>(&xv0.w), ha);          \
+                ha = __hfma2(wh4, *reinterpret_cast<const __half2*>(&xv1.x), ha);          \
+                ha = __hfma2(wh5, *reinterpret_cast<const __half2*>(&xv1.y), ha);          \
+                ha = __hfma2(wh6, *reinterpret_cast<const __half2*>(&xv1.z), ha);          \
+                ha = __hfma2(wh7, *reinterpret_cast<const __half2*>(&xv1.w), ha);          \
+                float2 hf = __half22float2(ha);                                            \
+                ACC_VAR += hf.x + hf.y;                                                    \
             } while (0)
 
-            NC_DOT_SX_BF16(0, acc0);
-            if (s_cnt > 1u) NC_DOT_SX_BF16(1, acc1);
-            if (s_cnt > 2u) NC_DOT_SX_BF16(2, acc2);
-            if (s_cnt > 3u) NC_DOT_SX_BF16(3, acc3);
-#undef NC_DOT_SX_BF16
+            NC_DOT_SX_H2(0, acc0);
+            if (s_cnt > 1u) NC_DOT_SX_H2(1, acc1);
+            if (s_cnt > 2u) NC_DOT_SX_H2(2, acc2);
+            if (s_cnt > 3u) NC_DOT_SX_H2(3, acc3);
+#undef NC_DOT_SX_H2
         }
         const float rsc = __ldg(lm_head_scales + row);
-        float a[4] = {nc_warp_sum(acc0) * rsc, nc_warp_sum(acc1) * rsc,
-                      nc_warp_sum(acc2) * rsc, nc_warp_sum(acc3) * rsc};
+        float a[4] = {nc_warp_sum(acc0) * (rsc * xsc0), nc_warp_sum(acc1) * (rsc * xsc1),
+                      nc_warp_sum(acc2) * (rsc * xsc2), nc_warp_sum(acc3) * (rsc * xsc3)};
         if (lane == 0u) {
 #pragma unroll
             for (uint32_t k = 0; k < 4u; ++k) {

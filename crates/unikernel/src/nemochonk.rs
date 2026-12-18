@@ -162,6 +162,7 @@ pub struct NemoChonkEngine {
     lm_head_sample: GraphSlice,
     lm_head_sample_mtp: GraphSlice,
     lm_head_sample_mb: GraphSlice,
+    lm_head_sample_ver4: GraphSlice,
     lm_head_sample_ver: GraphSlice,
     graph_ready: bool,
     recorded_qmds: usize,
@@ -276,6 +277,7 @@ impl NemoChonkEngine {
             lm_head_sample: GraphSlice::default(),
             lm_head_sample_mtp: GraphSlice::default(),
             lm_head_sample_mb: GraphSlice::default(),
+            lm_head_sample_ver4: GraphSlice::default(),
             lm_head_sample_ver: GraphSlice::default(),
             graph_ready: false,
             recorded_qmds: 0,
@@ -2571,6 +2573,39 @@ impl NemoChonkEngine {
         self.lm_head_sample_mb = self.rt.end_chained_graph_slice(s_head_mb)?;
 
         if self.mtp_enabled {
+            let s_head_ver4 = self.rt.begin_chained_graph_slice();
+            self.push_k(
+                NcKernelId::LmHeadSample1I8Multi,
+                [LM_HEAD_GRID, 1, 1],
+                [256, 1, 1],
+                &PNcLmHeadSample1I8 {
+                    vals_out: s + scratch::SAMPLE_VALS,
+                    ids_out: s + scratch::SAMPLE_IDS,
+                    x_final: s + scratch::X_BUF,
+                    lm_head_i8,
+                    lm_head_scales,
+                    batch_ptr: s + scratch::SCALAR_BATCH,
+                    sample_cnt_ptr: s + scratch::SCALAR_SAMPLE_CNT,
+                    inv_temp_arr: s + scratch::SCALAR_SLOT_INV_TEMP,
+                    seed_arr: s + scratch::SCALAR_SLOT_SEED,
+                    pos_arr: s + scratch::SCALAR_SLOT_POS,
+                },
+                true,
+            )?;
+            self.push_k(
+                NcKernelId::LmHeadSample2,
+                [4, 1, 1],
+                [256, 1, 1],
+                &PNcLmHeadSample2 {
+                    out_toks_ptr: s + scratch::SCALAR_OUT_TOK,
+                    vals_in: s + scratch::SAMPLE_VALS,
+                    ids_in: s + scratch::SAMPLE_IDS,
+                    sample_cnt_ptr: s + scratch::SCALAR_SAMPLE_CNT,
+                },
+                true,
+            )?;
+            self.lm_head_sample_ver4 = self.rt.end_chained_graph_slice(s_head_ver4)?;
+
             let s_head_ver = self.rt.begin_chained_graph_slice();
             self.push_k(
                 NcKernelId::LmHeadSample1I8Multi,
@@ -2683,7 +2718,7 @@ impl NemoChonkEngine {
             let v4 = self.rt.submit_slices_and_wait(
                 bar0,
                 bar1,
-                &[self.verify4_body, self.lm_head_sample_ver],
+                &[self.verify4_body, self.lm_head_sample_ver4],
                 2_000_000_000,
             )?;
             (m1, v4)
@@ -2997,15 +3032,15 @@ impl NemoChonkEngine {
             &pairs_bytes[..b * eb],
         )?;
         self.write_ver_scalars(bar0, bar1, start_pos, batch)?;
-        let vbody = if batch <= 4 {
-            self.verify4_body
+        let (vbody, vhead) = if batch <= 4 {
+            (self.verify4_body, self.lm_head_sample_ver4)
         } else {
-            self.verify_body
+            (self.verify_body, self.lm_head_sample_ver)
         };
         let mut total_ns = self.rt.submit_slices_and_wait(
             bar0,
             bar1,
-            &[vbody, self.lm_head_sample_ver],
+            &[vbody, vhead],
             4_000_000_000,
         )?;
         let mut raw = [0u8; NC_MAX_VERIFY_BATCH * 4];
