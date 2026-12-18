@@ -21,7 +21,7 @@ pub const FLAG_I8_LM_HEAD: u32 = 1 << 1;
 pub const FLAG_NATIVE_MXFP8: u32 = 1 << 2;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
-pub const KERNEL_VERSION: u32 = 13;
+pub const KERNEL_VERSION: u32 = 14;
 pub const NUM_KERNELS: usize = 72;
 
 pub const HIDDEN_SIZE: usize = 3072;
@@ -399,11 +399,11 @@ pub mod scratch {
     pub const SCALAR_SLOT_POS: u64 = SCALARS + 172;    // u32[16] (172..236)
     pub const SCALAR_SLOT_INV_TEMP: u64 = SCALARS + 236; // f32[16] (236..300)
     pub const SCALAR_SLOT_SEED: u64 = SCALARS + 304;   // u64[16] (304..432, 8B-aligned)
-    pub const SCALAR_DRAFT_IDS: u64 = SCALARS + 432;   // u32[4]  (432..448: [anchor, d0, d1, d2])
-    pub const SCALAR_ACCEPT: u64 = SCALARS + 448;      // u32     (448..452: accepted count 1..=4)
-    pub const SCALAR_NEED_ROLLBACK: u64 = SCALARS + 452; // u32   (452..456: snap_idx 0..3 or 0xFFFFFFFF)
-    pub const SCALAR_GDP_PACK_DST: u64 = SCALARS + 456; // u64    (456..464: indirect dst VA for FP8 pack/unpack)
-    pub const SCALAR_GDP_PACK_SRC: u64 = SCALARS + 464; // u64    (464..472: indirect src VA for FP8 pack/unpack)
+    pub const SCALAR_DRAFT_IDS: u64 = SCALARS + 432;   // u32[8]  (432..464: [anchor, d0..d6])
+    pub const SCALAR_ACCEPT: u64 = SCALARS + 464;      // u32     (464..468: accepted count 1..=8)
+    pub const SCALAR_NEED_ROLLBACK: u64 = SCALARS + 468; // u32   (468..472: snap_idx 0..7 or 0xFFFFFFFF)
+    pub const SCALAR_GDP_PACK_DST: u64 = SCALARS + 472; // u64    (472..480: indirect dst VA for FP8 pack/unpack)
+    pub const SCALAR_GDP_PACK_SRC: u64 = SCALARS + 480; // u64    (480..488: indirect src VA for FP8 pack/unpack)
 
     pub const EMBED_BF16: u64 = 0x0001_0000;        // 3.0 MiB [512, 3072] BF16
     pub const MTP_EMBED_IN: u64 = 0x0031_0000;      // 6 KiB   [1, 3072] BF16 (MTP single-step input)
@@ -1177,13 +1177,15 @@ pub struct PNcEmbedLookup {
 pub struct PNcMtpStepCtrl {
     pub scalars_base: u64,
     pub step_idx: u32,
-    pub _pad: u32,
+    pub target_depth: u32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct PNcMtpCheckAccept {
     pub scalars_base: u64,
+    pub target_depth: u32,
+    pub _pad: u32,
 }
 
 #[repr(C)]

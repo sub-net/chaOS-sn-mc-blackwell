@@ -240,7 +240,7 @@ TARGETS = {
     },
     "nemochonk": {
         "magic": b"CHNCKERN",
-        "version": 13,
+        "version": 14,
         "kernels": NEMOCHONK_KERNEL_NAMES,
         "cubin": "nemochonk.cubin",
     },

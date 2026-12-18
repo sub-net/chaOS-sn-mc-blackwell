@@ -92,6 +92,8 @@ struct ActiveJob {
     prev1: u32,
     comp_tokens: u32,
     df_ema_acc: f32,
+    nc_spec_depth: u32,
+    nc_spec_low_streak: u8,
     solo_pos_acc: [f32; 7],
     solo_pos_obs: [u32; 7],
     committed_tokens: Vec<u32>,
@@ -795,6 +797,8 @@ impl Scheduler {
                     prev1: pf.prev1,
                     comp_tokens: 1,
                     df_ema_acc: 8.0,
+                    nc_spec_depth: 4,
+                    nc_spec_low_streak: 0,
                     solo_pos_acc: [0.5; 7],
                     solo_pos_obs: [0; 7],
                     committed_tokens: committed,
@@ -868,6 +872,8 @@ impl Scheduler {
             prev1: p1,
             comp_tokens: 0,
             df_ema_acc: 8.0,
+            nc_spec_depth: 4,
+            nc_spec_low_streak: 0,
             solo_pos_acc: [0.5; 7],
             solo_pos_obs: [0; 7],
             committed_tokens: committed,
@@ -906,6 +912,7 @@ impl Scheduler {
                     || (matches!(host_src, DraftSource::Numeric | DraftSource::Grammar) && host_k >= 2)
                     || (host_k == max_emit_16.saturating_sub(1) && host_k >= 2);
                 let mut df2_verify_batch = 0usize;
+                let mut nc_used_depth = 0u32;
                 let step_res = if use_host {
                     self.client.verify_draft_tokens(
                         &self.model, aj.prev2, aj.prev1, last_tok, &host_buf, host_k + 1, eos_id,
@@ -914,8 +921,13 @@ impl Scheduler {
                     && rem >= 4
                     && seq_headroom >= 4
                 {
-                    // Single-RPC, single-GPU-submit chained 3-step MTP + verify4 + on-GPU rollback + sync!
-                    self.client.step_nc_spec4(last_tok).map(|(toks, dt_ns)| {
+                    // Single-RPC, single-GPU-submit adaptive deep MTP (spec4/spec6/spec8)
+                    // + on-GPU accept/rollback/sync!
+                    let avail = rem.min(seq_headroom);
+                    let max_d = if avail >= 8 { 8u32 } else if avail >= 6 { 6u32 } else { 4u32 };
+                    let depth = aj.nc_spec_depth.min(max_d);
+                    nc_used_depth = depth;
+                    self.client.step_nc_spec(last_tok, depth).map(|(toks, dt_ns)| {
                         let (mut p2, mut p1) = (aj.prev2, aj.prev1);
                         let mut cur = last_tok;
                         for &t in &toks {
@@ -1011,6 +1023,20 @@ impl Scheduler {
                         if use_host {
                             self.metrics.host_draft_rounds_total.fetch_add(1, Ordering::Relaxed);
                             self.metrics.host_draft_accepted_total.fetch_add(n_toks as u64, Ordering::Relaxed);
+                        } else if nc_used_depth > 0 {
+                            let acc = n_toks as u32;
+                            if acc >= nc_used_depth && nc_used_depth < 8 {
+                                aj.nc_spec_depth = (nc_used_depth + 2).min(8);
+                                aj.nc_spec_low_streak = 0;
+                            } else if nc_used_depth > 4 && acc + 2 < nc_used_depth {
+                                aj.nc_spec_low_streak = aj.nc_spec_low_streak.saturating_add(1);
+                                if aj.nc_spec_low_streak >= 2 {
+                                    aj.nc_spec_depth = (nc_used_depth - 2).max(4);
+                                    aj.nc_spec_low_streak = 0;
+                                }
+                            } else {
+                                aj.nc_spec_low_streak = 0;
+                            }
                         } else {
                             aj.df_ema_acc = 0.6 * aj.df_ema_acc + 0.4 * (n_toks as f32);
                             if df2_verify_batch >= 2 {

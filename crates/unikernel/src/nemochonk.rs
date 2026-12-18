@@ -178,10 +178,9 @@ pub struct NemoChonkEngine {
     mtp_draft_body: GraphSlice,
     mtp_sync_body: GraphSlice,
     mtp_prep0: GraphSlice,
-    mtp_prep1: GraphSlice,
-    mtp_prep2: GraphSlice,
-    mtp_prep3: GraphSlice,
-    mtp_post_check: GraphSlice,
+    mtp_prep_cont: [GraphSlice; 6],
+    mtp_prep_fin: [GraphSlice; 3],
+    mtp_post_check: [GraphSlice; 3],
     mtp_post_commit: GraphSlice,
     vis_encode_body: GraphSlice,
     lm_head_sample: GraphSlice,
@@ -254,7 +253,7 @@ impl NemoChonkEngine {
         }
 
         kprintln!(
-            "[nc]   loaded {} sm_120a v13 kernels ({} B) @ {:#018x}, scratch @ {:#018x}",
+            "[nc]   loaded {} sm_120a v14 kernels ({} B) @ {:#018x}, scratch @ {:#018x}",
             NUM_KERNELS,
             kernel_bundle_bytes.len(),
             code_va,
@@ -311,10 +310,9 @@ impl NemoChonkEngine {
             mtp_draft_body: GraphSlice::default(),
             mtp_sync_body: GraphSlice::default(),
             mtp_prep0: GraphSlice::default(),
-            mtp_prep1: GraphSlice::default(),
-            mtp_prep2: GraphSlice::default(),
-            mtp_prep3: GraphSlice::default(),
-            mtp_post_check: GraphSlice::default(),
+            mtp_prep_cont: [GraphSlice::default(); 6],
+            mtp_prep_fin: [GraphSlice::default(); 3],
+            mtp_post_check: [GraphSlice::default(); 3],
             mtp_post_commit: GraphSlice::default(),
             vis_encode_body: GraphSlice::default(),
             lm_head_sample: GraphSlice::default(),
@@ -625,7 +623,7 @@ impl NemoChonkEngine {
                         true,
                     )?;
                 }
-                if max_b <= 16 && n_out >= 3072 && (k_in & 127) == 0 {
+                if max_b <= 16 && n_out >= 3072 && n_out <= 6144 && (k_in & 127) == 0 {
                     self.push_k(
                         NcKernelId::Mxfp8GemmN32,
                         [n_out.div_ceil(32), 1, 1],
@@ -817,7 +815,7 @@ impl NemoChonkEngine {
                         true,
                     )?;
                 }
-                if max_b <= 16 {
+                if max_b <= 16 && n_out <= 6144 {
                     self.push_k(
                         NcKernelId::Nvfp4GemmN32,
                         [n_out.div_ceil(32), 1, 1],
@@ -3690,119 +3688,97 @@ impl NemoChonkEngine {
                 )?;
                 self.mtp_prep0 = self.end_pdl_slice(sp0)?;
 
-                // prep1: MtpStepCtrl(0) -> EmbedLookup(DRAFT_IDS[1] -> MTP_EMBED_IN, EMBED_BF16[1])
-                let sp1 = self.begin_pdl_slice();
-                self.push_k(
-                    NcKernelId::MtpStepCtrl,
-                    [1, 1, 1],
-                    [32, 1, 1],
-                    &PNcMtpStepCtrl {
-                        scalars_base: s + scratch::SCALARS,
-                        step_idx: 0,
-                        _pad: 0,
-                    },
-                    true,
-                )?;
-                self.push_k(
-                    NcKernelId::EmbedLookup,
-                    [3, 1, 1],
-                    [256, 1, 1],
-                    &PNcEmbedLookup {
-                        dst0: s + scratch::MTP_EMBED_IN,
-                        dst1: s + scratch::EMBED_BF16 + eb,
-                        embed_table: self.embed_va,
-                        tok_id_ptr: s + scratch::SCALAR_DRAFT_IDS + 4,
-                        vocab_size: VOCAB_SIZE as u32,
-                        _pad: 0,
-                    },
-                    true,
-                )?;
-                self.mtp_prep1 = self.end_pdl_slice(sp1)?;
+                // prep_cont[s] (s = 0..6): MtpStepCtrl(s, 0) -> EmbedLookup(DRAFT_IDS[s+1] -> MTP_EMBED_IN, EMBED_BF16[s+1])
+                for s_idx in 0..6usize {
+                    let sp = self.begin_pdl_slice();
+                    self.push_k(
+                        NcKernelId::MtpStepCtrl,
+                        [1, 1, 1],
+                        [32, 1, 1],
+                        &PNcMtpStepCtrl {
+                            scalars_base: s + scratch::SCALARS,
+                            step_idx: s_idx as u32,
+                            target_depth: 0,
+                        },
+                        true,
+                    )?;
+                    self.push_k(
+                        NcKernelId::EmbedLookup,
+                        [3, 1, 1],
+                        [256, 1, 1],
+                        &PNcEmbedLookup {
+                            dst0: s + scratch::MTP_EMBED_IN,
+                            dst1: s + scratch::EMBED_BF16 + ((s_idx as u64) + 1) * eb,
+                            embed_table: self.embed_va,
+                            tok_id_ptr: s + scratch::SCALAR_DRAFT_IDS + ((s_idx as u64) + 1) * 4,
+                            vocab_size: VOCAB_SIZE as u32,
+                            _pad: 0,
+                        },
+                        true,
+                    )?;
+                    self.mtp_prep_cont[s_idx] = self.end_pdl_slice(sp)?;
+                }
 
-                // prep2: MtpStepCtrl(1) -> EmbedLookup(DRAFT_IDS[2] -> MTP_EMBED_IN, EMBED_BF16[2])
-                let sp2 = self.begin_pdl_slice();
-                self.push_k(
-                    NcKernelId::MtpStepCtrl,
-                    [1, 1, 1],
-                    [32, 1, 1],
-                    &PNcMtpStepCtrl {
-                        scalars_base: s + scratch::SCALARS,
-                        step_idx: 1,
-                        _pad: 0,
-                    },
-                    true,
-                )?;
-                self.push_k(
-                    NcKernelId::EmbedLookup,
-                    [3, 1, 1],
-                    [256, 1, 1],
-                    &PNcEmbedLookup {
-                        dst0: s + scratch::MTP_EMBED_IN,
-                        dst1: s + scratch::EMBED_BF16 + 2 * eb,
-                        embed_table: self.embed_va,
-                        tok_id_ptr: s + scratch::SCALAR_DRAFT_IDS + 8,
-                        vocab_size: VOCAB_SIZE as u32,
-                        _pad: 0,
-                    },
-                    true,
-                )?;
-                self.mtp_prep2 = self.end_pdl_slice(sp2)?;
+                // prep_fin[di] & post_check[di] for depths [4, 6, 8]:
+                let depths: [u32; 3] = [4, 6, 8];
+                for (di, &depth) in depths.iter().enumerate() {
+                    let last_step = depth - 2;
+                    let spf = self.begin_pdl_slice();
+                    self.push_k(
+                        NcKernelId::MtpStepCtrl,
+                        [1, 1, 1],
+                        [32, 1, 1],
+                        &PNcMtpStepCtrl {
+                            scalars_base: s + scratch::SCALARS,
+                            step_idx: last_step,
+                            target_depth: depth,
+                        },
+                        true,
+                    )?;
+                    self.push_k(
+                        NcKernelId::EmbedLookup,
+                        [3, 1, 1],
+                        [256, 1, 1],
+                        &PNcEmbedLookup {
+                            dst0: s + scratch::EMBED_BF16 + ((depth - 1) as u64) * eb,
+                            dst1: 0,
+                            embed_table: self.embed_va,
+                            tok_id_ptr: s + scratch::SCALAR_DRAFT_IDS + ((depth - 1) as u64) * 4,
+                            vocab_size: VOCAB_SIZE as u32,
+                            _pad: 0,
+                        },
+                        true,
+                    )?;
+                    self.mtp_prep_fin[di] = self.end_pdl_slice(spf)?;
 
-                // prep3: MtpStepCtrl(2 -> arms BATCH=4/SAMPLE_CNT=4) -> EmbedLookup(DRAFT_IDS[3] -> EMBED_BF16[3])
-                let sp3 = self.begin_pdl_slice();
-                self.push_k(
-                    NcKernelId::MtpStepCtrl,
-                    [1, 1, 1],
-                    [32, 1, 1],
-                    &PNcMtpStepCtrl {
-                        scalars_base: s + scratch::SCALARS,
-                        step_idx: 2,
-                        _pad: 0,
-                    },
-                    true,
-                )?;
-                self.push_k(
-                    NcKernelId::EmbedLookup,
-                    [3, 1, 1],
-                    [256, 1, 1],
-                    &PNcEmbedLookup {
-                        dst0: s + scratch::EMBED_BF16 + 3 * eb,
-                        dst1: 0,
-                        embed_table: self.embed_va,
-                        tok_id_ptr: s + scratch::SCALAR_DRAFT_IDS + 12,
-                        vocab_size: VOCAB_SIZE as u32,
-                        _pad: 0,
-                    },
-                    true,
-                )?;
-                self.mtp_prep3 = self.end_pdl_slice(sp3)?;
-
-                // post_check: MtpCheckAccept -> conditional GdpRollback(mode=0, 1.8 TB/s!)
-                let spc = self.begin_pdl_slice();
-                self.push_k(
-                    NcKernelId::MtpCheckAccept,
-                    [1, 1, 1],
-                    [32, 1, 1],
-                    &PNcMtpCheckAccept {
-                        scalars_base: s + scratch::SCALARS,
-                    },
-                    true,
-                )?;
-                self.push_k(
-                    NcKernelId::GdpRollback,
-                    [128, 1, 1],
-                    [256, 1, 1],
-                    &PNcGdpRollback {
-                        dst_base: self.active_gdp_va(0),
-                        src_base: self.gdp_snap_va,
-                        idx_ptr: s + scratch::SCALAR_NEED_ROLLBACK,
-                        stride_bytes: GDP_TOTAL_STATE_BYTES,
-                        n_u4: (GDP_TOTAL_STATE_BYTES / 16) as u32,
-                        mode: 0,
-                    },
-                    true,
-                )?;
-                self.mtp_post_check = self.end_pdl_slice(spc)?;
+                    let spc = self.begin_pdl_slice();
+                    self.push_k(
+                        NcKernelId::MtpCheckAccept,
+                        [1, 1, 1],
+                        [32, 1, 1],
+                        &PNcMtpCheckAccept {
+                            scalars_base: s + scratch::SCALARS,
+                            target_depth: depth,
+                            _pad: 0,
+                        },
+                        true,
+                    )?;
+                    self.push_k(
+                        NcKernelId::GdpRollback,
+                        [128, 1, 1],
+                        [256, 1, 1],
+                        &PNcGdpRollback {
+                            dst_base: self.active_gdp_va(0),
+                            src_base: self.gdp_snap_va,
+                            idx_ptr: s + scratch::SCALAR_NEED_ROLLBACK,
+                            stride_bytes: GDP_TOTAL_STATE_BYTES,
+                            n_u4: (GDP_TOTAL_STATE_BYTES / 16) as u32,
+                            mode: 0,
+                        },
+                        true,
+                    )?;
+                    self.mtp_post_check[di] = self.end_pdl_slice(spc)?;
+                }
 
                 // post_commit: copy H_RAW_BUF[accept - 1] -> MTP_H_LAST AFTER mtp_sync_body!
                 let spm = self.begin_pdl_slice();
@@ -4057,7 +4033,7 @@ impl NemoChonkEngine {
             self.mb_gemm_preferred = false;
             (0, 0)
         };
-        let (mtp1_ns, ver4_ns, spec4_ns) = if self.mtp_enabled {
+        let (mtp1_ns, ver4_ns, spec4_ns, spec6_ns, spec8_ns) = if self.mtp_enabled {
             self.write_mtp_scalars(bar0, bar1, 0, 1, 1)?;
             let m1 = self.rt.submit_slices_and_wait(
                 bar0,
@@ -4108,36 +4084,24 @@ impl NemoChonkEngine {
                 "[nc]   head+ver-profile: mtp_head={}us | ver4_head={}us ver4_gemm={}us | ver8_head={}us ver8_gemm={}us",
                 mtp_head / 1000, v4_head / 1000, v4_gemm / 1000, v8_head / 1000, v8_gemm / 1000
             );
-            let sp4 = if self.embed_va != 0 && self.embed_uploaded {
-                self.write_spec4_scalars(bar0, bar1, 1, 1)?;
-                self.rt.submit_slices_and_wait(
-                    bar0,
-                    bar1,
-                    &[
-                        self.mtp_prep0,
-                        self.mtp_draft_body,
-                        self.lm_head_sample_mtp,
-                        self.mtp_prep1,
-                        self.mtp_draft_body,
-                        self.lm_head_sample_mtp,
-                        self.mtp_prep2,
-                        self.mtp_draft_body,
-                        self.lm_head_sample_mtp,
-                        self.mtp_prep3,
-                        self.verify4_body,
-                        self.lm_head_sample_ver4,
-                        self.mtp_post_check,
-                        self.mtp_sync_body,
-                        self.mtp_post_commit,
-                    ],
-                    4_000_000_000,
-                )?
+            let (sp4, sp6, sp8) = if self.embed_va != 0 && self.embed_uploaded {
+                let mut chain = [GraphSlice::default(); 28];
+                self.write_spec_scalars(bar0, bar1, 1, 1, 4)?;
+                let n4 = self.build_spec_chain(4, &mut chain);
+                let s4 = self.rt.submit_slices_and_wait(bar0, bar1, &chain[..n4], 4_000_000_000)?;
+                self.write_spec_scalars(bar0, bar1, 1, 1, 6)?;
+                let n6 = self.build_spec_chain(6, &mut chain);
+                let s6 = self.rt.submit_slices_and_wait(bar0, bar1, &chain[..n6], 4_000_000_000)?;
+                self.write_spec_scalars(bar0, bar1, 1, 1, 8)?;
+                let n8 = self.build_spec_chain(8, &mut chain);
+                let s8 = self.rt.submit_slices_and_wait(bar0, bar1, &chain[..n8], 4_000_000_000)?;
+                (s4, s6, s8)
             } else {
-                0
+                (0, 0, 0)
             };
-            (m1, v4, sp4)
+            (m1, v4, sp4, sp6, sp8)
         } else {
-            (0, 0, 0)
+            (0, 0, 0, 0, 0)
         };
         let total_gdp_bytes = (self.num_active_slots as u64) * GDP_TOTAL_STATE_BYTES;
         self.rt
@@ -4157,7 +4121,7 @@ impl NemoChonkEngine {
         let mb8_best_us = mb8_m4_ns.min(mb8_gemm_ns) / 1000;
         let mb8_tps = if mb8_best_us > 0 { 8_000_000 / mb8_best_us } else { 0 };
         kprintln!(
-            "[nc]   READY v11 ({} QMDs) | dec1={}us ({} tok/s; body={}us head={}us) | pf{}={}us ({} tok/s) | mb4={}us ({}) mb8={}us/{}us ({} agg, gemm={}) | mtp1={}us ver4={}us spec4={}us",
+            "[nc]   READY v14 ({} QMDs) | dec1={}us ({} tok/s; body={}us head={}us) | pf{}={}us ({} tok/s) | mb4={}us ({}) mb8={}us/{}us ({} agg, gemm={}) | mtp1={}us ver4={}us spec4/6/8={}/{}/{}us",
             self.recorded_qmds,
             dec_us,
             tps,
@@ -4175,6 +4139,8 @@ impl NemoChonkEngine {
             mtp1_ns / 1000,
             ver4_ns / 1000,
             spec4_ns / 1000,
+            spec6_ns / 1000,
+            spec8_ns / 1000,
         );
         Ok(self.recorded_qmds)
     }
@@ -4425,12 +4391,46 @@ impl NemoChonkEngine {
         Ok((ids, [0u8; 7], dt_ns))
     }
 
-    fn write_spec4_scalars(
+    fn build_spec_chain(&self, depth: u32, out: &mut [GraphSlice; 28]) -> usize {
+        let di = match depth {
+            8 => 2,
+            6 => 1,
+            _ => 0,
+        };
+        let mut n = 0usize;
+        out[n] = self.mtp_prep0;
+        n += 1;
+        let cont_steps = (depth as usize).saturating_sub(2);
+        for s_idx in 0..cont_steps {
+            out[n] = self.mtp_draft_body;
+            out[n + 1] = self.lm_head_sample_mtp;
+            out[n + 2] = self.mtp_prep_cont[s_idx];
+            n += 3;
+        }
+        out[n] = self.mtp_draft_body;
+        out[n + 1] = self.lm_head_sample_mtp;
+        out[n + 2] = self.mtp_prep_fin[di];
+        n += 3;
+        if depth == 4 {
+            out[n] = self.verify4_body;
+            out[n + 1] = self.lm_head_sample_ver4;
+        } else {
+            out[n] = self.verify_body;
+            out[n + 1] = self.lm_head_sample_ver;
+        }
+        out[n + 2] = self.mtp_post_check[di];
+        out[n + 3] = self.mtp_sync_body;
+        out[n + 4] = self.mtp_post_commit;
+        n + 5
+    }
+
+    fn write_spec_scalars(
         &mut self,
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
         start_pos: u32,
         anchor_tok: u32,
+        depth: u32,
     ) -> Result<(), ExecError> {
         let slot = self.active_slots[0];
         let mut pkt = [0u8; (scratch::SCALAR_NEED_ROLLBACK as usize) + 4];
@@ -4438,7 +4438,7 @@ impl NemoChonkEngine {
             .copy_from_slice(&start_pos.to_le_bytes());
         pkt[scratch::SCALAR_BATCH as usize..scratch::SCALAR_BATCH as usize + 4]
             .copy_from_slice(&1u32.to_le_bytes());
-        // MTP drafts are always greedy (`inv_temp = 0.0`); verify4 uses `SCALAR_SLOT_INV_TEMP`
+        // MTP drafts are always greedy (`inv_temp = 0.0`); verify uses `SCALAR_SLOT_INV_TEMP`
         pkt[scratch::SCALAR_INV_TEMP as usize..scratch::SCALAR_INV_TEMP as usize + 4]
             .copy_from_slice(&0.0f32.to_le_bytes());
         pkt[scratch::SCALAR_SEED as usize..scratch::SCALAR_SEED as usize + 8]
@@ -4454,7 +4454,7 @@ impl NemoChonkEngine {
             .copy_from_slice(&mtp_pos.to_le_bytes());
         pkt[scratch::SCALAR_MTP_MODE as usize..scratch::SCALAR_MTP_MODE as usize + 4]
             .copy_from_slice(&1u32.to_le_bytes());
-        for r in 0..4usize {
+        for r in 0..(depth as usize) {
             let po = (scratch::SCALAR_SLOT_POS as usize) + r * 4;
             pkt[po..po + 4].copy_from_slice(&(start_pos + r as u32).to_le_bytes());
             let io = (scratch::SCALAR_SLOT_INV_TEMP as usize) + r * 4;
@@ -4468,51 +4468,42 @@ impl NemoChonkEngine {
             .upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)
     }
 
-    /// Single-submit fused 3-step MTP draft + verify4 + on-GPU accept check + conditional
-    /// GDP rollback + MTP KV sync + MTP_H_LAST commit (1 GPU submit, 0 host embedding uploads!).
-    pub fn step_nc_spec4(
+    /// Single-submit fused N-step MTP draft + verify (`depth in {4, 6, 8}`) + on-GPU accept check
+    /// + conditional GDP rollback + MTP KV sync + MTP_H_LAST commit (1 GPU submit, 0 host uploads!).
+    pub fn step_nc_spec(
         &mut self,
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
         anchor_tok: u32,
-    ) -> Result<(u32, [u32; 4], u64), ExecError> {
+        depth_req: u32,
+    ) -> Result<(u32, [u32; 8], u64), ExecError> {
         if !self.graph_ready || !self.mtp_enabled || !self.embed_uploaded || self.embed_va == 0 {
             return Err(ExecError::MissingStaticInfo);
         }
+        let depth = if depth_req >= 8 {
+            8u32
+        } else if depth_req >= 6 {
+            6u32
+        } else {
+            4u32
+        };
         let start_pos = self.active_slots[0].pos;
-        if start_pos == 0 || start_pos.saturating_add(4) > self.max_seq_len {
+        if start_pos == 0 || start_pos.saturating_add(depth) > self.max_seq_len {
             return Err(ExecError::MissingStaticInfo);
         }
-        self.write_spec4_scalars(bar0, bar1, start_pos, anchor_tok)?;
-        let total_ns = self.rt.submit_slices_and_wait(
-            bar0,
-            bar1,
-            &[
-                self.mtp_prep0,
-                self.mtp_draft_body,
-                self.lm_head_sample_mtp,
-                self.mtp_prep1,
-                self.mtp_draft_body,
-                self.lm_head_sample_mtp,
-                self.mtp_prep2,
-                self.mtp_draft_body,
-                self.lm_head_sample_mtp,
-                self.mtp_prep3,
-                self.verify4_body,
-                self.lm_head_sample_ver4,
-                self.mtp_post_check,
-                self.mtp_sync_body,
-                self.mtp_post_commit,
-            ],
-            4_000_000_000,
-        )?;
-        let mut raw_toks = [0u8; 16];
+        self.write_spec_scalars(bar0, bar1, start_pos, anchor_tok, depth)?;
+        let mut chain = [GraphSlice::default(); 28];
+        let n_slices = self.build_spec_chain(depth, &mut chain);
+        let total_ns = self
+            .rt
+            .submit_slices_and_wait(bar0, bar1, &chain[..n_slices], 4_000_000_000)?;
+        let mut raw_toks = [0u8; 32];
         let mut raw_acc = [0u8; 4];
         self.rt.download_vram_dma(
             bar0,
             bar1,
             self.scratch_va + scratch::SCALAR_OUT_TOK,
-            &mut raw_toks,
+            &mut raw_toks[..(depth as usize) * 4],
         )?;
         self.rt.download_vram_dma(
             bar0,
@@ -4520,9 +4511,9 @@ impl NemoChonkEngine {
             self.scratch_va + scratch::SCALAR_ACCEPT,
             &mut raw_acc,
         )?;
-        let accept = u32::from_le_bytes(raw_acc).clamp(1, 4);
-        let mut out_toks = [0u32; 4];
-        for r in 0..4 {
+        let accept = u32::from_le_bytes(raw_acc).clamp(1, depth);
+        let mut out_toks = [0u32; 8];
+        for r in 0..(depth as usize) {
             let v = u32::from_le_bytes(raw_toks[r * 4..r * 4 + 4].try_into().unwrap());
             out_toks[r] = if (r as u32) < accept {
                 self.check_tok(0, v)

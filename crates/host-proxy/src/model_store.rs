@@ -2010,22 +2010,23 @@ impl ShmClient {
         Ok((draft_ids, confs, dt_draft))
     }
 
-    /// Single-RPC, single-GPU-submit fused 3-step MTP draft + verify4 + on-GPU rollback + MTP sync
-    /// for NemoChonk (zero host embedding lookups or PCIe bulk uploads!).
-    pub fn step_nc_spec4(&mut self, anchor: u32) -> Result<(Vec<u32>, u64), String> {
+    /// Single-RPC, single-GPU-submit fused N-step MTP draft + verify (`depth in {4, 6, 8}`) +
+    /// on-GPU rollback + MTP sync for NemoChonk (zero host embedding lookups or PCIe bulk uploads!).
+    pub fn step_nc_spec(&mut self, anchor: u32, depth: u32) -> Result<(Vec<u32>, u64), String> {
         let mut dp = PayloadWriter::new();
-        dp.u32(anchor).u32(STEP_MODE_NC_SPEC4);
+        dp.u32(anchor).u32(STEP_MODE_NC_SPEC4).u32(depth);
         let resp = self.rpc(MsgType::TokenStep, dp.as_slice(), Duration::from_secs(30))?;
         let rp = ReplySlice(resp.payload_slice());
-        if rp.len() < 28 {
-            return Err("truncated NcSpec4 reply".into());
+        if rp.len() < 44 {
+            return Err("truncated NcSpec reply".into());
         }
-        let accept = (rp.u32_at(0) as usize).clamp(1, 4);
+        let max_d = depth.clamp(4, 8) as usize;
+        let accept = (rp.u32_at(0) as usize).clamp(1, max_d);
         let mut toks = Vec::with_capacity(accept);
         for i in 0..accept {
             toks.push(rp.u32_at(4 + i * 4));
         }
-        let gpu_ns = rp.u64_at(20);
+        let gpu_ns = rp.u64_at(36);
         Ok((toks, gpu_ns))
     }
 

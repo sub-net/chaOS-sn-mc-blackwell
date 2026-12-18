@@ -1630,22 +1630,42 @@ fn ipc_poll_loop(
                                 }
                             }
                             inference::ipc::STEP_MODE_NC_SPEC4 => {
-                                match eng.step_nc_spec4(bar0, bar1.as_ref(), arg0) {
+                                let has_depth = p.len() >= 12;
+                                let depth = if has_depth {
+                                    u32::from_le_bytes(p[8..12].try_into().unwrap())
+                                } else {
+                                    4
+                                };
+                                match eng.step_nc_spec(bar0, bar1.as_ref(), arg0, depth) {
                                     Ok((accept, toks, gpu_ns)) => {
-                                        let mut out = [0u8; 28];
-                                        out[0..4].copy_from_slice(&accept.to_le_bytes());
-                                        for i in 0..4 {
-                                            out[4 + i * 4..8 + i * 4]
-                                                .copy_from_slice(&toks[i].to_le_bytes());
+                                        if has_depth {
+                                            let mut out = [0u8; 44];
+                                            out[0..4].copy_from_slice(&accept.to_le_bytes());
+                                            for i in 0..8 {
+                                                out[4 + i * 4..8 + i * 4]
+                                                    .copy_from_slice(&toks[i].to_le_bytes());
+                                            }
+                                            out[36..44].copy_from_slice(&gpu_ns.to_le_bytes());
+                                            push_reply(
+                                                shm,
+                                                Message::new(MsgType::OutputToken, msg.seq, &out),
+                                            );
+                                        } else {
+                                            let mut out = [0u8; 28];
+                                            out[0..4].copy_from_slice(&accept.to_le_bytes());
+                                            for i in 0..4 {
+                                                out[4 + i * 4..8 + i * 4]
+                                                    .copy_from_slice(&toks[i].to_le_bytes());
+                                            }
+                                            out[20..28].copy_from_slice(&gpu_ns.to_le_bytes());
+                                            push_reply(
+                                                shm,
+                                                Message::new(MsgType::OutputToken, msg.seq, &out),
+                                            );
                                         }
-                                        out[20..28].copy_from_slice(&gpu_ns.to_le_bytes());
-                                        push_reply(
-                                            shm,
-                                            Message::new(MsgType::OutputToken, msg.seq, &out),
-                                        );
                                     }
                                     Err(err) => {
-                                        kprintln!("[nc]   NcSpec4 failed: {:?}", err);
+                                        kprintln!("[nc]   NcSpec({}) failed: {:?}", depth, err);
                                         send_error(shm, msg.seq, 53);
                                     }
                                 }

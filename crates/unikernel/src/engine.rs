@@ -551,15 +551,16 @@ impl ActiveEngine {
         }
     }
 
-    pub fn step_nc_spec4(
+    pub fn step_nc_spec(
         &mut self,
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
         anchor_tok: u32,
-    ) -> Result<(u32, [u32; 4], u64), ExecError> {
+        depth: u32,
+    ) -> Result<(u32, [u32; 8], u64), ExecError> {
         match self {
             Self::Qwen4(_) => Err(ExecError::MissingStaticInfo),
-            Self::NemoChonk(e) => e.step_nc_spec4(bar0, bar1, anchor_tok),
+            Self::NemoChonk(e) => e.step_nc_spec(bar0, bar1, anchor_tok, depth),
         }
     }
 

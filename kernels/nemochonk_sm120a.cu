@@ -5518,17 +5518,16 @@ extern "C" __global__ void k_nc_embed_lookup(
 }
 
 // ---------------------------------------------------------------------------
-// [62] k_nc_mtp_step_ctrl: Chained 3-step MTP control (1 warp, <0.5us)
-//      Saves OUT_TOK[0] -> DRAFT_IDS[step_idx+1] and advances MTP_POS/MTP_MODE
-//      or arms BATCH=4, SAMPLE_CNT=4 for verify4_body!
+// [62] k_nc_mtp_step_ctrl: Chained N-step MTP control (1 warp, <0.5us)
+//      Saves OUT_TOK[0] -> DRAFT_IDS[step_idx+1] and either advances
+//      MTP_POS/MTP_MODE (target_depth == 0) or arms BATCH/SAMPLE_CNT=target_depth!
 // ---------------------------------------------------------------------------
 extern "C" __global__ void k_nc_mtp_step_ctrl(
     uint8_t* __restrict__ scalars_base,
     uint32_t step_idx,
-    uint32_t _pad
+    uint32_t target_depth
 ) {
     nc_pdl_wait();
-    (void)_pad;
     if (threadIdx.x != 0u) return;
     uint32_t* out_tok = reinterpret_cast<uint32_t*>(scalars_base + 24u);
     uint32_t* draft_ids = reinterpret_cast<uint32_t*>(scalars_base + 432u);
@@ -5539,35 +5538,38 @@ extern "C" __global__ void k_nc_mtp_step_ctrl(
 
     const uint32_t tok = out_tok[0] & 0x7FFFFFFFu;
     draft_ids[step_idx + 1u] = tok;
-    if (step_idx < 2u) {
+    if (target_depth == 0u) {
         *mtp_pos_ptr = (*mtp_pos_ptr) + 1u;
         *mtp_mode_ptr = 0u;
     } else {
-        *batch_ptr = 4u;
-        *sample_cnt_ptr = 4u;
+        *batch_ptr = target_depth;
+        *sample_cnt_ptr = target_depth;
     }
 }
 
 // ---------------------------------------------------------------------------
 // [63] k_nc_mtp_check_accept: On-GPU speculative accept check (1 warp)
-//      Compares OUT_TOK[0..3] vs DRAFT_IDS[1..4], arms SCALAR_ACCEPT,
-//      SCALAR_NEED_ROLLBACK, and mtp_sync_body (MTP_POS=POS-1, BATCH=accept, MODE=2).
+//      Compares OUT_TOK[0..depth-1] vs DRAFT_IDS[1..depth], arms SCALAR_ACCEPT (464),
+//      SCALAR_NEED_ROLLBACK (468), and mtp_sync_body (MTP_POS=POS-1, BATCH=accept, MODE=2).
 // ---------------------------------------------------------------------------
 extern "C" __global__ void k_nc_mtp_check_accept(
-    uint8_t* __restrict__ scalars_base
+    uint8_t* __restrict__ scalars_base,
+    uint32_t target_depth,
+    uint32_t _pad
 ) {
     nc_pdl_wait();
+    (void)_pad;
     if (threadIdx.x != 0u) return;
     const uint32_t start_pos = *reinterpret_cast<const uint32_t*>(scalars_base + 0u);
     const uint32_t* out_tok = reinterpret_cast<const uint32_t*>(scalars_base + 24u);
     const uint32_t* draft_ids = reinterpret_cast<const uint32_t*>(scalars_base + 432u);
 
     uint32_t accept = 1u;
-    while (accept < 4u && (out_tok[accept - 1u] & 0x7FFFFFFFu) == draft_ids[accept]) {
+    while (accept < target_depth && (out_tok[accept - 1u] & 0x7FFFFFFFu) == draft_ids[accept]) {
         accept += 1u;
     }
-    *reinterpret_cast<uint32_t*>(scalars_base + 448u) = accept; // SCALAR_ACCEPT
-    *reinterpret_cast<uint32_t*>(scalars_base + 452u) = (accept < 4u) ? (accept - 1u) : 0xFFFFFFFFu;
+    *reinterpret_cast<uint32_t*>(scalars_base + 464u) = accept; // SCALAR_ACCEPT
+    *reinterpret_cast<uint32_t*>(scalars_base + 468u) = (accept < target_depth) ? (accept - 1u) : 0xFFFFFFFFu;
     *reinterpret_cast<uint32_t*>(scalars_base + 100u) = (start_pos > 0u) ? (start_pos - 1u) : 0u; // SCALAR_MTP_POS
     *reinterpret_cast<uint32_t*>(scalars_base + 4u) = accept;   // SCALAR_BATCH
     *reinterpret_cast<uint32_t*>(scalars_base + 104u) = 2u;     // SCALAR_MTP_MODE = batch sync
@@ -5589,7 +5591,7 @@ extern "C" __global__ void k_nc_gdp_rollback(
     const uint32_t raw_idx = *idx_ptr;
     uint32_t snap_idx;
     if (mode == 0u) {
-        if (raw_idx >= 4u) return; // accept == 4 -> no rollback needed!
+        if (raw_idx >= 16u) return; // accept == target_depth -> no rollback needed!
         snap_idx = raw_idx;
     } else {
         // mode == 1: copy H_RAW_BUF[accept - 1] -> MTP_H_LAST
