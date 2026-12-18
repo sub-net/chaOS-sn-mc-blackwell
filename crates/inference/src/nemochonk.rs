@@ -21,7 +21,7 @@ pub const FLAG_I8_LM_HEAD: u32 = 1 << 1;
 pub const FLAG_NATIVE_MXFP8: u32 = 1 << 2;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
-pub const KERNEL_VERSION: u32 = 7;
+pub const KERNEL_VERSION: u32 = 8;
 pub const NUM_KERNELS: usize = 56;
 
 pub const HIDDEN_SIZE: usize = 3072;
@@ -326,6 +326,24 @@ pub enum NcKernelId {
     LmHeadSample1Mxfp4 = 53,
     MoeMxfp4UpMulti = 54,
     MoeMxfp4DownMulti = 55,
+}
+
+impl NcKernelId {
+    /// True when this `sm_120a` shader executes `griddepcontrol.wait` (`ACQBULK`)
+    /// before reading any producer-written VRAM buffer, making it safe to launch
+    /// early via Blackwell QMD v5.0 Programmatic Dependent Launch (PDL).
+    #[inline]
+    pub const fn is_pdl_consumer(self) -> bool {
+        !matches!(
+            self,
+            Self::InitWide
+                | Self::Bf16ToF32
+                | Self::QuantBf16ToMxfp8
+                | Self::QuantI8ToMxfp4
+                | Self::MoeMxfp4UpDecode
+                | Self::MoeMxfp4DownDecode
+        )
+    }
 }
 
 pub type NcKernelBundle<'a> = crate::bundle::KernelBundle<'a, NUM_KERNELS>;
