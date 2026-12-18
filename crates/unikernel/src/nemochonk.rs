@@ -2623,8 +2623,8 @@ impl NemoChonkEngine {
                     let max_tiles: u32 = ((max_b * 10).min(NUM_EXPERTS as u32)) + (max_b * 10).div_ceil(32);
                     self.push_k(
                         NcKernelId::MoeMxfp4UpTc,
-                        [(EXPERT_INTER as u32) / 128, max_tiles, 1],
-                        [256, 1, 1],
+                        [(EXPERT_INTER as u32) / 64, max_tiles, 1],
+                        [128, 1, 1],
                         &PNcMoeMxfp4UpTc {
                             out_data: s + scratch::MOE_MID_MXFP4,
                             out_scales: s + scratch::MOE_MID_SCALES,
@@ -2642,8 +2642,8 @@ impl NemoChonkEngine {
                     // Wave 5: MoeMxfp4DownTc // QuantNvfp4(FFN_HIDDEN -> X_MXFP4)
                     self.push_k(
                         NcKernelId::MoeMxfp4DownTc,
-                        [(EXPERT_LATENT as u32) / 128, max_tiles, 1],
-                        [256, 1, 1],
+                        [(EXPERT_LATENT as u32) / 64, max_tiles, 1],
+                        [128, 1, 1],
                         &PNcMoeMxfp4DownTc {
                             partial_out: s + scratch::MOE_PARTIAL,
                             mid_data: s + scratch::MOE_MID_MXFP4,
@@ -2816,8 +2816,8 @@ impl NemoChonkEngine {
                     let max_tiles: u32 = ((max_b * 10).min(NUM_EXPERTS as u32)) + (max_b * 10).div_ceil(32);
                     self.push_k(
                         NcKernelId::MoeMxfp4UpTc,
-                        [(EXPERT_INTER as u32) / 128, max_tiles, 1],
-                        [256, 1, 1],
+                        [(EXPERT_INTER as u32) / 64, max_tiles, 1],
+                        [128, 1, 1],
                         &PNcMoeMxfp4UpTc {
                             out_data: s + scratch::MOE_MID_MXFP4,
                             out_scales: s + scratch::MOE_MID_SCALES,
@@ -2835,8 +2835,8 @@ impl NemoChonkEngine {
                     // Wave 5: MoeMxfp4DownTc // QuantNvfp4(FFN_HIDDEN -> X_MXFP4)
                     self.push_k(
                         NcKernelId::MoeMxfp4DownTc,
-                        [(EXPERT_LATENT as u32) / 128, max_tiles, 1],
-                        [256, 1, 1],
+                        [(EXPERT_LATENT as u32) / 64, max_tiles, 1],
+                        [128, 1, 1],
                         &PNcMoeMxfp4DownTc {
                             partial_out: s + scratch::MOE_PARTIAL,
                             mid_data: s + scratch::MOE_MID_MXFP4,
@@ -3744,13 +3744,13 @@ impl NemoChonkEngine {
                 num_tiles: s + scratch::CSR_NUM_TILES, batch_ptr: s + scratch::SCALAR_BATCH,
             }, true)?;
             let max_t4: u32 = 42;
-            self.push_k(NcKernelId::MoeMxfp4UpTc, [(EXPERT_INTER as u32) / 128, max_t4, 1], [256, 1, 1], &PNcMoeMxfp4UpTc {
+            self.push_k(NcKernelId::MoeMxfp4UpTc, [(EXPERT_INTER as u32) / 64, max_t4, 1], [128, 1, 1], &PNcMoeMxfp4UpTc {
                 out_data: s + scratch::MOE_MID_MXFP4, out_scales: s + scratch::MOE_MID_SCALES,
                 x_data: s + scratch::X_MXFP4_DATA, x_scales: s + scratch::X_MXFP4_SCALES,
                 experts_base: w + b_gm.experts_off, csr_tok: s + scratch::CSR_TOK, csr_dst: s + scratch::CSR_DST,
                 tile_meta: s + scratch::CSR_TILE_META, tile_off: s + scratch::CSR_TILE_OFF, num_tiles: s + scratch::CSR_NUM_TILES,
             }, true)?;
-            self.push_k(NcKernelId::MoeMxfp4DownTc, [(EXPERT_LATENT as u32) / 128, max_t4, 1], [256, 1, 1], &PNcMoeMxfp4DownTc {
+            self.push_k(NcKernelId::MoeMxfp4DownTc, [(EXPERT_LATENT as u32) / 64, max_t4, 1], [128, 1, 1], &PNcMoeMxfp4DownTc {
                 partial_out: s + scratch::MOE_PARTIAL, mid_data: s + scratch::MOE_MID_MXFP4, mid_scales: s + scratch::MOE_MID_SCALES,
                 experts_base: w + b_gm.experts_off, csr_dst: s + scratch::CSR_DST,
                 tile_meta: s + scratch::CSR_TILE_META, tile_off: s + scratch::CSR_TILE_OFF, num_tiles: s + scratch::CSR_NUM_TILES,
