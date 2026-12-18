@@ -2247,10 +2247,12 @@ extern "C" __global__ void k_nc_moe_group_tiles(
 // [24] k_nc_moe_mxfp4_up_tc: Native sm_120a `OMMA.SF.16864` Tensor Core MoE Up!
 //      grid=(64, max_tiles), block=128 (4 warps x 16 weight rows = 64 rows/CTA)
 //      2-stage cp.async (cg weights, ca activations) + XOR-swizzled smem (13.3 KiB,
-//      0 bank conflicts) + ldmatrix.m8n8.x4 + 128-thread parallel evict_first scales
-//      + coalesced 16B uint4 MXFP4 epilogue stores!
+//      grid=(32, max_tiles), block=256 (8 warps x 16 weight rows = 128 rows/CTA)
+//      3-stage cp.async (cg weights, ca activations) + XOR-swizzled smem (32.8 KiB,
+//      0 bank conflicts) + ldmatrix.m8n8.x4 + 256-thread parallel evict_first scales
+//      + coalesced 16B uint4 MXFP4 epilogue stores (2x fewer activation reads)!
 // ---------------------------------------------------------------------------
-extern "C" __global__ void __launch_bounds__(128, 4) k_nc_moe_mxfp4_up_tc(
+extern "C" __global__ void __launch_bounds__(256, 3) k_nc_moe_mxfp4_up_tc(
     uint8_t* __restrict__ out_data,
     uint8_t* __restrict__ out_scales,
     const uint8_t* __restrict__ x_data,
@@ -2267,14 +2269,14 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_nc_moe_mxfp4_up_tc(
     const uint32_t ti = blockIdx.y;
     if (ti >= *num_tiles) return;
 
-    __shared__ union {
+    __shared__ __align__(16) union {
         struct {
-            uint8_t a[2][64][64]; // 8,192 B (2-stage XOR-swizzled 16B chunks)
-            uint8_t b[2][32][64]; // 4,096 B (2-stage XOR-swizzled 16B chunks)
-            uint32_t sa[2][64];   // 512 B
-            uint32_t sb[2][32];   // 256 B
-        } mma;
-        float epi[32][68];        // 8,704 B (disjoint epilogue: [tok][64 cols])
+            uint8_t a[3][128][64]; // 24,576 B (3-stage XOR-swizzled 16B chunks)
+            uint8_t b[3][32][64];  //  6,144 B (3-stage XOR-swizzled 16B chunks)
+            uint32_t sa[3][128];   //  1,536 B
+            uint32_t sb[3][32];    //    384 B
+        } mma;                     // 32,640 B
+        float epi[32][132];        // 16,896 B (disjoint epilogue: [tok][128 cols])
     } smem;
     __shared__ uint32_t s_tok[32];
     __shared__ uint32_t s_dst[32];
@@ -2289,7 +2291,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_nc_moe_mxfp4_up_tc(
     const uint32_t eid = meta >> 16;
     const uint32_t sub = meta & 0xFFFFu;
     const uint32_t start = tile_off[ti];
-    const uint32_t n0 = blockIdx.x * 64u;
+    const uint32_t n0 = blockIdx.x * 128u;
 
     if (tid < 32u) {
         s_tok[tid] = (tid < sub) ? csr_tok[start + tid] : 0u;
@@ -2321,13 +2323,13 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_nc_moe_mxfp4_up_tc(
     auto issue_stage = [&](uint32_t stg, uint32_t k0) {
 #pragma unroll
         for (uint32_t pass = 0u; pass < 2u; ++pass) {
-            const uint32_t idx = pass * 128u + tid; // 0..255
-            const uint32_t r = idx >> 2;            // 0..63
+            const uint32_t idx = pass * 256u + tid; // 0..511
+            const uint32_t r = idx >> 2;            // 0..127
             const uint32_t c16 = idx & 3u;          // 0..3
             const uint8_t* gptr = w1_d + (size_t)(n0 + r) * (NC_LATENT / 2) + (k0 >> 1) + (c16 << 4);
             nc_cp_async_cg_16(nc_smem_u32addr(&smem.mma.a[stg][r][(c16 ^ ((r >> 1) & 3u)) << 4]), gptr, true);
         }
-        {
+        if (tid < 128u) {
             const uint32_t r = tid >> 2;   // 0..31
             const uint32_t c16 = tid & 3u; // 0..3
             const bool pred = (r < sub);
@@ -2338,30 +2340,33 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_nc_moe_mxfp4_up_tc(
     };
 
     auto load_scales = [&](uint32_t stg, uint32_t k0) {
-        if (tid < 64u) {
+        if (tid < 128u) {
             smem.mma.sa[stg][tid] = nc_ld_u32_evict(
                 w1_s + (size_t)(n0 + tid) * (NC_LATENT / 32) + (k0 >> 5), evict_pol);
-        } else if (tid < 96u) {
-            const uint32_t sr = tid - 64u;
+        } else if (tid < 160u) {
+            const uint32_t sr = tid - 128u;
             smem.mma.sb[stg][sr] = (sr < sub)
                 ? nc_ld_u32_coh(x_scales + (size_t)s_tok[sr] * (NC_LATENT / 32) + (k0 >> 5))
                 : 0x7F7F7F7Fu;
         }
     };
 
+    constexpr uint32_t N_ITERS = (uint32_t)(NC_LATENT / 128); // 6
     issue_stage(0u, 0u);
+    issue_stage(1u, 128u);
     load_scales(0u, 0u);
-    nc_cp_async_wait_group<0>();
+    nc_cp_async_wait_group<1>();
     __syncthreads();
 
-    // K = 768 -> 6 iterations of BK = 128
+    uint32_t cur = 0u;
 #pragma unroll 1
-    for (uint32_t it = 0u; it < (uint32_t)(NC_LATENT / 128); ++it) {
-        const uint32_t cur = it & 1u;
-        const uint32_t nxt = cur ^ 1u;
-        const bool has_next = (it + 1u) < (uint32_t)(NC_LATENT / 128);
-        if (has_next) {
-            issue_stage(nxt, (it + 1u) << 7);
+    for (uint32_t it = 0u; it < N_ITERS; ++it) {
+        const uint32_t nxt = (cur == 2u) ? 0u : (cur + 1u);
+        const uint32_t pf  = (nxt == 2u) ? 0u : (nxt + 1u);
+        const bool has_pf   = (it + 2u) < N_ITERS;
+        const bool has_next = (it + 1u) < N_ITERS;
+        if (has_pf) {
+            issue_stage(pf, (it + 2u) << 7);
         }
 
         const uint32_t sfa = (t4 == 0u) ? smem.mma.sa[cur][ar0] : ((t4 == 1u) ? smem.mma.sa[cur][ar1] : 0x7F7F7F7Fu);
@@ -2393,14 +2398,16 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_nc_moe_mxfp4_up_tc(
 
         if (has_next) {
             load_scales(nxt, (it + 1u) << 7);
-            nc_cp_async_wait_group<0>();
+            if (has_pf) nc_cp_async_wait_group<1>();
+            else        nc_cp_async_wait_group<0>();
             __syncthreads();
         }
+        cur = nxt;
     }
     __syncthreads();
 
-    // Epilogue: apply clamped_relu2 into smem.epi[tok][col] then quantize 2x32-col MXFP4 blocks
-    // with coalesced 16-byte uint4 global stores (`16x` fewer store ops than byte stores!).
+    // Epilogue: apply clamped_relu2 into smem.epi[tok][col] then quantize 4x32-col MXFP4 blocks
+    // with coalesced 16-byte uint4 global stores across 8 warps!
     const uint32_t c0 = warp * 16u + group;
     const uint32_t c1 = c0 + 8u;
     const uint32_t tk_sub = t4 * 2u;
@@ -2418,12 +2425,12 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_nc_moe_mxfp4_up_tc(
     }
     __syncthreads();
 
-    const uint32_t total_blks = sub * 2u;
-    for (uint32_t bi = warp; bi < total_blks; bi += 4u) {
-        const uint32_t tk = bi >> 1;
-        const uint32_t half = bi & 1u;
+    const uint32_t total_blks = sub * 4u;
+    for (uint32_t bi = warp; bi < total_blks; bi += 8u) {
+        const uint32_t tk = bi >> 2;
+        const uint32_t qtr = bi & 3u;
         const uint32_t dst_slot = s_dst[tk];
-        const float v = smem.epi[tk][half * 32u + lane];
+        const float v = smem.epi[tk][qtr * 32u + lane];
         const float amax = nc_warp_max(fabsf(v));
         uint8_t ue8m0;
         float inv_sc;
@@ -2438,7 +2445,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_nc_moe_mxfp4_up_tc(
         const uint32_t w1 = __shfl_down_sync(0xffffffffu, w0, 8);
         const uint32_t w2 = __shfl_down_sync(0xffffffffu, w0, 16);
         const uint32_t w3 = __shfl_down_sync(0xffffffffu, w0, 24);
-        const uint32_t g_blk = (n0 >> 5) + half;
+        const uint32_t g_blk = (n0 >> 5) + qtr;
         if (lane == 0u) {
             *reinterpret_cast<uint4*>(out_data + (size_t)dst_slot * (NC_INTER / 2) + g_blk * 16u) =
                 make_uint4(w0, w1, w2, w3);
@@ -2449,11 +2456,11 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_nc_moe_mxfp4_up_tc(
 
 // ---------------------------------------------------------------------------
 // [25] k_nc_moe_mxfp4_down_tc: Native sm_120a `OMMA.SF.16864` Tensor Core MoE Down!
-//      grid=(12, max_tiles), block=128 (4 warps x 16 weight rows = 64 rows/CTA)
-//      2-stage cp.async (cg weights, ca activations) + XOR-swizzled smem (13.2 KiB,
-//      0 bank conflicts) + ldmatrix.m8n8.x4 + 128-thread parallel evict_first scales!
+//      grid=(6, max_tiles), block=256 (8 warps x 16 weight rows = 128 rows/CTA)
+//      3-stage cp.async (cg weights, ca activations) + XOR-swizzled smem (32.8 KiB,
+//      0 bank conflicts) + ldmatrix.m8n8.x4 + 256-thread parallel evict_first scales!
 // ---------------------------------------------------------------------------
-extern "C" __global__ void __launch_bounds__(128, 4) k_nc_moe_mxfp4_down_tc(
+extern "C" __global__ void __launch_bounds__(256, 3) k_nc_moe_mxfp4_down_tc(
     float* __restrict__ partial_out,
     const uint8_t* __restrict__ mid_data,
     const uint8_t* __restrict__ mid_scales,
@@ -2468,11 +2475,11 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_nc_moe_mxfp4_down_tc(
     const uint32_t ti = blockIdx.y;
     if (ti >= *num_tiles) return;
 
-    __shared__ __align__(16) uint8_t sm_a[2][64][64]; // 8,192 B
-    __shared__ __align__(16) uint8_t sm_b[2][32][64]; // 4,096 B
-    __shared__ uint32_t sm_sa[2][64];                 // 512 B
-    __shared__ uint32_t sm_sb[2][32];                 // 256 B
-    __shared__ uint32_t s_dst[32];                    // 128 B
+    __shared__ __align__(16) uint8_t sm_a[3][128][64]; // 24,576 B
+    __shared__ __align__(16) uint8_t sm_b[3][32][64];  //  6,144 B
+    __shared__ uint32_t sm_sa[3][128];                 //  1,536 B
+    __shared__ uint32_t sm_sb[3][32];                  //    384 B
+    __shared__ uint32_t s_dst[32];                     //    128 B
 
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
@@ -2484,7 +2491,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_nc_moe_mxfp4_down_tc(
     const uint32_t eid = meta >> 16;
     const uint32_t sub = meta & 0xFFFFu;
     const uint32_t start = tile_off[ti];
-    const uint32_t n0 = blockIdx.x * 64u;
+    const uint32_t n0 = blockIdx.x * 128u;
 
     if (tid < 32u) {
         s_dst[tid] = (tid < sub) ? csr_dst[start + tid] : 0u;
@@ -2515,13 +2522,13 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_nc_moe_mxfp4_down_tc(
     auto issue_stage = [&](uint32_t stg, uint32_t k0) {
 #pragma unroll
         for (uint32_t pass = 0u; pass < 2u; ++pass) {
-            const uint32_t idx = pass * 128u + tid;
+            const uint32_t idx = pass * 256u + tid;
             const uint32_t r = idx >> 2;
             const uint32_t c16 = idx & 3u;
             const uint8_t* gptr = w2_d + (size_t)(n0 + r) * (NC_INTER / 2) + (k0 >> 1) + (c16 << 4);
             nc_cp_async_cg_16(nc_smem_u32addr(&sm_a[stg][r][(c16 ^ ((r >> 1) & 3u)) << 4]), gptr, true);
         }
-        {
+        if (tid < 128u) {
             const uint32_t r = tid >> 2;
             const uint32_t c16 = tid & 3u;
             const bool pred = (r < sub);
@@ -2532,30 +2539,33 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_nc_moe_mxfp4_down_tc(
     };
 
     auto load_scales = [&](uint32_t stg, uint32_t k0) {
-        if (tid < 64u) {
+        if (tid < 128u) {
             sm_sa[stg][tid] = nc_ld_u32_evict(
                 w2_s + (size_t)(n0 + tid) * (NC_INTER / 32) + (k0 >> 5), evict_pol);
-        } else if (tid < 96u) {
-            const uint32_t sr = tid - 64u;
+        } else if (tid < 160u) {
+            const uint32_t sr = tid - 128u;
             sm_sb[stg][sr] = (sr < sub)
                 ? nc_ld_u32_coh(mid_scales + (size_t)s_dst[sr] * (NC_INTER / 32) + (k0 >> 5))
                 : 0x7F7F7F7Fu;
         }
     };
 
+    constexpr uint32_t N_ITERS = (uint32_t)(NC_INTER / 128); // 32
     issue_stage(0u, 0u);
+    issue_stage(1u, 128u);
     load_scales(0u, 0u);
-    nc_cp_async_wait_group<0>();
+    nc_cp_async_wait_group<1>();
     __syncthreads();
 
-    // K = 4096 -> 32 iterations of BK = 128
+    uint32_t cur = 0u;
 #pragma unroll 1
-    for (uint32_t it = 0u; it < (uint32_t)(NC_INTER / 128); ++it) {
-        const uint32_t cur = it & 1u;
-        const uint32_t nxt = cur ^ 1u;
-        const bool has_next = (it + 1u) < (uint32_t)(NC_INTER / 128);
-        if (has_next) {
-            issue_stage(nxt, (it + 1u) << 7);
+    for (uint32_t it = 0u; it < N_ITERS; ++it) {
+        const uint32_t nxt = (cur == 2u) ? 0u : (cur + 1u);
+        const uint32_t pf  = (nxt == 2u) ? 0u : (nxt + 1u);
+        const bool has_pf   = (it + 2u) < N_ITERS;
+        const bool has_next = (it + 1u) < N_ITERS;
+        if (has_pf) {
+            issue_stage(pf, (it + 2u) << 7);
         }
 
         const uint32_t sfa = (t4 == 0u) ? sm_sa[cur][ar0] : ((t4 == 1u) ? sm_sa[cur][ar1] : 0x7F7F7F7Fu);
@@ -2587,9 +2597,11 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_nc_moe_mxfp4_down_tc(
 
         if (has_next) {
             load_scales(nxt, (it + 1u) << 7);
-            nc_cp_async_wait_group<0>();
+            if (has_pf) nc_cp_async_wait_group<1>();
+            else        nc_cp_async_wait_group<0>();
             __syncthreads();
         }
+        cur = nxt;
     }
 
     const uint32_t row0 = n0 + warp * 16u + group;

@@ -906,12 +906,35 @@ impl Scheduler {
                 let max_emit_16 = rem.min(16).min(seq_headroom);
                 let mut host_buf = [0u32; 15];
                 let max_host_k = max_emit_16.saturating_sub(1).min(15);
-                let (host_k, host_src) = if self.host_draft_enabled && max_host_k >= 2 {
+                let (mut host_k, host_src) = if self.host_draft_enabled && max_host_k >= 2 {
                     aj.drafter.propose_after(&[last_tok], max_host_k, &mut host_buf)
                 } else {
                     (0, DraftSource::None)
                 };
-                let use_host = host_k >= 4
+                // GaaD merge (arxiv:2611.28349) for NemoChonk: if host grammar yields a forced
+                // prefix (JSON/tool/code syntax), extend it via suffix automaton before target verify.
+                if self.model.engine_kind() == inference::ipc::EngineKind::NemoChonk
+                    && self.host_draft_enabled
+                    && host_k > 0
+                    && host_k < max_host_k
+                    && matches!(host_src, DraftSource::Grammar)
+                {
+                    let mut ctx = [0u32; 16];
+                    ctx[0] = last_tok;
+                    let n_g = host_k.min(15);
+                    ctx[1..1 + n_g].copy_from_slice(&host_buf[..n_g]);
+                    let ext_cap = (max_host_k - host_k).min(15 - n_g);
+                    if ext_cap > 0 {
+                        let (ext_k, _) = aj.drafter.propose_after(
+                            &ctx[..1 + n_g],
+                            ext_cap,
+                            &mut host_buf[n_g..n_g + ext_cap],
+                        );
+                        host_k += ext_k;
+                    }
+                }
+                let is_nc = self.model.engine_kind() == inference::ipc::EngineKind::NemoChonk;
+                let use_host = host_k >= if is_nc { 3 } else { 4 }
                     || (matches!(host_src, DraftSource::Numeric | DraftSource::Grammar) && host_k >= 2)
                     || (host_k == max_emit_16.saturating_sub(1) && host_k >= 2);
                 let mut df2_verify_batch = 0usize;
@@ -1386,16 +1409,16 @@ impl Scheduler {
             lanes.push((aj.slot_id, aj.prev2, aj.prev1, last_tok));
         }
 
-        // NemoChonk multi-slot depth-4 MTP speculative decoding (`2 <= L <= 4`, slots 0..3).
+        // NemoChonk multi-slot depth-4 MTP speculative decoding (`L == 2`, slots 0..1:
+        // live silicon Pareto sweet spot — +30% per-stream at B=2, while B=3..8 use mb3..mb8!).
         let can_mb_nc_spec = self.model.engine_kind() == inference::ipc::EngineKind::NemoChonk
-            && selected.len() >= 2
-            && selected.len() <= 4
+            && selected.len() == 2
             && selected.iter().all(|&idx| {
                 let aj = &self.active[idx];
                 let rem = aj.job.max_tokens.saturating_sub(aj.comp_tokens) as usize;
                 let cur_len = aj.job.prompt_tokens.len() + (aj.comp_tokens as usize);
                 let head = aj.slot_max_seq.saturating_sub(cur_len + 1);
-                aj.slot_id < 4 && rem >= 4 && head >= 4
+                aj.slot_id < 2 && rem >= 4 && head >= 4
             });
         if can_mb_nc_spec {
             if let Ok((lane_results, dt_ns)) = self.client.step_nc_mb_spec4(&lanes) {
