@@ -21,8 +21,8 @@ pub const FLAG_I8_LM_HEAD: u32 = 1 << 1;
 pub const FLAG_NATIVE_MXFP8: u32 = 1 << 2;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
-pub const KERNEL_VERSION: u32 = 2;
-pub const NUM_KERNELS: usize = 29;
+pub const KERNEL_VERSION: u32 = 3;
+pub const NUM_KERNELS: usize = 35;
 
 pub const HIDDEN_SIZE: usize = 3072;
 pub const VOCAB_SIZE: usize = 262_144;
@@ -96,6 +96,8 @@ pub const NC_MAX_BATCH: usize = 128;
 pub const LM_HEAD_GRID: u32 = 752;
 /// Maximum simultaneous tokens sampled in one `LmHeadSample1/2` pass (multi-batch / MTP verify).
 pub const NC_MAX_SAMPLE_BATCH: usize = 8;
+/// Maximum concurrent continuous-batching active slots.
+pub const NC_MAX_ACTIVE_SLOTS: usize = 8;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -295,6 +297,12 @@ pub enum NcKernelId {
     MoeMixNormBatch = 26,
     LmHeadSample1I8 = 27,
     LmHeadSample2 = 28,
+    MbGdpConvSilu = 29,
+    MbGdpRecur = 30,
+    MbDsaStoreFp8 = 31,
+    MbDsaIndexScore = 32,
+    MbDsaTopk2048 = 33,
+    MbDsaMqaSplitk = 34,
 }
 
 pub type NcKernelBundle<'a> = crate::bundle::KernelBundle<'a, NUM_KERNELS>;
@@ -314,8 +322,13 @@ pub mod scratch {
     pub const SCALAR_INV_TEMP: u64 = SCALARS + 8;   // f32 (0.0 = greedy argmax)
     pub const SCALAR_SEED: u64 = SCALARS + 16;      // u64
     pub const SCALAR_OUT_TOK: u64 = SCALARS + 24;   // u32[8] (bit 31 = non-finite sentinel)
-    pub const SCALAR_SAMPLE_CNT: u64 = SCALARS + 56; // u32 (1..=8)
+    pub const SCALAR_SAMPLE_CNT: u64 = SCALARS + 56;   // u32 (1..=8)
     pub const SCALAR_SCORE_STRIDE: u64 = SCALARS + 60; // u32 (per-query stride in IDX_SCORES, >= max_seq)
+    pub const SCALAR_ACTIVE_SLOT: u64 = SCALARS + 64;  // u32 (active slot 0..7 for single-seq body)
+    pub const SCALAR_SLOT_IDS: u64 = SCALARS + 68;     // u32[8] (68..100)
+    pub const SCALAR_SLOT_POS: u64 = SCALARS + 100;    // u32[8] (100..132)
+    pub const SCALAR_SLOT_INV_TEMP: u64 = SCALARS + 132; // f32[8] (132..164)
+    pub const SCALAR_SLOT_SEED: u64 = SCALARS + 168;   // u64[8] (168..232, 8B-aligned)
 
     pub const EMBED_BF16: u64 = 0x0001_0000;        // 768 KiB [128, 3072] BF16
     pub const STREAMS: u64 = 0x0010_0000;           // 4.5 MiB [128, 3, 3072] FP32
@@ -486,6 +499,8 @@ pub struct PNcGdpConvSilu {
     pub a_log: u64,
     pub dt_bias: u64,
     pub state_base: u64,
+    pub active_slot_ptr: u64,
+    pub slot_stride: u64,
     pub batch_ptr: u64,
 }
 
@@ -495,6 +510,8 @@ pub struct PNcGdpRecur {
     pub y: u64,
     pub qkvgbd: u64,
     pub state_s: u64,
+    pub active_slot_ptr: u64,
+    pub slot_stride: u64,
     pub batch_ptr: u64,
 }
 
@@ -526,6 +543,8 @@ pub struct PNcDsaStoreFp8 {
     pub kv_layer_base: u64,
     pub ik_layer_base: u64,
     pub ik_sc_layer_base: u64,
+    pub active_slot_ptr: u64,
+    pub slot_stride: u64,
     pub pos_ptr: u64,
     pub batch_ptr: u64,
 }
@@ -538,6 +557,8 @@ pub struct PNcDsaIndexScoreBatch {
     pub idx_kw: u64,     // f32[B, 132] (iw at +128)
     pub ik_layer_base: u64,
     pub ik_sc_layer_base: u64,
+    pub active_slot_ptr: u64,
+    pub slot_stride: u64,
     pub pos_ptr: u64,
     pub batch_ptr: u64,
     pub score_stride_ptr: u64,
@@ -556,9 +577,11 @@ pub struct PNcDsaTopk2048Batch {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct PNcDsaMqaSplitk {
-    pub split_out: u64, // f32[B, n_splits, 16, 258] (m, l, o[256])
+    pub split_out: u64, // f32[B, n_splits, 16, 260] (m, l, pad, pad, o[256])
     pub qkv: u64,       // stride DSA_QKV_DIM (4608), Q@0
     pub kv_layer_base: u64,
+    pub active_slot_ptr: u64,
+    pub slot_stride: u64,
     pub topk_ids: u64,
     pub pos_ptr: u64,
     pub batch_ptr: u64,
@@ -673,9 +696,9 @@ pub struct PNcLmHeadSample1I8 {
     pub lm_head_scales: u64,
     pub batch_ptr: u64,
     pub sample_cnt_ptr: u64,
-    pub inv_temp_ptr: u64,
-    pub seed_ptr: u64,
-    pub pos_ptr: u64,
+    pub inv_temp_arr: u64, // f32[sample_cnt]
+    pub seed_arr: u64,     // u64[sample_cnt]
+    pub pos_arr: u64,      // u32[sample_cnt] (base pos when sample_cnt==1; per-slot pos when >1)
 }
 
 #[repr(C)]
@@ -685,6 +708,86 @@ pub struct PNcLmHeadSample2 {
     pub vals_in: u64,
     pub ids_in: u64,
     pub sample_cnt_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcMbGdpConvSilu {
+    pub qkvgbd: u64,
+    pub conv_q_w: u64,
+    pub conv_k_w: u64,
+    pub conv_v_w: u64,
+    pub a_log: u64,
+    pub dt_bias: u64,
+    pub state_base: u64,
+    pub slot_stride: u64,
+    pub slot_ids_ptr: u64,
+    pub batch_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcMbGdpRecur {
+    pub y: u64,
+    pub qkvgbd: u64,
+    pub state_s_base: u64,
+    pub slot_stride: u64,
+    pub slot_ids_ptr: u64,
+    pub batch_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcMbDsaStoreFp8 {
+    pub qkv: u64,
+    pub ik: u64,
+    pub kv_layer_base: u64,
+    pub ik_layer_base: u64,
+    pub ik_sc_layer_base: u64,
+    pub slot_stride: u64,
+    pub slot_ids_ptr: u64,
+    pub slot_pos_ptr: u64,
+    pub batch_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcMbDsaIndexScore {
+    pub scores_out: u64,
+    pub iq: u64,
+    pub idx_kw: u64,
+    pub ik_layer_base: u64,
+    pub ik_sc_layer_base: u64,
+    pub slot_stride: u64,
+    pub slot_ids_ptr: u64,
+    pub slot_pos_ptr: u64,
+    pub batch_ptr: u64,
+    pub score_stride_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcMbDsaTopk2048 {
+    pub topk_ids_out: u64,
+    pub scores_in: u64,
+    pub slot_pos_ptr: u64,
+    pub batch_ptr: u64,
+    pub score_stride_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcMbDsaMqaSplitk {
+    pub split_out: u64,
+    pub qkv: u64,
+    pub kv_layer_base: u64,
+    pub slot_stride: u64,
+    pub slot_ids_ptr: u64,
+    pub slot_pos_ptr: u64,
+    pub topk_ids: u64,
+    pub batch_ptr: u64,
+    pub n_splits: u32,
+    pub _pad: u32,
 }
 
 #[cfg(test)]

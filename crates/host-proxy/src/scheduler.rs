@@ -1224,6 +1224,7 @@ impl Scheduler {
         let max_k_hw: usize = if selected.len() <= 4 { 8 } else { 4 };
         let mut max_k_allowed = max_k_hw;
         let can_mb_df2 = self.use_dflash2
+            && self.model.engine_kind() == inference::ipc::EngineKind::Qwen4
             && selected.iter().all(|&idx| {
                 let aj = &self.active[idx];
                 let rem = aj.job.max_tokens.saturating_sub(aj.comp_tokens) as usize;
