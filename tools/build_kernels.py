@@ -211,10 +211,10 @@ NEMOCHONK_KERNEL_NAMES: list[str] = [
     "k_nc_lm_head_sample1_mxfp4",
     "k_nc_moe_mxfp4_up_multi",
     "k_nc_moe_mxfp4_down_multi",
-    "k_nc_quant_bf16_to_mxfp4",
-    "k_nc_mxfp4_matvec",
-    "k_nc_mxfp4_matvec_multi",
-    "k_nc_mxfp4_gemm",
+    "k_nc_quant_bf16_to_nvfp4",
+    "k_nc_nvfp4_matvec",
+    "k_nc_nvfp4_gemm_n32",
+    "k_nc_nvfp4_gemm",
     "k_nc_bf16_tail_strided",
     "k_nc_embed_lookup",
     "k_nc_mtp_step_ctrl",
@@ -224,7 +224,8 @@ NEMOCHONK_KERNEL_NAMES: list[str] = [
     "k_nc_gdp_state_unpack_fp8",
     "k_nc_gdp_conv_silu_par",
     "k_nc_gdp_hist_commit",
-    "k_nc_mxfp8_gemm_smallm",
+    "k_nc_mxfp8_gemm_n32",
+    "k_nc_quant_nvfp4",
 ]
 
 KERNEL_NAMES = QWEN4_KERNEL_NAMES
@@ -238,7 +239,7 @@ TARGETS = {
     },
     "nemochonk": {
         "magic": b"CHNCKERN",
-        "version": 11,
+        "version": 12,
         "kernels": NEMOCHONK_KERNEL_NAMES,
         "cubin": "nemochonk.cubin",
     },

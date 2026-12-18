@@ -21,8 +21,8 @@ pub const FLAG_I8_LM_HEAD: u32 = 1 << 1;
 pub const FLAG_NATIVE_MXFP8: u32 = 1 << 2;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
-pub const KERNEL_VERSION: u32 = 11;
-pub const NUM_KERNELS: usize = 70;
+pub const KERNEL_VERSION: u32 = 12;
+pub const NUM_KERNELS: usize = 71;
 
 pub const HIDDEN_SIZE: usize = 3072;
 pub const VOCAB_SIZE: usize = 262_144;
@@ -332,10 +332,10 @@ pub enum NcKernelId {
     LmHeadSample1Mxfp4 = 53,
     MoeMxfp4UpMulti = 54,
     MoeMxfp4DownMulti = 55,
-    QuantBf16ToMxfp4 = 56,
-    Mxfp4Matvec = 57,
-    Mxfp4MatvecMulti = 58,
-    Mxfp4Gemm = 59,
+    QuantBf16ToNvfp4 = 56,
+    Nvfp4Matvec = 57,
+    Nvfp4GemmN32 = 58,
+    Nvfp4Gemm = 59,
     Bf16TailStrided = 60,
     EmbedLookup = 61,
     MtpStepCtrl = 62,
@@ -345,7 +345,8 @@ pub enum NcKernelId {
     GdpStateUnpackFp8 = 66,
     GdpConvSiluPar = 67,
     GdpHistCommit = 68,
-    Mxfp8GemmSmallM = 69,
+    Mxfp8GemmN32 = 69,
+    QuantNvfp4 = 70,
 }
 
 impl NcKernelId {
@@ -360,7 +361,7 @@ impl NcKernelId {
                 | Self::Bf16ToF32
                 | Self::QuantBf16ToMxfp8
                 | Self::QuantI8ToMxfp4
-                | Self::QuantBf16ToMxfp4
+                | Self::QuantBf16ToNvfp4
                 | Self::MoeMxfp4UpDecode
                 | Self::MoeMxfp4DownDecode
                 | Self::GdpStatePackFp8
