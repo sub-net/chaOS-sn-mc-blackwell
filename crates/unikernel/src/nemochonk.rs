@@ -20,8 +20,8 @@ use inference::nemochonk::{
     NUM_DSA_LAYERS, NUM_EXPERTS, NUM_KERNELS, NcKernelId, NemoChonkHeader, PNcAddResidualNorm,
     PNcBf16Linear, PNcBf16ToF32, PNcDsaIndexScoreBatch, PNcDsaMqaReduce,
     PNcDsaMqaSplitk, PNcDsaStoreFp8, PNcDsaTopk2048Batch, PNcEmbedLookup, PNcGdpConvSilu,
-    PNcGdpConvSiluSnap, PNcGdpGatedNorm, PNcGdpRecur, PNcGdpRecurSnap, PNcGdpRollback,
-    PNcGdpStatePack, PNcInitWide,
+    PNcGdpConvSiluPar, PNcGdpConvSiluSnap, PNcGdpGatedNorm, PNcGdpHistCommit, PNcGdpRecur,
+    PNcGdpRecurSnap, PNcGdpRollback, PNcGdpStatePack, PNcInitWide,
     PNcLayerNorm, PNcLmHeadSample1I8, PNcLmHeadSample2, PNcMbDsaIndexScore, PNcMbDsaMqaSplitk,
     PNcMbDsaStoreFp8, PNcMbDsaTopk2048, PNcMbGdpConvSilu, PNcMbGdpRecur, PNcMoeGroupTiles,
     PNcMoeMixNormBatch, PNcMoeMxfp4DownMulti, PNcMoeMxfp4DownTc, PNcMoeMxfp4UpMulti,
@@ -245,7 +245,7 @@ impl NemoChonkEngine {
         }
 
         kprintln!(
-            "[nc]   loaded {} sm_120a v10 kernels ({} B) @ {:#018x}, scratch @ {:#018x}",
+            "[nc]   loaded {} sm_120a v11 kernels ({} B) @ {:#018x}, scratch @ {:#018x}",
             NUM_KERNELS,
             kernel_bundle_bytes.len(),
             code_va,
@@ -596,6 +596,23 @@ impl NemoChonkEngine {
         let s = self.scratch_va;
         match mode {
             LinearMode::Gemm => {
+                if max_b <= 16 && n_out >= 3072 && (k_in & 127) == 0 {
+                    return self.push_k(
+                        NcKernelId::Mxfp8GemmSmallM,
+                        [n_out.div_ceil(32), 1, 1],
+                        [128, 1, 1],
+                        &PNcMxfp8Matvec {
+                            out,
+                            x,
+                            w_data: w_base,
+                            w_scales,
+                            batch_ptr: s + scratch::SCALAR_BATCH,
+                            n_out,
+                            k_in: k_in_flags,
+                        },
+                        wait_after,
+                    );
+                }
                 if quantize_x {
                     self.push_k(
                         NcKernelId::QuantMxfp8,
@@ -631,21 +648,41 @@ impl NemoChonkEngine {
                     wait_after,
                 )
             }
-            LinearMode::Multi4 => self.push_k(
-                NcKernelId::Mxfp8MatvecMulti,
-                [sm_aligned_matvec_grid(n_out), max_b.div_ceil(4), 1],
-                [256, 1, 1],
-                &PNcMxfp8Matvec {
-                    out,
-                    x,
-                    w_data: w_base,
-                    w_scales,
-                    batch_ptr: s + scratch::SCALAR_BATCH,
-                    n_out,
-                    k_in: k_in_flags,
-                },
-                wait_after,
-            ),
+            LinearMode::Multi4 => {
+                if max_b <= 16 && n_out >= 3072 && (k_in & 127) == 0 {
+                    self.push_k(
+                        NcKernelId::Mxfp8GemmSmallM,
+                        [n_out.div_ceil(32), 1, 1],
+                        [128, 1, 1],
+                        &PNcMxfp8Matvec {
+                            out,
+                            x,
+                            w_data: w_base,
+                            w_scales,
+                            batch_ptr: s + scratch::SCALAR_BATCH,
+                            n_out,
+                            k_in: k_in_flags,
+                        },
+                        wait_after,
+                    )
+                } else {
+                    self.push_k(
+                        NcKernelId::Mxfp8MatvecMulti,
+                        [sm_aligned_matvec_grid(n_out), max_b.div_ceil(4), 1],
+                        [256, 1, 1],
+                        &PNcMxfp8Matvec {
+                            out,
+                            x,
+                            w_data: w_base,
+                            w_scales,
+                            batch_ptr: s + scratch::SCALAR_BATCH,
+                            n_out,
+                            k_in: k_in_flags,
+                        },
+                        wait_after,
+                    )
+                }
+            }
             LinearMode::Decode1 => self.push_k(
                 NcKernelId::Mxfp8Matvec,
                 [sm_aligned_matvec_grid(n_out), max_b, 1],
@@ -1438,6 +1475,55 @@ impl NemoChonkEngine {
                     },
                     true,
                 )?;
+            } else if lin_mode == LinearMode::Gemm {
+                // Prefill: 100% token-parallel conv1d (MIX_QKVGBD -> IDX_SCORES)
+                // followed by parallel GdpHistCommit // 96-CTA zero-tail GdpRecur!
+                self.push_k(
+                    NcKernelId::GdpConvSiluPar,
+                    [168, max_b.div_ceil(8), 1],
+                    [32, 1, 1],
+                    &PNcGdpConvSiluPar {
+                        out_qkvgbd: s + scratch::IDX_SCORES,
+                        in_qkvgbd: s + scratch::MIX_QKVGBD,
+                        conv_q_w: w + b.q_conv1d,
+                        conv_k_w: w + b.k_conv1d,
+                        conv_v_w: w + b.v_conv1d,
+                        a_log: w + b.a_log,
+                        dt_bias: w + b.dt_bias,
+                        state_base: st_base,
+                        active_slot_ptr: s + scratch::SCALAR_ACTIVE_SLOT,
+                        slot_stride: GDP_TOTAL_STATE_BYTES,
+                        batch_ptr: s + scratch::SCALAR_BATCH,
+                    },
+                    true,
+                )?;
+                self.push_k(
+                    NcKernelId::GdpHistCommit,
+                    [42, 1, 1],
+                    [128, 1, 1],
+                    &PNcGdpHistCommit {
+                        in_qkvgbd: s + scratch::MIX_QKVGBD,
+                        state_base: st_base,
+                        active_slot_ptr: s + scratch::SCALAR_ACTIVE_SLOT,
+                        slot_stride: GDP_TOTAL_STATE_BYTES,
+                        batch_ptr: s + scratch::SCALAR_BATCH,
+                    },
+                    false,
+                )?;
+                self.push_k(
+                    NcKernelId::GdpRecur,
+                    [4, 24, 1],
+                    [512, 1, 1],
+                    &PNcGdpRecur {
+                        y: s + scratch::MIX_Y,
+                        qkvgbd: s + scratch::IDX_SCORES,
+                        state_s: st_base + GDP_STATE_S_OFF,
+                        active_slot_ptr: s + scratch::SCALAR_ACTIVE_SLOT,
+                        slot_stride: GDP_TOTAL_STATE_BYTES,
+                        batch_ptr: s + scratch::SCALAR_BATCH,
+                    },
+                    true,
+                )?;
             } else {
                 self.push_k(
                     NcKernelId::GdpConvSilu,
@@ -1459,8 +1545,8 @@ impl NemoChonkEngine {
                 )?;
                 self.push_k(
                     NcKernelId::GdpRecur,
-                    [8, 24, 1],
-                    [256, 1, 1],
+                    [4, 24, 1],
+                    [512, 1, 1],
                     &PNcGdpRecur {
                         y: s + scratch::MIX_Y,
                         qkvgbd: s + scratch::MIX_QKVGBD,
@@ -3148,16 +3234,17 @@ impl NemoChonkEngine {
             self.push_mxfp8_linear(LinearMode::Gemm, pf_b, s + scratch::MIX_QKVGBD, s + scratch::X_BUF, self.block_wq_mxfp8[bi_gdp_moe], GDP_QKVGBD_DIM as u32, HIDDEN_SIZE as u32, true)?;
             let p_pf_wq = self.end_pdl_slice(k5)?;
             let k6 = self.begin_pdl_slice();
-            self.push_k(NcKernelId::GdpConvSilu, [42, 1, 1], [128, 1, 1], &PNcGdpConvSilu {
-                qkvgbd: s + scratch::MIX_QKVGBD, conv_q_w: w + b_gm.q_conv1d, conv_k_w: w + b_gm.k_conv1d,
-                conv_v_w: w + b_gm.v_conv1d, a_log: w + b_gm.a_log, dt_bias: w + b_gm.dt_bias,
+            self.push_k(NcKernelId::GdpConvSiluPar, [168, pf_b.div_ceil(8), 1], [32, 1, 1], &PNcGdpConvSiluPar {
+                out_qkvgbd: s + scratch::IDX_SCORES, in_qkvgbd: s + scratch::MIX_QKVGBD,
+                conv_q_w: w + b_gm.q_conv1d, conv_k_w: w + b_gm.k_conv1d, conv_v_w: w + b_gm.v_conv1d,
+                a_log: w + b_gm.a_log, dt_bias: w + b_gm.dt_bias,
                 state_base: st_gm, active_slot_ptr: s + scratch::SCALAR_ACTIVE_SLOT,
                 slot_stride: GDP_TOTAL_STATE_BYTES, batch_ptr: s + scratch::SCALAR_BATCH,
             }, true)?;
             let p_pf_conv = self.end_pdl_slice(k6)?;
             let k7 = self.begin_pdl_slice();
-            self.push_k(NcKernelId::GdpRecur, [8, 24, 1], [256, 1, 1], &PNcGdpRecur {
-                y: s + scratch::MIX_Y, qkvgbd: s + scratch::MIX_QKVGBD, state_s: st_gm + GDP_STATE_S_OFF,
+            self.push_k(NcKernelId::GdpRecur, [4, 24, 1], [512, 1, 1], &PNcGdpRecur {
+                y: s + scratch::MIX_Y, qkvgbd: s + scratch::IDX_SCORES, state_s: st_gm + GDP_STATE_S_OFF,
                 active_slot_ptr: s + scratch::SCALAR_ACTIVE_SLOT, slot_stride: GDP_TOTAL_STATE_BYTES,
                 batch_ptr: s + scratch::SCALAR_BATCH,
             }, true)?;

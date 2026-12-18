@@ -222,6 +222,9 @@ NEMOCHONK_KERNEL_NAMES: list[str] = [
     "k_nc_gdp_rollback",
     "k_nc_gdp_state_pack_fp8",
     "k_nc_gdp_state_unpack_fp8",
+    "k_nc_gdp_conv_silu_par",
+    "k_nc_gdp_hist_commit",
+    "k_nc_mxfp8_gemm_smallm",
 ]
 
 KERNEL_NAMES = QWEN4_KERNEL_NAMES
@@ -235,7 +238,7 @@ TARGETS = {
     },
     "nemochonk": {
         "magic": b"CHNCKERN",
-        "version": 10,
+        "version": 11,
         "kernels": NEMOCHONK_KERNEL_NAMES,
         "cubin": "nemochonk.cubin",
     },

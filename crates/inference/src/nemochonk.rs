@@ -21,8 +21,8 @@ pub const FLAG_I8_LM_HEAD: u32 = 1 << 1;
 pub const FLAG_NATIVE_MXFP8: u32 = 1 << 2;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
-pub const KERNEL_VERSION: u32 = 10;
-pub const NUM_KERNELS: usize = 67;
+pub const KERNEL_VERSION: u32 = 11;
+pub const NUM_KERNELS: usize = 70;
 
 pub const HIDDEN_SIZE: usize = 3072;
 pub const VOCAB_SIZE: usize = 262_144;
@@ -343,6 +343,9 @@ pub enum NcKernelId {
     GdpRollback = 64,
     GdpStatePackFp8 = 65,
     GdpStateUnpackFp8 = 66,
+    GdpConvSiluPar = 67,
+    GdpHistCommit = 68,
+    Mxfp8GemmSmallM = 69,
 }
 
 impl NcKernelId {
@@ -1195,6 +1198,32 @@ pub struct PNcGdpRollback {
 pub struct PNcGdpStatePack {
     pub dst_va_ptr: u64,
     pub src_va_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcGdpConvSiluPar {
+    pub out_qkvgbd: u64,
+    pub in_qkvgbd: u64,
+    pub conv_q_w: u64,
+    pub conv_k_w: u64,
+    pub conv_v_w: u64,
+    pub a_log: u64,
+    pub dt_bias: u64,
+    pub state_base: u64,
+    pub active_slot_ptr: u64,
+    pub slot_stride: u64,
+    pub batch_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcGdpHistCommit {
+    pub in_qkvgbd: u64,
+    pub state_base: u64,
+    pub active_slot_ptr: u64,
+    pub slot_stride: u64,
+    pub batch_ptr: u64,
 }
 
 #[cfg(test)]
