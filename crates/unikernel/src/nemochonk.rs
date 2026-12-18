@@ -17,14 +17,15 @@ use inference::nemochonk::{
     GDP_LAYER_STATE_BYTES, GDP_QKVGBD_DIM, GDP_STATE_S_OFF, GDP_TOTAL_STATE_BYTES, HIDDEN_SIZE,
     KernelMeta, LM_HEAD_GRID, MIXER_DSA, MIXER_GDP, MOE_ROUTER_DOWN_DIM, NC_MAX_ACTIVE_SLOTS,
     NC_MAX_BATCH, NC_MAX_VERIFY_BATCH, NUM_BLOCKS, NUM_DSA_LAYERS, NUM_EXPERTS, NUM_KERNELS,
-    NcKernelId, NemoChonkHeader, PNcAddResidualNorm, PNcBf16Linear, PNcClampedRelu2,
+    NcKernelId, NemoChonkHeader, PNcAddResidualNorm, PNcBf16Linear, PNcBf16ToF32, PNcClampedRelu2,
     PNcDsaIndexScoreBatch, PNcDsaMqaReduce, PNcDsaMqaSplitk, PNcDsaStoreFp8, PNcDsaTopk2048Batch,
     PNcGdpConvSilu, PNcGdpConvSiluSnap, PNcGdpGatedNorm, PNcGdpRecur, PNcGdpRecurSnap, PNcInitWide,
     PNcLayerNorm, PNcLmHeadSample1I8, PNcLmHeadSample2, PNcMbDsaIndexScore, PNcMbDsaMqaSplitk,
     PNcMbDsaStoreFp8, PNcMbDsaTopk2048, PNcMbGdpConvSilu, PNcMbGdpRecur, PNcMoeGroupTiles,
     PNcMoeMixNormBatch, PNcMoeMxfp4Decode, PNcMoeMxfp4DownTc, PNcMoeMxfp4UpTc, PNcMoeRouter,
     PNcMtpCombine, PNcMxfp8Gemm, PNcMxfp8Matvec, PNcQuantMxfp4, PNcQuantMxfp8, PNcRmsNormDual,
-    PNcWideReadNorm, PNcWideReadNormDual, PNcWideReadNormRaw, PNcWideWrite, VOCAB_SIZE,
+    PNcVisActOrCast, PNcVisMha, PNcVisPatchMerge, PNcVisRmsNorm, PNcVisRope2d, PNcVisSwiglu,
+    PNcWideReadNorm, PNcWideReadNormDual, PNcWideReadNormRaw, PNcWideWrite, VOCAB_SIZE, nc_vis,
     parse_kernel_bundle, scratch,
 };
 use inference::ipc::MAX_BATCH_SLOTS;
@@ -104,6 +105,9 @@ pub struct NemoChonkEngine {
     mtp_dsa_va: u64,
     gdp_snap_va: u64,
     prefix_mtp_h_va: u64,
+    // Pixtral 30-layer 1540px Ring-0 ViT state (allocated only when want_vision == true)
+    vis_weights_va: u64,
+    vis_scratch_va: u64,
     // Pre-recorded GDDR7 hardware-chained QMD slices
     decode_body: GraphSlice,
     prefill_body: GraphSlice,
@@ -111,6 +115,7 @@ pub struct NemoChonkEngine {
     mb_decode_body: GraphSlice,
     mtp_draft_body: GraphSlice,
     mtp_sync_body: GraphSlice,
+    vis_encode_body: GraphSlice,
     lm_head_sample: GraphSlice,
     lm_head_sample_mb: GraphSlice,
     lm_head_sample_ver: GraphSlice,
@@ -128,6 +133,11 @@ impl NemoChonkEngine {
     #[inline]
     pub fn pair_bytes(&self) -> usize {
         self.embed_bytes()
+    }
+
+    #[inline]
+    pub fn vis_out_hidden(&self) -> usize {
+        nc_vis::OUT_HIDDEN
     }
 
     #[inline]
@@ -171,7 +181,7 @@ impl NemoChonkEngine {
         }
 
         kprintln!(
-            "[nc]   loaded {} sm_120a v4 kernels ({} B) @ {:#018x}, scratch @ {:#018x}",
+            "[nc]   loaded {} sm_120a v5 kernels ({} B) @ {:#018x}, scratch @ {:#018x}",
             NUM_KERNELS,
             kernel_bundle_bytes.len(),
             code_va,
@@ -203,12 +213,15 @@ impl NemoChonkEngine {
             mtp_dsa_va: 0,
             gdp_snap_va: 0,
             prefix_mtp_h_va: 0,
+            vis_weights_va: 0,
+            vis_scratch_va: 0,
             decode_body: GraphSlice::default(),
             prefill_body: GraphSlice::default(),
             verify_body: GraphSlice::default(),
             mb_decode_body: GraphSlice::default(),
             mtp_draft_body: GraphSlice::default(),
             mtp_sync_body: GraphSlice::default(),
+            vis_encode_body: GraphSlice::default(),
             lm_head_sample: GraphSlice::default(),
             lm_head_sample_mb: GraphSlice::default(),
             lm_head_sample_ver: GraphSlice::default(),
@@ -455,7 +468,7 @@ impl NemoChonkEngine {
         hdr_bytes: &[u8],
         requested_max_seq: u32,
         _requested_loop_depth: u32,
-        _want_vision: bool,
+        want_vision: bool,
     ) -> Result<(), ExecError> {
         if hdr_bytes.len() < NemoChonkHeader::SIZE {
             return Err(ExecError::MissingStaticInfo);
@@ -604,10 +617,380 @@ impl NemoChonkEngine {
             );
         }
 
+        if want_vision && self.vis_weights_va == 0 {
+            let (_, vw) = self.rt.alloc_vram_mapped_deferred(
+                bar0,
+                nc_vis::WEIGHTS_TOTAL_BYTES,
+                2 * 1024 * 1024,
+            )?;
+            let (_, vs) = self.rt.alloc_vram_mapped_deferred(
+                bar0,
+                nc_vis::SCRATCH_BYTES,
+                2 * 1024 * 1024,
+            )?;
+            self.rt.flush_mmu(bar0)?;
+            self.vis_weights_va = vw;
+            self.vis_scratch_va = vs;
+            kprintln!(
+                "[nc]   Pixtral-1540 ViT mapped: weights={} MiB scratch={} MiB ({} MiB free)",
+                nc_vis::WEIGHTS_TOTAL_BYTES / (1024 * 1024),
+                nc_vis::SCRATCH_BYTES / (1024 * 1024),
+                self.rt.free_vram_bytes() / (1024 * 1024),
+            );
+        }
+
         self.header = Some(hdr);
         self.graph_ready = false;
         self.active_slots = [NcActiveSlot::default(); NC_MAX_ACTIVE_SLOTS];
         Ok(())
+    }
+
+    pub fn upload_vis_weight_chunk(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        vram_off: u64,
+        data: &[u8],
+    ) -> Result<(), ExecError> {
+        if self.vis_weights_va == 0
+            || vram_off.saturating_add(data.len() as u64) > nc_vis::WEIGHTS_TOTAL_BYTES
+        {
+            return Err(ExecError::DmaOutOfMemory);
+        }
+        self.rt
+            .upload_vram_dma(bar0, bar1, self.vis_weights_va + vram_off, data)
+    }
+
+    pub fn stage_vis_patches(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        byte_off: u32,
+        data: &[u8],
+    ) -> Result<(), ExecError> {
+        let cap = nc_vis::MAX_PATCHES * nc_vis::PATCH_DIM_PAD * 2;
+        if self.vis_scratch_va == 0 || (byte_off as usize).saturating_add(data.len()) > cap {
+            return Err(ExecError::DmaOutOfMemory);
+        }
+        self.rt.upload_vram_dma(
+            bar0,
+            bar1,
+            self.vis_scratch_va + nc_vis::S_PATCHES_BF16 + (byte_off as u64),
+            data,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_vis_gemm(
+        &mut self,
+        out: u64,
+        x: u64,
+        w: u64,
+        batch_ptr: u64,
+        max_b: u32,
+        n_out: u32,
+        k_in: u32,
+    ) -> Result<(), ExecError> {
+        self.push_k(
+            NcKernelId::Bf16Gemm,
+            [n_out.div_ceil(64), max_b.div_ceil(32), 1],
+            [128, 1, 1],
+            &PNcBf16Linear {
+                out,
+                x,
+                w,
+                batch_ptr,
+                n_out,
+                k_in,
+            },
+            true,
+        )
+    }
+
+    fn record_vis_encode(&mut self) -> Result<GraphSlice, ExecError> {
+        let w = self.vis_weights_va;
+        let s = self.vis_scratch_va;
+        let np = nc_vis::MAX_PATCHES as u32;
+        let nm = nc_vis::MAX_MERGED as u32;
+        let np_ptr = s + nc_vis::S_SCALAR_NPATCHES;
+        let gw_ptr = s + nc_vis::S_SCALAR_GRID_W;
+        let nm_ptr = s + nc_vis::S_SCALAR_NMERGED;
+
+        let slice = self.rt.begin_chained_graph_slice();
+        // 1. BF16 patches -> FP32 + patch_conv + ln_pre
+        self.push_k(
+            NcKernelId::Bf16ToF32,
+            [(nc_vis::PATCH_DIM_PAD as u32).div_ceil(256), np, 1],
+            [256, 1, 1],
+            &PNcBf16ToF32 {
+                out_f32: s + nc_vis::S_PATCHES_F32,
+                in_bf16: s + nc_vis::S_PATCHES_BF16,
+                rows_ptr: np_ptr,
+                row_len: nc_vis::PATCH_DIM_PAD as u32,
+                _pad: 0,
+            },
+            true,
+        )?;
+        self.push_vis_gemm(
+            s + nc_vis::S_X,
+            s + nc_vis::S_PATCHES_F32,
+            w + nc_vis::W_PATCH_W,
+            np_ptr,
+            np,
+            nc_vis::HIDDEN as u32,
+            nc_vis::PATCH_DIM_PAD as u32,
+        )?;
+        self.push_k(
+            NcKernelId::VisRmsNorm,
+            [np, 1, 1],
+            [256, 1, 1],
+            &PNcVisRmsNorm {
+                resid_io: s + nc_vis::S_X,
+                out_norm: s + nc_vis::S_X,
+                y: 0,
+                norm_w: w + nc_vis::W_LN_PRE,
+                rows_ptr: np_ptr,
+            },
+            true,
+        )?;
+        // 2. 30 Pixtral ViT transformer layers (2D RoPE + bidirectional MHA + SwiGLU)
+        for li in 0..nc_vis::DEPTH {
+            let bb = w + nc_vis::W_BLOCKS_BASE + (li as u64) * nc_vis::BLK_STRIDE;
+            self.push_k(
+                NcKernelId::VisRmsNorm,
+                [np, 1, 1],
+                [256, 1, 1],
+                &PNcVisRmsNorm {
+                    resid_io: s + nc_vis::S_X,
+                    out_norm: s + nc_vis::S_NORM,
+                    y: 0,
+                    norm_w: bb + nc_vis::BLK_ATTN_NORM,
+                    rows_ptr: np_ptr,
+                },
+                true,
+            )?;
+            self.push_vis_gemm(
+                s + nc_vis::S_QKV,
+                s + nc_vis::S_NORM,
+                bb + nc_vis::BLK_QKV_W,
+                np_ptr,
+                np,
+                (3 * nc_vis::HIDDEN) as u32,
+                nc_vis::HIDDEN as u32,
+            )?;
+            self.push_k(
+                NcKernelId::VisRope2d,
+                [np, 1, 1],
+                [256, 1, 1],
+                &PNcVisRope2d {
+                    qkv: s + nc_vis::S_QKV,
+                    n_patches_ptr: np_ptr,
+                    grid_w_ptr: gw_ptr,
+                },
+                true,
+            )?;
+            self.push_k(
+                NcKernelId::VisMha,
+                [nc_vis::HEADS as u32, np.div_ceil(8), 1],
+                [256, 1, 1],
+                &PNcVisMha {
+                    out: s + nc_vis::S_ATTN_OUT,
+                    qkv: s + nc_vis::S_QKV,
+                    n_patches_ptr: np_ptr,
+                },
+                true,
+            )?;
+            self.push_vis_gemm(
+                s + nc_vis::S_NORM,
+                s + nc_vis::S_ATTN_OUT,
+                bb + nc_vis::BLK_WO_W,
+                np_ptr,
+                np,
+                nc_vis::HIDDEN as u32,
+                nc_vis::HIDDEN as u32,
+            )?;
+            self.push_k(
+                NcKernelId::VisRmsNorm,
+                [np, 1, 1],
+                [256, 1, 1],
+                &PNcVisRmsNorm {
+                    resid_io: s + nc_vis::S_X,
+                    out_norm: s + nc_vis::S_NORM,
+                    y: s + nc_vis::S_NORM,
+                    norm_w: bb + nc_vis::BLK_FFN_NORM,
+                    rows_ptr: np_ptr,
+                },
+                true,
+            )?;
+            self.push_vis_gemm(
+                s + nc_vis::S_FFN_13,
+                s + nc_vis::S_NORM,
+                bb + nc_vis::BLK_W13_W,
+                np_ptr,
+                np,
+                (2 * nc_vis::INTER) as u32,
+                nc_vis::HIDDEN as u32,
+            )?;
+            self.push_k(
+                NcKernelId::VisSwiglu,
+                [(nc_vis::INTER as u32).div_ceil(256), np, 1],
+                [256, 1, 1],
+                &PNcVisSwiglu {
+                    out: s + nc_vis::S_FFN_ACT,
+                    in13: s + nc_vis::S_FFN_13,
+                    n_patches_ptr: np_ptr,
+                },
+                true,
+            )?;
+            self.push_vis_gemm(
+                s + nc_vis::S_NORM,
+                s + nc_vis::S_FFN_ACT,
+                bb + nc_vis::BLK_W2_W,
+                np_ptr,
+                np,
+                nc_vis::HIDDEN as u32,
+                nc_vis::INTER as u32,
+            )?;
+            self.push_k(
+                NcKernelId::VisRmsNorm,
+                [np, 1, 1],
+                [256, 1, 1],
+                &PNcVisRmsNorm {
+                    resid_io: s + nc_vis::S_X,
+                    out_norm: 0,
+                    y: s + nc_vis::S_NORM,
+                    norm_w: 0,
+                    rows_ptr: np_ptr,
+                },
+                true,
+            )?;
+        }
+        // 3. pre_mm_projector_norm -> 2x2 channel-outer patch_merger -> vision_language_adapter
+        self.push_k(
+            NcKernelId::VisRmsNorm,
+            [np, 1, 1],
+            [256, 1, 1],
+            &PNcVisRmsNorm {
+                resid_io: s + nc_vis::S_X,
+                out_norm: s + nc_vis::S_NORM,
+                y: 0,
+                norm_w: w + nc_vis::W_PRE_PROJ_NORM,
+                rows_ptr: np_ptr,
+            },
+            true,
+        )?;
+        self.push_k(
+            NcKernelId::VisPatchMerge,
+            [nm, 1, 1],
+            [256, 1, 1],
+            &PNcVisPatchMerge {
+                out: s + nc_vis::S_ATTN_OUT,
+                x: s + nc_vis::S_NORM,
+                n_merged_ptr: nm_ptr,
+                grid_w_ptr: gw_ptr,
+            },
+            true,
+        )?;
+        self.push_vis_gemm(
+            s + nc_vis::S_X,
+            s + nc_vis::S_ATTN_OUT,
+            w + nc_vis::W_MERGER_W,
+            nm_ptr,
+            nm,
+            nc_vis::HIDDEN as u32,
+            nc_vis::MERGER_IN as u32,
+        )?;
+        self.push_vis_gemm(
+            s + nc_vis::S_ATTN_OUT,
+            s + nc_vis::S_X,
+            w + nc_vis::W_ADAPTER_IN,
+            nm_ptr,
+            nm,
+            nc_vis::OUT_HIDDEN as u32,
+            nc_vis::HIDDEN as u32,
+        )?;
+        self.push_k(
+            NcKernelId::VisActOrCast,
+            [(nc_vis::OUT_HIDDEN as u32).div_ceil(256), nm, 1],
+            [256, 1, 1],
+            &PNcVisActOrCast {
+                dst: s + nc_vis::S_ATTN_OUT,
+                src: s + nc_vis::S_ATTN_OUT,
+                rows_ptr: nm_ptr,
+                row_len: nc_vis::OUT_HIDDEN as u32,
+                mode: 0, // gelu_tanh
+            },
+            true,
+        )?;
+        self.push_vis_gemm(
+            s + nc_vis::S_X,
+            s + nc_vis::S_ATTN_OUT,
+            w + nc_vis::W_ADAPTER_OUT,
+            nm_ptr,
+            nm,
+            nc_vis::OUT_HIDDEN as u32,
+            nc_vis::OUT_HIDDEN as u32,
+        )?;
+        self.push_k(
+            NcKernelId::VisActOrCast,
+            [(nc_vis::OUT_HIDDEN as u32).div_ceil(256), nm, 1],
+            [256, 1, 1],
+            &PNcVisActOrCast {
+                dst: s + nc_vis::S_OUT_BF16,
+                src: s + nc_vis::S_X,
+                rows_ptr: nm_ptr,
+                row_len: nc_vis::OUT_HIDDEN as u32,
+                mode: 1, // FP32 -> BF16
+            },
+            true,
+        )?;
+        self.rt.end_chained_graph_slice(slice)
+    }
+
+    pub fn exec_vis_encode(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        grid_h: u32,
+        grid_w: u32,
+        out_buf: &mut [u8],
+    ) -> Result<(u32, u64), ExecError> {
+        if !self.graph_ready
+            || self.vis_weights_va == 0
+            || grid_h == 0
+            || grid_w == 0
+            || (grid_h & 1) != 0
+            || (grid_w & 1) != 0
+        {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let n_patches = grid_h.saturating_mul(grid_w);
+        let n_merged = n_patches / 4;
+        let out_bytes = (n_merged as usize) * nc_vis::OUT_HIDDEN * 2;
+        if n_patches == 0 || n_patches > nc_vis::MAX_PATCHES as u32 || out_buf.len() < out_bytes {
+            return Err(ExecError::DmaOutOfMemory);
+        }
+        let mut pkt = [0u8; 16];
+        pkt[0..4].copy_from_slice(&n_patches.to_le_bytes());
+        pkt[4..8].copy_from_slice(&grid_h.to_le_bytes());
+        pkt[8..12].copy_from_slice(&grid_w.to_le_bytes());
+        pkt[12..16].copy_from_slice(&n_merged.to_le_bytes());
+        self.rt.upload_vram_dma(
+            bar0,
+            bar1,
+            self.vis_scratch_va + nc_vis::S_SCALARS,
+            &pkt,
+        )?;
+        let dt_ns = self
+            .rt
+            .submit_slices_and_wait(bar0, bar1, &[self.vis_encode_body], 10_000_000_000)?;
+        self.rt.download_vram_dma(
+            bar0,
+            bar1,
+            self.vis_scratch_va + nc_vis::S_OUT_BF16,
+            &mut out_buf[..out_bytes],
+        )?;
+        Ok((n_merged, dt_ns))
     }
 
     pub fn upload_weight_chunk(
@@ -1879,6 +2262,11 @@ impl NemoChonkEngine {
                 self.record_body(hdr, true, false, true, NC_MAX_VERIFY_BATCH as u32)?;
             self.mtp_draft_body = self.record_mtp_draft(hdr)?;
             self.mtp_sync_body = self.record_mtp_sync(hdr, self.pf_max_batch as u32)?;
+        }
+
+        // 4b. Pixtral 30-layer Ring-0 ViT encode slice
+        if self.vis_weights_va != 0 {
+            self.vis_encode_body = self.record_vis_encode()?;
         }
 
         // 5. Per-row INT8 LM head slices:

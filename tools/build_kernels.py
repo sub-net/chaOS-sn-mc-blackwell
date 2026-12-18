@@ -197,6 +197,13 @@ NEMOCHONK_KERNEL_NAMES: list[str] = [
     "k_nc_gdp_conv_silu_snap",
     "k_nc_gdp_recur_snap",
     "k_nc_lm_head_sample1_i8_multi",
+    "k_nc_bf16_to_f32",
+    "k_nc_vis_rmsnorm",
+    "k_nc_vis_rope2d",
+    "k_nc_vis_mha",
+    "k_nc_vis_swiglu",
+    "k_nc_vis_patch_merge",
+    "k_nc_vis_act_or_cast",
 ]
 
 KERNEL_NAMES = QWEN4_KERNEL_NAMES
@@ -210,7 +217,7 @@ TARGETS = {
     },
     "nemochonk": {
         "magic": b"CHNCKERN",
-        "version": 4,
+        "version": 5,
         "kernels": NEMOCHONK_KERNEL_NAMES,
         "cubin": "nemochonk.cubin",
     },

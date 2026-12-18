@@ -296,10 +296,10 @@ impl Qwen4Tokenizer {
                         }
                     }
                     ChatPart::Special(id) => tokens.push(*id),
-                    ChatPart::ImageTokens(n_tok) => {
+                    ChatPart::ImageTokens { llm_h, llm_w } => {
                         tokens.push(TOK_VISION_START);
                         image_starts.push(tokens.len());
-                        tokens.resize(tokens.len() + *n_tok, TOK_IMAGE_PAD);
+                        tokens.resize(tokens.len() + (*llm_h) * (*llm_w), TOK_IMAGE_PAD);
                         tokens.push(TOK_VISION_END);
                     }
                 }
@@ -336,6 +336,7 @@ pub const TEKKEN_TOOL_RESULTS_START: u32 = 7;
 pub const TEKKEN_TOOL_RESULTS_END: u32 = 8;
 pub const TEKKEN_TOOL_CALLS: u32 = 9;
 pub const TEKKEN_IMG: u32 = 10;
+pub const TEKKEN_IMG_BREAK: u32 = 12;
 pub const TEKKEN_IMG_END: u32 = 13;
 pub const TEKKEN_SYS_START: u32 = 17;
 pub const TEKKEN_SYS_END: u32 = 18;
@@ -556,10 +557,16 @@ impl TekkenTokenizer {
                         match p {
                             ChatPart::Text(t) if !t.is_empty() => self.encode_ordinary(t, &mut tokens),
                             ChatPart::Special(id) => tokens.push(*id),
-                            ChatPart::ImageTokens(n_tok) => {
+                            ChatPart::ImageTokens { llm_h, llm_w } => {
                                 image_starts.push(tokens.len());
-                                tokens.resize(tokens.len() + *n_tok, TEKKEN_IMG);
-                                tokens.push(TEKKEN_IMG_END);
+                                for r in 0..*llm_h {
+                                    tokens.resize(tokens.len() + *llm_w, TEKKEN_IMG);
+                                    tokens.push(if r + 1 < *llm_h {
+                                        TEKKEN_IMG_BREAK
+                                    } else {
+                                        TEKKEN_IMG_END
+                                    });
+                                }
                             }
                             _ => {}
                         }
@@ -732,7 +739,7 @@ impl Tokenizer {
 pub enum ChatPart {
     Text(String),
     Special(u32),
-    ImageTokens(usize),
+    ImageTokens { llm_h: usize, llm_w: usize },
 }
 
 /// Streaming UTF-8 decoder that buffers incomplete multi-byte sequences across tokens.

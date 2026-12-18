@@ -21,8 +21,8 @@ pub const FLAG_I8_LM_HEAD: u32 = 1 << 1;
 pub const FLAG_NATIVE_MXFP8: u32 = 1 << 2;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
-pub const KERNEL_VERSION: u32 = 4;
-pub const NUM_KERNELS: usize = 42;
+pub const KERNEL_VERSION: u32 = 5;
+pub const NUM_KERNELS: usize = 49;
 
 pub const HIDDEN_SIZE: usize = 3072;
 pub const VOCAB_SIZE: usize = 262_144;
@@ -312,6 +312,13 @@ pub enum NcKernelId {
     GdpConvSiluSnap = 39,
     GdpRecurSnap = 40,
     LmHeadSample1I8Multi = 41,
+    Bf16ToF32 = 42,
+    VisRmsNorm = 43,
+    VisRope2d = 44,
+    VisMha = 45,
+    VisSwiglu = 46,
+    VisPatchMerge = 47,
+    VisActOrCast = 48,
 }
 
 pub type NcKernelBundle<'a> = crate::bundle::KernelBundle<'a, NUM_KERNELS>;
@@ -399,7 +406,66 @@ pub mod scratch {
     pub const H_RAW_BUF: u64 = 0x0550_0000;         // 1.5 MiB [128, 3072] FP32 (pre-final-norm readout)
     pub const MTP_H_LAST: u64 = 0x0568_0000;        // 16 KiB  [3072] FP32 (last committed h_raw for slot 0)
     pub const MTP_H_CUR: u64 = 0x0568_4000;         // 1.5 MiB [128, 3072] FP32 (MTP residual stream; ends 0x0580_4000)
-    pub const MTP_Z: u64 = 0x0588_0000;             // 3.0 MiB [128, 6144] FP32 (concat(norm_h(h), norm_e(e)))
+    pub const MTP_Z: u64 = 0x0588_0000;             // 3.0 MiB [128, 6144] FP32 (concat(norm_e(e), norm_h(h)))
+}
+
+/// Pixtral 30-layer 1540px Ring-0 ViT (`vision_encoder` + `patch_merger` + `vision_language_adapter`)
+/// fixed 256-byte-aligned GDDR7 weight and scratch layouts.
+pub mod nc_vis {
+    pub const PATCH_SIZE: usize = 14;
+    pub const SPATIAL_MERGE: usize = 2;
+    pub const PATCH_DIM: usize = 3 * PATCH_SIZE * PATCH_SIZE; // 588
+    pub const PATCH_DIM_PAD: usize = 640; // 10 * 64 (exact k_nc_bf16_gemm tile multiple)
+    pub const HIDDEN: usize = 2048;
+    pub const HEADS: usize = 16;
+    pub const HEAD_DIM: usize = 128;
+    pub const INTER: usize = 6144;
+    pub const DEPTH: usize = 30;
+    pub const MERGER_IN: usize = HIDDEN * SPATIAL_MERGE * SPATIAL_MERGE; // 8192
+    pub const OUT_HIDDEN: usize = 3072;
+    pub const MAX_PATCHES: usize = 4096; // up to 64x64 patches (896x896 px -> 1024 tokens, 6 MiB output)
+    pub const MAX_MERGED: usize = MAX_PATCHES / (SPATIAL_MERGE * SPATIAL_MERGE); // 1024
+
+    const fn align256(x: u64) -> u64 {
+        (x + 255) & !255
+    }
+
+    // Weight buffer layout (all linears BF16; RMSNorm vectors FP32)
+    pub const W_PATCH_W: u64 = 0; // [2048, 640] BF16
+    pub const W_LN_PRE: u64 = align256(W_PATCH_W + (HIDDEN * PATCH_DIM_PAD * 2) as u64); // [2048] FP32
+    pub const W_BLOCKS_BASE: u64 = align256(W_LN_PRE + (HIDDEN * 4) as u64);
+
+    pub const BLK_ATTN_NORM: u64 = 0; // [2048] FP32
+    pub const BLK_QKV_W: u64 = align256(BLK_ATTN_NORM + (HIDDEN * 4) as u64); // [6144, 2048] BF16
+    pub const BLK_WO_W: u64 = align256(BLK_QKV_W + (3 * HIDDEN * HIDDEN * 2) as u64); // [2048, 2048] BF16
+    pub const BLK_FFN_NORM: u64 = align256(BLK_WO_W + (HIDDEN * HIDDEN * 2) as u64); // [2048] FP32
+    pub const BLK_W13_W: u64 = align256(BLK_FFN_NORM + (HIDDEN * 4) as u64); // [12288, 2048] BF16
+    pub const BLK_W2_W: u64 = align256(BLK_W13_W + (2 * INTER * HIDDEN * 2) as u64); // [2048, 6144] BF16
+    pub const BLK_STRIDE: u64 = align256(BLK_W2_W + (HIDDEN * INTER * 2) as u64);
+
+    pub const W_PRE_PROJ_NORM: u64 = W_BLOCKS_BASE + (DEPTH as u64) * BLK_STRIDE; // [2048] FP32
+    pub const W_MERGER_W: u64 = align256(W_PRE_PROJ_NORM + (HIDDEN * 4) as u64); // [2048, 8192] BF16
+    pub const W_ADAPTER_IN: u64 = align256(W_MERGER_W + (HIDDEN * MERGER_IN * 2) as u64); // [3072, 2048] BF16
+    pub const W_ADAPTER_OUT: u64 = align256(W_ADAPTER_IN + (OUT_HIDDEN * HIDDEN * 2) as u64); // [3072, 3072] BF16
+    pub const WEIGHTS_TOTAL_BYTES: u64 =
+        align256(W_ADAPTER_OUT + (OUT_HIDDEN * OUT_HIDDEN * 2) as u64);
+
+    // Vision activation scratch arena (`512 MiB`, allocated only when `want_vision == true`)
+    pub const SCRATCH_BYTES: u64 = 512 * 1024 * 1024;
+    pub const S_SCALARS: u64 = 0x0000_0000;
+    pub const S_SCALAR_NPATCHES: u64 = S_SCALARS;      // u32
+    pub const S_SCALAR_GRID_H: u64 = S_SCALARS + 4;    // u32
+    pub const S_SCALAR_GRID_W: u64 = S_SCALARS + 8;    // u32
+    pub const S_SCALAR_NMERGED: u64 = S_SCALARS + 12;  // u32
+    pub const S_PATCHES_BF16: u64 = 0x0000_1000;       // 5 MiB  [4096, 640] BF16
+    pub const S_PATCHES_F32: u64 = 0x0080_0000;        // 10 MiB [4096, 640] FP32
+    pub const S_X: u64 = 0x0180_0000;                  // 32 MiB [4096, 2048] FP32
+    pub const S_NORM: u64 = 0x0380_0000;               // 32 MiB [4096, 2048] FP32
+    pub const S_QKV: u64 = 0x0580_0000;                // 96 MiB [4096, 6144] FP32
+    pub const S_ATTN_OUT: u64 = 0x0B80_0000;           // 32 MiB [4096, 2048] FP32 (reused for MERGED_IN [1024, 8192] & ADAPTER_MID)
+    pub const S_FFN_13: u64 = 0x0D80_0000;             // 192 MiB [4096, 12288] FP32
+    pub const S_FFN_ACT: u64 = 0x1980_0000;            // 96 MiB [4096, 6144] FP32
+    pub const S_OUT_BF16: u64 = 0x1F80_0000;           // 6 MiB  [1024, 3072] BF16
 }
 
 // ---------------------------------------------------------------------------
@@ -878,6 +944,69 @@ pub struct PNcGdpRecurSnap {
     pub snap_s_base: u64,
     pub snap_stride: u64,
     pub batch_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcBf16ToF32 {
+    pub out_f32: u64,
+    pub in_bf16: u64,
+    pub rows_ptr: u64,
+    pub row_len: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcVisRmsNorm {
+    pub resid_io: u64, // if != 0 && y != 0: resid_io += y; if out_norm != 0: out_norm = RMSNorm(resid_io, norm_w)
+    pub out_norm: u64, // may be 0 (resid-add only)
+    pub y: u64,        // may be 0 (norm only)
+    pub norm_w: u64,   // FP32 [2048], may be 0 if out_norm == 0
+    pub rows_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcVisRope2d {
+    pub qkv: u64, // f32[n_patches, 6144] (Q@0..2048, K@2048..4096)
+    pub n_patches_ptr: u64,
+    pub grid_w_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcVisMha {
+    pub out: u64, // f32[n_patches, 2048]
+    pub qkv: u64, // f32[n_patches, 6144]
+    pub n_patches_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcVisSwiglu {
+    pub out: u64,  // f32[n_patches, 6144]
+    pub in13: u64, // f32[n_patches, 12288] (gate@0, up@6144)
+    pub n_patches_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcVisPatchMerge {
+    pub out: u64, // f32[n_merged, 8192] (channel-outer [D=2048, 2, 2])
+    pub x: u64,   // f32[n_patches, 2048]
+    pub n_merged_ptr: u64,
+    pub grid_w_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcVisActOrCast {
+    pub dst: u64, // f32 if mode==0, bf16 if mode==1
+    pub src: u64, // f32[n_merged, 3072]
+    pub rows_ptr: u64,
+    pub row_len: u32,
+    pub mode: u32, // 0 = gelu_tanh FP32, 1 = FP32 -> BF16 cast
 }
 
 #[cfg(test)]

@@ -3281,3 +3281,274 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_lm_head_sample1_i8_mul
         ids_out[(size_t)si * NC_LM_HEAD_GRID + blockIdx.x] = bi | bf;
     }
 }
+
+// ===========================================================================
+// Pixtral 30-Layer 1540px Ring-0 ViT Kernels ([42..48])
+//   Linear projections reuse `k_nc_bf16_gemm` directly (`H=2048`, `INTER=6144`, `OUT=3072`).
+// ===========================================================================
+
+static constexpr int NC_VIS_H = 2048;
+static constexpr int NC_VIS_HEADS = 16;
+static constexpr int NC_VIS_HD = 128;
+static constexpr int NC_VIS_INTER = 6144;
+
+// ---------------------------------------------------------------------------
+// [42] k_nc_bf16_to_f32: grid=(row_len/256, max_rows), block=256
+// ---------------------------------------------------------------------------
+extern "C" __global__ void k_nc_bf16_to_f32(
+    float* __restrict__ out_f32,
+    const uint16_t* __restrict__ in_bf16,
+    const uint32_t* __restrict__ rows_ptr,
+    uint32_t row_len,
+    uint32_t _pad
+) {
+    (void)_pad;
+    const uint32_t r = blockIdx.y;
+    if (r >= *rows_ptr) return;
+    const uint32_t c = blockIdx.x * 256u + threadIdx.x;
+    if (c >= row_len) return;
+    const size_t idx = (size_t)r * row_len + c;
+    out_f32[idx] = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(in_bf16 + idx));
+}
+
+// ---------------------------------------------------------------------------
+// [43] k_nc_vis_rmsnorm: grid=(max_rows), block=256
+//      Optional `resid_io += y`, followed by optional `out_norm = RMSNorm(resid_io, norm_w)` (H=2048, eps=1e-5).
+// ---------------------------------------------------------------------------
+extern "C" __global__ void k_nc_vis_rmsnorm(
+    float* __restrict__ resid_io,
+    float* __restrict__ out_norm,
+    const float* __restrict__ y,
+    const float* __restrict__ norm_w,
+    const uint32_t* __restrict__ rows_ptr
+) {
+    const uint32_t r = blockIdx.x;
+    if (r >= *rows_ptr) return;
+    __shared__ float s_sum[8];
+    const uint32_t t = threadIdx.x;
+
+    float4* res = reinterpret_cast<float4*>(resid_io + (size_t)r * NC_VIS_H);
+    const float4* y4 = (y != nullptr) ? reinterpret_cast<const float4*>(y + (size_t)r * NC_VIS_H) : nullptr;
+
+    // 2048 / 4 = 512 float4s -> 2 iterations per thread (`block=256`)
+    float4 v[2];
+    float ss = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const uint32_t j = t + (uint32_t)(k * 256);
+        float4 cur = res[j];
+        if (y4 != nullptr) {
+            float4 dy = y4[j];
+            cur.x += dy.x; cur.y += dy.y; cur.z += dy.z; cur.w += dy.w;
+            res[j] = cur;
+        }
+        v[k] = cur;
+        ss = fmaf(cur.x, cur.x, fmaf(cur.y, cur.y, fmaf(cur.z, cur.z, fmaf(cur.w, cur.w, ss))));
+    }
+    if (out_norm == nullptr) return;
+
+    ss = nc_warp_sum(ss);
+    if ((t & 31u) == 0u) s_sum[t >> 5] = ss;
+    __syncthreads();
+    const float inv = rsqrtf(nc_warp_sum((t & 31u) < 8u ? s_sum[t & 31u] : 0.0f) * (1.0f / (float)NC_VIS_H) + 1.0e-5f);
+
+    const float4* nw = reinterpret_cast<const float4*>(norm_w);
+    float4* dst = reinterpret_cast<float4*>(out_norm + (size_t)r * NC_VIS_H);
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const uint32_t j = t + (uint32_t)(k * 256);
+        float4 wv = nw[j];
+        dst[j] = make_float4(v[k].x * inv * wv.x, v[k].y * inv * wv.y, v[k].z * inv * wv.z, v[k].w * inv * wv.w);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// [44] k_nc_vis_rope2d: grid=(max_patches), block=256
+//      Exact Pixtral 2D interleaved complex RoPE (`theta=10000`, `dim=128`):
+//      pairs 0..31 rotate by `row * theta^(-4j/128)`, pairs 32..63 by `col * theta^(-(4i+2)/128)`.
+// ---------------------------------------------------------------------------
+extern "C" __global__ void k_nc_vis_rope2d(
+    float* __restrict__ qkv,
+    const uint32_t* __restrict__ n_patches_ptr,
+    const uint32_t* __restrict__ grid_w_ptr
+) {
+    const uint32_t p = blockIdx.x;
+    if (p >= *n_patches_ptr) return;
+    const uint32_t gw = *grid_w_ptr;
+    const float row = (float)(p / gw);
+    const float col = (float)(p % gw);
+
+    float* q_base = qkv + (size_t)p * (3 * NC_VIS_H);
+    float* k_base = q_base + NC_VIS_H;
+
+    // 16 heads * 64 complex pairs = 1024 pairs -> 4 pairs per thread
+#pragma unroll
+    for (uint32_t it = 0; it < 4u; ++it) {
+        const uint32_t idx = it * 256u + threadIdx.x;
+        const uint32_t head = idx >> 6;
+        const uint32_t j = idx & 63u;
+        float angle;
+        if (j < 32u) {
+            angle = row * __powf(10000.0f, -((float)(j * 4u)) * (1.0f / 128.0f));
+        } else {
+            const uint32_t i = j - 32u;
+            angle = col * __powf(10000.0f, -((float)(i * 4u + 2u)) * (1.0f / 128.0f));
+        }
+        float s, c;
+        __sincosf(angle, &s, &c);
+        const uint32_t off = head * NC_VIS_HD + j * 2u;
+        float q0 = q_base[off], q1 = q_base[off + 1u];
+        q_base[off]      = q0 * c - q1 * s;
+        q_base[off + 1u] = q0 * s + q1 * c;
+        float k0 = k_base[off], k1 = k_base[off + 1u];
+        k_base[off]      = k0 * c - k1 * s;
+        k_base[off + 1u] = k0 * s + k1 * c;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// [45] k_nc_vis_mha: grid=(16, max_patches/8), block=256 (8 warps = 8 query patches)
+//      Bidirectional FlashAttention-style tiled FP32 MHA (`16` heads, `D=128`, `scale=1/sqrt(128)`).
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(256, 2) k_nc_vis_mha(
+    float* __restrict__ out,
+    const float* __restrict__ qkv,
+    const uint32_t* __restrict__ n_patches_ptr
+) {
+    const uint32_t N = *n_patches_ptr;
+    const uint32_t q0 = blockIdx.y * 8u;
+    if (q0 >= N) return;
+
+    __shared__ __align__(16) float sm_k[32][NC_VIS_HD]; // 16 KiB
+    __shared__ __align__(16) float sm_v[32][NC_VIS_HD]; // 16 KiB
+
+    const uint32_t head = blockIdx.x;
+    const uint32_t head_off = head * NC_VIS_HD;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t q_idx = q0 + warp;
+
+    float4 qv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (q_idx < N) {
+        qv = *reinterpret_cast<const float4*>(qkv + (size_t)q_idx * (3 * NC_VIS_H) + head_off + lane * 4u);
+    }
+
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float m_i = -1.0e30f;
+    float l_i = 0.0f;
+
+    for (uint32_t k0 = 0; k0 < N; k0 += 32u) {
+        const uint32_t valid_k = (N - k0 < 32u) ? (N - k0) : 32u;
+        // 32 rows * 32 float4s = 1024 float4s -> 4 iterations per thread
+#pragma unroll
+        for (uint32_t it = 0; it < 4u; ++it) {
+            const uint32_t idx = it * 256u + tid;
+            const uint32_t kr = idx >> 5;
+            const uint32_t kc = idx & 31u;
+            if (kr < valid_k) {
+                const float* row = qkv + (size_t)(k0 + kr) * (3 * NC_VIS_H) + head_off + kc * 4u;
+                *reinterpret_cast<float4*>(&sm_k[kr][kc * 4u]) = *reinterpret_cast<const float4*>(row + NC_VIS_H);
+                *reinterpret_cast<float4*>(&sm_v[kr][kc * 4u]) = *reinterpret_cast<const float4*>(row + 2 * NC_VIS_H);
+            }
+        }
+        __syncthreads();
+
+        if (q_idx < N) {
+            for (uint32_t j = 0; j < valid_k; ++j) {
+                const float4 kv = *reinterpret_cast<const float4*>(&sm_k[j][lane * 4u]);
+                const float dot = nc_warp_sum(fmaf(qv.x, kv.x, fmaf(qv.y, kv.y, fmaf(qv.z, kv.z, qv.w * kv.w))))
+                                * 0.08838834764831845f;
+                const float m_new = fmaxf(m_i, dot);
+                const float alpha = __expf(m_i - m_new);
+                const float p = __expf(dot - m_new);
+                l_i = l_i * alpha + p;
+                m_i = m_new;
+                const float4 vv = *reinterpret_cast<const float4*>(&sm_v[j][lane * 4u]);
+                acc.x = fmaf(p, vv.x, acc.x * alpha);
+                acc.y = fmaf(p, vv.y, acc.y * alpha);
+                acc.z = fmaf(p, vv.z, acc.z * alpha);
+                acc.w = fmaf(p, vv.w, acc.w * alpha);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (q_idx < N) {
+        const float inv_l = (l_i > 0.0f) ? __frcp_rn(l_i) : 0.0f;
+        *reinterpret_cast<float4*>(out + (size_t)q_idx * NC_VIS_H + head_off + lane * 4u) =
+            make_float4(acc.x * inv_l, acc.y * inv_l, acc.z * inv_l, acc.w * inv_l);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// [46] k_nc_vis_swiglu: grid=(INTER/256, max_patches), block=256
+//      out[r, c] = silu(in13[r, c]) * in13[r, 6144 + c]
+// ---------------------------------------------------------------------------
+extern "C" __global__ void k_nc_vis_swiglu(
+    float* __restrict__ out,
+    const float* __restrict__ in13,
+    const uint32_t* __restrict__ n_patches_ptr
+) {
+    const uint32_t r = blockIdx.y;
+    if (r >= *n_patches_ptr) return;
+    const uint32_t c = blockIdx.x * 256u + threadIdx.x;
+    if (c >= (uint32_t)NC_VIS_INTER) return;
+    const float* row = in13 + (size_t)r * (2 * NC_VIS_INTER);
+    const float g = row[c];
+    const float u = row[NC_VIS_INTER + c];
+    out[(size_t)r * NC_VIS_INTER + c] = (g * nc_sigmoid(g)) * u;
+}
+
+// ---------------------------------------------------------------------------
+// [47] k_nc_vis_patch_merge: grid=(max_merged), block=256
+//      Exact Pixtral `PatchMerger.permute`: channel-outer `[D=2048, 2, 2]` -> `[n_merged, 8192]`.
+// ---------------------------------------------------------------------------
+extern "C" __global__ void k_nc_vis_patch_merge(
+    float* __restrict__ out,
+    const float* __restrict__ x,
+    const uint32_t* __restrict__ n_merged_ptr,
+    const uint32_t* __restrict__ grid_w_ptr
+) {
+    const uint32_t t = blockIdx.x;
+    if (t >= *n_merged_ptr) return;
+    const uint32_t gw = *grid_w_ptr;
+    const uint32_t llm_w = gw >> 1;
+    const uint32_t bh = t / llm_w;
+    const uint32_t bw = t % llm_w;
+
+    const float* r00 = x + (size_t)((bh * 2u + 0u) * gw + (bw * 2u + 0u)) * NC_VIS_H;
+    const float* r01 = x + (size_t)((bh * 2u + 0u) * gw + (bw * 2u + 1u)) * NC_VIS_H;
+    const float* r10 = x + (size_t)((bh * 2u + 1u) * gw + (bw * 2u + 0u)) * NC_VIS_H;
+    const float* r11 = x + (size_t)((bh * 2u + 1u) * gw + (bw * 2u + 1u)) * NC_VIS_H;
+    float4* dst4 = reinterpret_cast<float4*>(out + (size_t)t * (4 * NC_VIS_H));
+
+    for (uint32_t c = threadIdx.x; c < (uint32_t)NC_VIS_H; c += 256u) {
+        dst4[c] = make_float4(r00[c], r01[c], r10[c], r11[c]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// [48] k_nc_vis_act_or_cast: grid=(row_len/256, max_rows), block=256
+//      mode==0: dst_f32 = gelu_tanh(src_f32); mode==1: dst_bf16 = bf16(src_f32).
+// ---------------------------------------------------------------------------
+extern "C" __global__ void k_nc_vis_act_or_cast(
+    uint8_t* __restrict__ dst,
+    const float* __restrict__ src,
+    const uint32_t* __restrict__ rows_ptr,
+    uint32_t row_len,
+    uint32_t mode
+) {
+    const uint32_t r = blockIdx.y;
+    if (r >= *rows_ptr) return;
+    const uint32_t c = blockIdx.x * 256u + threadIdx.x;
+    if (c >= row_len) return;
+    const size_t idx = (size_t)r * row_len + c;
+    const float v = src[idx];
+    if (mode == 0u) {
+        const float inner = 0.7978845608028654f * (v + 0.044715f * v * v * v);
+        reinterpret_cast<float*>(dst)[idx] = 0.5f * v * (1.0f + tanhf(inner));
+    } else {
+        reinterpret_cast<uint16_t*>(dst)[idx] = nc_f32_to_bf16_rn(v);
+    }
+}

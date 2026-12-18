@@ -710,22 +710,38 @@ impl Scheduler {
         let pf_res = if let Some(ref pend) = job.vision {
             let mut spans = Vec::with_capacity(pend.images.len());
             let mut vis_err: Option<String> = None;
-            let vis_out_hidden = self.model.header().map(|h| h.hidden_size as usize).unwrap_or(2048);
+            let vis_out_hidden = self.model.hidden_size();
+            let is_pixtral = self.model.engine_kind() == inference::ipc::EngineKind::NemoChonk;
+            let patch_px = if is_pixtral { 14 } else { 16 };
             for (start_idx, prep) in &pend.images {
                 match self.client.encode_vision_gpu(prep, vis_out_hidden) {
                     Ok((embeds_bf16, v_ns)) => {
                         eprintln!(
                             "[vis]  Ring-0 GPU ViT {}x{} ({} tok) in {:.2}ms",
-                            prep.grid_w * 16,
-                            prep.grid_h * 16,
+                            prep.grid_w * patch_px,
+                            prep.grid_h * patch_px,
                             prep.num_tokens,
                             (v_ns as f64) * 1e-6,
                         );
-                        spans.push(VisionSpan {
-                            start_idx: *start_idx,
-                            num_tokens: prep.num_tokens,
-                            embeds_bf16,
-                        });
+                        if is_pixtral {
+                            let llm_h = (prep.grid_h / 2) as usize;
+                            let llm_w = (prep.grid_w / 2) as usize;
+                            let eb = vis_out_hidden * 2;
+                            for r in 0..llm_h {
+                                let row_off = r * llm_w * eb;
+                                spans.push(VisionSpan {
+                                    start_idx: *start_idx + r * (llm_w + 1),
+                                    num_tokens: llm_w,
+                                    embeds_bf16: embeds_bf16[row_off..row_off + llm_w * eb].to_vec(),
+                                });
+                            }
+                        } else {
+                            spans.push(VisionSpan {
+                                start_idx: *start_idx,
+                                num_tokens: prep.num_tokens,
+                                embeds_bf16,
+                            });
+                        }
                     }
                     Err(e) => {
                         vis_err = Some(e);

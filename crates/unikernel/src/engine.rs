@@ -86,7 +86,7 @@ impl ActiveEngine {
     pub fn vis_out_hidden(&self) -> usize {
         match self {
             Self::Qwen4(e) => e.vis_out_hidden(),
-            Self::NemoChonk(_) => 0,
+            Self::NemoChonk(e) => e.vis_out_hidden(),
         }
     }
 
@@ -530,7 +530,7 @@ impl ActiveEngine {
     ) -> Result<(), ExecError> {
         match self {
             Self::Qwen4(e) => e.upload_vis_weight_chunk(bar0, bar1, vram_off, data),
-            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+            Self::NemoChonk(e) => e.upload_vis_weight_chunk(bar0, bar1, vram_off, data),
         }
     }
 
@@ -543,7 +543,7 @@ impl ActiveEngine {
     ) -> Result<(), ExecError> {
         match self {
             Self::Qwen4(e) => e.stage_vis_patches(bar0, bar1, byte_off, data),
-            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+            Self::NemoChonk(e) => e.stage_vis_patches(bar0, bar1, byte_off, data),
         }
     }
 
@@ -557,7 +557,7 @@ impl ActiveEngine {
     ) -> Result<(u32, u64), ExecError> {
         match self {
             Self::Qwen4(e) => e.exec_vis_encode(bar0, bar1, grid_h, grid_w, out_buf),
-            Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+            Self::NemoChonk(e) => e.exec_vis_encode(bar0, bar1, grid_h, grid_w, out_buf),
         }
     }
 

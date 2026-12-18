@@ -343,9 +343,10 @@ fn prepare_chat_job(
                     let prep = backend.preprocess_image_url(&url, cap).map_err(|e| {
                         ("400 Bad Request", format!("image preprocess failed: {e}"))
                     })?;
-                    let n_tok = prep.num_tokens;
+                    let llm_h = (prep.grid_h / 2) as usize;
+                    let llm_w = (prep.grid_w / 2) as usize;
                     prep_imgs.push(prep);
-                    out_parts.push(ChatPart::ImageTokens(n_tok));
+                    out_parts.push(ChatPart::ImageTokens { llm_h, llm_w });
                 }
             }
         }

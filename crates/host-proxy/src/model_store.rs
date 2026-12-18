@@ -1318,7 +1318,8 @@ impl ShmClient {
         if tokens.is_empty() {
             return Err("empty prompt".into());
         }
-        if vision.pos_thw.len() != tokens.len() {
+        let use_mrope = !vision.pos_thw.is_empty();
+        if use_mrope && vision.pos_thw.len() != tokens.len() {
             return Err(format!(
                 "mRoPE pos_thw length {} != prompt length {}",
                 vision.pos_thw.len(),
@@ -1378,7 +1379,9 @@ impl ShmClient {
                 let _ = self.rpc(MsgType::TokenStep, sp.as_slice(), Duration::from_secs(30))?;
                 staged += sub;
             }
-            self.set_mrope(0, vision.rope_delta, &vision.pos_thw[i..i + chunk])?;
+            if use_mrope {
+                self.set_mrope(0, vision.rope_delta, &vision.pos_thw[i..i + chunk])?;
+            }
             let skip_df = u32::from((tokens.len() - (i + chunk)) > DF2_WINDOW as usize);
             let mut ep = PayloadWriter::new();
             ep.u32(chunk as u32).u32(STEP_MODE_PF_EXEC).u32(skip_df);
@@ -1395,7 +1398,9 @@ impl ShmClient {
             }
             let n = (prefill_end - i).min(PREFILL_MAX_BATCH);
             let triples = collect_ple_triples(&tokens[i..i + n], eos_id, &mut prev2, &mut prev1);
-            self.set_mrope(0, vision.rope_delta, &vision.pos_thw[i..i + n])?;
+            if use_mrope {
+                self.set_mrope(0, vision.rope_delta, &vision.pos_thw[i..i + n])?;
+            }
             {
                 let bulk = self.bulk_mut(n * pair_bytes);
                 model.fill_token_pairs_par_with_vision(&triples, i, &vision.spans, bulk);
@@ -1418,7 +1423,9 @@ impl ShmClient {
         let last_tok = tokens[last_idx];
         let last_triple = [(prev2, prev1, last_tok)];
         (prev2, prev1) = advance_ple(prev1, last_tok, eos_id);
-        self.set_mrope(0, vision.rope_delta, &[])?;
+        if use_mrope {
+            self.set_mrope(0, vision.rope_delta, &[])?;
+        }
         {
             let bulk = self.bulk_mut(pair_bytes);
             model.fill_token_pairs_par_with_vision(&last_triple, last_idx, &vision.spans, bulk);
