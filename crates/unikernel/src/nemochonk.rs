@@ -179,8 +179,8 @@ pub struct NemoChonkEngine {
     mtp_sync_body: GraphSlice,
     mtp_prep0: GraphSlice,
     mtp_prep_cont: [GraphSlice; 6],
-    mtp_prep_fin: [GraphSlice; 3],
-    mtp_post_check: [GraphSlice; 3],
+    mtp_prep_fin: [GraphSlice; 4],
+    mtp_post_check: [GraphSlice; 4],
     mtp_post_commit: GraphSlice,
     vis_encode_body: GraphSlice,
     lm_head_sample: GraphSlice,
@@ -311,8 +311,8 @@ impl NemoChonkEngine {
             mtp_sync_body: GraphSlice::default(),
             mtp_prep0: GraphSlice::default(),
             mtp_prep_cont: [GraphSlice::default(); 6],
-            mtp_prep_fin: [GraphSlice::default(); 3],
-            mtp_post_check: [GraphSlice::default(); 3],
+            mtp_prep_fin: [GraphSlice::default(); 4],
+            mtp_post_check: [GraphSlice::default(); 4],
             mtp_post_commit: GraphSlice::default(),
             vis_encode_body: GraphSlice::default(),
             lm_head_sample: GraphSlice::default(),
@@ -623,7 +623,7 @@ impl NemoChonkEngine {
                         true,
                     )?;
                 }
-                if max_b <= 16 && n_out >= 3072 && n_out <= 6144 && (k_in & 127) == 0 {
+                if max_b <= 16 && n_out >= 3072 && (k_in & 127) == 0 {
                     self.push_k(
                         NcKernelId::Mxfp8GemmN32,
                         [n_out.div_ceil(32), 1, 1],
@@ -815,7 +815,7 @@ impl NemoChonkEngine {
                         true,
                     )?;
                 }
-                if max_b <= 16 && n_out <= 6144 {
+                if max_b <= 16 {
                     self.push_k(
                         NcKernelId::Nvfp4GemmN32,
                         [n_out.div_ceil(32), 1, 1],
@@ -3719,8 +3719,8 @@ impl NemoChonkEngine {
                     self.mtp_prep_cont[s_idx] = self.end_pdl_slice(sp)?;
                 }
 
-                // prep_fin[di] & post_check[di] for depths [4, 6, 8]:
-                let depths: [u32; 3] = [4, 6, 8];
+                // prep_fin[di] & post_check[di] for depths [3, 4, 6, 8]:
+                let depths: [u32; 4] = [3, 4, 6, 8];
                 for (di, &depth) in depths.iter().enumerate() {
                     let last_step = depth - 2;
                     let spf = self.begin_pdl_slice();
@@ -4033,7 +4033,7 @@ impl NemoChonkEngine {
             self.mb_gemm_preferred = false;
             (0, 0)
         };
-        let (mtp1_ns, ver4_ns, spec4_ns, spec6_ns, spec8_ns) = if self.mtp_enabled {
+        let (mtp1_ns, ver4_ns, spec3_ns, spec4_ns, spec6_ns, spec8_ns) = if self.mtp_enabled {
             self.write_mtp_scalars(bar0, bar1, 0, 1, 1)?;
             let m1 = self.rt.submit_slices_and_wait(
                 bar0,
@@ -4084,8 +4084,11 @@ impl NemoChonkEngine {
                 "[nc]   head+ver-profile: mtp_head={}us | ver4_head={}us ver4_gemm={}us | ver8_head={}us ver8_gemm={}us",
                 mtp_head / 1000, v4_head / 1000, v4_gemm / 1000, v8_head / 1000, v8_gemm / 1000
             );
-            let (sp4, sp6, sp8) = if self.embed_va != 0 && self.embed_uploaded {
+            let (sp3, sp4, sp6, sp8) = if self.embed_va != 0 && self.embed_uploaded {
                 let mut chain = [GraphSlice::default(); 28];
+                self.write_spec_scalars(bar0, bar1, 1, 1, 3)?;
+                let n3 = self.build_spec_chain(3, &mut chain);
+                let s3 = self.rt.submit_slices_and_wait(bar0, bar1, &chain[..n3], 4_000_000_000)?;
                 self.write_spec_scalars(bar0, bar1, 1, 1, 4)?;
                 let n4 = self.build_spec_chain(4, &mut chain);
                 let s4 = self.rt.submit_slices_and_wait(bar0, bar1, &chain[..n4], 4_000_000_000)?;
@@ -4095,13 +4098,13 @@ impl NemoChonkEngine {
                 self.write_spec_scalars(bar0, bar1, 1, 1, 8)?;
                 let n8 = self.build_spec_chain(8, &mut chain);
                 let s8 = self.rt.submit_slices_and_wait(bar0, bar1, &chain[..n8], 4_000_000_000)?;
-                (s4, s6, s8)
+                (s3, s4, s6, s8)
             } else {
-                (0, 0, 0)
+                (0, 0, 0, 0)
             };
-            (m1, v4, sp4, sp6, sp8)
+            (m1, v4, sp3, sp4, sp6, sp8)
         } else {
-            (0, 0, 0, 0, 0)
+            (0, 0, 0, 0, 0, 0)
         };
         let total_gdp_bytes = (self.num_active_slots as u64) * GDP_TOTAL_STATE_BYTES;
         self.rt
@@ -4121,7 +4124,7 @@ impl NemoChonkEngine {
         let mb8_best_us = mb8_m4_ns.min(mb8_gemm_ns) / 1000;
         let mb8_tps = if mb8_best_us > 0 { 8_000_000 / mb8_best_us } else { 0 };
         kprintln!(
-            "[nc]   READY v14 ({} QMDs) | dec1={}us ({} tok/s; body={}us head={}us) | pf{}={}us ({} tok/s) | mb4={}us ({}) mb8={}us/{}us ({} agg, gemm={}) | mtp1={}us ver4={}us spec4/6/8={}/{}/{}us",
+            "[nc]   READY v14 ({} QMDs) | dec1={}us ({} tok/s; body={}us head={}us) | pf{}={}us ({} tok/s) | mb4={}us ({}) mb8={}us/{}us ({} agg, gemm={}) | mtp1={}us ver4={}us spec3/4/6/8={}/{}/{}/{}us",
             self.recorded_qmds,
             dec_us,
             tps,
@@ -4138,6 +4141,7 @@ impl NemoChonkEngine {
             self.mb_gemm_preferred,
             mtp1_ns / 1000,
             ver4_ns / 1000,
+            spec3_ns / 1000,
             spec4_ns / 1000,
             spec6_ns / 1000,
             spec8_ns / 1000,
@@ -4393,8 +4397,9 @@ impl NemoChonkEngine {
 
     fn build_spec_chain(&self, depth: u32, out: &mut [GraphSlice; 28]) -> usize {
         let di = match depth {
-            8 => 2,
-            6 => 1,
+            8 => 3,
+            6 => 2,
+            4 => 1,
             _ => 0,
         };
         let mut n = 0usize;
@@ -4411,7 +4416,7 @@ impl NemoChonkEngine {
         out[n + 1] = self.lm_head_sample_mtp;
         out[n + 2] = self.mtp_prep_fin[di];
         n += 3;
-        if depth == 4 {
+        if depth <= 4 {
             out[n] = self.verify4_body;
             out[n + 1] = self.lm_head_sample_ver4;
         } else {
@@ -4484,8 +4489,10 @@ impl NemoChonkEngine {
             8u32
         } else if depth_req >= 6 {
             6u32
-        } else {
+        } else if depth_req >= 4 {
             4u32
+        } else {
+            3u32
         };
         let start_pos = self.active_slots[0].pos;
         if start_pos == 0 || start_pos.saturating_add(depth) > self.max_seq_len {

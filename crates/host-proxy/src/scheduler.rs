@@ -93,7 +93,8 @@ struct ActiveJob {
     comp_tokens: u32,
     df_ema_acc: f32,
     nc_spec_depth: u32,
-    nc_spec_low_streak: u8,
+    nc_spec_full_streak: u8,
+    nc_spec_ema: f32,
     solo_pos_acc: [f32; 7],
     solo_pos_obs: [u32; 7],
     committed_tokens: Vec<u32>,
@@ -798,7 +799,8 @@ impl Scheduler {
                     comp_tokens: 1,
                     df_ema_acc: 8.0,
                     nc_spec_depth: 4,
-                    nc_spec_low_streak: 0,
+                    nc_spec_full_streak: 0,
+                    nc_spec_ema: 3.0,
                     solo_pos_acc: [0.5; 7],
                     solo_pos_obs: [0; 7],
                     committed_tokens: committed,
@@ -873,7 +875,8 @@ impl Scheduler {
             comp_tokens: 0,
             df_ema_acc: 8.0,
             nc_spec_depth: 4,
-            nc_spec_low_streak: 0,
+            nc_spec_full_streak: 0,
+            nc_spec_ema: 3.0,
             solo_pos_acc: [0.5; 7],
             solo_pos_obs: [0; 7],
             committed_tokens: committed,
@@ -918,13 +921,21 @@ impl Scheduler {
                         &self.model, aj.prev2, aj.prev1, last_tok, &host_buf, host_k + 1, eos_id,
                     )
                 } else if self.model.engine_kind() == inference::ipc::EngineKind::NemoChonk
-                    && rem >= 4
-                    && seq_headroom >= 4
+                    && rem >= 3
+                    && seq_headroom >= 3
                 {
-                    // Single-RPC, single-GPU-submit adaptive deep MTP (spec4/spec6/spec8)
+                    // Single-RPC, single-GPU-submit adaptive deep MTP (spec3/spec4/spec6/spec8)
                     // + on-GPU accept/rollback/sync!
                     let avail = rem.min(seq_headroom);
-                    let max_d = if avail >= 8 { 8u32 } else if avail >= 6 { 6u32 } else { 4u32 };
+                    let max_d = if avail >= 8 {
+                        8u32
+                    } else if avail >= 6 {
+                        6u32
+                    } else if avail >= 4 {
+                        4u32
+                    } else {
+                        3u32
+                    };
                     let depth = aj.nc_spec_depth.min(max_d);
                     nc_used_depth = depth;
                     self.client.step_nc_spec(last_tok, depth).map(|(toks, dt_ns)| {
@@ -1025,17 +1036,55 @@ impl Scheduler {
                             self.metrics.host_draft_accepted_total.fetch_add(n_toks as u64, Ordering::Relaxed);
                         } else if nc_used_depth > 0 {
                             let acc = n_toks as u32;
-                            if acc >= nc_used_depth && nc_used_depth < 8 {
-                                aj.nc_spec_depth = (nc_used_depth + 2).min(8);
-                                aj.nc_spec_low_streak = 0;
-                            } else if nc_used_depth > 4 && acc + 2 < nc_used_depth {
-                                aj.nc_spec_low_streak = aj.nc_spec_low_streak.saturating_add(1);
-                                if aj.nc_spec_low_streak >= 2 {
-                                    aj.nc_spec_depth = (nc_used_depth - 2).max(4);
-                                    aj.nc_spec_low_streak = 0;
+                            aj.nc_spec_ema = 0.65 * aj.nc_spec_ema + 0.35 * (acc as f32);
+                            match nc_used_depth {
+                                3 => {
+                                    if acc >= 3 {
+                                        aj.nc_spec_full_streak = aj.nc_spec_full_streak.saturating_add(1);
+                                        if aj.nc_spec_full_streak >= 2 {
+                                            aj.nc_spec_depth = 4;
+                                            aj.nc_spec_full_streak = 0;
+                                        }
+                                    } else {
+                                        aj.nc_spec_full_streak = 0;
+                                    }
                                 }
-                            } else {
-                                aj.nc_spec_low_streak = 0;
+                                4 => {
+                                    if acc >= 4 {
+                                        aj.nc_spec_full_streak = aj.nc_spec_full_streak.saturating_add(1);
+                                        if aj.nc_spec_full_streak >= 3 {
+                                            aj.nc_spec_depth = 6;
+                                            aj.nc_spec_full_streak = 0;
+                                        }
+                                    } else {
+                                        aj.nc_spec_full_streak = 0;
+                                        if acc <= 2 && aj.nc_spec_ema < 2.25 {
+                                            aj.nc_spec_depth = 3;
+                                        }
+                                    }
+                                }
+                                6 => {
+                                    if acc >= 6 {
+                                        aj.nc_spec_full_streak = aj.nc_spec_full_streak.saturating_add(1);
+                                        if aj.nc_spec_full_streak >= 2 {
+                                            aj.nc_spec_depth = 8;
+                                            aj.nc_spec_full_streak = 0;
+                                        }
+                                    } else {
+                                        aj.nc_spec_full_streak = 0;
+                                        if acc <= 4 {
+                                            aj.nc_spec_depth = 4;
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    aj.nc_spec_full_streak = 0;
+                                    if acc <= 5 {
+                                        aj.nc_spec_depth = 4;
+                                    } else if acc <= 6 {
+                                        aj.nc_spec_depth = 6;
+                                    }
+                                }
                             }
                         } else {
                             aj.df_ema_acc = 0.6 * aj.df_ema_acc + 0.4 * (n_toks as f32);
