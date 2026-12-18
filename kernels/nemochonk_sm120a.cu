@@ -5042,10 +5042,10 @@ extern "C" __global__ void __launch_bounds__(256, 4) k_nc_quant_bf16_to_nvfp4(
 
 // ---------------------------------------------------------------------------
 // [57] k_nc_nvfp4_matvec: Solo B=1 NVFP4 (block-16 UE4M3) matvec (block=256)
-//      Max-normalized half2 smem (k_in <= 4096) + 2x UE4M3 unpack + native __hfma2
+//      Max-normalized half2 smem (k_in <= 12288) + 2x UE4M3 unpack + native __hfma2
 //      + optional fused clamped_relu2 (`k_in_flags & 0x80000000`).
 // ---------------------------------------------------------------------------
-extern "C" __global__ void __launch_bounds__(256, 4) k_nc_nvfp4_matvec(
+extern "C" __global__ void __launch_bounds__(256, 3) k_nc_nvfp4_matvec(
     float* __restrict__ out,
     const float* __restrict__ x,
     const uint8_t* __restrict__ w_data,
@@ -5062,7 +5062,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) k_nc_nvfp4_matvec(
     const bool apply_relu2 = (k_in_flags & 0x80000000u) != 0u;
     const uint32_t k_in = k_in_flags & 0x7FFFFFFFu;
 
-    __shared__ __align__(16) uint32_t s_xh2[2048]; // 8,192 B (k_in <= 4096)
+    __shared__ __align__(16) uint32_t s_xh2[6144]; // 24,576 B (k_in <= 12288, 3 CTAs/SM!)
     __shared__ float s_wmax[8];
     __shared__ float s_xsc;
 

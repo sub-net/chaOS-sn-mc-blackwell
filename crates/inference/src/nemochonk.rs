@@ -21,7 +21,7 @@ pub const FLAG_I8_LM_HEAD: u32 = 1 << 1;
 pub const FLAG_NATIVE_MXFP8: u32 = 1 << 2;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
-pub const KERNEL_VERSION: u32 = 14;
+pub const KERNEL_VERSION: u32 = 15;
 pub const NUM_KERNELS: usize = 72;
 
 pub const HIDDEN_SIZE: usize = 3072;
@@ -416,8 +416,9 @@ pub mod scratch {
     // Quantized activation buffers for MXFP8 & NVFP4/MXFP4 Tensor Core GEMMs (`B <= 512`)
     pub const X_MXFP8_DATA: u64 = 0x02D2_0000;      // 6.0 MiB [512, 12288] FP8 E4M3
     pub const X_MXFP8_SCALES: u64 = 0x0332_0000;    // 256 KiB [512, 384] UE8M0
-    pub const X_MXFP4_DATA: u64 = 0x0336_0000;      // 1.5 MiB [512, 4096/2] E2M1 (GDP + FFN + MoE)
-    pub const X_MXFP4_SCALES: u64 = 0x034E_0000;    // 256 KiB [512, 4096/16] UE4M3/UE8M0
+    // Wide NVFP4/MXFP4 activation scratch placed in gap before IDX_SCORES (`B <= 512, K <= 16384`)
+    pub const X_MXFP4_DATA: u64 = 0x0D00_0000;      // 4.0 MiB [512, 16384/2] E2M1 (GDP + Dense/MoE FFN + MoE)
+    pub const X_MXFP4_SCALES: u64 = 0x0D40_0000;    // 512 KiB [512, 16384/16] UE4M3/UE8M0
 
     // Fused mixer projections + outputs (`B <= 512`):
     // - GDP: MIX_QKVGBD [512, 18528] FP32 (36.19 MiB)

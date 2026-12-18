@@ -253,7 +253,7 @@ impl NemoChonkEngine {
         }
 
         kprintln!(
-            "[nc]   loaded {} sm_120a v14 kernels ({} B) @ {:#018x}, scratch @ {:#018x}",
+            "[nc]   loaded {} sm_120a v15 kernels ({} B) @ {:#018x}, scratch @ {:#018x}",
             NUM_KERNELS,
             kernel_bundle_bytes.len(),
             code_va,
@@ -906,7 +906,12 @@ impl NemoChonkEngine {
                     wo_offs[bi] = boot_off;
                     boot_off += nvfp4_matrix_bytes(HIDDEN_SIZE, 1536);
                 }
-                if b.ffn_kind == FFN_MOE {
+                if b.ffn_kind == FFN_DENSE {
+                    ffn_w1_offs[bi] = boot_off;
+                    boot_off += nvfp4_matrix_bytes(DENSE_INTER, HIDDEN_SIZE);
+                    ffn_w2_offs[bi] = boot_off;
+                    boot_off += nvfp4_matrix_bytes(HIDDEN_SIZE, DENSE_INTER);
+                } else if b.ffn_kind == FFN_MOE {
                     ffn_w1_offs[bi] = boot_off;
                     boot_off += nvfp4_matrix_bytes(EXPERT_INTER, HIDDEN_SIZE);
                     ffn_w2_offs[bi] = boot_off;
@@ -923,7 +928,10 @@ impl NemoChonkEngine {
                     self.block_wq_nvfp4[bi] = boot_mxfp8_va + wq_offs[bi];
                     self.block_wo_nvfp4[bi] = boot_mxfp8_va + wo_offs[bi];
                 }
-                if b.ffn_kind == FFN_MOE {
+                if b.ffn_kind == FFN_DENSE {
+                    self.block_ffn_w1_nvfp4[bi] = boot_mxfp8_va + ffn_w1_offs[bi];
+                    self.block_ffn_w2_nvfp4[bi] = boot_mxfp8_va + ffn_w2_offs[bi];
+                } else if b.ffn_kind == FFN_MOE {
                     self.block_ffn_w1_nvfp4[bi] = boot_mxfp8_va + ffn_w1_offs[bi];
                     self.block_ffn_w2_nvfp4[bi] = boot_mxfp8_va + ffn_w2_offs[bi];
                     self.block_up_mxfp8[bi] = boot_mxfp8_va + up_offs[bi];
@@ -974,8 +982,8 @@ impl NemoChonkEngine {
                 0
             };
 
-            // Reserve headroom for Pixtral ViT (~3.5 GiB) + 1 GiB safety margin
-            let reserve: u64 = (4 * 1024 + 512) * 1024 * 1024;
+            // Reserve headroom for Pixtral ViT (~3.61 GiB) + ~400 MiB safety margin
+            let reserve: u64 = 4 * 1024 * 1024 * 1024;
             let max_affordable = (self
                 .rt
                 .free_vram_bytes()
@@ -2222,25 +2230,29 @@ impl NemoChonkEngine {
                 },
                 true,
             )?;
-            self.push_mxfp8_linear_act(
+            self.push_nvfp4_linear_act(
                 lin_mode,
                 max_b,
                 s + scratch::FFN_HIDDEN,
                 s + scratch::X_BUF,
-                w + b.ffn_w1,
+                self.block_ffn_w1_nvfp4[bi],
                 DENSE_INTER as u32,
                 HIDDEN_SIZE as u32,
+                DENSE_INTER as u32,
+                true,
                 true,
                 true,
             )?;
-            self.push_mxfp8_linear(
+            self.push_nvfp4_linear(
                 lin_mode,
                 max_b,
                 s + scratch::UPDATE_BUF,
                 s + scratch::FFN_HIDDEN,
-                w + b.ffn_w2,
+                self.block_ffn_w2_nvfp4[bi],
                 HIDDEN_SIZE as u32,
                 DENSE_INTER as u32,
+                HIDDEN_SIZE as u32,
+                true,
                 true,
             )?;
             self.push_k(
@@ -3370,7 +3382,44 @@ impl NemoChonkEngine {
                         true,
                     )?;
                 }
-                if b.ffn_kind == FFN_MOE {
+                if b.ffn_kind == FFN_DENSE {
+                    let w1_out = self.block_ffn_w1_nvfp4[bi];
+                    let w1_sc = w1_out + (DENSE_INTER as u64) * ((HIDDEN_SIZE / 2) as u64);
+                    let w1_src = w + b.ffn_w1;
+                    let w1_src_sc = w1_src + (DENSE_INTER as u64) * (HIDDEN_SIZE as u64);
+                    self.push_k(
+                        NcKernelId::QuantMxfp8ToNvfp4,
+                        [(DENSE_INTER as u32).div_ceil(8).min(LM_HEAD_GRID), 1, 1],
+                        [256, 1, 1],
+                        &PNcQuantMxfp8ToNvfp4 {
+                            out_data: w1_out,
+                            out_scales: w1_sc,
+                            w_mxfp8_data: w1_src,
+                            w_mxfp8_scales: w1_src_sc,
+                            n_out: DENSE_INTER as u32,
+                            k_in: HIDDEN_SIZE as u32,
+                        },
+                        true,
+                    )?;
+                    let w2_out = self.block_ffn_w2_nvfp4[bi];
+                    let w2_sc = w2_out + (HIDDEN_SIZE as u64) * ((DENSE_INTER / 2) as u64);
+                    let w2_src = w + b.ffn_w2;
+                    let w2_src_sc = w2_src + (HIDDEN_SIZE as u64) * (DENSE_INTER as u64);
+                    self.push_k(
+                        NcKernelId::QuantMxfp8ToNvfp4,
+                        [(HIDDEN_SIZE as u32).div_ceil(8).min(LM_HEAD_GRID), 1, 1],
+                        [256, 1, 1],
+                        &PNcQuantMxfp8ToNvfp4 {
+                            out_data: w2_out,
+                            out_scales: w2_sc,
+                            w_mxfp8_data: w2_src,
+                            w_mxfp8_scales: w2_src_sc,
+                            n_out: HIDDEN_SIZE as u32,
+                            k_in: DENSE_INTER as u32,
+                        },
+                        true,
+                    )?;
+                } else if b.ffn_kind == FFN_MOE {
                     let w1_out = self.block_ffn_w1_nvfp4[bi];
                     let w1_sc = w1_out + (EXPERT_INTER as u64) * ((HIDDEN_SIZE / 2) as u64);
                     let w1_src = w + b.ffn_w1;
@@ -3448,7 +3497,7 @@ impl NemoChonkEngine {
                 .rt
                 .submit_slices_and_wait(bar0, bar1, &[q_slice], 4_000_000_000)?;
             kprintln!(
-                "[nc]   boot-quant NVFP4 (32 GDP + 28 MoE shared FFN) + MXFP8 (28 MoE up) + MXFP4 (mtp lm_head) in {}us",
+                "[nc]   boot-quant NVFP4 (32 GDP + 12 Dense FFN + 28 MoE shared FFN) + MXFP8 (28 MoE up) + MXFP4 (mtp lm_head) in {}us",
                 q_ns / 1000
             );
         }
@@ -4124,7 +4173,7 @@ impl NemoChonkEngine {
         let mb8_best_us = mb8_m4_ns.min(mb8_gemm_ns) / 1000;
         let mb8_tps = if mb8_best_us > 0 { 8_000_000 / mb8_best_us } else { 0 };
         kprintln!(
-            "[nc]   READY v14 ({} QMDs) | dec1={}us ({} tok/s; body={}us head={}us) | pf{}={}us ({} tok/s) | mb4={}us ({}) mb8={}us/{}us ({} agg, gemm={}) | mtp1={}us ver4={}us spec3/4/6/8={}/{}/{}/{}us",
+            "[nc]   READY v15 ({} QMDs) | dec1={}us ({} tok/s; body={}us head={}us) | pf{}={}us ({} tok/s) | mb4={}us ({}) mb8={}us/{}us ({} agg, gemm={}) | mtp1={}us ver4={}us spec3/4/6/8={}/{}/{}/{}us",
             self.recorded_qmds,
             dec_us,
             tps,
