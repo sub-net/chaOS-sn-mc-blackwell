@@ -21,8 +21,8 @@ pub const FLAG_I8_LM_HEAD: u32 = 1 << 1;
 pub const FLAG_NATIVE_MXFP8: u32 = 1 << 2;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
-pub const KERNEL_VERSION: u32 = 12;
-pub const NUM_KERNELS: usize = 71;
+pub const KERNEL_VERSION: u32 = 13;
+pub const NUM_KERNELS: usize = 72;
 
 pub const HIDDEN_SIZE: usize = 3072;
 pub const VOCAB_SIZE: usize = 262_144;
@@ -97,7 +97,7 @@ pub const FFN_DENSE: u32 = 1;
 pub const FFN_MOE: u32 = 2;
 
 /// Maximum unified (dense + sparse) prefill micro-batch size for the 128 MiB scratch arena.
-pub const NC_MAX_BATCH: usize = 128;
+pub const NC_MAX_BATCH: usize = 512;
 /// Stage-1 LM head grid size (`4 * 188` SMs on RTX PRO 6000 = zero tail wave).
 pub const LM_HEAD_GRID: u32 = 752;
 /// Maximum simultaneous tokens sampled in one `LmHeadSample1/2` pass (multi-batch / MTP verify).
@@ -347,6 +347,7 @@ pub enum NcKernelId {
     GdpHistCommit = 68,
     Mxfp8GemmN32 = 69,
     QuantNvfp4 = 70,
+    QuantMxfp8ToNvfp4 = 71,
 }
 
 impl NcKernelId {
@@ -362,6 +363,7 @@ impl NcKernelId {
                 | Self::QuantBf16ToMxfp8
                 | Self::QuantI8ToMxfp4
                 | Self::QuantBf16ToNvfp4
+                | Self::QuantMxfp8ToNvfp4
                 | Self::MoeMxfp4UpDecode
                 | Self::MoeMxfp4DownDecode
                 | Self::GdpStatePackFp8
@@ -379,11 +381,12 @@ pub fn parse_kernel_bundle(raw: &[u8]) -> Option<NcKernelBundle<'_>> {
 
 /// Fixed offsets inside the Ring-0 NemoChonk activation scratch arena (`256 MiB`, sized for `B <= 128` at up to `512K` context).
 pub mod scratch {
-    pub const ARENA_BYTES: u64 = 256 * 1024 * 1024;
+    /// 480 MiB total scratch arena (`224 MiB` B=512 activations/MoE + `256 MiB` DSA IDX_SCORES).
+    pub const ARENA_BYTES: u64 = 480 * 1024 * 1024;
 
     pub const SCALARS: u64 = 0x0000_0000;
     pub const SCALAR_POS: u64 = SCALARS;            // u32 (starting position of current batch)
-    pub const SCALAR_BATCH: u64 = SCALARS + 4;      // u32 (1..=128)
+    pub const SCALAR_BATCH: u64 = SCALARS + 4;      // u32 (1..=512)
     pub const SCALAR_INV_TEMP: u64 = SCALARS + 8;   // f32 (0.0 = greedy argmax)
     pub const SCALAR_SEED: u64 = SCALARS + 16;      // u64
     pub const SCALAR_OUT_TOK: u64 = SCALARS + 24;   // u32[16] (24..88, bit 31 = non-finite sentinel)
@@ -402,68 +405,68 @@ pub mod scratch {
     pub const SCALAR_GDP_PACK_DST: u64 = SCALARS + 456; // u64    (456..464: indirect dst VA for FP8 pack/unpack)
     pub const SCALAR_GDP_PACK_SRC: u64 = SCALARS + 464; // u64    (464..472: indirect src VA for FP8 pack/unpack)
 
-    pub const EMBED_BF16: u64 = 0x0001_0000;        // 768 KiB [128, 3072] BF16
-    pub const MTP_EMBED_IN: u64 = 0x000D_0000;      // 6 KiB   [1, 3072] BF16 (MTP single-step input)
-    pub const STREAMS: u64 = 0x0010_0000;           // 4.5 MiB [128, 3, 3072] FP32
-    pub const X_BUF: u64 = 0x0058_0000;             // 1.5 MiB [128, 3072] FP32
-    pub const SKIP_BUF: u64 = 0x0070_0000;          // 1.5 MiB [128, 3072] FP32
-    pub const UPDATE_BUF: u64 = 0x0088_0000;        // 1.5 MiB [128, 3072] FP32
-    pub const ROUTED_BUF: u64 = 0x00A0_0000;        // 1.5 MiB [128, 3072] FP32
+    pub const EMBED_BF16: u64 = 0x0001_0000;        // 3.0 MiB [512, 3072] BF16
+    pub const MTP_EMBED_IN: u64 = 0x0031_0000;      // 6 KiB   [1, 3072] BF16 (MTP single-step input)
+    pub const STREAMS: u64 = 0x0032_0000;           // 18.0 MiB [512, 3, 3072] FP32
+    pub const X_BUF: u64 = 0x0152_0000;             // 6.0 MiB [512, 3072] FP32
+    pub const SKIP_BUF: u64 = 0x01B2_0000;          // 6.0 MiB [512, 3072] FP32
+    pub const UPDATE_BUF: u64 = 0x0212_0000;        // 6.0 MiB [512, 3072] FP32
+    pub const ROUTED_BUF: u64 = 0x0272_0000;        // 6.0 MiB [512, 3072] FP32
 
-    // Quantized activation buffers for MXFP8 & MXFP4 Tensor Core GEMMs
-    pub const X_MXFP8_DATA: u64 = 0x00B8_0000;      // 1.5 MiB [128, 12288] FP8 E4M3
-    pub const X_MXFP8_SCALES: u64 = 0x00D0_0000;    // 64 KiB  [128, 384] UE8M0
-    pub const X_MXFP4_DATA: u64 = 0x00D1_0000;      // 512 KiB [128, 3072/2] E2M1 (GDP + MoE)
-    pub const X_MXFP4_SCALES: u64 = 0x00D9_0000;    // 64 KiB  [128, 96] UE8M0
+    // Quantized activation buffers for MXFP8 & NVFP4/MXFP4 Tensor Core GEMMs (`B <= 512`)
+    pub const X_MXFP8_DATA: u64 = 0x02D2_0000;      // 6.0 MiB [512, 12288] FP8 E4M3
+    pub const X_MXFP8_SCALES: u64 = 0x0332_0000;    // 256 KiB [512, 384] UE8M0
+    pub const X_MXFP4_DATA: u64 = 0x0336_0000;      // 1.5 MiB [512, 4096/2] E2M1 (GDP + FFN + MoE)
+    pub const X_MXFP4_SCALES: u64 = 0x034E_0000;    // 256 KiB [512, 4096/16] UE4M3/UE8M0
 
-    // Fused mixer projections + outputs (`B <= 128`):
-    // - GDP: MIX_QKVGBD [128, 18528] FP32 (9.05 MiB)
-    // - DSA: MIX_QKV aliases MIX_QKVGBD [128, 4608] FP32 (2.25 MiB)
-    pub const MIX_QKVGBD: u64 = 0x00E0_0000;        // 9.5 MiB [128, 18528] FP32
-    pub const MIX_Y: u64 = 0x0178_0000;             // 2.0 MiB [128, 4096] FP32 (1536 GDP / 4096 DSA)
+    // Fused mixer projections + outputs (`B <= 512`):
+    // - GDP: MIX_QKVGBD [512, 18528] FP32 (36.19 MiB)
+    // - DSA: MIX_QKV aliases MIX_QKVGBD [512, 4608] FP32 (9.0 MiB)
+    pub const MIX_QKVGBD: u64 = 0x0352_0000;        // 36.5 MiB [512, 18528] FP32
+    pub const MIX_Y: u64 = 0x059A_0000;             // 8.0 MiB [512, 4096] FP32 (1536 GDP / 4096 DSA)
 
-    // DSA indexer + Split-K MQA scratch
-    pub const IDX_TMP: u64 = 0x0198_0000;           // 1.5 MiB [128, 3072] FP32
-    pub const IDX_KW: u64 = 0x01B0_0000;            // 128 KiB [128, 132] FP32 (ik[128] + iw[4])
-    pub const IDX_IK: u64 = 0x01B2_0000;            // 64 KiB  [128, 128] FP32 (normed ik)
-    pub const IDX_IQ: u64 = 0x01B4_0000;            // 256 KiB [128, 512] FP32
-    pub const IDX_TOPK_IDS: u64 = 0x01B8_0000;      // 1.0 MiB [128, 2048] u32
-    pub const MQA_SPLIT: u64 = 0x01C8_0000;         // 8.5 MiB [128, 4, 16, 258] or [1, 16, 16, 258] FP32
-    // Large 128 MiB DSA indexer score buffer (`0x0800_0000..0x1000_0000`, supports B=128 at 512K!)
-    pub const IDX_SCORES: u64 = 0x0800_0000;
+    // DSA indexer + Split-K MQA scratch (`B <= 512`)
+    pub const IDX_TMP: u64 = 0x061A_0000;           // 6.0 MiB [512, 3072] FP32
+    pub const IDX_KW: u64 = 0x067A_0000;            // 384 KiB [512, 132] FP32 (ik[128] + iw[4])
+    pub const IDX_IK: u64 = 0x0680_0000;            // 256 KiB [512, 128] FP32 (normed ik)
+    pub const IDX_IQ: u64 = 0x0684_0000;            // 1.0 MiB [512, 512] FP32
+    pub const IDX_TOPK_IDS: u64 = 0x0694_0000;      // 4.0 MiB [512, 2048] u32
+    pub const MQA_SPLIT: u64 = 0x06D4_0000;         // 17.0 MiB [512, 2, 16, 258] or [1, 32, 16, 258] FP32
+    // Large 256 MiB DSA indexer score buffer (`0x0E00_0000..0x1E00_0000`, supports B=512 at 256K / B=256 at 512K!)
+    pub const IDX_SCORES: u64 = 0x0E00_0000;
 
-    // FFN / MoE scratch (`B <= 128`)
-    pub const FFN_HIDDEN: u64 = 0x0450_0000;        // 6.0 MiB [128, 12288] FP32
-    pub const ROUTER_DOWN: u64 = 0x04B0_0000;       // 640 KiB [128, 1280] FP32 (router[512] + latent[768])
-    pub const TOP_IDS: u64 = 0x04BA_0000;           // 8 KiB   [128, 10] u32
-    pub const TOP_WEIGHTS: u64 = 0x04BA_4000;       // 8 KiB   [128, 10] FP32
-    pub const NORMED_BUF: u64 = 0x04BB_0000;        // 384 KiB [128, 768] FP32
-    pub const MOE_MID_F32: u64 = 0x04C2_0000;       // 160 KiB [10, 4096] FP32 (legacy decode B=1)
-    pub const MOE_MID_MXFP4: u64 = 0x04C8_0000;     // 2.66 MiB [1280, 2048] E2M1 (batched TC MoE)
-    pub const MOE_MID_BF16: u64 = MOE_MID_MXFP4;    // 640 KiB [80, 4096] BF16 (multi-token decode/verify MoE)
-    pub const MOE_MID_SCALES: u64 = 0x04F4_0000;    // 160 KiB  [1280, 128] UE8M0
-    pub const MOE_PARTIAL: u64 = 0x04F8_0000;       // 3.75 MiB [1280, 768] FP32
+    // FFN / MoE scratch (`B <= 512`)
+    pub const FFN_HIDDEN: u64 = 0x07E4_0000;        // 24.0 MiB [512, 12288] FP32
+    pub const ROUTER_DOWN: u64 = 0x0964_0000;       // 2.5 MiB [512, 1280] FP32 (router[512] + latent[768])
+    pub const TOP_IDS: u64 = 0x098C_0000;           // 64 KiB [512, 10] u32
+    pub const TOP_WEIGHTS: u64 = 0x098D_0000;       // 64 KiB [512, 10] FP32
+    pub const NORMED_BUF: u64 = 0x098E_0000;        // 1.5 MiB [512, 768] FP32
+    pub const MOE_MID_F32: u64 = 0x09A6_0000;       // 256 KiB [10, 4096] FP32 (legacy decode B=1)
+    pub const MOE_MID_MXFP4: u64 = 0x09AA_0000;     // 10.0 MiB [5120, 2048] E2M1 (batched TC MoE)
+    pub const MOE_MID_BF16: u64 = MOE_MID_MXFP4;    // [80, 4096] BF16 (multi-token decode/verify MoE)
+    pub const MOE_MID_SCALES: u64 = 0x0A4A_0000;    // 640 KiB [5120, 128] UE8M0
+    pub const MOE_PARTIAL: u64 = 0x0A54_0000;       // 15.0 MiB [5120, 768] FP32
 
-    // MoE CSR + 32-token tile metadata (`128 * 10 = 1280` pairs, <= 544 tiles)
-    pub const CSR_OFFSETS: u64 = 0x0538_0000;       // 4 KiB [513] u32
-    pub const CSR_TOK: u64 = 0x0538_1000;           // 8 KiB [1280] u32
-    pub const CSR_DST: u64 = 0x0538_3000;           // 8 KiB [1280] u32
-    pub const CSR_TILE_META: u64 = 0x0538_5000;     // 8 KiB [1024] u32 (eid << 16 | count)
-    pub const CSR_TILE_OFF: u64 = 0x0538_7000;      // 8 KiB [1024] u32 (start index in csr_tok/dst)
-    pub const CSR_NUM_TILES: u64 = 0x0538_9000;     // 64 B  [1] u32
+    // MoE CSR + 32-token tile metadata (`512 * 10 = 5120` pairs, <= 672 tiles)
+    pub const CSR_OFFSETS: u64 = 0x0B44_0000;       // 4 KiB [513] u32
+    pub const CSR_TOK: u64 = 0x0B44_1000;           // 24 KiB [5120] u32
+    pub const CSR_DST: u64 = 0x0B44_7000;           // 24 KiB [5120] u32
+    pub const CSR_TILE_META: u64 = 0x0B44_D000;     // 16 KiB [1024] u32 (eid << 16 | count)
+    pub const CSR_TILE_OFF: u64 = 0x0B45_1000;      // 16 KiB [1024] u32 (start index in csr_tok/dst)
+    pub const CSR_NUM_TILES: u64 = 0x0B45_5000;     // 4 KiB [1] u32
 
     // Sampling stage 1/2 scratch (`LM_HEAD_GRID = 752` x `16` sample slots)
-    pub const SAMPLE_VALS: u64 = 0x0539_0000;       // 64 KiB [16, 752] f32
-    pub const SAMPLE_IDS: u64 = 0x053A_0000;        // 64 KiB [16, 752] u32
+    pub const SAMPLE_VALS: u64 = 0x0B45_6000;       // 64 KiB [16, 752] f32
+    pub const SAMPLE_IDS: u64 = 0x0B46_6000;        // 64 KiB [16, 752] u32
 
-    // Host prefill staging buffer (`768 KiB` for `128 * 3072` BF16)
-    pub const PF_STAGE_BF16: u64 = 0x0540_0000;
+    // Host prefill staging buffer (`3.0 MiB` for `512 * 3072` BF16)
+    pub const PF_STAGE_BF16: u64 = 0x0B48_0000;
 
-    // MTP hidden states & projection scratch (`0x0550_0000..0x05A0_0000`, 5 MiB)
-    pub const H_RAW_BUF: u64 = 0x0550_0000;         // 1.5 MiB [128, 3072] FP32 (pre-final-norm readout)
-    pub const MTP_H_LAST: u64 = 0x0568_0000;        // 16 KiB  [3072] FP32 (last committed h_raw for slot 0)
-    pub const MTP_H_CUR: u64 = 0x0568_4000;         // 1.5 MiB [128, 3072] FP32 (MTP residual stream; ends 0x0580_4000)
-    pub const MTP_Z: u64 = 0x0588_0000;             // 3.0 MiB [128, 6144] FP32 (concat(norm_e(e), norm_h(h)))
+    // MTP hidden states & projection scratch (`0x0B78_0000..0x0CF8_4000`, 24 MiB)
+    pub const H_RAW_BUF: u64 = 0x0B78_0000;         // 6.0 MiB [512, 3072] FP32
+    pub const MTP_H_LAST: u64 = 0x0BD8_0000;        // 16 KiB  [3072] FP32
+    pub const MTP_H_CUR: u64 = 0x0BD8_4000;         // 6.0 MiB [512, 3072] FP32
+    pub const MTP_Z: u64 = 0x0C38_4000;             // 12.0 MiB [512, 6144] FP32
 }
 
 /// Pixtral 30-layer 1540px Ring-0 ViT (`vision_encoder` + `patch_merger` + `vision_language_adapter`)
@@ -1215,6 +1218,17 @@ pub struct PNcGdpConvSiluPar {
     pub active_slot_ptr: u64,
     pub slot_stride: u64,
     pub batch_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcQuantMxfp8ToNvfp4 {
+    pub out_data: u64,
+    pub out_scales: u64,
+    pub w_mxfp8_data: u64,
+    pub w_mxfp8_scales: u64,
+    pub n_out: u32,
+    pub k_in: u32,
 }
 
 #[repr(C)]
