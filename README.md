@@ -4,7 +4,7 @@ Bare-metal Ring-0 Rust LLM and vision inference engine for **Qwen4-35B-A3B NVFP4
 
 No Linux guest OS. No NVIDIA kernel module inside the VM. No CUDA runtime. No Python at serving time.
 
-## Measured Blackwell Performance (`v0.27.0`)
+## Measured Blackwell Performance (`v0.27.1`)
 
 ### 1. NVIDIA RTX 5090 (`32 GiB`, `450 W` TGP cap): `Qwen4-35B-A3B` (`40L / 2048H / 256E / K=8` + `DFlash2 Turbo` + `Looped T=3`)
 
@@ -51,21 +51,20 @@ Single RTX PRO 6000 via PCIe VFIO passthrough (`6,596` SKED hardware-chained `sm
 
 ### 4. NVIDIA RTX 5090 (`32 GiB`, `450 W` TGP cap): `Meta Muse-Glimmer-1.5-30B-NVFP4` (`52L / 6656H / Dense` + `DFlash-2` `block_size=16`)
 
-Single RTX 5090 via PCIe VFIO passthrough (`3,743` SKED hardware-chained `sm_120a` QMDs with QMD v5.0 PDL latches; `32` zero-spill `sm_120a` kernels with strict `--strict-pdl` SASS auditing; `16.34 GiB` VRAM weights loaded in `5.57 s`; `128K` max context across `4` active slots + `4` prefix slots with `39` SWA-2048 + `13` Global-NoPE BF16 KV layers; exact Meta `W4A4` QAT NVFP4 MLP via `256 B`-coalesced `L2::256B` `OMMA.SF.16864` + exact `W4A16` NVFP4 attention & LM head via `128 B`-coalesced `L2::128B` `HMMA.16816`; fused `PostNormAddPreNorm + QuantNvfp4`; single-pass BF16 smem `SwiGLU`; native BF16 Tensor Core GQA-16 FlashAttention for both `Prefill` and `Verify16`; 5-layer DFlash-2 with 2-tap group-16 dynamic convolutions, FP8 ring KV cache, and bilinear `CandidateSelector`; full OpenAI `<atem:function_calls>` streaming & non-streaming tool calling, `reasoning_effort=none|low|medium|high`, `6/6` executable Python coding suite PASS, `0` post-boot faults):
+Single RTX 5090 via PCIe VFIO passthrough (`3,750` SKED hardware-chained `sm_120a` QMDs with QMD v5.0 PDL latches; `38` zero-spill `sm_120a` kernels with strict `--strict-pdl` SASS auditing; `16.34 GiB` VRAM weights loaded in `5.62 s`; `128K` max context across `4` active slots + `4` prefix slots with `39` SWA-2048 + `13` Global-NoPE BF16 KV layers; `2.19 ms` on-GPU boot pack of a `400.8 MiB` Basalt 2-bit LM-head proxy (`6,314` tiles via native INT8 TC `mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32`) with 100% exact top-128 NVFP4 rescore across Target, Multi-Batch, and DFlash-2 `top-16`; exact Meta `W4A4` QAT NVFP4 MLP via `256 B`-coalesced `L2::256B` `OMMA.SF.16864` (`BN=64` on `w_gu`, intra-CTA 2-warp Split-K `BN=16` on `w_down`) + exact `W4A16` NVFP4 attention & DFlash-2 via `BK=512` `256 B`-coalesced `HMMA.16816` with 2-warp Split-K; fused `PostNormAddPreNorm + QuantNvfp4`; single-pass BF16 smem `SwiGLU`; native BF16 Tensor Core GQA-16 FlashAttention for both `Prefill` and `Verify16`; 5-layer DFlash-2 with 2-tap group-16 dynamic convolutions, FP8 ring KV cache, and bilinear `CandidateSelector`; full OpenAI `<atem:function_calls>` streaming & non-streaming tool calling, `reasoning_effort=none|low|medium|high`, `6/6` executable Python coding suite PASS, `0` post-boot faults):
 
-| Workload | Baseline (`v1`) | **`v0.27.0` (Live, 128K)** | Gain / Notes |
-| --- | ---: | ---: | --- |
-| Solo Decode `B=1` (`dec1`) | `76.0 tok/s` (`13.15 ms`) | **`76.0+ tok/s` (`13.15 ms`)** | `~1,100 GB/s` GDDR7 effective (`14.5 GB` active weights) |
-| DFlash-2 Step Time (`B=16` verify + 5L draft + commit) | `43.5 ms/step` | **`20.4–21.2 ms/step`** | **`2.1x` faster step** (`256B`/`128B` coalesced + fused norms/GQA) |
-| Executable Python Coding (`6/6` PASS: `dijkstra` / `edit_dist` / `toposort` / `lru`) | N/A | **`704.8 / 654.5 / 617.9 / 456.5 tok/s` GPU** | **`df2_acc = 9.7–14.7 / 16`**, `414–570 tok/s` wall incl. TTFT |
-| `rbtree_py` (`512` tok) | N/A | **`495.5 tok/s` decode (`472.3` wall)** | **`df2_acc = 10.67 / 16`**, `42.7 ms` TTFT |
-| Math (`reasoning_effort=low`) | `111.0 tok/s` | **`453.8 tok/s` decode (`339.3` wall)** | **`4.09x` speedup**, `df2_acc = 9.50 / 16`, exact `1610` |
-| Tool Calling (`<atem:function_calls>`, stream & non-stream, think on/off) | `138.0 tok/s` | **`412.3–453.0 tok/s` decode (`4/4` PASS)** | **`3.28x` speedup**, `0.83 ms` prefix restore (`15.9 ms` TTFT) |
-| Canonical `code_v1` / `prose_v1` (`256` tok) | `51.0` / `40.3 tok/s` | **`163.6` / `166.1 tok/s` decode** | **`3.21x` / `4.12x` speedup** (`159.0` / `161.4` wall) |
-| Prefill (`pf512`, BF16 TC GQA-16) | `6,086 -> 2,812 tok/s` | **`7,205 -> 6,063 tok/s` (`0K..2K`)** | **`8x` lower KV attention slope** (`+4.6 ms` vs `+36 ms` per `+512` KV) |
-| Long Context Recall (`7.1K` / `27.8K` Needle) | N/A | **`5,749` / `4,703 tok/s` pf, `283` / `197 tok/s` dec** | **`2/2` exact needle recall**, `1.26 s` / `6.00 s` TTFT |
-| Multi-Batch 4 Concurrent Streams (`mb4`) | `152.4 tok/s` | **`264.8 tok/s` GPU (`240.6` wall)** | **`+73.8%` GPU**, `15.1 ms/step` (`~960 GB/s` effective) |
-| Prefix Cache Hit (`1,779` tok shared sys prompt) | N/A | **`313.1 ms -> 34.7 ms` TTFT (`9.0x`)** | Restores full SWA/Global KV + DFlash-2 FP8 ring |
+| Workload | Baseline (`v1`) | `v0.27.0` | **`v0.27.1` (Live, 128K)** | Gain / Notes |
+| --- | ---: | ---: | ---: | --- |
+| DFlash-2 Step Time (`B=16` verify + 5L draft + commit) | `43.5 ms/step` | `20.4–21.2 ms/step` | **`16.7–17.0 ms/step`** | **`2.60x` faster step** (`-18%` vs v0.27.0; Q2 LM-head + `BK=512` W4A16 + `BN=64/16`) |
+| Executable Python Coding (`6/6` PASS: `edit_dist` / `merge` / `toposort` / `dijkstra`) | N/A | `655 / 533 / 618 / 705 tok/s` | **`818.4 / 813.6 / 769.3 / 757.8 tok/s` dec** | **`df2_acc = 12.8–13.9 / 16`**, `583–677 tok/s` wall incl. TTFT |
+| `rbtree_py` (`512` tok) | N/A | `495.5 tok/s` (`472.3` wall) | **`521.2 tok/s` decode (`499.2` wall)** | `42.6 ms` TTFT, `16.96 ms/step` |
+| Math (`reasoning_effort=low`) | `111.0 tok/s` | `453.8 tok/s` | **`569.6 tok/s` GPU (`496.1` dec)** | **`5.13x` speedup**, `df2_acc = 9.33 / 16`, exact `1610` |
+| Tool Calling (`<atem:function_calls>`, stream & non-stream, think on/off) | `138.0 tok/s` | `412.3–453.0 tok/s` | **`557.5–561.8 tok/s` decode (`4/4` PASS)** | **`4.07x` speedup**, `0.83 ms` prefix restore (`15.7 ms` TTFT) |
+| Canonical `code_v1` (`256` tok) | `51.0 tok/s` | `163.6 tok/s` | **`218.4 tok/s` decode (`210.4` wall)** | **`4.28x` speedup** (`+33.5%` vs v0.27.0) |
+| Prefill (`pf512`, BF16 TC GQA-16) | `6,086 -> 2,812 tok/s` | `7,205 -> 6,063 tok/s` | **`7,165 -> 5,960 tok/s` (`0K..2K`)** | **`8x` lower KV attention slope** (`+4.6 ms` vs `+36 ms` per `+512` KV) |
+| Long Context Recall (`7.1K` / `27.8K` Needle) | N/A | `5,749` / `4,703 tok/s` pf | **`5,704` / `4,645 tok/s` pf, `333` / `167 tok/s` dec** | **`2/2` exact needle recall**, `1.27 s` / `6.07 s` TTFT |
+| Multi-Batch 4 Concurrent Streams (`mb4`) | `152.4 tok/s` | `264.8 tok/s` (`240.6` wall) | **`314.9 tok/s` GPU (`281.4` wall)** | **`+106.6%` vs v1 (`+18.9%` vs v0.27.0)**, `12.7 ms/step` (`~1,140 GB/s` effective) |
+| Prefix Cache Hit (`1,779` tok shared sys prompt) | N/A | `313.1 -> 34.7 ms` | **`318.7 ms -> 34.7 ms` TTFT (`9.2x`)** | Restores full SWA/Global KV + DFlash-2 FP8 ring |
 
 ### Native `sm_120a` Blackwell Optimizations (`124` Zero-Spill Kernels)
 
