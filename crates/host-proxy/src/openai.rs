@@ -789,16 +789,32 @@ fn run_completion_stream(
     let tail_t = dec_think.flush();
     let tail_c = dec_content.flush();
     full_think.push_str(&tail_t);
-    full_content.push_str(&tail_c);
-    if prep.is_stream && sse.headers_sent {
+    if is_glimmer && gl_in_tool {
+        tool_call_buf.push_str(&tail_c);
+        if !prep.is_stream && !tool_call_buf.is_empty() {
+            full_content.push_str(&tool_call_buf);
+            tool_call_buf.clear();
+        }
+    } else {
+        full_content.push_str(&tail_c);
+    }
+    if prep.is_stream {
         if !tail_t.is_empty() {
             let _ = sse.send_delta(json!({"reasoning_content": tail_t}));
         }
         let mut flush_content = String::new();
-        if !tool_call_buf.is_empty() || !tail_c.is_empty() {
-            tool_call_buf.push_str(&tail_c);
-            if state.tokenizer.dialect() == ChatDialect::MistralV7 {
-                let (clean, parsed) = parse_mistral_tool_calls(&tool_call_buf);
+        if !tool_call_buf.is_empty() || (!gl_in_tool && !tail_c.is_empty()) {
+            if !gl_in_tool {
+                tool_call_buf.push_str(&tail_c);
+            }
+            if state.tokenizer.dialect() == ChatDialect::MistralV7
+                || state.tokenizer.dialect() == ChatDialect::MuseGlimmer
+            {
+                let (clean, parsed) = if is_glimmer {
+                    parse_glimmer_tool_calls(&tool_call_buf)
+                } else {
+                    parse_mistral_tool_calls(&tool_call_buf)
+                };
                 if !clean.is_empty() {
                     flush_content.push_str(&clean);
                 }
@@ -816,6 +832,9 @@ fn run_completion_stream(
         }
         if !flush_content.is_empty() {
             let _ = sse.send_delta(json!({"content": flush_content}));
+        }
+        if !sse.headers_sent {
+            let _ = sse.send_delta(json!({}));
         }
     }
 
@@ -864,8 +883,9 @@ fn finalize_completion_response(
     } else {
         1.0
     };
+    let spec_block = if state.tokenizer.dialect() == ChatDialect::MuseGlimmer { 16 } else { 8 };
     eprintln!(
-        "[req]  prompt={} tok (cached={} tok, restore={:.2}ms, {:.1}ms TTFT)  gen={} tok ({:.1} tok/s wall, {:.1} tok/s GPU, df2_acc={:.2}/8)  finish={}",
+        "[req]  prompt={} tok (cached={} tok, restore={:.2}ms, {:.1}ms TTFT)  gen={} tok ({:.1} tok/s wall, {:.1} tok/s GPU, df2_acc={:.2}/{})  finish={}",
         prep.prompt_len,
         out.cached_tokens,
         out.cache_restore_ms,
@@ -878,6 +898,7 @@ fn finalize_completion_response(
             0.0
         },
         avg_acc,
+        spec_block,
         out.finish_reason
     );
 

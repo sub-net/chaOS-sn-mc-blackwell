@@ -934,9 +934,18 @@ impl Scheduler {
                     }
                 }
                 let is_nc = self.model.engine_kind() == inference::ipc::EngineKind::NemoChonk;
-                let use_host = host_k >= if is_nc { 3 } else { 4 }
-                    || (matches!(host_src, DraftSource::Numeric | DraftSource::Grammar) && host_k >= 2)
-                    || (host_k == max_emit_16.saturating_sub(1) && host_k >= 2);
+                let is_gl = self.model.engine_kind() == inference::ipc::EngineKind::Glimmer
+                    && self.spec_draft_len > 0;
+                // DFlash-2 (block_size=16) averages 8-10 tok/step on code/math/tools; only
+                // let the host suffix drafter preempt it on long exact-copy bursts (>=12 tok).
+                let use_host = if is_gl {
+                    host_k >= 12
+                } else {
+                    host_k >= if is_nc { 3 } else { 4 }
+                        || (matches!(host_src, DraftSource::Numeric | DraftSource::Grammar)
+                            && host_k >= 2)
+                        || (host_k == max_emit_16.saturating_sub(1) && host_k >= 2)
+                };
                 let mut df2_verify_batch = 0usize;
                 let mut nc_used_depth = 0u32;
                 let step_res = if use_host {

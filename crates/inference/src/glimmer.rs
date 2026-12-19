@@ -449,10 +449,16 @@ pub struct PGlPostNormAddPreNorm {
     pub w_post: u64,
     pub w_pre: u64,
     pub batch_ptr: u64,
+    pub out_data: u64,
+    pub out_scales: u64,
+    pub out_s2: u64,
     pub hidden_size: u32,
     pub eps_post: f32,
     pub eps_pre: f32,
     pub write_h_out: u32,
+    pub split_k_cnt: u32,
+    pub split_k_stride: u32,
+    pub _pad: u32,
 }
 
 #[repr(C)]
