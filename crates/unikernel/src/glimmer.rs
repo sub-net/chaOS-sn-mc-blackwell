@@ -918,14 +918,12 @@ impl GlimmerEngine {
                         },
                         true,
                     )?;
-                    // w_down [6656, 19968] with Split-K=3 (624 CTAs = 92% SM efficiency on 170 SMs!),
-                    // partials reduced inline by PostNormAddPreNorm (zero extra kernel launches!).
                     self.push_k(
                         GlKernelId::Nvfp4GemmN32,
-                        [(HIDDEN_SIZE as u32).div_ceil(32), 3, 1],
+                        [(HIDDEN_SIZE as u32).div_ceil(32), 1, 1],
                         [128, 1, 1],
                         &PGlNvfp4Gemm {
-                            out_f32: sb + scratch::SPLITK_PARTIAL,
+                            out_f32: sb + scratch::DELTA,
                             x_data: sb + scratch::ACT_NVFP4_DATA,
                             x_scales: sb + scratch::ACT_NVFP4_SC,
                             x_s2: sb + scratch::ACT_NVFP4_S2,
@@ -1004,7 +1002,6 @@ impl GlimmerEngine {
             } else {
                 wb + hdr.final_norm_off
             };
-            let down_split_k = matches!(kind, BodyKind::Verify16 | BodyKind::MultiBatch);
             self.push_k(
                 GlKernelId::PostNormAddPreNorm,
                 [max_b, 1, 1],
@@ -1012,7 +1009,7 @@ impl GlimmerEngine {
                 &PGlPostNormAddPreNorm {
                     res_inout: sb + scratch::RES,
                     h_out: sb + scratch::NORM_OUT,
-                    delta_in: sb + if down_split_k { scratch::SPLITK_PARTIAL } else { scratch::DELTA },
+                    delta_in: sb + scratch::DELTA,
                     w_post: wb + l.post_ffn_norm,
                     w_pre: next_norm_va,
                     batch_ptr,
@@ -1023,8 +1020,8 @@ impl GlimmerEngine {
                     eps_post: POST_NORM_EPS,
                     eps_pre: RMS_NORM_EPS,
                     write_h_out: 1,
-                    split_k_cnt: if down_split_k { 3 } else { 1 },
-                    split_k_stride: if down_split_k { (16 * HIDDEN_SIZE) as u32 } else { 0 },
+                    split_k_cnt: 1,
+                    split_k_stride: 0,
                     _pad: 0,
                 },
                 true,

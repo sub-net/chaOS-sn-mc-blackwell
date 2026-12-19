@@ -1056,9 +1056,10 @@ impl GlimmerTokenizer {
             }
         }
 
-        // Generation prompt: `<|start|>assistant` (or prefill ` to=user<|message|>` when thinking disabled)
+        // Generation prompt: `<|start|>assistant` (prefill ` to=user<|message|>` only when
+        // thinking is disabled AND no tools are offered — otherwise locking `to=user` blocks tool calls!).
         tokens.push(GLIMMER_START);
-        if enable_thinking {
+        if enable_thinking || !tool_names.is_empty() {
             self.encode_ordinary("assistant", &mut tokens);
         } else {
             self.encode_ordinary("assistant to=user", &mut tokens);

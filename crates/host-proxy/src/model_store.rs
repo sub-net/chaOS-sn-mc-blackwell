@@ -1767,12 +1767,12 @@ impl ShmClient {
         let mut cps: Vec<usize> = Vec::new();
         for &sp in split_points {
             // Only split at intermediate checkpoints when both halves are substantial,
-            // EXCEPT always checkpoint large system/agent prefixes (`sp >= 2048`) even
-            // when the trailing user turn is short so follow-up requests get instant
-            // 2.5 ms prefix-cache hits instead of full re-prefill.
+            // EXCEPT always checkpoint system/agent prefixes (`sp >= 512`) even when
+            // the trailing user turn is short so follow-up requests get instant
+            // prefix-cache hits instead of full re-prefill.
             if sp >= 64
                 && sp >= cur_pos.saturating_add(512)
-                && (cp_cap >= sp.saturating_add(256) || (sp >= 2048 && cp_cap > sp))
+                && (cp_cap >= sp.saturating_add(256) || (sp >= 512 && cp_cap > sp))
             {
                 cps.push(sp);
             }
