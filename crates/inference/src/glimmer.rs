@@ -326,7 +326,7 @@ pub enum GlKernelId {
     Q2QuantX = 35,
     LmHeadScreen1Q2 = 36,
     LmHeadRescoreNvfp4 = 37,
-    Nvfp4W4a16GemmB16M16 = 38,
+    Nvfp4W4a16GemmB16M32 = 38,
 }
 
 impl GlKernelId {

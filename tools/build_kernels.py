@@ -279,7 +279,7 @@ GLIMMER_KERNEL_NAMES = [
     "k_gl_q2_quant_x",
     "k_gl_lm_head_screen1_q2",
     "k_gl_lm_head_rescore_nvfp4",
-    "k_gl_nvfp4_w4a16_gemm_b16_m16",
+    "k_gl_nvfp4_w4a16_gemm_b16_m32",
 ]
 
 KERNEL_NAMES = QWEN4_KERNEL_NAMES
