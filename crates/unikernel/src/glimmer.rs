@@ -686,7 +686,7 @@ impl GlimmerEngine {
                     self.push_k(
                         GlKernelId::GqaPrefill,
                         [KV_HEADS as u32, max_b, 1],
-                        [128, 1, 1],
+                        [256, 1, 1],
                         &PGlGqaPrefill {
                             attn_out: sb + scratch::ATTN_OUT,
                             q_rot: sb + scratch::Q_ROT,
@@ -1571,8 +1571,8 @@ impl GlimmerEngine {
             )?;
             self.push_k(
                 GlKernelId::DfWindowGqa,
-                [DF_Q_HEADS as u32, DF_BLOCK_SIZE as u32, 1],
-                [128, 1, 1],
+                [DF_Q_HEADS as u32, 1, 1],
+                [256, 1, 1],
                 &PGlDfWindowGqa {
                     attn_out: sb + scratch::DF_ATTN_OUT,
                     q_rot: sb + scratch::DF_Q_ROT,
@@ -2012,7 +2012,7 @@ impl GlimmerEngine {
                     &PGlQkNormRopeCache { q_rot_out: sb + scratch::Q_ROT, kv_cache_layer: kv0, qkvg_in: sb + scratch::QKVG_OUT,
                         pos_ptr, batch_ptr: b16, active_slot_ptr: sb + scratch::SCALAR_ACTIVE_SLOT, slot_kv_stride: s_kv,
                         is_swa: 1, swa_window: SWA_WINDOW as u32, rope_inv_step: ROPE_INV_STEP_500K, eps: RMS_NORM_EPS }, true)?;
-                self.push_k(GlKernelId::GqaPrefill, [KV_HEADS as u32, 16, 1], [128, 1, 1],
+                self.push_k(GlKernelId::GqaPrefill, [KV_HEADS as u32, 16, 1], [256, 1, 1],
                     &PGlGqaPrefill { attn_out: sb + scratch::ATTN_OUT, q_rot: sb + scratch::Q_ROT, kv_cache_layer: kv0,
                         qkvg_in: sb + scratch::QKVG_OUT, pos_ptr, batch_ptr: b16, active_slot_ptr: sb + scratch::SCALAR_ACTIVE_SLOT,
                         slot_kv_stride: s_kv, out_data: sb + scratch::ACT_NVFP4_DATA, out_scales: sb + scratch::ACT_NVFP4_SC,

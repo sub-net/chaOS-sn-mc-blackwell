@@ -4,7 +4,7 @@ Bare-metal Ring-0 Rust LLM and vision inference engine for **Qwen4-35B-A3B NVFP4
 
 No Linux guest OS. No NVIDIA kernel module inside the VM. No CUDA runtime. No Python at serving time.
 
-## Measured Blackwell Performance (`v0.27.2`)
+## Measured Blackwell Performance (`v0.27.4`)
 
 ### 1. NVIDIA RTX 5090 (`32 GiB`, `450 W` TGP cap): `Qwen4-35B-A3B` (`40L / 2048H / 256E / K=8` + `DFlash2 Turbo` + `Looped T=3`)
 
@@ -51,19 +51,18 @@ Single RTX PRO 6000 via PCIe VFIO passthrough (`6,596` SKED hardware-chained `sm
 
 ### 4. NVIDIA RTX 5090 (`32 GiB`, `450 W` TGP cap): `Meta Muse-Glimmer-1.5-30B-NVFP4` (`52L / 6656H / Dense` + `DFlash-2` `block_size=16`)
 
-Single RTX 5090 via PCIe VFIO passthrough (`3,610` SKED hardware-chained `sm_120a` QMDs with QMD v5.0 PDL latches; `39` zero-spill `sm_120a` kernels with strict `--strict-pdl` SASS auditing; `16.34 GiB` VRAM weights loaded in `5.59 s`; `128K` max context across `4` active slots + `4` prefix slots with `39` SWA-2048 + `13` Global-NoPE BF16 KV layers; `2.18 ms` on-GPU boot pack of a `400.8 MiB` Basalt 2-bit LM-head proxy (`6,314` tiles via native INT8 TC `mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32` + greedy `tanh` bypass + 16-warp `block=512` exact NVFP4 rescore, `364 us` full 202K vocab); full target `W4A4` QAT NVFP4 via `256 B`-coalesced `L2::256B` `OMMA.SF.16864` `BN=64` on `w_qkvg` (`29 us`), `w_o` (`19 us`), `w_gu` (`99 us`, `1,510–1,608 GB/s`), and `w_down` (`57 us`) with fused in-register NVFP4 quantization inside `GqaPrefill` epilogue, 16-warp single-pass `PostNormAddPreNorm` (`x_s2=0.0625`), and zero-smem 208-CTA parallel `SwiGLU`; `BM=128 x BN=128 x BK=128` 2-stage `cp.async.cg` prefill (`8,623 tok/s`); 5-layer DFlash-2 with `BF16 HMMA.16816` 2-tap group-16 dynamic convolutions (`30 us`), Split-K=5 `OMMA.SF` context projection (`93 us`), exact `W4A16` attention + `OMMA.SF` MLPs, FP8 ring KV cache, and bilinear `CandidateSelector`; full OpenAI `<atem:function_calls>` streaming & non-streaming tool calling, `reasoning_effort=none|low|medium|high`, official **HumanEval-164 `154/164` (`93.9%`) in `48.4 s`** (`155/164` / `94.5%` in `52.1 s` at `795 tok/s` GPU), `0` post-boot faults):
+Single RTX 5090 via PCIe VFIO passthrough (`3,610` SKED hardware-chained `sm_120a` QMDs with QMD v5.0 PDL latches; `39` zero-spill `sm_120a` kernels with strict `--strict-pdl` SASS auditing; `16.34 GiB` VRAM weights loaded in `5.09 s`; `128K` max context across `4` active slots + `4` prefix slots with `39` SWA-2048 + `13` Global-NoPE BF16 KV layers; `2.18 ms` on-GPU boot pack of a `400.8 MiB` Basalt 2-bit LM-head proxy (`6,314` tiles via native INT8 TC `mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32` with hoisted `half2` scale unpacks + `float2` LDG + greedy `tanh` bypass + 16-warp `block=512` top-128 exact NVFP4 rescore); full target `W4A4` QAT NVFP4 via `256 B`-coalesced `L2::256B` `OMMA.SF.16864` `BN=64` on `w_qkvg` (`29 us`), `w_o` (`19 us`), `w_gu` (`100 us`, `1,510–1,608 GB/s`), and `w_down` (`57 us`) with 8-warp (`128` KV tokens/step) BF16 TC `GqaPrefill` (`22 us`) + fused in-register NVFP4 quantization epilogue, 16-warp single-pass `PostNormAddPreNorm` (`x_s2=0.0625`), and zero-smem 208-CTA parallel `SwiGLU`; `BM=128 x BN=128 x BK=128` 2-stage `cp.async.cg` prefill (`8,533–8,623 tok/s`); 5-layer DFlash-2 with `BF16 HMMA.16816` 2-tap group-16 dynamic convolutions (`30 us`), 8-warp `M=16` batched `BF16 HMMA.16816` `DfWindowGqa` (16x less FP8 ring KV reads), Split-K=5 `OMMA.SF` context projection (`93 us`), exact `W4A16` attention + `OMMA.SF` MLPs, FP8 ring KV cache, and bilinear `CandidateSelector`; full OpenAI `<atem:function_calls>` streaming & non-streaming tool calling, `reasoning_effort=none|low|medium|high`, official **HumanEval-164 `157/164` (`95.7%`) in `47.6 s` (`839.3 tok/s` sustained GPU decode)**, `0` post-boot faults):
 
-| Workload | Baseline (`v1`) | `v0.27.2` | **`v0.27.3` (Live, 128K)** | Gain / Notes |
+| Workload | Baseline (`v1`) | `v0.27.3` | **`v0.27.4` (Live, 128K)** | Gain / Notes |
 | --- | ---: | ---: | ---: | --- |
-| DFlash-2 Step Time (`B=16` verify + 5L draft + commit) | `43.5 ms/step` | `16.1–16.5 ms/step` | **`13.41 ms/step` med (`12.41` min)** | **`3.24x` vs v1 (`-17.7%` vs v0.27.2)**; `94%` of practical GDDR7 floor |
-| Official HumanEval-164 (`nothink`, greedy) | N/A | `155/164` (`59.1 s`, `685.8` GPU) | **`154/164` (`93.9%`) in `48.4 s`** | **`811.2 tok/s` sustained GPU decode** (`903.7` first 80, `601.4 tok/s` E2E) |
-| Executable Python Coding (`6/6` PASS: `edit_dist` / `dijkstra` / `toposort` / `merge`) | N/A | `769 / 732 / 788 / —` dec | **`805.2 / 756.4 / 746.7 / 636.9 tok/s` wall** | **`6/6` PASS** (wall tok/s incl. prefill & HTTP!) |
-| Tool Calling (`<atem:function_calls>`, stream & non-stream, think on/off) | `138.0 tok/s` | `565–570 tok/s` dec | **`0.169 s` E2E (`4/4` PASS)** | Stream & non-stream, `think=low` and `think=off` |
-| Canonical `code_v1` (`256` tok) | `51.0 tok/s` | `200.0 tok/s` wall | **`237.7–239.6 tok/s` wall** | **`4.70x` vs v1** (`+19.8%` vs v0.27.2) |
-| Prefill (`pf512`, `BM=128xBN=128` `cp.async.cg` + BF16 TC GQA-16) | `6,086 -> 2,812 tok/s` | `7,165 -> 5,960 tok/s` | **`8,623 -> 7,163 tok/s` (`0K..2K`)** | **`+20.3%` vs v0.27.2** (`59.4 ms` for 512 tok) |
-| Long Context Recall (`7.1K` / `27.8K` Needle) | N/A | `5,743` / `4,701 tok/s` pf | **`6,657` / `5,248 tok/s` pf, `350.7` / `184.0 tok/s` dec** | **`2/2` exact needle recall**, `1.09 s` / `5.38 s` TTFT |
-| Multi-Batch 4 Concurrent Streams (`mb4`) | `152.4 tok/s` | `281.0 tok/s` wall | **`299.7 tok/s` wall** | **`+96.7%` wall vs v1** (`+6.7%` vs v0.27.2) |
-| Prefix Cache Hit (`1,779` tok shared sys prompt) | N/A | `313.5 -> 34.5 ms` | **`269.8 ms -> 36.3 ms` TTFT (`7.4x`)** | Restores full SWA/Global KV + DFlash-2 FP8 ring |
+| DFlash-2 Step Time (`B=16` verify + 5L draft + commit) | `43.5 ms/step` | `13.41 ms/step` med | **`12.77 ms/step` med (`11.81` min)** | **`3.41x` vs v1 (`-4.8%` vs v0.27.3)**; `1,317.8 tok/s` peak GPU |
+| Official HumanEval-164 (`nothink`, greedy) | N/A | `154/164` (`48.4 s`, `811.2` GPU) | **`157/164` (`95.7%`) in `47.6 s`** | **`839.3 tok/s` sustained GPU decode** (`934.3` first 80 at `79/80`, `624.7` E2E) |
+| Cold LocalMaxxing `code-v1` (`pt=320`, `ct=1024`, `cached=0`) | N/A | `419.2 tok/s` (`54.0 ms` TTFT) | **`556.4 tok/s` wall (`556.7` GPU)** | **`+32.7%` vs v0.27.3**, `8,533 tok/s` pf, `58.4 ms` TTFT, `df2_acc=7.60/16` |
+| Tool Calling (`<atem:function_calls>`, stream & non-stream, think on/off) | `138.0 tok/s` | `0.169 s` E2E (`4/4` PASS) | **`0.160 s` E2E (`4/4` PASS)** | Stream & non-stream, `think=low` and `think=off` |
+| Prefill (`pf512`, `BM=128xBN=128` `cp.async.cg` + 8-warp BF16 TC GQA-16) | `6,086 -> 2,812 tok/s` | `8,623 -> 7,163 tok/s` | **`8,533–8,623 tok/s` (`0K..2K`)** | `37.4 ms` for 319 tok, `59.4 ms` for 512 tok |
+| Long Context Recall (`7.1K` / `27.8K` Needle) | N/A | `350.7` / `184.0 tok/s` dec | **`487.1` / `352.9 tok/s` dec** | **`+38.9%` at 8K / `+91.8%` at 32K**, `6,648` / `5,257 tok/s` pf, `2/2` PASS |
+| Multi-Batch 4 Concurrent Streams (`mb4`) | `152.4 tok/s` | `299.7 tok/s` wall | **`299.1 tok/s` wall** | **`+96.3%` wall vs v1** across 4 concurrent streams |
+| Prefix Cache Hit (`1,779` tok shared sys prompt) | N/A | `269.8 -> 36.3 ms` | **`267.4 ms -> 34.7 ms` TTFT (`7.7x`)** | Restores full SWA/Global KV + DFlash-2 FP8 ring |
 
 ### Native `sm_120a` Blackwell Optimizations (`124` Zero-Spill Kernels)
 
@@ -143,7 +142,7 @@ python3 tools/build_kernels.py \
   --out /tmp/nemochonk_kernels.bin \
   --strict-pdl
 
-# Meta Muse-Glimmer-1.5-30B + DFlash-2 (32 kernels)
+# Meta Muse-Glimmer-1.5-30B + DFlash-2 (39 kernels)
 python3 tools/build_kernels.py \
   --target glimmer \
   --src kernels/glimmer_sm120a.cu \
