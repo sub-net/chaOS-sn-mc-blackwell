@@ -333,6 +333,8 @@ pub const GLIMMER_EOM: u32 = 200_007;
 pub const GLIMMER_EOT: u32 = 200_008;
 pub const GLIMMER_START: u32 = 200_022;
 pub const GLIMMER_MESSAGE: u32 = 200_023;
+pub const GLIMMER_IMAGE_START: u32 = 200_080;
+pub const GLIMMER_IMAGE_END: u32 = 200_081;
 pub const GLIMMER_PATCH: u32 = 200_092;
 
 // Tekken v15 (Mistral 5 NemoChonk) control token IDs (0..1000).
@@ -904,7 +906,7 @@ impl GlimmerTokenizer {
         tools_json: &[String],
     ) -> (Vec<u32>, Vec<usize>) {
         let mut tokens = Vec::with_capacity(512);
-        let image_starts = Vec::new();
+        let mut image_starts = Vec::new();
         tokens.push(GLIMMER_BOS);
 
         let effort_strength: u32 = match reasoning_effort.map(|s| s.to_ascii_lowercase()).as_deref()
@@ -998,7 +1000,12 @@ impl GlimmerTokenizer {
                         match p {
                             ChatPart::Text(t) => self.push_escaped_text(t, &mut tokens),
                             ChatPart::Special(id) => tokens.push(*id),
-                            ChatPart::ImageTokens { .. } => tokens.push(GLIMMER_PATCH),
+                            ChatPart::ImageTokens { llm_h, llm_w } => {
+                                tokens.push(GLIMMER_IMAGE_START);
+                                image_starts.push(tokens.len());
+                                tokens.resize(tokens.len() + llm_h * llm_w, GLIMMER_PATCH);
+                                tokens.push(GLIMMER_IMAGE_END);
+                            }
                         }
                     }
                     tokens.push(GLIMMER_EOT);

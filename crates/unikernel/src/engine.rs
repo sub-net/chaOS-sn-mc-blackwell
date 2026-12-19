@@ -596,7 +596,7 @@ impl ActiveEngine {
         match self {
             Self::Qwen4(e) => e.upload_vis_weight_chunk(bar0, bar1, vram_off, data),
             Self::NemoChonk(e) => e.upload_vis_weight_chunk(bar0, bar1, vram_off, data),
-            Self::Glimmer(_) => Err(ExecError::MissingStaticInfo),
+            Self::Glimmer(e) => e.upload_vis_weight_chunk(bar0, bar1, vram_off, data),
         }
     }
 
@@ -661,7 +661,7 @@ impl ActiveEngine {
         match self {
             Self::Qwen4(e) => e.stage_vis_patches(bar0, bar1, byte_off, data),
             Self::NemoChonk(e) => e.stage_vis_patches(bar0, bar1, byte_off, data),
-            Self::Glimmer(_) => Err(ExecError::MissingStaticInfo),
+            Self::Glimmer(e) => e.stage_vis_patches(bar0, bar1, byte_off, data),
         }
     }
 
@@ -676,7 +676,7 @@ impl ActiveEngine {
         match self {
             Self::Qwen4(e) => e.exec_vis_encode(bar0, bar1, grid_h, grid_w, out_buf),
             Self::NemoChonk(e) => e.exec_vis_encode(bar0, bar1, grid_h, grid_w, out_buf),
-            Self::Glimmer(_) => Err(ExecError::MissingStaticInfo),
+            Self::Glimmer(e) => e.exec_vis_encode(bar0, bar1, grid_h, grid_w, out_buf),
         }
     }
 

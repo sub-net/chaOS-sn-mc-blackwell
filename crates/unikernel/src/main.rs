@@ -23,7 +23,7 @@ use chaos::gb202::gsp::{
 };
 use chaos::gb202::runtime::BlackwellRuntime;
 use chaos::ipc::{
-    BULK_CHUNK_MAX, BULK_OFFSET, GspState, GuestState, Message, MsgType, ShmGpuTelemetry, ShmLayout,
+    BULK_OFFSET, GspState, GuestState, Message, MsgType, ShmGpuTelemetry, ShmLayout,
 };
 use chaos::pci::MmioRegion;
 use chaos::pci::pci::{
@@ -513,7 +513,7 @@ fn shm_bulk_slice(shm: &ShmLayout, len: usize) -> Option<&'static [u8]> {
 }
 
 fn shm_bulk_slice_mut(shm: &ShmLayout, len: usize) -> Option<&'static mut [u8]> {
-    if len > BULK_CHUNK_MAX + 4 * 1024 * 1024 {
+    if len > BULK_MAX_BYTES {
         return None;
     }
     let base = (shm as *const ShmLayout as *mut u8).wrapping_add(BULK_OFFSET);

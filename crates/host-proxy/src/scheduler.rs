@@ -715,7 +715,13 @@ impl Scheduler {
             let mut vis_err: Option<String> = None;
             let vis_out_hidden = self.model.hidden_size();
             let is_pixtral = self.model.engine_kind() == inference::ipc::EngineKind::NemoChonk;
-            let patch_px = if is_pixtral { 14 } else { 16 };
+            let patch_px = if is_pixtral
+                || self.model.engine_kind() == inference::ipc::EngineKind::Glimmer
+            {
+                14
+            } else {
+                16
+            };
             for (start_idx, prep) in &pend.images {
                 match self.client.encode_vision_gpu(prep, vis_out_hidden) {
                     Ok((embeds_bf16, v_ns)) => {

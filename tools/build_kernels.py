@@ -280,6 +280,16 @@ GLIMMER_KERNEL_NAMES = [
     "k_gl_lm_head_screen1_q2",
     "k_gl_lm_head_rescore_nvfp4",
     "k_gl_df_conv2_apply",
+    "k_gl_vis_init_meta",
+    "k_gl_vis_bf16_gemm",
+    "k_gl_vis_pos_ln_pre_perm",
+    "k_gl_vis_layernorm_quant",
+    "k_gl_vis_quant_mxfp8",
+    "k_gl_vis_mxfp8_gemm",
+    "k_gl_vis_rope2d",
+    "k_gl_vis_mha",
+    "k_gl_vis_w4a16_gemm",
+    "k_gl_vis_post_ops",
 ]
 
 KERNEL_NAMES = QWEN4_KERNEL_NAMES

@@ -26,7 +26,7 @@ pub const FLAG_HAS_VISION: u32 = 1 << 1;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHGLKERN";
 pub const KERNEL_VERSION: u32 = 1;
-pub const NUM_KERNELS: usize = 39;
+pub const NUM_KERNELS: usize = 49;
 
 pub const HIDDEN_SIZE: usize = 6656;
 pub const INTERMEDIATE_SIZE: usize = 19_968;
@@ -327,6 +327,16 @@ pub enum GlKernelId {
     LmHeadScreen1Q2 = 36,
     LmHeadRescoreNvfp4 = 37,
     DfConv2Apply = 38,
+    VisInitMeta = 39,
+    VisBf16Gemm = 40,
+    VisPosLnPrePerm = 41,
+    VisLayerNormQuant = 42,
+    VisQuantMxfp8 = 43,
+    VisMxfp8Gemm = 44,
+    VisRope2d = 45,
+    VisMha = 46,
+    VisW4a16Gemm = 47,
+    VisPostOps = 48,
 }
 
 impl GlKernelId {
@@ -340,6 +350,7 @@ impl GlKernelId {
                 | Self::Bf16ToF32Norm
                 | Self::KvCopy
                 | Self::QuantNvfp4ToQ2
+                | Self::VisInitMeta
         )
     }
 }
@@ -425,6 +436,118 @@ pub mod scratch {
     pub const Q2_CAND_ID: u64 = 0x1425_0000;           // 128 KiB   [16, 680 * 2] u32 (87,040 B)
     pub const DF_CONV_PART: u64 = 0x1428_0000;         // 512 KiB   [4, 16, 1664] FP32 Split-K partials (425,984 B)
     // End of scratch used: ~0x1430_0000 (~323.0 MiB) < 384 MiB (0x1800_0000)
+}
+
+/// Meta Muse Glimmer 1.5 50-layer Ring-0 ViT (`muse_glimmer_vision` + `vision_adapter` + `vision_projection`)
+/// fixed 256-byte-aligned GDDR7 weight layout (~1.62 GiB) and scratch offsets (reusing `scratch::ARENA_BYTES`
+/// from `0x0001_0000` so ViT scratch consumes 0 bytes of extra VRAM).
+pub mod gl_vis {
+    pub const PATCH_SIZE: usize = 14;
+    pub const PATCH_TEMPORAL: usize = 2;
+    pub const SPATIAL_MERGE: usize = 2;
+    pub const WINDOW_PATCHES: usize = 32;
+    pub const POS_SIDE: usize = 32;
+    pub const POS_TABLE_LEN: usize = POS_SIDE * POS_SIDE; // 1,024
+    pub const PATCH_DIM: usize = PATCH_TEMPORAL * 3 * PATCH_SIZE * PATCH_SIZE; // 1,176
+    pub const PATCH_DIM_PAD: usize = 1216; // 19 * 64 (exact BF16 TC tile multiple)
+    pub const HIDDEN: usize = 1536;
+    pub const HEADS: usize = 16;
+    pub const HEAD_DIM: usize = 96;
+    pub const INTER: usize = 8960;
+    pub const DEPTH: usize = 50;
+    pub const MERGER_IN: usize = HIDDEN * SPATIAL_MERGE * SPATIAL_MERGE; // 6,144
+    pub const ADAPTER_HIDDEN: usize = 4096;
+    pub const OUT_HIDDEN: usize = super::HIDDEN_SIZE; // 6,656
+    pub const MAX_PATCHES: usize = 4096; // up to 64x64 patches (896x896 px -> 1024 tokens, 13.0 MiB output)
+    pub const MAX_MERGED: usize = MAX_PATCHES / (SPATIAL_MERGE * SPATIAL_MERGE); // 1,024
+
+    /// Bitmask of the 13 `full_attention` layers in `vision_config.layer_types`:
+    /// `[3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 49]`. All other 37 layers use `window_attention`.
+    pub const FULL_ATTN_MASK: u64 = (1u64 << 3)
+        | (1u64 << 7)
+        | (1u64 << 11)
+        | (1u64 << 15)
+        | (1u64 << 19)
+        | (1u64 << 23)
+        | (1u64 << 27)
+        | (1u64 << 31)
+        | (1u64 << 35)
+        | (1u64 << 39)
+        | (1u64 << 43)
+        | (1u64 << 47)
+        | (1u64 << 49);
+
+    #[inline]
+    pub const fn is_full_attn_layer(layer_idx: usize) -> bool {
+        layer_idx < DEPTH && ((FULL_ATTN_MASK >> layer_idx) & 1) != 0
+    }
+
+    const fn align256(x: u64) -> u64 {
+        (x + 255) & !255
+    }
+
+    // Packed GDDR7 weight buffer layout (native MXFP8 + W4A16_NVFP4 + BF16; LayerNorm/bias/pos_table FP32)
+    pub const W_PATCH_W: u64 = 0; // [1536, 1216] BF16
+    pub const W_POS_TABLE: u64 = align256(W_PATCH_W + (HIDDEN * PATCH_DIM_PAD * 2) as u64); // [1024, 1536] FP32
+    pub const W_LN_PRE_W: u64 = align256(W_POS_TABLE + (POS_TABLE_LEN * HIDDEN * 4) as u64); // [1536] FP32
+    pub const W_LN_PRE_B: u64 = align256(W_LN_PRE_W + (HIDDEN * 4) as u64); // [1536] FP32
+    pub const W_FC1_S2: u64 = align256(W_LN_PRE_B + (HIDDEN * 4) as u64); // [50] FP32
+    pub const W_BLOCKS_BASE: u64 = align256(W_FC1_S2 + (DEPTH * 4) as u64);
+
+    // Per-layer block offsets (all 50 layers identical schema)
+    pub const BLK_NORM1_W: u64 = 0; // [1536] FP32
+    pub const BLK_NORM1_B: u64 = align256(BLK_NORM1_W + (HIDDEN * 4) as u64); // [1536] FP32
+    pub const BLK_QKV_DATA: u64 = align256(BLK_NORM1_B + (HIDDEN * 4) as u64); // [4608, 1536] FP8 E4M3
+    pub const BLK_QKV_SC: u64 = align256(BLK_QKV_DATA + (3 * HIDDEN * HIDDEN) as u64); // [4608, 48] UE8M0
+    pub const BLK_QKV_BIAS: u64 = align256(BLK_QKV_SC + (3 * HIDDEN * (HIDDEN / 32)) as u64); // [4608] FP32
+    pub const BLK_PROJ_DATA: u64 = align256(BLK_QKV_BIAS + (3 * HIDDEN * 4) as u64); // [1536, 1536] FP8 E4M3
+    pub const BLK_PROJ_SC: u64 = align256(BLK_PROJ_DATA + (HIDDEN * HIDDEN) as u64); // [1536, 48] UE8M0
+    pub const BLK_PROJ_BIAS: u64 = align256(BLK_PROJ_SC + (HIDDEN * (HIDDEN / 32)) as u64); // [1536] FP32
+    pub const BLK_NORM2_W: u64 = align256(BLK_PROJ_BIAS + (HIDDEN * 4) as u64); // [1536] FP32
+    pub const BLK_NORM2_B: u64 = align256(BLK_NORM2_W + (HIDDEN * 4) as u64); // [1536] FP32
+    pub const BLK_FC1_DATA: u64 = align256(BLK_NORM2_B + (HIDDEN * 4) as u64); // [8960, 768] E2M1 U8
+    pub const BLK_FC1_SC: u64 = align256(BLK_FC1_DATA + (INTER * (HIDDEN / 2)) as u64); // [8960, 96] FP8 E4M3
+    pub const BLK_FC1_BIAS: u64 = align256(BLK_FC1_SC + (INTER * (HIDDEN / 16)) as u64); // [8960] FP32
+    pub const BLK_FC2_DATA: u64 = align256(BLK_FC1_BIAS + (INTER * 4) as u64); // [1536, 8960] FP8 E4M3
+    pub const BLK_FC2_SC: u64 = align256(BLK_FC2_DATA + (HIDDEN * INTER) as u64); // [1536, 280] UE8M0
+    pub const BLK_FC2_BIAS: u64 = align256(BLK_FC2_SC + (HIDDEN * (INTER / 32)) as u64); // [1536] FP32
+    pub const BLK_STRIDE: u64 = align256(BLK_FC2_BIAS + (HIDDEN * 4) as u64);
+
+    pub const W_LN_POST_W: u64 = W_BLOCKS_BASE + (DEPTH as u64) * BLK_STRIDE; // [1536] FP32
+    pub const W_LN_POST_B: u64 = align256(W_LN_POST_W + (HIDDEN * 4) as u64); // [1536] FP32
+    pub const W_ADAPTER_FC1: u64 = align256(W_LN_POST_B + (HIDDEN * 4) as u64); // [4096, 6144] BF16
+    pub const W_ADAPTER_FC2: u64 = align256(W_ADAPTER_FC1 + (ADAPTER_HIDDEN * MERGER_IN * 2) as u64); // [4096, 4096] BF16
+    pub const W_VISION_PROJ: u64 = align256(W_ADAPTER_FC2 + (ADAPTER_HIDDEN * ADAPTER_HIDDEN * 2) as u64); // [6656, 4096] BF16
+    pub const WEIGHTS_TOTAL_BYTES: u64 =
+        align256(W_VISION_PROJ + (OUT_HIDDEN * ADAPTER_HIDDEN * 2) as u64);
+
+    // Scratch offsets inside `scratch::ARENA_BYTES` (384 MiB), starting above `0x0001_0000`
+    // so persistent text scalars at `0x0000_0000..0x0000_FFFF` are never touched.
+    pub const S_SCALARS: u64 = 0x0001_0000;      // [0]=n_patches, [1]=grid_h, [2]=grid_w, [3]=n_merged
+    pub const S_SCALAR_NPATCHES: u64 = S_SCALARS;
+    pub const S_SCALAR_GRID_H: u64 = S_SCALARS + 4;
+    pub const S_SCALAR_GRID_W: u64 = S_SCALARS + 8;
+    pub const S_SCALAR_NMERGED: u64 = S_SCALARS + 12;
+    pub const S_WIN_IDX: u64 = 0x0001_1000;      // 16 KiB   u32[4096]
+    pub const S_REV_IDX: u64 = 0x0001_5000;      // 16 KiB   u32[4096]
+    pub const S_WIN_BOUNDS: u64 = 0x0001_9000;   // 32 KiB   u32[4096 * 2] (w_start, w_end)
+    pub const S_ROPE_POS: u64 = 0x0002_1000;     // 32 KiB   u32[4096 * 2] (w+1, h+1)
+    pub const S_PATCHES_BF16: u64 = 0x0005_0000; // 10 MiB   [4096, 1216] BF16 (9.5 MiB)
+    pub const S_PATCHES_F32: u64 = 0x00A5_0000;  // 20 MiB   [4096, 1216] FP32 (19.0 MiB)
+    pub const S_X: u64 = 0x01E5_0000;            // 24 MiB   [4096, 1536] FP32 (24.0 MiB)
+    pub const S_X_ALT: u64 = 0x0365_0000;        // 24 MiB   [4096, 1536] FP32 (24.0 MiB)
+    pub const S_ACT_FP8: u64 = 0x04E5_0000;      // 36 MiB   [4096, 8960] E4M3FN (35.0 MiB)
+    pub const S_ACT_SC: u64 = 0x0725_0000;       //  2 MiB   [4096, 280] UE8M0 (1.1 MiB)
+    pub const S_QKV: u64 = 0x0745_0000;          // 72 MiB   [4096, 4608] FP32 (72.0 MiB)
+    // Post-ViT buffers aliased cleanly onto S_QKV (72 MiB):
+    pub const S_MERGED: u64 = S_QKV;             // 24 MiB   [1024, 6144] FP32
+    pub const S_ADAPT1: u64 = S_QKV + 0x0180_0000; // 16 MiB [1024, 4096] FP32
+    pub const S_ADAPT2: u64 = S_QKV + 0x0280_0000; // 16 MiB [1024, 4096] FP32
+    pub const S_ATTN_OUT: u64 = 0x0BC5_0000;     // 28 MiB   [4096, 1536] FP32 (24 MiB); reused as S_PROJ_F32 (26 MiB)
+    pub const S_PROJ_F32: u64 = S_ATTN_OUT;      // 26 MiB   [1024, 6656] FP32
+    pub const S_FFN_MID: u64 = 0x0D85_0000;      // 140 MiB  [4096, 8960] FP32 (140.0 MiB)
+    pub const S_OUT_BF16: u64 = 0x1645_0000;     // 14 MiB   [1024, 6656] BF16 (13.0 MiB)
+    pub const S_END: u64 = 0x1725_0000;          // 370.3 MiB < 384 MiB (scratch::ARENA_BYTES)
 }
 
 // ---------------------------------------------------------------------------
@@ -970,6 +1093,127 @@ pub const fn pack_gl_rescore_flags(fixed_cnt: u32, is_tail: u32, mode: u32, grid
     (fixed_cnt & 0xFF) | ((is_tail & 1) << 8) | ((mode & 0xF) << 16) | ((grid_x & 0xFFF) << 20)
 }
 
+// ---------------------------------------------------------------------------
+// Ring-0 Muse-Glimmer Vision (`muse_glimmer_vision`) kernel parameter structs
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PGlVisInitMeta {
+    pub win_idx: u64,
+    pub rev_idx: u64,
+    pub win_bounds: u64,
+    pub rope_pos: u64,
+    pub scalars: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PGlVisBf16Gemm {
+    pub out: u64,
+    pub x: u64,
+    pub w: u64,
+    pub batch_ptr: u64,
+    pub n_out: u32,
+    pub k_in: u32,
+    pub flags: u32, // bit 0 = exact erf GELU
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PGlVisPosLnPrePerm {
+    pub out_x: u64,
+    pub patch_out: u64,
+    pub pos_table: u64,
+    pub ln_w: u64,
+    pub ln_b: u64,
+    pub win_idx: u64,
+    pub scalars: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PGlVisLayerNormQuant {
+    pub out_a: u64,
+    pub out_sc: u64,
+    pub x_in: u64,
+    pub ln_w: u64,
+    pub ln_b: u64,
+    pub gather_idx: u64,
+    pub rows_ptr: u64,
+    pub mode: u32, // 0=f32, 1=mxfp8, 2=gather(rev_idx)+f32
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PGlVisQuantMxfp8 {
+    pub out_data: u64,
+    pub out_scales: u64,
+    pub x: u64,
+    pub batch_ptr: u64,
+    pub k_in: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PGlVisMxfp8Gemm {
+    pub out: u64,
+    pub x_data: u64,
+    pub x_scales: u64,
+    pub w_data: u64,
+    pub w_scales: u64,
+    pub bias: u64,
+    pub batch_ptr: u64,
+    pub n_out: u32,
+    pub k_in_flags: u32, // low 31 bits = k_in; bit 31 = add_resid
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PGlVisRope2d {
+    pub qkv: u64,
+    pub rope_pos: u64,
+    pub n_patches_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PGlVisMha {
+    pub out: u64,
+    pub qkv: u64,
+    pub win_bounds: u64,
+    pub n_patches_ptr: u64,
+    pub use_window: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PGlVisW4a16Gemm {
+    pub out: u64,
+    pub x: u64,
+    pub w_data: u64,
+    pub w_scales: u64,
+    pub bias: u64,
+    pub s2_ptr: u64,
+    pub batch_ptr: u64,
+    pub n_out: u32,
+    pub k_in_flags: u32, // low 31 bits = k_in; bit 31 = exact erf GELU
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PGlVisPostOps {
+    pub dst: u64,
+    pub src: u64,
+    pub scalars: u64,
+    pub mode: u32, // 0=pixel_shuffle, 1=perception_norm_to_bf16, 2=patches_bf16_to_f32
+    pub _pad: u32,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -981,6 +1225,13 @@ mod tests {
         assert_eq!(size_of::<GlimmerDFlash2Offsets>(), 824);
         assert_eq!(GlimmerHeader::SIZE, 7288);
         assert!(scratch::DF_CONV_PART + 512 * 1024 <= scratch::ARENA_BYTES);
+        assert!(gl_vis::S_END <= scratch::ARENA_BYTES);
+        assert_eq!(gl_vis::WEIGHTS_TOTAL_BYTES % 256, 0);
+        assert_eq!(gl_vis::FULL_ATTN_MASK.count_ones(), 13);
+        assert!(gl_vis::is_full_attn_layer(3));
+        assert!(gl_vis::is_full_attn_layer(49));
+        assert!(!gl_vis::is_full_attn_layer(0));
+        assert!(!gl_vis::is_full_attn_layer(48));
         // Every CB0 param struct MUST fit in 128 bytes (`CB0_STRIDE - CB0_OFF_PARAM_BASE`).
         assert!(size_of::<PGlQuantNvfp4ToQ2>() <= 128);
         assert!(size_of::<PGlQ2QuantX>() <= 128);
@@ -994,5 +1245,15 @@ mod tests {
         assert!(size_of::<PGlDfConv2PostAddNorm>() <= 128);
         assert!(size_of::<PGlLmHeadSample1>() <= 128);
         assert!(size_of::<PGlMbLmHeadSample1>() <= 128);
+        assert!(size_of::<PGlVisInitMeta>() <= 128);
+        assert!(size_of::<PGlVisBf16Gemm>() <= 128);
+        assert!(size_of::<PGlVisPosLnPrePerm>() <= 128);
+        assert!(size_of::<PGlVisLayerNormQuant>() <= 128);
+        assert!(size_of::<PGlVisQuantMxfp8>() <= 128);
+        assert!(size_of::<PGlVisMxfp8Gemm>() <= 128);
+        assert!(size_of::<PGlVisRope2d>() <= 128);
+        assert!(size_of::<PGlVisMha>() <= 128);
+        assert!(size_of::<PGlVisW4a16Gemm>() <= 128);
+        assert!(size_of::<PGlVisPostOps>() <= 128);
     }
 }

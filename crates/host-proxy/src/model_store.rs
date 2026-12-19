@@ -1588,6 +1588,17 @@ impl ShmClient {
         // Pick first empty slot, or evict via two-tier quick demotion + depth-weighted score
         // (arxiv:2609.28870): probation entries (hits == 0) evict before active reused sessions.
         let target_idx = pick_prefix_eviction_slot(&self.prefix_slots, Instant::now());
+        // Never self-evict a reusable ancestor checkpoint (e.g. a shared system-prompt split
+        // boundary just saved in this same request) just to extend it by a tiny trailing user
+        // turn (< 256 tokens) that follow-up turns cannot reuse.
+        if let Some(ent) = &self.prefix_slots[target_idx]
+            && ent.loop_depth == loop_depth
+            && tokens.starts_with(&ent.tokens)
+            && tokens.len().saturating_sub(ent.tokens.len()) < 256
+        {
+            self.touch_prefix_slot(target_idx, false);
+            return Ok(0);
+        }
         // Before overwriting an occupied GDDR7 slot, spill its checkpoint to host DDR5 RAM so
         // evicted long-context sessions reload in ~50-100ms instead of multi-second cold prefill.
         if self.prefix_slots[target_idx].is_some() {
