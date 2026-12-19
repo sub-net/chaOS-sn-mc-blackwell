@@ -326,7 +326,7 @@ pub enum GlKernelId {
     Q2QuantX = 35,
     LmHeadScreen1Q2 = 36,
     LmHeadRescoreNvfp4 = 37,
-    Nvfp4W4a16GemmB16M32 = 38,
+    DfConv2Apply = 38,
 }
 
 impl GlKernelId {
@@ -423,7 +423,8 @@ pub mod scratch {
     pub const Q2_X_BAD: u64 = 0x1422_8000;             // 64 B      [16] u32 (NaN/Inf flag per slot)
     pub const Q2_CAND_VAL: u64 = 0x1423_0000;          // 128 KiB   [16, 680 * 2] FP32 (87,040 B)
     pub const Q2_CAND_ID: u64 = 0x1425_0000;           // 128 KiB   [16, 680 * 2] u32 (87,040 B)
-    // End of scratch used: ~0x1427_0000 (~322.4 MiB) < 384 MiB (0x1800_0000)
+    pub const DF_CONV_PART: u64 = 0x1428_0000;         // 512 KiB   [4, 16, 1664] FP32 Split-K partials (425,984 B)
+    // End of scratch used: ~0x1430_0000 (~323.0 MiB) < 384 MiB (0x1800_0000)
 }
 
 // ---------------------------------------------------------------------------
@@ -463,6 +464,8 @@ pub struct PGlRmsNorm {
     pub batch_ptr: u64,
     pub hidden_size: u32,
     pub eps: f32,
+    pub split_k_cnt: u32,
+    pub split_k_stride: u32,
 }
 
 #[repr(C)]
@@ -619,6 +622,9 @@ pub struct PGlGqaPrefill {
     pub batch_ptr: u64,
     pub active_slot_ptr: u64,
     pub slot_kv_stride: u64,
+    pub out_data: u64,
+    pub out_scales: u64,
+    pub out_s2: u64,
     pub is_swa: u32,
     pub swa_window: u32,
     pub attn_scale: f32,
@@ -724,13 +730,28 @@ pub struct PGlDfInitBlock {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct PGlDfConv2ProjPre {
-    pub conv_out: u64,
-    pub coeff_out: u64,
+    pub coeff_part: u64,
     pub x_in: u64,
     pub proj_bf16: u64,
-    pub base_bf16: u64,
     pub hidden_size: u32,
     pub block_size: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PGlDfConv2Apply {
+    pub conv_out: u64,
+    pub coeff_out: u64,
+    pub coeff_part: u64,
+    pub x_in: u64,
+    pub base_bf16: u64,
+    pub out_data: u64,
+    pub out_scales: u64,
+    pub out_s2: u64,
+    pub hidden_size: u32,
+    pub block_size: u32,
+    pub split_k_cnt: u32,
+    pub write_nvfp4: u32,
 }
 
 #[repr(C)]
@@ -746,6 +767,8 @@ pub struct PGlDfConv2PostAddNorm {
     pub block_size: u32,
     pub eps: f32,
     pub write_h_out: u32,
+    pub split_k_cnt: u32,
+    pub split_k_stride: u32,
 }
 
 #[repr(C)]
@@ -957,13 +980,18 @@ mod tests {
         assert_eq!(size_of::<GlimmerDfLayerOffsets>(), 144);
         assert_eq!(size_of::<GlimmerDFlash2Offsets>(), 824);
         assert_eq!(GlimmerHeader::SIZE, 7288);
-        assert!(scratch::Q2_CAND_ID + 128 * 1024 <= scratch::ARENA_BYTES);
+        assert!(scratch::DF_CONV_PART + 512 * 1024 <= scratch::ARENA_BYTES);
         // Every CB0 param struct MUST fit in 128 bytes (`CB0_STRIDE - CB0_OFF_PARAM_BASE`).
         assert!(size_of::<PGlQuantNvfp4ToQ2>() <= 128);
         assert!(size_of::<PGlQ2QuantX>() <= 128);
         assert!(size_of::<PGlLmHeadScreen1Q2>() <= 128);
         assert!(size_of::<PGlLmHeadRescoreNvfp4>() <= 128);
         assert!(size_of::<PGlPostNormAddPreNorm>() <= 128);
+        assert!(size_of::<PGlGqaPrefill>() <= 128);
+        assert!(size_of::<PGlRmsNorm>() <= 128);
+        assert!(size_of::<PGlDfConv2ProjPre>() <= 128);
+        assert!(size_of::<PGlDfConv2Apply>() <= 128);
+        assert!(size_of::<PGlDfConv2PostAddNorm>() <= 128);
         assert!(size_of::<PGlLmHeadSample1>() <= 128);
         assert!(size_of::<PGlMbLmHeadSample1>() <= 128);
     }
