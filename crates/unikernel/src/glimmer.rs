@@ -34,7 +34,7 @@ use inference::glimmer::{
     PGlNvfp4Matvec, PGlNvfp4W4a16GemmB16, PGlPostNormAddPreNorm, PGlQ2QuantX, PGlQkNormRopeCache,
     PGlQuantNvfp4, PGlQuantNvfp4ToQ2, PGlRmsNorm, PGlSwigluQuantNvfp4, PGlTapCopy, POST_NORM_EPS,
     Q_DIM, Q_HEADS, QK_ATTN_SCALE, QKVG_DIM, RMS_NORM_EPS, ROPE_THETA, SWA_SLOT_KV_BYTES,
-    SWA_WINDOW, VOCAB_SIZE, parse_kernel_bundle, scratch,
+    SWA_WINDOW, VOCAB_SIZE, pack_gl_rescore_flags, parse_kernel_bundle, scratch,
 };
 use inference::ipc::MAX_BATCH_SLOTS;
 
@@ -1143,9 +1143,8 @@ impl GlimmerEngine {
                 [max_sample_cnt, 1, 1],
                 [256, 1, 1],
                 &PGlLmHeadRescoreNvfp4 {
-                    out_tok: sb + scratch::SCALAR_OUT_TOK,
-                    out_vals: 0,
-                    out_ids: 0,
+                    out_a: sb + scratch::SCALAR_OUT_TOK,
+                    out_b: 0,
                     cand_vals: sb + scratch::Q2_CAND_VAL,
                     cand_ids: sb + scratch::Q2_CAND_ID,
                     x_f32: sb + scratch::NORM_OUT,
@@ -1159,13 +1158,9 @@ impl GlimmerEngine {
                     w_s2: hdr.lm_head_s2,
                     out_mult: OUTPUT_MULTIPLIER,
                     softcap: LOGIT_SOFTCAP,
-                    fixed_cnt: 0,
-                    is_tail,
-                    mode,
+                    flags_grid: pack_gl_rescore_flags(0, is_tail, mode, LM_HEAD_GRID),
                     vocab_size: VOCAB_SIZE as u32,
                     hidden_size: HIDDEN_SIZE as u32,
-                    grid_x: LM_HEAD_GRID,
-                    _pad: 0,
                 },
                 true,
             );
@@ -1705,9 +1700,8 @@ impl GlimmerEngine {
                 [DF_NUM_DRAFTS as u32, 1, 1],
                 [256, 1, 1],
                 &PGlLmHeadRescoreNvfp4 {
-                    out_tok: 0,
-                    out_vals: sb + scratch::DF_CAND_VAL,
-                    out_ids: sb + scratch::DF_CAND_ID,
+                    out_a: sb + scratch::DF_CAND_VAL,
+                    out_b: sb + scratch::DF_CAND_ID,
                     cand_vals: sb + scratch::Q2_CAND_VAL,
                     cand_ids: sb + scratch::Q2_CAND_ID,
                     x_f32: df_xn_slots,
@@ -1721,13 +1715,9 @@ impl GlimmerEngine {
                     w_s2: hdr.lm_head_s2,
                     out_mult: 1.0,
                     softcap: 0.0,
-                    fixed_cnt: DF_NUM_DRAFTS as u32,
-                    is_tail: 0,
-                    mode: 2,
+                    flags_grid: pack_gl_rescore_flags(DF_NUM_DRAFTS as u32, 0, 2, LM_HEAD_GRID),
                     vocab_size: VOCAB_SIZE as u32,
                     hidden_size: HIDDEN_SIZE as u32,
-                    grid_x: LM_HEAD_GRID,
-                    _pad: 0,
                 },
                 true,
             )?;

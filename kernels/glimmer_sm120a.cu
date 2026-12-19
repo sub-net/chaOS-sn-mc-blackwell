@@ -4702,9 +4702,8 @@ extern "C" __global__ void __launch_bounds__(128, 6) k_gl_lm_head_screen1_q2(
 //      grid=(max_sample_cnt, 1, 1), block=256.
 // ===========================================================================
 extern "C" __global__ void __launch_bounds__(256, 2) k_gl_lm_head_rescore_nvfp4(
-    uint32_t* __restrict__ out_tok,
-    float* __restrict__ out_vals,
-    uint32_t* __restrict__ out_ids,
+    uint64_t out_a,
+    uint64_t out_b,
     const float* __restrict__ cand_vals,
     const uint32_t* __restrict__ cand_ids,
     const float* __restrict__ x_f32,
@@ -4718,17 +4717,19 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_gl_lm_head_rescore_nvfp4(
     float w_s2,
     float out_mult,
     float softcap,
-    uint32_t fixed_cnt,
-    uint32_t is_tail,
-    uint32_t mode,
+    uint32_t flags_grid,
     uint32_t vocab_size,
-    uint32_t hidden_size,
-    uint32_t grid_x,
-    uint32_t _pad
+    uint32_t hidden_size
 ) {
-    (void)_pad;
     const uint64_t pol = gl_l2_evict_first_policy();
     gl_pdl_wait();
+    uint32_t* __restrict__ out_tok = reinterpret_cast<uint32_t*>(out_a);
+    float* __restrict__ out_vals = reinterpret_cast<float*>(out_a);
+    uint32_t* __restrict__ out_ids = reinterpret_cast<uint32_t*>(out_b);
+    const uint32_t fixed_cnt = flags_grid & 0xFFu;
+    const uint32_t is_tail = (flags_grid >> 8) & 1u;
+    const uint32_t mode = (flags_grid >> 16) & 0xFu;
+    const uint32_t grid_x = (flags_grid >> 20) & 0xFFFu;
     const uint32_t s = blockIdx.x;
     const uint32_t scnt_raw = (fixed_cnt != 0u) ? fixed_cnt : gl_ld_u32_coh(sample_cnt_ptr);
     const uint32_t scnt = (scnt_raw < 16u) ? scnt_raw : 16u;

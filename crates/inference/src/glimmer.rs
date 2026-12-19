@@ -920,9 +920,8 @@ pub struct PGlLmHeadScreen1Q2 {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct PGlLmHeadRescoreNvfp4 {
-    pub out_tok: u64,
-    pub out_vals: u64,
-    pub out_ids: u64,
+    pub out_a: u64, // mode 0/1: out_tok; mode 2: out_vals
+    pub out_b: u64, // mode 2: out_ids
     pub cand_vals: u64,
     pub cand_ids: u64,
     pub x_f32: u64,
@@ -936,13 +935,15 @@ pub struct PGlLmHeadRescoreNvfp4 {
     pub w_s2: f32,
     pub out_mult: f32,
     pub softcap: f32,
-    pub fixed_cnt: u32,
-    pub is_tail: u32,
-    pub mode: u32, // 0=target scalar -> out_tok, 1=mb per-slot -> out_tok, 2=df_top16 -> out_vals/out_ids
+    /// Packed `(fixed_cnt & 0xFF) | ((is_tail & 1) << 8) | ((mode & 0xF) << 16) | ((grid_x & 0xFFF) << 20)`.
+    pub flags_grid: u32,
     pub vocab_size: u32,
     pub hidden_size: u32,
-    pub grid_x: u32,
-    pub _pad: u32,
+}
+
+#[inline]
+pub const fn pack_gl_rescore_flags(fixed_cnt: u32, is_tail: u32, mode: u32, grid_x: u32) -> u32 {
+    (fixed_cnt & 0xFF) | ((is_tail & 1) << 8) | ((mode & 0xF) << 16) | ((grid_x & 0xFFF) << 20)
 }
 
 #[cfg(test)]
@@ -955,6 +956,14 @@ mod tests {
         assert_eq!(size_of::<GlimmerDfLayerOffsets>(), 144);
         assert_eq!(size_of::<GlimmerDFlash2Offsets>(), 824);
         assert_eq!(GlimmerHeader::SIZE, 7288);
-        assert!(scratch::DF_PAIR_SCORES + 16_384 <= scratch::ARENA_BYTES);
+        assert!(scratch::Q2_CAND_ID + 128 * 1024 <= scratch::ARENA_BYTES);
+        // Every CB0 param struct MUST fit in 128 bytes (`CB0_STRIDE - CB0_OFF_PARAM_BASE`).
+        assert!(size_of::<PGlQuantNvfp4ToQ2>() <= 128);
+        assert!(size_of::<PGlQ2QuantX>() <= 128);
+        assert!(size_of::<PGlLmHeadScreen1Q2>() <= 128);
+        assert!(size_of::<PGlLmHeadRescoreNvfp4>() <= 128);
+        assert!(size_of::<PGlPostNormAddPreNorm>() <= 128);
+        assert!(size_of::<PGlLmHeadSample1>() <= 128);
+        assert!(size_of::<PGlMbLmHeadSample1>() <= 128);
     }
 }
