@@ -940,9 +940,9 @@ impl GlimmerEngine {
                         true,
                     )?;
                     self.push_k(
-                        GlKernelId::Nvfp4GemmN32,
-                        [(HIDDEN_SIZE as u32).div_ceil(32), 1, 1],
-                        [128, 1, 1],
+                        GlKernelId::Nvfp4GemmN64,
+                        [(HIDDEN_SIZE as u32).div_ceil(64), 1, 1],
+                        [256, 1, 1],
                         &PGlNvfp4Gemm {
                             out_f32: sb + scratch::DELTA,
                             x_data: sb + scratch::ACT_NVFP4_DATA,
@@ -1574,13 +1574,31 @@ impl GlimmerEngine {
                 },
                 true,
             )?;
+            // DFlash-2 MLP via native Blackwell OMMA.SF.16864 W4A4 (`Nvfp4GemmN64`: 101us gu + 61us down!)
             self.push_k(
-                GlKernelId::Nvfp4W4a16GemmB16,
+                GlKernelId::QuantNvfp4,
+                [DF_BLOCK_SIZE as u32, 1, 1],
+                [256, 1, 1],
+                &PGlQuantNvfp4 {
+                    out_data: sb + scratch::ACT_NVFP4_DATA,
+                    out_scales: sb + scratch::ACT_NVFP4_SC,
+                    out_s2: sb + scratch::ACT_NVFP4_S2,
+                    x_f32: sb + scratch::DF_CONV_OUT,
+                    batch_ptr: b16_ptr,
+                    k_in: HIDDEN_SIZE as u32,
+                    x_stride: HIDDEN_SIZE as u32,
+                },
+                true,
+            )?;
+            self.push_k(
+                GlKernelId::Nvfp4GemmN64,
                 [(GATE_UP_DIM as u32).div_ceil(64), 1, 1],
                 [256, 1, 1],
-                &PGlNvfp4W4a16GemmB16 {
+                &PGlNvfp4Gemm {
                     out_f32: sb + scratch::DF_GATE_UP,
-                    x_f32: sb + scratch::DF_CONV_OUT,
+                    x_data: sb + scratch::ACT_NVFP4_DATA,
+                    x_scales: sb + scratch::ACT_NVFP4_SC,
+                    x_s2: sb + scratch::ACT_NVFP4_S2,
                     w_data: wb + dlo.w_gu_data,
                     w_scales: wb + dlo.w_gu_scale,
                     batch_ptr: b16_ptr,
@@ -1603,17 +1621,19 @@ impl GlimmerEngine {
                     gate_up_f32: sb + scratch::DF_GATE_UP,
                     batch_ptr: b16_ptr,
                     inter_size: INTERMEDIATE_SIZE as u32,
-                    write_nvfp4: 0,
+                    write_nvfp4: 1,
                 },
                 true,
             )?;
             self.push_k(
-                GlKernelId::Nvfp4W4a16GemmB16,
+                GlKernelId::Nvfp4GemmN64,
                 [(HIDDEN_SIZE as u32).div_ceil(64), 1, 1],
                 [256, 1, 1],
-                &PGlNvfp4W4a16GemmB16 {
+                &PGlNvfp4Gemm {
                     out_f32: sb + scratch::DF_SUB_OUT,
-                    x_f32: sb + scratch::DF_FFN_ACT,
+                    x_data: sb + scratch::ACT_NVFP4_DATA,
+                    x_scales: sb + scratch::ACT_NVFP4_SC,
+                    x_s2: sb + scratch::ACT_NVFP4_S2,
                     w_data: wb + dlo.w_down_data,
                     w_scales: wb + dlo.w_down_scale,
                     batch_ptr: b16_ptr,
