@@ -859,7 +859,7 @@ impl GlimmerEngine {
             self.push_k(
                 GlKernelId::PostNormAddPreNorm,
                 [max_b, 1, 1],
-                [512, 1, 1],
+                [1024, 1, 1],
                 &PGlPostNormAddPreNorm {
                     res_inout: sb + scratch::RES,
                     h_out: sb + scratch::NORM_OUT,
@@ -975,9 +975,9 @@ impl GlimmerEngine {
                         true,
                     )?;
                     self.push_k(
-                        GlKernelId::Nvfp4GemmN64,
-                        [(HIDDEN_SIZE as u32).div_ceil(64), 1, 1],
-                        [256, 1, 1],
+                        GlKernelId::Nvfp4GemmN16,
+                        [(HIDDEN_SIZE as u32).div_ceil(16), 1, 1],
+                        [128, 1, 1],
                         &PGlNvfp4Gemm {
                             out_f32: sb + scratch::DELTA,
                             x_data: sb + scratch::ACT_NVFP4_DATA,
@@ -1063,7 +1063,7 @@ impl GlimmerEngine {
             self.push_k(
                 GlKernelId::PostNormAddPreNorm,
                 [max_b, 1, 1],
-                [512, 1, 1],
+                [1024, 1, 1],
                 &PGlPostNormAddPreNorm {
                     res_inout: sb + scratch::RES,
                     h_out: sb + scratch::NORM_OUT,
@@ -1605,7 +1605,7 @@ impl GlimmerEngine {
             self.push_k(
                 GlKernelId::DfConv2PostAddNorm,
                 [DF_BLOCK_SIZE as u32, 1, 1],
-                [256, 1, 1],
+                [512, 1, 1],
                 &PGlDfConv2PostAddNorm {
                     res_inout: sb + scratch::DF_X,
                     h_out: sb + scratch::DF_XN,
@@ -1694,9 +1694,9 @@ impl GlimmerEngine {
                 true,
             )?;
             self.push_k(
-                GlKernelId::Nvfp4GemmN64,
-                [(HIDDEN_SIZE as u32).div_ceil(64), 1, 1],
-                [256, 1, 1],
+                GlKernelId::Nvfp4GemmN16,
+                [(HIDDEN_SIZE as u32).div_ceil(16), 1, 1],
+                [128, 1, 1],
                 &PGlNvfp4Gemm {
                     out_f32: sb + scratch::DF_SUB_OUT,
                     x_data: sb + scratch::ACT_NVFP4_DATA,
@@ -1720,7 +1720,7 @@ impl GlimmerEngine {
             self.push_k(
                 GlKernelId::DfConv2PostAddNorm,
                 [DF_BLOCK_SIZE as u32, 1, 1],
-                [256, 1, 1],
+                [512, 1, 1],
                 &PGlDfConv2PostAddNorm {
                     res_inout: sb + scratch::DF_X,
                     h_out: sb + scratch::DF_XN,
@@ -2029,7 +2029,7 @@ impl GlimmerEngine {
             };
             let p_postn = {
                 let s = self.begin_pdl_slice();
-                self.push_k(GlKernelId::PostNormAddPreNorm, [16, 1, 1], [512, 1, 1],
+                self.push_k(GlKernelId::PostNormAddPreNorm, [16, 1, 1], [1024, 1, 1],
                     &PGlPostNormAddPreNorm { res_inout: sb + scratch::RES, h_out: sb + scratch::NORM_OUT,
                         delta_in: sb + scratch::DELTA, w_post: wb + l0.post_attn_norm, w_pre: wb + l0.pre_ffn_norm,
                         batch_ptr: b16, out_data: sb + scratch::ACT_NVFP4_DATA, out_scales: sb + scratch::ACT_NVFP4_SC,
@@ -2057,7 +2057,7 @@ impl GlimmerEngine {
             };
             let p_dn_sk1 = {
                 let s = self.begin_pdl_slice();
-                self.push_k(GlKernelId::Nvfp4GemmN64, [(HIDDEN_SIZE as u32).div_ceil(64), 1, 1], [256, 1, 1],
+                self.push_k(GlKernelId::Nvfp4GemmN16, [(HIDDEN_SIZE as u32).div_ceil(16), 1, 1], [128, 1, 1],
                     &PGlNvfp4Gemm { out_f32: sb + scratch::DELTA, x_data: sb + scratch::ACT_NVFP4_DATA,
                         x_scales: sb + scratch::ACT_NVFP4_SC, x_s2: sb + scratch::ACT_NVFP4_S2,
                         w_data: wb + l0.w_down_data, w_scales: wb + l0.w_down_scale, batch_ptr: b16,
@@ -2120,7 +2120,7 @@ impl GlimmerEngine {
             } else { 0 };
             self.upload_single_scalars(bar0, bar1, 0, 0, 1, 1)?;
             kprintln!(
-                "[gl]   stage-profile B=16 (1L): qkv={}us attn_q={}us o={}us postn={}us | gu={}us swiglu13={}us dn={}us | lm_q2={}us dfc4={}us dfc2={}us",
+                "[gl]   stage-profile B=16 (1L): qkv={}us attn_q={}us o={}us postn={}us | gu={}us swiglu13={}us dn16={}us | lm_q2={}us dfc4={}us dfc2={}us",
                 t_qkv_n64, t_attn, t_o_sk1, t_postn, t_gu64, t_swiglu, t_dn_sk1, t_lm, t_dfc, t_dfc2
             );
             self.rt.begin_compute_batch();
