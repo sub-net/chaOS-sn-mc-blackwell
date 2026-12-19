@@ -26,7 +26,7 @@ pub const FLAG_HAS_VISION: u32 = 1 << 1;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHGLKERN";
 pub const KERNEL_VERSION: u32 = 1;
-pub const NUM_KERNELS: usize = 38;
+pub const NUM_KERNELS: usize = 39;
 
 pub const HIDDEN_SIZE: usize = 6656;
 pub const INTERMEDIATE_SIZE: usize = 19_968;
@@ -326,6 +326,7 @@ pub enum GlKernelId {
     Q2QuantX = 35,
     LmHeadScreen1Q2 = 36,
     LmHeadRescoreNvfp4 = 37,
+    Nvfp4W4a16GemmB16M16 = 38,
 }
 
 impl GlKernelId {
