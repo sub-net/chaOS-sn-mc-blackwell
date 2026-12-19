@@ -26,7 +26,7 @@ pub const FLAG_HAS_VISION: u32 = 1 << 1;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHGLKERN";
 pub const KERNEL_VERSION: u32 = 1;
-pub const NUM_KERNELS: usize = 49;
+pub const NUM_KERNELS: usize = 50;
 
 pub const HIDDEN_SIZE: usize = 6656;
 pub const INTERMEDIATE_SIZE: usize = 19_968;
@@ -337,6 +337,7 @@ pub enum GlKernelId {
     VisMha = 46,
     VisW4a16Gemm = 47,
     VisPostOps = 48,
+    MbVerGqa = 49,
 }
 
 impl GlKernelId {
@@ -388,6 +389,8 @@ pub mod scratch {
     pub const SCALAR_SLOT_SEED: u64 = SCALARS + 320;   // u64[16] (320..448)
     pub const SCALAR_DRAFT_IDS: u64 = SCALARS + 448;   // u32[16] (448..512: [anchor, d0..d14])
     pub const SCALAR_TOK_IDS: u64 = SCALARS + 512;     // u32[512] (512..2560: input token IDs for GPU lookup)
+    pub const SCALAR_MB_VER_SLOTS: u64 = SCALARS + 2560; // u32[64] (2560..2816: per-token active slot ID for MB DFlash-2 verify)
+    pub const SCALAR_MB_VER_POS: u64 = SCALARS + 2816;   // u32[64] (2816..3072: per-token KV position for MB DFlash-2 verify)
 
     // Target activation buffers (all sized for B <= 512, 64 KiB aligned)
     pub const EMBED_BF16: u64 = 0x0001_0000;           // 6.50 MiB  [512, 6656] BF16 (host upload)
@@ -906,6 +909,8 @@ pub struct PGlDfQkRopeRing {
     pub k_norm_w: u64,
     pub pos_ptr: u64,
     pub batch_ptr: u64,
+    pub active_slot_ptr: u64,
+    pub ring_slot_stride: u64,
     pub commit_only: u32,
     pub qkv_stride: u32,
     pub rope_inv_step: f32,
@@ -921,6 +926,8 @@ pub struct PGlDfWindowGqa {
     pub v_blk: u64,
     pub ring_layer: u64,
     pub ctx_len_ptr: u64,
+    pub active_slot_ptr: u64,
+    pub ring_slot_stride: u64,
     pub block_size: u32,
     pub _pad: u32,
 }
@@ -1214,6 +1221,26 @@ pub struct PGlVisPostOps {
     pub _pad: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PGlMbVerGqa {
+    pub attn_out: u64,
+    pub q_rot: u64,
+    pub kv_cache_layer: u64,
+    pub qkvg_in: u64,
+    pub slot_pos_ptr: u64,
+    pub batch_ptr: u64,
+    pub slot_ids_ptr: u64,
+    pub slot_kv_stride: u64,
+    pub out_data: u64,
+    pub out_scales: u64,
+    pub out_s2: u64,
+    pub is_swa: u32,
+    pub swa_window: u32,
+    pub attn_scale: f32,
+    pub _pad: u32,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1255,5 +1282,8 @@ mod tests {
         assert!(size_of::<PGlVisMha>() <= 128);
         assert!(size_of::<PGlVisW4a16Gemm>() <= 128);
         assert!(size_of::<PGlVisPostOps>() <= 128);
+        assert!(size_of::<PGlDfQkRopeRing>() <= 128);
+        assert!(size_of::<PGlDfWindowGqa>() <= 128);
+        assert!(size_of::<PGlMbVerGqa>() <= 128);
     }
 }

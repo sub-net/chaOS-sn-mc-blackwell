@@ -638,6 +638,19 @@ impl ActiveEngine {
         }
     }
 
+    pub fn step_gl_mb_df16(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        lane_slots: &[u32],
+        anchors: &[u32],
+    ) -> Result<([u8; 4], [u32; 64], u64), ExecError> {
+        match self {
+            Self::Glimmer(e) => e.step_gl_mb_df16(bar0, bar1, lane_slots, anchors),
+            Self::Qwen4(_) | Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
     pub fn step_nc_mb_spec4(
         &mut self,
         bar0: &MmioRegion,

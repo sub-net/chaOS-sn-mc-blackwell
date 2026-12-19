@@ -1437,6 +1437,35 @@ impl Scheduler {
             lanes.push((aj.slot_id, aj.prev2, aj.prev1, last_tok));
         }
 
+        // Meta Muse-Glimmer multi-slot DFlash-2 (`block_size=16`, `1 <= L <= 4`, slots 0..3):
+        // Batches 52L target verification across `B = L*16 <= 64` tokens in ONE `Nvfp4GemmPf` pass
+        // (and keeps a lone surviving slot `1..3` at full single-submit DFlash-2 speed!).
+        let can_mb_gl_df16 = self.model.engine_kind() == inference::ipc::EngineKind::Glimmer
+            && self.spec_draft_len > 0
+            && (1..=4).contains(&selected.len())
+            && selected.iter().all(|&idx| {
+                let aj = &self.active[idx];
+                let rem = aj.job.max_tokens.saturating_sub(aj.comp_tokens) as usize;
+                let cur_len = aj.job.prompt_tokens.len() + (aj.comp_tokens as usize);
+                let head = aj.slot_max_seq.saturating_sub(cur_len + 1);
+                aj.slot_id < 4 && rem >= 1 && head >= 16
+            });
+        if can_mb_gl_df16 {
+            if let Ok((lane_results, dt_ns)) = self.client.step_gl_mb_df16(&lanes) {
+                let per_lane_ns = dt_ns / (selected.len() as u64).max(1);
+                let mut outcomes = vec![None; self.active.len()];
+                for (bi, &idx) in selected.iter().enumerate() {
+                    let (ref toks, np2, np1) = lane_results[bi];
+                    let anchor_tok = lanes[bi].3;
+                    outcomes[idx] = self.active[idx].apply_spec_tokens(
+                        anchor_tok, toks, np2, np1, per_lane_ns, self.host_draft_enabled,
+                    );
+                }
+                self.finish_and_retain(&outcomes);
+                return;
+            }
+        }
+
         // NemoChonk multi-slot depth-4 MTP speculative decoding (`L == 2`, slots 0..1:
         // live silicon Pareto sweet spot — +30% per-stream at B=2, while B=3..8 use mb3..mb8!).
         let can_mb_nc_spec = self.model.engine_kind() == inference::ipc::EngineKind::NemoChonk

@@ -30,7 +30,8 @@ use inference::glimmer::{
     PGlDfInitBlock, PGlDfPairScores, PGlDfQkRopeRing, PGlDfSelectWalk, PGlDfTop16Stage1,
     PGlDfTop16Stage2, PGlDfWindowGqa, PGlEmbedLookupNvfp4, PGlGqaDecodeSplitk, PGlGqaPrefill,
     PGlGqaReduceGate, PGlKvCopy, PGlLmHeadRescoreNvfp4, PGlLmHeadSample1, PGlLmHeadSample2,
-    PGlLmHeadScreen1Q2, PGlMbGqaDecode, PGlMbLmHeadSample1, PGlMbQkNormRopeCache, PGlNvfp4Gemm,
+    PGlLmHeadScreen1Q2, PGlMbGqaDecode, PGlMbLmHeadSample1, PGlMbQkNormRopeCache, PGlMbVerGqa,
+    PGlNvfp4Gemm,
     PGlNvfp4Matvec, PGlNvfp4W4a16GemmB16, PGlPostNormAddPreNorm, PGlQ2QuantX, PGlQkNormRopeCache,
     PGlQuantNvfp4, PGlQuantNvfp4ToQ2, PGlRmsNorm, PGlSwigluQuantNvfp4, PGlTapCopy, PGlVisBf16Gemm,
     PGlVisInitMeta, PGlVisLayerNormQuant, PGlVisMha, PGlVisMxfp8Gemm, PGlVisPosLnPrePerm,
@@ -44,6 +45,7 @@ const DEFAULT_GL_MAX_SEQ_32G: u32 = 131_072;
 const DEFAULT_GL_MAX_SEQ_96G: u32 = 262_144;
 const MAX_GL_MAX_SEQ: u32 = 1_048_576;
 const MAX_GL_PREFIX_SLOTS: usize = 16;
+const GL_MB_DF16_MAX_LANES: usize = 4;
 const GQA_SPLITS_DECODE: u32 = 16;
 
 /// `ln(500_000.0) / 128.0` for NeoX RoPE inv_freq (`exp(-2 * half * rope_inv_step)`).
@@ -107,6 +109,7 @@ impl Default for GlActiveSlot {
 enum BodyKind {
     Decode1,
     Verify16,
+    MbVerify16,
     Prefill,
     MultiBatch,
 }
@@ -151,6 +154,10 @@ pub struct GlimmerEngine {
     g_df_commit_b16: GraphSlice,
     g_df_commit_pf: GraphSlice,
     g_df16_spec: GraphSlice,
+    g_df16_draft_only: GraphSlice,
+    g_mb_verify16: GraphSlice,
+    g_df16_tail_commit: GraphSlice,
+    g_mb_lane_copy: [GraphSlice; 3],
     g_vis_encode: GraphSlice,
     // PDL recording state
     pdl_active: bool,
@@ -255,6 +262,10 @@ impl GlimmerEngine {
             g_df_commit_b16: GraphSlice::default(),
             g_df_commit_pf: GraphSlice::default(),
             g_df16_spec: GraphSlice::default(),
+            g_df16_draft_only: GraphSlice::default(),
+            g_mb_verify16: GraphSlice::default(),
+            g_df16_tail_commit: GraphSlice::default(),
+            g_mb_lane_copy: [GraphSlice::default(); 3],
             g_vis_encode: GraphSlice::default(),
             pdl_active: false,
             pdl_prev_slot: None,
@@ -365,10 +376,14 @@ impl GlimmerEngine {
         self.global_slot_bytes = (NUM_GLOBAL_LAYERS as u64) * self.global_layer_bytes;
         let per_slot_kv_bytes = SWA_SLOT_KV_BYTES + self.global_slot_bytes;
 
-        // Allocate DFlash-2 FP8 ring for slot 0 (~20.6 MiB)
+        // Allocate DFlash-2 FP8 rings for all active slots (up to 4 on 32G = 82.5 MiB, 8 on 96G = 165 MiB)
+        let target_active = if free_before >= 48 * (1u64 << 30) { 8usize } else { 4usize };
         if self.df_enabled {
-            let (_df_pa, df_va) =
-                self.rt.alloc_vram_mapped_deferred(bar0, DF_RING_SLOT_BYTES, 2 * 1024 * 1024)?;
+            let (_df_pa, df_va) = self.rt.alloc_vram_mapped_deferred(
+                bar0,
+                (target_active as u64) * DF_RING_SLOT_BYTES,
+                2 * 1024 * 1024,
+            )?;
             self.df_ring_va = df_va;
         }
 
@@ -404,7 +419,6 @@ impl GlimmerEngine {
         let reserve = 384 * 1024 * 1024u64;
         let usable = free_now.saturating_sub(reserve);
 
-        let target_active = if free_before >= 48 * (1u64 << 30) { 8usize } else { 4usize };
         let max_active_fit = (usable / per_slot_kv_bytes).max(1) as usize;
         let num_active = target_active.min(max_active_fit).min(GL_MAX_ACTIVE_SLOTS);
         self.num_active_slots = num_active;
@@ -614,7 +628,7 @@ impl GlimmerEngine {
                         true,
                     )?;
                 }
-                BodyKind::Prefill => {
+                BodyKind::Prefill | BodyKind::MbVerify16 => {
                     self.push_k(
                         GlKernelId::Nvfp4GemmPf,
                         [(QKVG_DIM as u32).div_ceil(128), max_b.div_ceil(128), 1],
@@ -728,6 +742,50 @@ impl GlimmerEngine {
                             pos_ptr,
                             batch_ptr,
                             active_slot_ptr: sb + scratch::SCALAR_ACTIVE_SLOT,
+                            slot_kv_stride,
+                            out_data: sb + scratch::ACT_NVFP4_DATA,
+                            out_scales: sb + scratch::ACT_NVFP4_SC,
+                            out_s2: sb + scratch::ACT_NVFP4_S2,
+                            is_swa,
+                            swa_window: SWA_WINDOW as u32,
+                            attn_scale: QK_ATTN_SCALE,
+                            _pad: 0,
+                        },
+                        true,
+                    )?;
+                }
+                BodyKind::MbVerify16 => {
+                    self.push_k(
+                        GlKernelId::MbQkNormRopeCache,
+                        [34, max_b, 1],
+                        [128, 1, 1],
+                        &PGlMbQkNormRopeCache {
+                            q_rot_out: sb + scratch::Q_ROT,
+                            kv_cache_layer: kv_va,
+                            qkvg_in: sb + scratch::QKVG_OUT,
+                            slot_ids_ptr: sb + scratch::SCALAR_MB_VER_SLOTS,
+                            slot_pos_ptr: sb + scratch::SCALAR_MB_VER_POS,
+                            batch_ptr,
+                            slot_kv_stride,
+                            is_swa,
+                            swa_window: SWA_WINDOW as u32,
+                            rope_inv_step: ROPE_INV_STEP_500K,
+                            eps: RMS_NORM_EPS,
+                        },
+                        true,
+                    )?;
+                    self.push_k(
+                        GlKernelId::MbVerGqa,
+                        [KV_HEADS as u32, max_b, 1],
+                        [256, 1, 1],
+                        &PGlMbVerGqa {
+                            attn_out: sb + scratch::ATTN_OUT,
+                            q_rot: sb + scratch::Q_ROT,
+                            kv_cache_layer: kv_va,
+                            qkvg_in: sb + scratch::QKVG_OUT,
+                            slot_pos_ptr: sb + scratch::SCALAR_MB_VER_POS,
+                            batch_ptr,
+                            slot_ids_ptr: sb + scratch::SCALAR_MB_VER_SLOTS,
                             slot_kv_stride,
                             out_data: sb + scratch::ACT_NVFP4_DATA,
                             out_scales: sb + scratch::ACT_NVFP4_SC,
@@ -862,7 +920,7 @@ impl GlimmerEngine {
                         true,
                     )?;
                 }
-                BodyKind::Prefill => {
+                BodyKind::Prefill | BodyKind::MbVerify16 => {
                     // ACT_NVFP4_* fused directly inside GqaPrefill epilogue!
                     self.push_k(
                         GlKernelId::Nvfp4GemmPf,
@@ -1027,7 +1085,7 @@ impl GlimmerEngine {
                         true,
                     )?;
                 }
-                BodyKind::Prefill => {
+                BodyKind::Prefill | BodyKind::MbVerify16 => {
                     self.push_k(
                         GlKernelId::Nvfp4GemmPf,
                         [(GATE_UP_DIM as u32).div_ceil(128), max_b.div_ceil(128), 1],
@@ -1469,6 +1527,8 @@ impl GlimmerEngine {
                     k_norm_w: wb + dlo.k_norm,
                     pos_ptr,
                     batch_ptr,
+                    active_slot_ptr: sb + scratch::SCALAR_ACTIVE_SLOT,
+                    ring_slot_stride: DF_RING_SLOT_BYTES,
                     commit_only: 1,
                     qkv_stride: kv_out,
                     rope_inv_step: ROPE_INV_STEP_500K,
@@ -1480,14 +1540,13 @@ impl GlimmerEngine {
         Ok(())
     }
 
-    /// Record the full single-submit DFlash-2 (`block_size=16`) draft + target verify + accept + ring commit graph!
-    fn record_df16_spec_graph(&mut self, hdr: &GlimmerHeader) -> Result<GraphSlice, ExecError> {
+    /// Record the 5-layer DFlash-2 draft + Q2 top-16 + CandidateSelector walk (`SCALAR_DRAFT_IDS[0..16]`).
+    fn record_df16_draft_ops(&mut self, hdr: &GlimmerHeader) -> Result<(), ExecError> {
         let wb = self.weights_va;
         let sb = self.scratch_va;
         let dfh = &hdr.dflash2;
         let b16_ptr = sb + scratch::SCALAR_DF_BATCH_16;
         let pos_ptr = sb + scratch::SCALAR_POS;
-        let start = self.begin_pdl_slice();
 
         // 1. Initialize DF_X[0..15] from raw un-normed GPU NVFP4 embed_tokens
         self.push_k(
@@ -1595,6 +1654,8 @@ impl GlimmerEngine {
                     k_norm_w: wb + dlo.k_norm,
                     pos_ptr,
                     batch_ptr: b16_ptr,
+                    active_slot_ptr: sb + scratch::SCALAR_ACTIVE_SLOT,
+                    ring_slot_stride: DF_RING_SLOT_BYTES,
                     commit_only: 0,
                     qkv_stride: DF_QKV_DIM as u32,
                     rope_inv_step: ROPE_INV_STEP_500K,
@@ -1613,6 +1674,8 @@ impl GlimmerEngine {
                     v_blk: sb + scratch::DF_V_BLK,
                     ring_layer: ring_va,
                     ctx_len_ptr: sb + scratch::SCALAR_DF_CTX_LEN,
+                    active_slot_ptr: sb + scratch::SCALAR_ACTIVE_SLOT,
+                    ring_slot_stride: DF_RING_SLOT_BYTES,
                     block_size: DF_BLOCK_SIZE as u32,
                     _pad: 0,
                 },
@@ -1927,29 +1990,14 @@ impl GlimmerEngine {
             },
             true,
         )?;
+        Ok(())
+    }
 
-        // 4. Target B=16 verification directly from on-GPU SCALAR_DRAFT_IDS[0..15] (normed embeddings!)
-        self.push_k(
-            GlKernelId::EmbedLookupNvfp4,
-            [DF_BLOCK_SIZE as u32, 1, 1],
-            [256, 1, 1],
-            &PGlEmbedLookupNvfp4 {
-                out_f32: sb + scratch::RES,
-                tok_ids: sb + scratch::SCALAR_DRAFT_IDS,
-                w_data: wb + hdr.embed_data_off,
-                w_scales: wb + hdr.embed_scale_off,
-                batch_ptr: b16_ptr,
-                w_s2: hdr.embed_s2,
-                apply_norm: 1,
-                hidden_size: HIDDEN_SIZE as u32,
-                vocab_size: VOCAB_SIZE as u32,
-            },
-            true,
-        )?;
-        self.record_target_layers(hdr, BodyKind::Verify16, DF_BLOCK_SIZE as u32, b16_ptr, pos_ptr, true)?;
+    /// Record the post-verify LM-head sampling (16 tokens at NORM_OUT[0..16]) + on-GPU accept + DFlash-2 ring commit.
+    fn record_df16_tail_ops(&mut self, hdr: &GlimmerHeader) -> Result<(), ExecError> {
+        let sb = self.scratch_va;
+        let b16_ptr = sb + scratch::SCALAR_DF_BATCH_16;
         self.record_lm_head_sample(hdr, b16_ptr, DF_BLOCK_SIZE as u32, false)?;
-
-        // 5. On-GPU accept check + chained DFlash-2 KV ring commit for accepted tokens!
         self.push_k(
             GlKernelId::DfCheckAccept,
             [1, 1, 1],
@@ -1974,8 +2022,118 @@ impl GlimmerEngine {
             sb + scratch::SCALAR_DF_COMMIT_POS,
             DF_BLOCK_SIZE as u32,
             false,
-        )?;
+        )
+    }
 
+    /// Record the full single-submit DFlash-2 (`block_size=16`) draft + target verify + accept + ring commit graph!
+    fn record_df16_spec_graph(&mut self, hdr: &GlimmerHeader) -> Result<GraphSlice, ExecError> {
+        let wb = self.weights_va;
+        let sb = self.scratch_va;
+        let b16_ptr = sb + scratch::SCALAR_DF_BATCH_16;
+        let pos_ptr = sb + scratch::SCALAR_POS;
+        let start = self.begin_pdl_slice();
+
+        self.record_df16_draft_ops(hdr)?;
+
+        // 4. Target B=16 verification directly from on-GPU SCALAR_DRAFT_IDS[0..15] (normed embeddings!)
+        self.push_k(
+            GlKernelId::EmbedLookupNvfp4,
+            [DF_BLOCK_SIZE as u32, 1, 1],
+            [256, 1, 1],
+            &PGlEmbedLookupNvfp4 {
+                out_f32: sb + scratch::RES,
+                tok_ids: sb + scratch::SCALAR_DRAFT_IDS,
+                w_data: wb + hdr.embed_data_off,
+                w_scales: wb + hdr.embed_scale_off,
+                batch_ptr: b16_ptr,
+                w_s2: hdr.embed_s2,
+                apply_norm: 1,
+                hidden_size: HIDDEN_SIZE as u32,
+                vocab_size: VOCAB_SIZE as u32,
+            },
+            true,
+        )?;
+        self.record_target_layers(hdr, BodyKind::Verify16, DF_BLOCK_SIZE as u32, b16_ptr, pos_ptr, true)?;
+        self.record_df16_tail_ops(hdr)?;
+
+        self.end_pdl_slice(start)
+    }
+
+    /// Standalone 5-layer DFlash-2 draft graph (used per lane before batched 52L multi-slot verify).
+    fn record_df16_draft_graph(&mut self, hdr: &GlimmerHeader) -> Result<GraphSlice, ExecError> {
+        let start = self.begin_pdl_slice();
+        self.record_df16_draft_ops(hdr)?;
+        self.end_pdl_slice(start)
+    }
+
+    /// Batched 52-layer target verification across `B = L*16 <= 64` tokens (`L = 2..4` concurrent slots).
+    /// Reads the 15.4 GiB NVFP4 backbone ONCE via `Nvfp4GemmPf` (`BM=128, BN=128`) and routes per-token
+    /// attention through `MbQkNormRopeCache` + `MbVerGqa`.
+    fn record_mb_verify16_graph(&mut self, hdr: &GlimmerHeader) -> Result<GraphSlice, ExecError> {
+        let wb = self.weights_va;
+        let sb = self.scratch_va;
+        let b_ptr = sb + scratch::SCALAR_BATCH;
+        let pos_ptr = sb + scratch::SCALAR_POS;
+        let max_b = (GL_MB_DF16_MAX_LANES * DF_BLOCK_SIZE) as u32; // 64
+        let start = self.begin_pdl_slice();
+        self.push_k(
+            GlKernelId::EmbedLookupNvfp4,
+            [max_b, 1, 1],
+            [256, 1, 1],
+            &PGlEmbedLookupNvfp4 {
+                out_f32: sb + scratch::RES,
+                tok_ids: sb + scratch::SCALAR_TOK_IDS,
+                w_data: wb + hdr.embed_data_off,
+                w_scales: wb + hdr.embed_scale_off,
+                batch_ptr: b_ptr,
+                w_s2: hdr.embed_s2,
+                apply_norm: 1,
+                hidden_size: HIDDEN_SIZE as u32,
+                vocab_size: VOCAB_SIZE as u32,
+            },
+            true,
+        )?;
+        self.record_target_layers(hdr, BodyKind::MbVerify16, max_b, b_ptr, pos_ptr, true)?;
+        self.end_pdl_slice(start)
+    }
+
+    /// Standalone post-verify tail graph: LM-head sampling + DfCheckAccept + DFlash-2 ring commit on `NORM_OUT[0..16]` & `DF_TAPS[0..16]`.
+    fn record_df16_tail_commit_graph(&mut self, hdr: &GlimmerHeader) -> Result<GraphSlice, ExecError> {
+        let start = self.begin_pdl_slice();
+        self.record_df16_tail_ops(hdr)?;
+        self.end_pdl_slice(start)
+    }
+
+    /// GPU-to-GPU copy of lane `lane_idx` (`1..=3`) slices of `NORM_OUT` (416 KiB) and `DF_TAPS` (2.03 MiB) to offset 0.
+    fn record_mb_lane_copy_graph(&mut self, lane_idx: usize) -> Result<GraphSlice, ExecError> {
+        let sb = self.scratch_va;
+        let norm_u32 = (DF_BLOCK_SIZE * HIDDEN_SIZE) as u64;
+        let norm_bytes = norm_u32 * 4;
+        let taps_u32 = (DF_BLOCK_SIZE * 5 * HIDDEN_SIZE) as u64;
+        let taps_bytes = taps_u32 * 4;
+        let start = self.begin_pdl_slice();
+        self.push_k(
+            GlKernelId::KvCopy,
+            [(norm_u32.div_ceil(1024) as u32).min(1024), 1, 1],
+            [256, 1, 1],
+            &PGlKvCopy {
+                dst: sb + scratch::NORM_OUT,
+                src: sb + scratch::NORM_OUT + (lane_idx as u64) * norm_bytes,
+                num_u32: norm_u32,
+            },
+            false,
+        )?;
+        self.push_k(
+            GlKernelId::KvCopy,
+            [(taps_u32.div_ceil(1024) as u32).min(1024), 1, 1],
+            [256, 1, 1],
+            &PGlKvCopy {
+                dst: sb + scratch::DF_TAPS,
+                src: sb + scratch::DF_TAPS + (lane_idx as u64) * taps_bytes,
+                num_u32: taps_u32,
+            },
+            false,
+        )?;
         self.end_pdl_slice(start)
     }
 
@@ -2326,6 +2484,12 @@ impl GlimmerEngine {
             self.g_df_commit_pf = self.end_pdl_slice(s2)?;
 
             self.g_df16_spec = self.record_df16_spec_graph(hdr)?;
+            self.g_df16_draft_only = self.record_df16_draft_graph(hdr)?;
+            self.g_mb_verify16 = self.record_mb_verify16_graph(hdr)?;
+            self.g_df16_tail_commit = self.record_df16_tail_commit_graph(hdr)?;
+            for li in 1..GL_MB_DF16_MAX_LANES {
+                self.g_mb_lane_copy[li - 1] = self.record_mb_lane_copy_graph(li)?;
+            }
         }
 
         // 7. Optional Ring-0 Muse-Glimmer 50-layer ViT encode graph
@@ -2475,11 +2639,11 @@ impl GlimmerEngine {
                 true,
             )?;
 
-            // 2b. Fused Q|K|V MXFP8 GEMM + bias -> S_QKV [N, 4608]
+            // 2b. Fused Q|K|V MXFP8 GEMM + bias -> S_QKV [N, 4608] (8-warp BM=64 BN=64 + L2 swizzle)
             self.push_k(
                 GlKernelId::VisMxfp8Gemm,
-                [(3 * gl_vis::HIDDEN as u32).div_ceil(64), np.div_ceil(32), 1],
-                [128, 1, 1],
+                [(3 * gl_vis::HIDDEN as u32).div_ceil(64), np.div_ceil(64), 1],
+                [256, 1, 1],
                 &PGlVisMxfp8Gemm {
                     out: s + gl_vis::S_QKV,
                     x_data: s + gl_vis::S_ACT_FP8,
@@ -2540,8 +2704,8 @@ impl GlimmerEngine {
             )?;
             self.push_k(
                 GlKernelId::VisMxfp8Gemm,
-                [(gl_vis::HIDDEN as u32).div_ceil(64), np.div_ceil(32), 1],
-                [128, 1, 1],
+                [(gl_vis::HIDDEN as u32).div_ceil(64), np.div_ceil(64), 1],
+                [256, 1, 1],
                 &PGlVisMxfp8Gemm {
                     out: s + gl_vis::S_X,
                     x_data: s + gl_vis::S_ACT_FP8,
@@ -2576,8 +2740,8 @@ impl GlimmerEngine {
             )?;
             self.push_k(
                 GlKernelId::VisW4a16Gemm,
-                [(gl_vis::INTER as u32).div_ceil(64), np.div_ceil(32), 1],
-                [128, 1, 1],
+                [(gl_vis::INTER as u32).div_ceil(64), np.div_ceil(64), 1],
+                [256, 1, 1],
                 &PGlVisW4a16Gemm {
                     out: s + gl_vis::S_FFN_MID,
                     x: s + gl_vis::S_X_ALT,
@@ -2609,8 +2773,8 @@ impl GlimmerEngine {
             )?;
             self.push_k(
                 GlKernelId::VisMxfp8Gemm,
-                [(gl_vis::HIDDEN as u32).div_ceil(64), np.div_ceil(32), 1],
-                [128, 1, 1],
+                [(gl_vis::HIDDEN as u32).div_ceil(64), np.div_ceil(64), 1],
+                [256, 1, 1],
                 &PGlVisMxfp8Gemm {
                     out: s + gl_vis::S_X,
                     x_data: s + gl_vis::S_ACT_FP8,
@@ -2800,12 +2964,19 @@ impl GlimmerEngine {
         &mut self,
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
+        sid: usize,
         commit_pos: u32,
         commit_b: u32,
     ) -> Result<u64, ExecError> {
         if !self.df_enabled || commit_b == 0 {
             return Ok(0);
         }
+        self.rt.upload_vram_dma(
+            bar0,
+            bar1,
+            self.scratch_va + scratch::SCALAR_ACTIVE_SLOT,
+            &(sid as u32).to_le_bytes(),
+        )?;
         let mut buf = [0u8; 8];
         buf[0..4].copy_from_slice(&commit_b.to_le_bytes());
         buf[4..8].copy_from_slice(&commit_pos.to_le_bytes());
@@ -2821,13 +2992,15 @@ impl GlimmerEngine {
             self.g_df_commit_pf
         };
         let dt = self.rt.submit_slices_and_wait(bar0, bar1, &[g], 2_000_000_000)?;
-        let new_ctx = commit_pos + commit_b;
-        self.rt.upload_vram_dma(
-            bar0,
-            bar1,
-            self.scratch_va + scratch::SCALAR_DF_CTX_LEN,
-            &new_ctx.to_le_bytes(),
-        )?;
+        if sid == 0 {
+            let new_ctx = commit_pos + commit_b;
+            self.rt.upload_vram_dma(
+                bar0,
+                bar1,
+                self.scratch_va + scratch::SCALAR_DF_CTX_LEN,
+                &new_ctx.to_le_bytes(),
+            )?;
+        }
         Ok(dt)
     }
 
@@ -2922,9 +3095,9 @@ impl GlimmerEngine {
         self.active_slots[sid].pos = pos + token_count;
         self.active_slots[sid].rng_seed = self.active_slots[sid].rng_seed.wrapping_add(1);
 
-        if sid == 0 && self.df_enabled {
-            dt += self.run_df_commit(bar0, bar1, pos, token_count)?;
-            self.active_slots[0].df_synced = true;
+        if self.df_enabled {
+            dt += self.run_df_commit(bar0, bar1, sid, pos, token_count)?;
+            self.active_slots[sid].df_synced = true;
         }
 
         let tok = if want_sample {
@@ -2985,57 +3158,245 @@ impl GlimmerEngine {
             .rt
             .submit_slices_and_wait(bar0, bar1, &[self.g_prefill_nosample], 3_000_000_000)?;
         self.active_slots[sid].pos = pos + tok_count;
-        if sid == 0 && self.df_enabled && !skip_df_commit {
-            dt += self.run_df_commit(bar0, bar1, pos, tok_count)?;
-            self.active_slots[0].df_synced = true;
+        if self.df_enabled && !skip_df_commit {
+            dt += self.run_df_commit(bar0, bar1, sid, pos, tok_count)?;
+            self.active_slots[sid].df_synced = true;
         }
         Ok(dt)
     }
 
     /// Single-RPC, single-GPU-submit fused DFlash-2 (`block_size=16`) draft + target verify +
-    /// accept + chained KV ring commit on slot 0. Zero host embedding lookups!
-    pub fn step_gl_df16(
+    /// accept + chained KV ring commit on any active slot `sid`. Zero host embedding lookups!
+    pub fn step_gl_df16_slot(
         &mut self,
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
+        slot_id: u32,
         anchor_tok: u32,
     ) -> Result<(u32, [u32; 16], u64), ExecError> {
-        if !self.df_enabled {
+        let sid = slot_id as usize;
+        if !self.df_enabled || sid >= self.num_active_slots || !self.active_slots[sid].df_synced {
             return Err(ExecError::MissingStaticInfo);
         }
-        let pos = self.active_slots[0].pos;
+        let pos = self.active_slots[sid].pos;
         if pos + (DF_BLOCK_SIZE as u32) > self.max_seq_len {
             return Err(ExecError::MissingStaticInfo);
         }
-        let s0 = self.active_slots[0];
+        let s = self.active_slots[sid];
         let mut buf = [0u8; 108];
         buf[0..4].copy_from_slice(&pos.to_le_bytes());
         buf[4..8].copy_from_slice(&(DF_BLOCK_SIZE as u32).to_le_bytes());
-        buf[8..12].copy_from_slice(&s0.inv_temp.to_le_bytes());
-        buf[16..24].copy_from_slice(&s0.rng_seed.to_le_bytes());
+        buf[8..12].copy_from_slice(&s.inv_temp.to_le_bytes());
+        buf[16..24].copy_from_slice(&s.rng_seed.to_le_bytes());
         buf[88..92].copy_from_slice(&(DF_BLOCK_SIZE as u32).to_le_bytes()); // SCALAR_SAMPLE_CNT
-        buf[92..96].copy_from_slice(&0u32.to_le_bytes()); // SCALAR_ACTIVE_SLOT
+        buf[92..96].copy_from_slice(&(sid as u32).to_le_bytes()); // SCALAR_ACTIVE_SLOT
         buf[96..100].copy_from_slice(&pos.to_le_bytes()); // SCALAR_DF_CTX_LEN
         buf[104..108].copy_from_slice(&anchor_tok.to_le_bytes()); // SCALAR_DF_ANCHOR
         self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &buf)?;
 
         let dt = self.rt.submit_slices_and_wait(bar0, bar1, &[self.g_df16_spec], 3_000_000_000)?;
 
-        let mut res = [0u8; 104];
+        let mut res = [0u8; 80];
         self.rt.download_vram_dma(
             bar0,
             bar1,
             self.scratch_va + scratch::SCALAR_OUT_TOK,
-            &mut res[..80],
+            &mut res,
         )?;
         let mut out_toks = [0u32; 16];
         for i in 0..16 {
             out_toks[i] = u32::from_le_bytes(res[i * 4..i * 4 + 4].try_into().unwrap());
         }
         let accept = u32::from_le_bytes(res[76..80].try_into().unwrap()).clamp(1, 16);
-        self.active_slots[0].pos = pos + accept;
-        self.active_slots[0].rng_seed = self.active_slots[0].rng_seed.wrapping_add(16);
+        self.active_slots[sid].pos = pos + accept;
+        self.active_slots[sid].rng_seed = self.active_slots[sid].rng_seed.wrapping_add(16);
         Ok((accept, out_toks, dt))
+    }
+
+    /// Single-RPC, single-GPU-submit fused DFlash-2 (`block_size=16`) on slot 0.
+    pub fn step_gl_df16(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        anchor_tok: u32,
+    ) -> Result<(u32, [u32; 16], u64), ExecError> {
+        self.step_gl_df16_slot(bar0, bar1, 0, anchor_tok)
+    }
+
+    /// Multi-Batch DFlash-2 speculative decode (`1 <= L <= 4` concurrent slots in 1 RPC):
+    /// - `L == 1`: single-submit fused `g_df16_spec` on `lane_slots[0]`.
+    /// - `L == 2..=4`: per-lane 5L draft -> single batched 52L `Nvfp4GemmPf` verify (`B = L*16 <= 64`,
+    ///   reading the 15.4 GiB backbone ONCE across all users!) -> per-lane Q2 LM-head + accept + ring commit.
+    pub fn step_gl_mb_df16(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        lane_slots: &[u32],
+        anchors: &[u32],
+    ) -> Result<([u8; 4], [u32; 64], u64), ExecError> {
+        let l_cnt = lane_slots.len();
+        if !self.df_enabled || l_cnt == 0 || l_cnt > GL_MB_DF16_MAX_LANES || anchors.len() < l_cnt {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        if l_cnt == 1 {
+            let (acc, toks, dt) = self.step_gl_df16_slot(bar0, bar1, lane_slots[0], anchors[0])?;
+            let mut accepts = [0u8; 4];
+            let mut out = [0u32; 64];
+            accepts[0] = acc as u8;
+            out[0..16].copy_from_slice(&toks);
+            return Ok((accepts, out, dt));
+        }
+
+        let mut sids = [0usize; GL_MB_DF16_MAX_LANES];
+        let mut positions = [0u32; GL_MB_DF16_MAX_LANES];
+        for li in 0..l_cnt {
+            let sid = lane_slots[li] as usize;
+            if sid >= self.num_active_slots || !self.active_slots[sid].df_synced {
+                return Err(ExecError::MissingStaticInfo);
+            }
+            let pos = self.active_slots[sid].pos;
+            if pos + (DF_BLOCK_SIZE as u32) > self.max_seq_len {
+                return Err(ExecError::MissingStaticInfo);
+            }
+            sids[li] = sid;
+            positions[li] = pos;
+        }
+
+        let mut total_dt = 0u64;
+        let mut lane_drafts = [[0u32; DF_BLOCK_SIZE]; GL_MB_DF16_MAX_LANES];
+
+        // Phase 1: Per-lane 5-layer DFlash-2 draft (~1.6 ms/lane) -> download 16 draft IDs per lane
+        for li in 0..l_cnt {
+            let sid = sids[li];
+            let pos = positions[li];
+            let mut buf = [0u8; 108];
+            buf[0..4].copy_from_slice(&pos.to_le_bytes());
+            buf[4..8].copy_from_slice(&(DF_BLOCK_SIZE as u32).to_le_bytes());
+            buf[92..96].copy_from_slice(&(sid as u32).to_le_bytes());
+            buf[96..100].copy_from_slice(&pos.to_le_bytes());
+            buf[104..108].copy_from_slice(&anchors[li].to_le_bytes());
+            self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &buf)?;
+            total_dt += self.rt.submit_slices_and_wait(
+                bar0,
+                bar1,
+                &[self.g_df16_draft_only],
+                2_000_000_000,
+            )?;
+            let mut raw = [0u8; DF_BLOCK_SIZE * 4];
+            self.rt.download_vram_dma(
+                bar0,
+                bar1,
+                self.scratch_va + scratch::SCALAR_DRAFT_IDS,
+                &mut raw,
+            )?;
+            for k in 0..DF_BLOCK_SIZE {
+                lane_drafts[li][k] = u32::from_le_bytes(raw[k * 4..k * 4 + 4].try_into().unwrap());
+            }
+        }
+
+        // Phase 2: Single batched 52-layer target verification across B = L*16 <= 64 tokens!
+        let total_b = (l_cnt * DF_BLOCK_SIZE) as u32;
+        self.rt.upload_vram_dma(
+            bar0,
+            bar1,
+            self.scratch_va + scratch::SCALAR_BATCH,
+            &total_b.to_le_bytes(),
+        )?;
+        let mut tok_buf = [0u8; GL_MB_DF16_MAX_LANES * DF_BLOCK_SIZE * 4];
+        let mut mb_meta = [0u8; 512]; // SCALAR_MB_VER_SLOTS (256 B) + SCALAR_MB_VER_POS (256 B)
+        for li in 0..l_cnt {
+            let sid_u = sids[li] as u32;
+            let base_pos = positions[li];
+            for k in 0..DF_BLOCK_SIZE {
+                let idx = li * DF_BLOCK_SIZE + k;
+                tok_buf[idx * 4..idx * 4 + 4].copy_from_slice(&lane_drafts[li][k].to_le_bytes());
+                mb_meta[idx * 4..idx * 4 + 4].copy_from_slice(&sid_u.to_le_bytes());
+                mb_meta[256 + idx * 4..256 + idx * 4 + 4]
+                    .copy_from_slice(&(base_pos + k as u32).to_le_bytes());
+            }
+        }
+        self.rt.upload_vram_dma(
+            bar0,
+            bar1,
+            self.scratch_va + scratch::SCALAR_TOK_IDS,
+            &tok_buf[..(total_b as usize) * 4],
+        )?;
+        self.rt.upload_vram_dma(
+            bar0,
+            bar1,
+            self.scratch_va + scratch::SCALAR_MB_VER_SLOTS,
+            &mb_meta,
+        )?;
+        total_dt += self.rt.submit_slices_and_wait(
+            bar0,
+            bar1,
+            &[self.g_mb_verify16],
+            4_000_000_000,
+        )?;
+
+        // Phase 3: Per-lane Q2 LM-head + exact NVFP4 rescore + on-GPU accept + DFlash-2 ring commit
+        let mut accepts = [0u8; 4];
+        let mut out_all = [0u32; 64];
+        for li in 0..l_cnt {
+            let sid = sids[li];
+            let pos = positions[li];
+            let s = self.active_slots[sid];
+            let mut buf = [0u8; 108];
+            buf[0..4].copy_from_slice(&pos.to_le_bytes());
+            buf[4..8].copy_from_slice(&(DF_BLOCK_SIZE as u32).to_le_bytes());
+            buf[8..12].copy_from_slice(&s.inv_temp.to_le_bytes());
+            buf[16..24].copy_from_slice(&s.rng_seed.to_le_bytes());
+            buf[88..92].copy_from_slice(&(DF_BLOCK_SIZE as u32).to_le_bytes());
+            buf[92..96].copy_from_slice(&(sid as u32).to_le_bytes());
+            buf[96..100].copy_from_slice(&pos.to_le_bytes());
+            buf[104..108].copy_from_slice(&anchors[li].to_le_bytes());
+            self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &buf)?;
+
+            let mut d_raw = [0u8; DF_BLOCK_SIZE * 4];
+            for k in 0..DF_BLOCK_SIZE {
+                d_raw[k * 4..k * 4 + 4].copy_from_slice(&lane_drafts[li][k].to_le_bytes());
+            }
+            self.rt.upload_vram_dma(
+                bar0,
+                bar1,
+                self.scratch_va + scratch::SCALAR_DRAFT_IDS,
+                &d_raw,
+            )?;
+
+            if li == 0 {
+                total_dt += self.rt.submit_slices_and_wait(
+                    bar0,
+                    bar1,
+                    &[self.g_df16_tail_commit],
+                    2_000_000_000,
+                )?;
+            } else {
+                total_dt += self.rt.submit_slices_and_wait(
+                    bar0,
+                    bar1,
+                    &[self.g_mb_lane_copy[li - 1], self.g_df16_tail_commit],
+                    2_000_000_000,
+                )?;
+            }
+
+            let mut res = [0u8; 80];
+            self.rt.download_vram_dma(
+                bar0,
+                bar1,
+                self.scratch_va + scratch::SCALAR_OUT_TOK,
+                &mut res,
+            )?;
+            for k in 0..DF_BLOCK_SIZE {
+                out_all[li * DF_BLOCK_SIZE + k] =
+                    u32::from_le_bytes(res[k * 4..k * 4 + 4].try_into().unwrap());
+            }
+            let acc = u32::from_le_bytes(res[76..80].try_into().unwrap()).clamp(1, 16);
+            accepts[li] = acc as u8;
+            self.active_slots[sid].pos = pos + acc;
+            self.active_slots[sid].rng_seed = self.active_slots[sid].rng_seed.wrapping_add(16);
+        }
+
+        Ok((accepts, out_all, total_dt))
     }
 
     pub fn step_verify(
@@ -3082,7 +3443,7 @@ impl GlimmerEngine {
         self.active_slots[0].pos = pos + (accept as u32);
         self.active_slots[0].rng_seed = self.active_slots[0].rng_seed.wrapping_add(b as u64);
         if self.df_enabled {
-            dt += self.run_df_commit(bar0, bar1, pos, accept as u32)?;
+            dt += self.run_df_commit(bar0, bar1, 0, pos, accept as u32)?;
         }
         Ok((accept as u32, target_toks, [0u32; 26], dt))
     }
@@ -3148,6 +3509,7 @@ impl GlimmerEngine {
             let sid = (sid_u as usize).min(self.num_active_slots.saturating_sub(1));
             self.active_slots[sid].pos += 1;
             self.active_slots[sid].rng_seed = self.active_slots[sid].rng_seed.wrapping_add(1);
+            self.active_slots[sid].df_synced = false;
         }
         Ok((out, dt))
     }
@@ -3200,8 +3562,9 @@ impl GlimmerEngine {
                 n_ops += 1;
             }
         }
-        if self.df_enabled && asid == 0 && dst_df != 0 {
-            ops[n_ops] = (dst_df, self.df_ring_va, DF_RING_SLOT_BYTES);
+        if self.df_enabled && dst_df != 0 && self.active_slots[asid].df_synced {
+            let src_df = self.df_ring_va + (asid as u64) * DF_RING_SLOT_BYTES;
+            ops[n_ops] = (dst_df, src_df, DF_RING_SLOT_BYTES);
             n_ops += 1;
         }
         self.rt.copy_vram_dma_batch(bar0, bar1, &ops[..n_ops])?;
@@ -3258,8 +3621,9 @@ impl GlimmerEngine {
                 n_ops += 1;
             }
         }
-        if self.df_enabled && asid == 0 && src_df != 0 {
-            ops[n_ops] = (self.df_ring_va, src_df, DF_RING_SLOT_BYTES);
+        if self.df_enabled && src_df != 0 {
+            let dst_df = self.df_ring_va + (asid as u64) * DF_RING_SLOT_BYTES;
+            ops[n_ops] = (dst_df, src_df, DF_RING_SLOT_BYTES);
             n_ops += 1;
         }
         self.rt.copy_vram_dma_batch(bar0, bar1, &ops[..n_ops])?;
@@ -3275,7 +3639,7 @@ impl GlimmerEngine {
             pos,
             inv_temp: if temp > 1e-6 { 1.0 / temp } else { 0.0 },
             rng_seed: if seed == 0 { 1 } else { seed },
-            df_synced: asid == 0,
+            df_synced: !self.df_enabled || src_df != 0,
         };
         Ok((pos, chaos::time::now_ns().saturating_sub(t0)))
     }

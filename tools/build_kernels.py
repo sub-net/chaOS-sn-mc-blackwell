@@ -290,6 +290,7 @@ GLIMMER_KERNEL_NAMES = [
     "k_gl_vis_mha",
     "k_gl_vis_w4a16_gemm",
     "k_gl_vis_post_ops",
+    "k_gl_mb_ver_gqa",
 ]
 
 KERNEL_NAMES = QWEN4_KERNEL_NAMES

@@ -2123,6 +2123,53 @@ impl ShmClient {
         Ok((toks, gpu_ns))
     }
 
+    /// Multi-slot DFlash-2 (`block_size=16`) speculative decode (`1 <= L <= 4` slots in 1 RPC)
+    /// for Meta Muse-Glimmer-1.5-30B-NVFP4.
+    /// Each lane tuple is `(slot_id, prev2, prev1, anchor_tok)`.
+    #[allow(clippy::type_complexity)]
+    pub fn step_gl_mb_df16(
+        &mut self,
+        lanes: &[(u32, u32, u32, u32)],
+    ) -> Result<(Vec<(Vec<u32>, u32, u32)>, u64), String> {
+        let l_cnt = lanes.len();
+        if !(1..=4).contains(&l_cnt) {
+            return Err(format!("invalid gl_mb_df16 lane count {l_cnt}"));
+        }
+        let mut packed_slots = 0u32;
+        for (li, &(sid, _, _, _)) in lanes.iter().enumerate() {
+            packed_slots |= (sid & 0xFF) << (li * 8);
+        }
+        let mut dp = PayloadWriter::new();
+        dp.u32(l_cnt as u32)
+            .u32(inference::ipc::STEP_MODE_GL_MB_DF16)
+            .u32(packed_slots);
+        for &(_, _, _, anchor_tok) in lanes {
+            dp.u32(anchor_tok);
+        }
+        let resp = self.rpc(MsgType::TokenStep, dp.as_slice(), Duration::from_secs(30))?;
+        let rp = ReplySlice(resp.payload_slice());
+        if rp.len() < 12 {
+            return Err("truncated GlMbDf16 reply".into());
+        }
+        let acc_raw = rp.u32_at(0).to_le_bytes();
+        let gpu_ns = rp.u64_at(4);
+        let obulk = ReplySlice(self.bulk_slice(256));
+        let mut results = Vec::with_capacity(l_cnt);
+        for (li, &(_, mut p2, mut p1, mut cur)) in lanes.iter().enumerate() {
+            let acc = (acc_raw[li] as usize).clamp(1, 16);
+            let mut toks = Vec::with_capacity(acc);
+            for r in 0..acc {
+                let t = obulk.u32_at((li * 16 + r) * 4);
+                toks.push(t);
+                p2 = p1;
+                p1 = cur;
+                cur = t;
+            }
+            results.push((toks, p2, p1));
+        }
+        Ok((results, gpu_ns))
+    }
+
     /// Multi-slot depth-4 MTP speculative decode (`2 <= L <= 4` slots in 1 RPC) for NemoChonk.
     /// Each lane tuple is `(slot_id, prev2, prev1, anchor_tok)`.
     #[allow(clippy::type_complexity)]
