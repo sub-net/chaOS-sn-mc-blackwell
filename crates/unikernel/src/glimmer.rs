@@ -22,19 +22,19 @@ use chaos::pci::MmioRegion;
 use inference::glimmer::{
     DF_BLOCK_SIZE, DF_CONV_GROUPS, DF_KV_DIM, DF_NUM_DRAFTS, DF_NUM_LAYERS, DF_Q_DIM, DF_Q_HEADS,
     DF_QKV_DIM, DF_RING_SLOT_BYTES, DF_SEL_RANK, DF_SWA_WINDOW, GATE_UP_DIM, GL_MAX_ACTIVE_SLOTS,
-    GL_MAX_BATCH, GLOBAL_TOK_KV_BYTES, GlKernelId, GlimmerHeader, HEAD_DIM, HIDDEN_SIZE,
-    INTERMEDIATE_SIZE, KERNEL_VERSION, KV_HEADS, KV_ROW_BYTES, KernelMeta, LAYER_KIND_GLOBAL,
-    LAYER_KIND_SWA,
-    LM_HEAD_GRID, LOGIT_SOFTCAP, NUM_GLOBAL_LAYERS, NUM_KERNELS, NUM_LAYERS,
-    OUTPUT_MULTIPLIER, PGlBf16ToF32Norm, PGlDfCheckAccept, PGlDfConv2PostAddNorm,
-    PGlDfConv2ProjPre, PGlDfHiddenProjBf16, PGlDfInitBlock, PGlDfPairScores, PGlDfQkRopeRing,
-    PGlDfSelectWalk, PGlDfTop16Stage1, PGlDfTop16Stage2, PGlDfWindowGqa, PGlEmbedLookupNvfp4,
-    PGlGqaDecodeSplitk, PGlGqaPrefill, PGlGqaReduceGate, PGlKvCopy, PGlLmHeadSample1,
-    PGlLmHeadSample2, PGlMbGqaDecode, PGlMbLmHeadSample1, PGlMbQkNormRopeCache, PGlNvfp4Gemm,
-    PGlNvfp4Matvec, PGlNvfp4W4a16GemmB16, PGlPostNormAddPreNorm, PGlQkNormRopeCache,
-    PGlQuantNvfp4, PGlRmsNorm, PGlSwigluQuantNvfp4, PGlTapCopy, POST_NORM_EPS, Q_DIM, Q_HEADS,
-    QK_ATTN_SCALE, QKVG_DIM, RMS_NORM_EPS, ROPE_THETA, SWA_SLOT_KV_BYTES, SWA_WINDOW, VOCAB_SIZE,
-    parse_kernel_bundle, scratch,
+    GL_MAX_BATCH, GL_Q2_DATA_BYTES, GL_Q2_SCALE_BYTES, GL_Q2_TILES, GLOBAL_TOK_KV_BYTES,
+    GlKernelId, GlimmerHeader, HEAD_DIM, HIDDEN_SIZE, INTERMEDIATE_SIZE, KERNEL_VERSION, KV_HEADS,
+    KV_ROW_BYTES, KernelMeta, LAYER_KIND_GLOBAL, LAYER_KIND_SWA, LM_HEAD_GRID, LOGIT_SOFTCAP,
+    NUM_GLOBAL_LAYERS, NUM_KERNELS, NUM_LAYERS, OUTPUT_MULTIPLIER, PGlBf16ToF32Norm,
+    PGlDfCheckAccept, PGlDfConv2PostAddNorm, PGlDfConv2ProjPre, PGlDfHiddenProjBf16,
+    PGlDfInitBlock, PGlDfPairScores, PGlDfQkRopeRing, PGlDfSelectWalk, PGlDfTop16Stage1,
+    PGlDfTop16Stage2, PGlDfWindowGqa, PGlEmbedLookupNvfp4, PGlGqaDecodeSplitk, PGlGqaPrefill,
+    PGlGqaReduceGate, PGlKvCopy, PGlLmHeadRescoreNvfp4, PGlLmHeadSample1, PGlLmHeadSample2,
+    PGlLmHeadScreen1Q2, PGlMbGqaDecode, PGlMbLmHeadSample1, PGlMbQkNormRopeCache, PGlNvfp4Gemm,
+    PGlNvfp4Matvec, PGlNvfp4W4a16GemmB16, PGlPostNormAddPreNorm, PGlQ2QuantX, PGlQkNormRopeCache,
+    PGlQuantNvfp4, PGlQuantNvfp4ToQ2, PGlRmsNorm, PGlSwigluQuantNvfp4, PGlTapCopy, POST_NORM_EPS,
+    Q_DIM, Q_HEADS, QK_ATTN_SCALE, QKVG_DIM, RMS_NORM_EPS, ROPE_THETA, SWA_SLOT_KV_BYTES,
+    SWA_WINDOW, VOCAB_SIZE, parse_kernel_bundle, scratch,
 };
 use inference::ipc::MAX_BATCH_SLOTS;
 
@@ -129,6 +129,9 @@ pub struct GlimmerEngine {
     df_ring_va: u64,
     df_ring_layer_bytes: u64,
     df_enabled: bool,
+    // Basalt 2-bit LM-head proxy (400.8 MiB total: 320.6 MiB packed u2 + 80.2 MiB FP16 scales)
+    lm_head_q2_va: u64,
+    lm_head_q2_sc_va: u64,
     num_active_slots: usize,
     active_slots: [GlActiveSlot; GL_MAX_ACTIVE_SLOTS],
     prefix_slots: [GlPrefixSlot; MAX_GL_PREFIX_SLOTS],
@@ -226,6 +229,8 @@ impl GlimmerEngine {
             df_ring_va: 0,
             df_ring_layer_bytes: (DF_SWA_WINDOW * inference::glimmer::DF_KV_ROW_BYTES) as u64,
             df_enabled: false,
+            lm_head_q2_va: 0,
+            lm_head_q2_sc_va: 0,
             num_active_slots: 1,
             active_slots: [GlActiveSlot::default(); GL_MAX_ACTIVE_SLOTS],
             prefix_slots: [GlPrefixSlot::default(); MAX_GL_PREFIX_SLOTS],
@@ -400,6 +405,20 @@ impl GlimmerEngine {
             };
         }
 
+        // Allocate Basalt 2-bit LM-head proxy (~400.8 MiB) from spare VRAM if available
+        let q2_need = GL_Q2_DATA_BYTES + GL_Q2_SCALE_BYTES;
+        if self.rt.free_vram_bytes() >= q2_need + 128 * 1024 * 1024 {
+            let (_q2d_pa, q2d_va) =
+                self.rt.alloc_vram_mapped_deferred(bar0, GL_Q2_DATA_BYTES, 2 * 1024 * 1024)?;
+            let (_q2s_pa, q2s_va) =
+                self.rt.alloc_vram_mapped_deferred(bar0, GL_Q2_SCALE_BYTES, 2 * 1024 * 1024)?;
+            self.lm_head_q2_va = q2d_va;
+            self.lm_head_q2_sc_va = q2s_va;
+        } else {
+            self.lm_head_q2_va = 0;
+            self.lm_head_q2_sc_va = 0;
+        }
+
         self.rt.flush_mmu(bar0)?;
         // Initialize constant batch scalars (16 and 15) in scratch
         self.rt.upload_vram_dma(
@@ -416,12 +435,13 @@ impl GlimmerEngine {
         )?;
 
         kprintln!(
-            "[gl]   init_model OK: weights={} MiB, max_seq={}, active_slots={}, prefix_slots={}, dflash2={}, vram_free={} MiB",
+            "[gl]   init_model OK: weights={} MiB, max_seq={}, active_slots={}, prefix_slots={}, dflash2={}, lm_head_q2={}, vram_free={} MiB",
             hdr.vram_total_bytes >> 20,
             self.max_seq_len,
             self.num_active_slots,
             self.num_prefix_slots,
             self.df_enabled,
+            self.lm_head_q2_va != 0,
             self.rt.free_vram_bytes() >> 20
         );
         Ok(())
@@ -520,11 +540,11 @@ impl GlimmerEngine {
                     )?;
                 }
                 BodyKind::Verify16 | BodyKind::MultiBatch => {
-                    // Exact W4A16 NVFP4 x FP16 HMMA.16816 (BM=64, 128B coalesced!)
+                    // Exact W4A16 NVFP4 x FP16 HMMA.16816 (BM=64, BK=512, 256B coalesced + 2-warp Split-K)
                     self.push_k(
                         GlKernelId::Nvfp4W4a16GemmB16,
                         [(QKVG_DIM as u32).div_ceil(64), 1, 1],
-                        [128, 1, 1],
+                        [256, 1, 1],
                         &PGlNvfp4W4a16GemmB16 {
                             out_f32: sb + scratch::QKVG_OUT,
                             x_f32: sb + scratch::NORM_OUT,
@@ -745,7 +765,7 @@ impl GlimmerEngine {
                     self.push_k(
                         GlKernelId::Nvfp4W4a16GemmB16,
                         [(HIDDEN_SIZE as u32).div_ceil(64), 1, 1],
-                        [128, 1, 1],
+                        [256, 1, 1],
                         &PGlNvfp4W4a16GemmB16 {
                             out_f32: sb + scratch::DELTA,
                             x_f32: sb + scratch::ATTN_OUT,
@@ -883,10 +903,11 @@ impl GlimmerEngine {
                 BodyKind::Verify16 | BodyKind::MultiBatch => {
                     // Exact QAT W4A4 NVFP4 Tensor Cores (OMMA.SF.16864.UE4M3) for all 52 MLPs!
                     // ACT_NVFP4_* already produced by fused PostNormAddPreNorm (write_h_out=2)!
+                    // w_gu: BN=64 (624 CTAs, 2x less sm_a traffic); w_down: BN=16 (416 CTAs, intra-CTA 2-warp Split-K)
                     self.push_k(
-                        GlKernelId::Nvfp4GemmN32,
-                        [(GATE_UP_DIM as u32).div_ceil(32), 1, 1],
-                        [128, 1, 1],
+                        GlKernelId::Nvfp4GemmN64,
+                        [(GATE_UP_DIM as u32).div_ceil(64), 1, 1],
+                        [256, 1, 1],
                         &PGlNvfp4Gemm {
                             out_f32: sb + scratch::GATE_UP_OUT,
                             x_data: sb + scratch::ACT_NVFP4_DATA,
@@ -919,8 +940,8 @@ impl GlimmerEngine {
                         true,
                     )?;
                     self.push_k(
-                        GlKernelId::Nvfp4GemmN32,
-                        [(HIDDEN_SIZE as u32).div_ceil(32), 1, 1],
+                        GlKernelId::Nvfp4GemmN16,
+                        [(HIDDEN_SIZE as u32).div_ceil(16), 1, 1],
                         [128, 1, 1],
                         &PGlNvfp4Gemm {
                             out_f32: sb + scratch::DELTA,
@@ -1060,6 +1081,95 @@ impl GlimmerEngine {
     ) -> Result<(), ExecError> {
         let wb = self.weights_va;
         let sb = self.scratch_va;
+        if self.lm_head_q2_va != 0 {
+            let mode = if is_mb { 1u32 } else { 0u32 };
+            let is_tail = if is_mb { 0u32 } else { 1u32 };
+            let sample_cnt_ptr = if is_mb { batch_ptr } else { sb + scratch::SCALAR_SAMPLE_CNT };
+            let inv_temp_ptr = if is_mb {
+                sb + scratch::SCALAR_SLOT_INV_TEMP
+            } else {
+                sb + scratch::SCALAR_INV_TEMP
+            };
+            let seed_ptr = if is_mb {
+                sb + scratch::SCALAR_SLOT_SEED
+            } else {
+                sb + scratch::SCALAR_SEED
+            };
+            self.push_k(
+                GlKernelId::Q2QuantX,
+                [max_sample_cnt, 1, 1],
+                [256, 1, 1],
+                &PGlQ2QuantX {
+                    q2_xi: sb + scratch::Q2_X_I8,
+                    q2_xd: sb + scratch::Q2_X_D,
+                    q2_xs: sb + scratch::Q2_X_SUM,
+                    q2_bad: sb + scratch::Q2_X_BAD,
+                    x_f32: sb + scratch::NORM_OUT,
+                    batch_ptr,
+                    sample_cnt_ptr,
+                    fixed_cnt: 0,
+                    is_tail,
+                    hidden_size: HIDDEN_SIZE as u32,
+                    _pad: 0,
+                },
+                true,
+            )?;
+            self.push_k(
+                GlKernelId::LmHeadScreen1Q2,
+                [LM_HEAD_GRID, 1, 1],
+                [128, 1, 1],
+                &PGlLmHeadScreen1Q2 {
+                    cand_vals: sb + scratch::Q2_CAND_VAL,
+                    cand_ids: sb + scratch::Q2_CAND_ID,
+                    q2_xi: sb + scratch::Q2_X_I8,
+                    q2_xd: sb + scratch::Q2_X_D,
+                    q2_xs: sb + scratch::Q2_X_SUM,
+                    wq: self.lm_head_q2_va,
+                    sc: self.lm_head_q2_sc_va,
+                    sample_cnt_ptr,
+                    inv_temp_ptr,
+                    seed_ptr,
+                    out_mult: OUTPUT_MULTIPLIER,
+                    softcap: LOGIT_SOFTCAP,
+                    fixed_cnt: 0,
+                    mode,
+                    num_tiles: GL_Q2_TILES as u32,
+                    grid_x: LM_HEAD_GRID,
+                },
+                true,
+            )?;
+            return self.push_k(
+                GlKernelId::LmHeadRescoreNvfp4,
+                [max_sample_cnt, 1, 1],
+                [256, 1, 1],
+                &PGlLmHeadRescoreNvfp4 {
+                    out_tok: sb + scratch::SCALAR_OUT_TOK,
+                    out_vals: 0,
+                    out_ids: 0,
+                    cand_vals: sb + scratch::Q2_CAND_VAL,
+                    cand_ids: sb + scratch::Q2_CAND_ID,
+                    x_f32: sb + scratch::NORM_OUT,
+                    w_data: wb + hdr.lm_head_data_off,
+                    w_scales: wb + hdr.lm_head_scale_off,
+                    q2_bad: sb + scratch::Q2_X_BAD,
+                    batch_ptr,
+                    sample_cnt_ptr,
+                    inv_temp_ptr,
+                    seed_ptr,
+                    w_s2: hdr.lm_head_s2,
+                    out_mult: OUTPUT_MULTIPLIER,
+                    softcap: LOGIT_SOFTCAP,
+                    fixed_cnt: 0,
+                    is_tail,
+                    mode,
+                    vocab_size: VOCAB_SIZE as u32,
+                    hidden_size: HIDDEN_SIZE as u32,
+                    grid_x: LM_HEAD_GRID,
+                    _pad: 0,
+                },
+                true,
+            );
+        }
         if is_mb {
             self.push_k(
                 GlKernelId::MbLmHeadSample1Nvfp4,
@@ -1177,7 +1287,7 @@ impl GlimmerEngine {
             self.push_k(
                 GlKernelId::Nvfp4W4a16GemmB16,
                 [(HIDDEN_SIZE as u32).div_ceil(64), 1, 1],
-                [128, 1, 1],
+                [256, 1, 1],
                 &PGlNvfp4W4a16GemmB16 {
                     out_f32: sb + scratch::DF_CTX,
                     x_f32: sb + scratch::DF_TAPS,
@@ -1259,7 +1369,7 @@ impl GlimmerEngine {
                 self.push_k(
                     GlKernelId::Nvfp4W4a16GemmB16,
                     [kv_out.div_ceil(64), 1, 1],
-                    [128, 1, 1],
+                    [256, 1, 1],
                     &PGlNvfp4W4a16GemmB16 {
                         out_f32: sb + scratch::DF_QKV,
                         x_f32: sb + scratch::DF_CTX,
@@ -1366,7 +1476,7 @@ impl GlimmerEngine {
             self.push_k(
                 GlKernelId::Nvfp4W4a16GemmB16,
                 [(DF_QKV_DIM as u32).div_ceil(64), 1, 1],
-                [128, 1, 1],
+                [256, 1, 1],
                 &PGlNvfp4W4a16GemmB16 {
                     out_f32: sb + scratch::DF_QKV,
                     x_f32: sb + scratch::DF_CONV_OUT,
@@ -1420,7 +1530,7 @@ impl GlimmerEngine {
             self.push_k(
                 GlKernelId::Nvfp4W4a16GemmB16,
                 [(HIDDEN_SIZE as u32).div_ceil(64), 1, 1],
-                [128, 1, 1],
+                [256, 1, 1],
                 &PGlNvfp4W4a16GemmB16 {
                     out_f32: sb + scratch::DF_SUB_OUT,
                     x_f32: sb + scratch::DF_ATTN_OUT,
@@ -1472,7 +1582,7 @@ impl GlimmerEngine {
             self.push_k(
                 GlKernelId::Nvfp4W4a16GemmB16,
                 [(GATE_UP_DIM as u32).div_ceil(64), 1, 1],
-                [128, 1, 1],
+                [256, 1, 1],
                 &PGlNvfp4W4a16GemmB16 {
                     out_f32: sb + scratch::DF_GATE_UP,
                     x_f32: sb + scratch::DF_CONV_OUT,
@@ -1505,7 +1615,7 @@ impl GlimmerEngine {
             self.push_k(
                 GlKernelId::Nvfp4W4a16GemmB16,
                 [(HIDDEN_SIZE as u32).div_ceil(64), 1, 1],
-                [128, 1, 1],
+                [256, 1, 1],
                 &PGlNvfp4W4a16GemmB16 {
                     out_f32: sb + scratch::DF_SUB_OUT,
                     x_f32: sb + scratch::DF_FFN_ACT,
@@ -1544,43 +1654,120 @@ impl GlimmerEngine {
             )?;
         }
 
-        // 3. Full-vocab W4A16 top-16 + CandidateSelector bilinear transition walk (slots 1..=15)
+        // 3. Full-vocab top-16 (Basalt Q2 proxy + 100% exact NVFP4 rescore when VRAM fits) + CandidateSelector walk
         let df_xn_slots = sb + scratch::DF_XN + (HIDDEN_SIZE as u64) * 4;
-        self.push_k(
-            GlKernelId::DfTop16Stage1Nvfp4,
-            [LM_HEAD_GRID, 1, 1],
-            [256, 1, 1],
-            &PGlDfTop16Stage1 {
-                out_vals: sb + scratch::DF_TOP16_STAGE1_VAL,
-                out_ids: sb + scratch::DF_TOP16_STAGE1_ID,
-                x_f32: df_xn_slots,
-                w_data: wb + hdr.lm_head_data_off,
-                w_scales: wb + hdr.lm_head_scale_off,
-                w_s2: hdr.lm_head_s2,
-                out_mult: 1.0,
-                softcap: 0.0,
-                vocab_size: VOCAB_SIZE as u32,
-                hidden_size: HIDDEN_SIZE as u32,
-                num_slots: DF_NUM_DRAFTS as u32,
-                grid_x: LM_HEAD_GRID,
-                _pad: 0,
-            },
-            true,
-        )?;
-        self.push_k(
-            GlKernelId::DfTop16Stage2,
-            [DF_NUM_DRAFTS as u32, 1, 1],
-            [256, 1, 1],
-            &PGlDfTop16Stage2 {
-                out_vals: sb + scratch::DF_CAND_VAL,
-                out_ids: sb + scratch::DF_CAND_ID,
-                in_vals: sb + scratch::DF_TOP16_STAGE1_VAL,
-                in_ids: sb + scratch::DF_TOP16_STAGE1_ID,
-                num_slots: DF_NUM_DRAFTS as u32,
-                grid_x: LM_HEAD_GRID,
-            },
-            true,
-        )?;
+        if self.lm_head_q2_va != 0 {
+            self.push_k(
+                GlKernelId::Q2QuantX,
+                [DF_NUM_DRAFTS as u32, 1, 1],
+                [256, 1, 1],
+                &PGlQ2QuantX {
+                    q2_xi: sb + scratch::Q2_X_I8,
+                    q2_xd: sb + scratch::Q2_X_D,
+                    q2_xs: sb + scratch::Q2_X_SUM,
+                    q2_bad: sb + scratch::Q2_X_BAD,
+                    x_f32: df_xn_slots,
+                    batch_ptr: 0,
+                    sample_cnt_ptr: 0,
+                    fixed_cnt: DF_NUM_DRAFTS as u32,
+                    is_tail: 0,
+                    hidden_size: HIDDEN_SIZE as u32,
+                    _pad: 0,
+                },
+                true,
+            )?;
+            self.push_k(
+                GlKernelId::LmHeadScreen1Q2,
+                [LM_HEAD_GRID, 1, 1],
+                [128, 1, 1],
+                &PGlLmHeadScreen1Q2 {
+                    cand_vals: sb + scratch::Q2_CAND_VAL,
+                    cand_ids: sb + scratch::Q2_CAND_ID,
+                    q2_xi: sb + scratch::Q2_X_I8,
+                    q2_xd: sb + scratch::Q2_X_D,
+                    q2_xs: sb + scratch::Q2_X_SUM,
+                    wq: self.lm_head_q2_va,
+                    sc: self.lm_head_q2_sc_va,
+                    sample_cnt_ptr: 0,
+                    inv_temp_ptr: 0,
+                    seed_ptr: 0,
+                    out_mult: 1.0,
+                    softcap: 0.0,
+                    fixed_cnt: DF_NUM_DRAFTS as u32,
+                    mode: 2,
+                    num_tiles: GL_Q2_TILES as u32,
+                    grid_x: LM_HEAD_GRID,
+                },
+                true,
+            )?;
+            self.push_k(
+                GlKernelId::LmHeadRescoreNvfp4,
+                [DF_NUM_DRAFTS as u32, 1, 1],
+                [256, 1, 1],
+                &PGlLmHeadRescoreNvfp4 {
+                    out_tok: 0,
+                    out_vals: sb + scratch::DF_CAND_VAL,
+                    out_ids: sb + scratch::DF_CAND_ID,
+                    cand_vals: sb + scratch::Q2_CAND_VAL,
+                    cand_ids: sb + scratch::Q2_CAND_ID,
+                    x_f32: df_xn_slots,
+                    w_data: wb + hdr.lm_head_data_off,
+                    w_scales: wb + hdr.lm_head_scale_off,
+                    q2_bad: sb + scratch::Q2_X_BAD,
+                    batch_ptr: 0,
+                    sample_cnt_ptr: 0,
+                    inv_temp_ptr: 0,
+                    seed_ptr: 0,
+                    w_s2: hdr.lm_head_s2,
+                    out_mult: 1.0,
+                    softcap: 0.0,
+                    fixed_cnt: DF_NUM_DRAFTS as u32,
+                    is_tail: 0,
+                    mode: 2,
+                    vocab_size: VOCAB_SIZE as u32,
+                    hidden_size: HIDDEN_SIZE as u32,
+                    grid_x: LM_HEAD_GRID,
+                    _pad: 0,
+                },
+                true,
+            )?;
+        } else {
+            self.push_k(
+                GlKernelId::DfTop16Stage1Nvfp4,
+                [LM_HEAD_GRID, 1, 1],
+                [256, 1, 1],
+                &PGlDfTop16Stage1 {
+                    out_vals: sb + scratch::DF_TOP16_STAGE1_VAL,
+                    out_ids: sb + scratch::DF_TOP16_STAGE1_ID,
+                    x_f32: df_xn_slots,
+                    w_data: wb + hdr.lm_head_data_off,
+                    w_scales: wb + hdr.lm_head_scale_off,
+                    w_s2: hdr.lm_head_s2,
+                    out_mult: 1.0,
+                    softcap: 0.0,
+                    vocab_size: VOCAB_SIZE as u32,
+                    hidden_size: HIDDEN_SIZE as u32,
+                    num_slots: DF_NUM_DRAFTS as u32,
+                    grid_x: LM_HEAD_GRID,
+                    _pad: 0,
+                },
+                true,
+            )?;
+            self.push_k(
+                GlKernelId::DfTop16Stage2,
+                [DF_NUM_DRAFTS as u32, 1, 1],
+                [256, 1, 1],
+                &PGlDfTop16Stage2 {
+                    out_vals: sb + scratch::DF_CAND_VAL,
+                    out_ids: sb + scratch::DF_CAND_ID,
+                    in_vals: sb + scratch::DF_TOP16_STAGE1_VAL,
+                    in_ids: sb + scratch::DF_TOP16_STAGE1_ID,
+                    num_slots: DF_NUM_DRAFTS as u32,
+                    grid_x: LM_HEAD_GRID,
+                },
+                true,
+            )?;
+        }
         self.push_k(
             GlKernelId::DfHiddenProjBf16,
             [(DF_SEL_RANK as u32).div_ceil(8), 1, 1],
@@ -1685,10 +1872,42 @@ impl GlimmerEngine {
         bar1: Option<&MmioRegion>,
     ) -> Result<usize, ExecError> {
         let hdr = self.header.ok_or(ExecError::MissingStaticInfo)?;
+        let wb = self.weights_va;
         let sb = self.scratch_va;
         let b_ptr = sb + scratch::SCALAR_BATCH;
         let pos_ptr = sb + scratch::SCALAR_POS;
         self.recorded_qmds = 0;
+
+        // 0. One-shot boot pack of Basalt 2-bit LM-head proxy (400.8 MiB) directly from VRAM NVFP4 weights
+        if self.lm_head_q2_va != 0 {
+            let s_q = self.rt.begin_chained_graph_slice();
+            self.push_k(
+                GlKernelId::QuantNvfp4ToQ2,
+                [GL_Q2_TILES as u32, 1, 1],
+                [256, 1, 1],
+                &PGlQuantNvfp4ToQ2 {
+                    wq_out: self.lm_head_q2_va,
+                    sc_out: self.lm_head_q2_sc_va,
+                    w_data: wb + hdr.lm_head_data_off,
+                    w_scales: wb + hdr.lm_head_scale_off,
+                    w_s2: hdr.lm_head_s2,
+                    vocab_size: VOCAB_SIZE as u32,
+                    hidden_size: HIDDEN_SIZE as u32,
+                    _pad: 0,
+                },
+                true,
+            )?;
+            let q_slice = self.rt.end_chained_graph_slice(s_q)?;
+            self.rt.sync_graphs_to_vram(bar0, bar1)?;
+            let q_ns = self
+                .rt
+                .submit_slices_and_wait(bar0, bar1, &[q_slice], 4_000_000_000)?;
+            kprintln!(
+                "[gl]   boot-quant Basalt Q2 lm_head proxy ({} MiB) in {}us",
+                (GL_Q2_DATA_BYTES + GL_Q2_SCALE_BYTES) >> 20,
+                q_ns / 1000
+            );
+        }
 
         // 1. Solo B=1 decode (with sampling)
         {

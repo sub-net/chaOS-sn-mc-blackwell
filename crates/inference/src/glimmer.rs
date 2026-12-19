@@ -26,7 +26,7 @@ pub const FLAG_HAS_VISION: u32 = 1 << 1;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHGLKERN";
 pub const KERNEL_VERSION: u32 = 1;
-pub const NUM_KERNELS: usize = 32;
+pub const NUM_KERNELS: usize = 38;
 
 pub const HIDDEN_SIZE: usize = 6656;
 pub const INTERMEDIATE_SIZE: usize = 19_968;
@@ -90,6 +90,14 @@ pub const GL_MAX_ACTIVE_SLOTS: usize = 8;
 pub const LM_HEAD_GRID: u32 = 680;
 /// Maximum simultaneous tokens sampled in one `LmHeadSample1/2` pass (DFlash-2 B=16 verify).
 pub const GL_MAX_SAMPLE_BATCH: usize = 16;
+
+/// Basalt 2-bit per-32-group LM-head proxy geometry (`202,048 x 6,656` -> `320.6 + 80.2 = 400.8 MiB`).
+pub const GL_Q2_TILES: usize = VOCAB_SIZE / 32; // 6,314
+pub const GL_Q2_NW4: usize = HIDDEN_SIZE / 64;  // 104
+pub const GL_Q2_NB: usize = HIDDEN_SIZE / 32;   // 208
+pub const GL_Q2_DATA_BYTES: u64 = (GL_Q2_TILES * GL_Q2_NW4 * 32 * 16) as u64; // 336,207,872 B
+pub const GL_Q2_SCALE_BYTES: u64 = (GL_Q2_TILES * GL_Q2_NW4 * 32 * 4) as u64; //  84,051,968 B
+pub const GL_Q2_CAND_PER_CTA: u32 = 2;
 
 /// Per-token BF16 KV row bytes for one layer (`K[256] + V[256]` BF16 = `1,024 B`).
 pub const KV_ROW_BYTES: usize = 2 * KV_DIM * 2; // 1,024 B
@@ -312,6 +320,12 @@ pub enum GlKernelId {
     DfSelectWalk = 29,
     DfCheckAccept = 30,
     KvCopy = 31,
+    Nvfp4GemmN64 = 32,
+    Nvfp4GemmN16 = 33,
+    QuantNvfp4ToQ2 = 34,
+    Q2QuantX = 35,
+    LmHeadScreen1Q2 = 36,
+    LmHeadRescoreNvfp4 = 37,
 }
 
 impl GlKernelId {
@@ -321,7 +335,10 @@ impl GlKernelId {
     pub const fn is_pdl_consumer(self) -> bool {
         !matches!(
             self,
-            Self::EmbedLookupNvfp4 | Self::Bf16ToF32Norm | Self::KvCopy
+            Self::EmbedLookupNvfp4
+                | Self::Bf16ToF32Norm
+                | Self::KvCopy
+                | Self::QuantNvfp4ToQ2
         )
     }
 }
@@ -398,7 +415,14 @@ pub mod scratch {
     pub const DF_CAND_ID: u64 = 0x1419_0000;           // 1 KiB     [15, 16] u32
     pub const DF_SEL_H: u64 = 0x141A_0000;             // 16 KiB    [15, 256] FP32
     pub const DF_PAIR_SCORES: u64 = 0x141B_0000;       // 16 KiB    [15, 16, 16] FP32
-    // End of scratch used: ~0x141C_0000 (~321.8 MiB) < 384 MiB (0x1800_0000)
+    // Basalt Q2 LM-head proxy scratch buffers (~512 KiB total, 64 KiB aligned)
+    pub const Q2_X_I8: u64 = 0x1420_0000;              // 128 KiB   [208, 16, 8] int32 (106,496 B)
+    pub const Q2_X_D: u64 = 0x1422_0000;               // 16 KiB    [208, 16] FP32 (13,312 B)
+    pub const Q2_X_SUM: u64 = 0x1422_4000;             // 16 KiB    [208, 16] FP32 (13,312 B)
+    pub const Q2_X_BAD: u64 = 0x1422_8000;             // 64 B      [16] u32 (NaN/Inf flag per slot)
+    pub const Q2_CAND_VAL: u64 = 0x1423_0000;          // 128 KiB   [16, 680 * 2] FP32 (87,040 B)
+    pub const Q2_CAND_ID: u64 = 0x1425_0000;           // 128 KiB   [16, 680 * 2] u32 (87,040 B)
+    // End of scratch used: ~0x1427_0000 (~322.4 MiB) < 384 MiB (0x1800_0000)
 }
 
 // ---------------------------------------------------------------------------
@@ -841,6 +865,84 @@ pub struct PGlKvCopy {
     pub dst: u64,
     pub src: u64,
     pub num_u32: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PGlQuantNvfp4ToQ2 {
+    pub wq_out: u64,
+    pub sc_out: u64,
+    pub w_data: u64,
+    pub w_scales: u64,
+    pub w_s2: f32,
+    pub vocab_size: u32,
+    pub hidden_size: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PGlQ2QuantX {
+    pub q2_xi: u64,
+    pub q2_xd: u64,
+    pub q2_xs: u64,
+    pub q2_bad: u64,
+    pub x_f32: u64,
+    pub batch_ptr: u64,
+    pub sample_cnt_ptr: u64,
+    pub fixed_cnt: u32,
+    pub is_tail: u32,
+    pub hidden_size: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PGlLmHeadScreen1Q2 {
+    pub cand_vals: u64,
+    pub cand_ids: u64,
+    pub q2_xi: u64,
+    pub q2_xd: u64,
+    pub q2_xs: u64,
+    pub wq: u64,
+    pub sc: u64,
+    pub sample_cnt_ptr: u64,
+    pub inv_temp_ptr: u64,
+    pub seed_ptr: u64,
+    pub out_mult: f32,
+    pub softcap: f32,
+    pub fixed_cnt: u32,
+    pub mode: u32, // 0=target scalar, 1=mb per-slot, 2=df_top16 raw
+    pub num_tiles: u32,
+    pub grid_x: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PGlLmHeadRescoreNvfp4 {
+    pub out_tok: u64,
+    pub out_vals: u64,
+    pub out_ids: u64,
+    pub cand_vals: u64,
+    pub cand_ids: u64,
+    pub x_f32: u64,
+    pub w_data: u64,
+    pub w_scales: u64,
+    pub q2_bad: u64,
+    pub batch_ptr: u64,
+    pub sample_cnt_ptr: u64,
+    pub inv_temp_ptr: u64,
+    pub seed_ptr: u64,
+    pub w_s2: f32,
+    pub out_mult: f32,
+    pub softcap: f32,
+    pub fixed_cnt: u32,
+    pub is_tail: u32,
+    pub mode: u32, // 0=target scalar -> out_tok, 1=mb per-slot -> out_tok, 2=df_top16 -> out_vals/out_ids
+    pub vocab_size: u32,
+    pub hidden_size: u32,
+    pub grid_x: u32,
+    pub _pad: u32,
 }
 
 #[cfg(test)]

@@ -273,6 +273,12 @@ GLIMMER_KERNEL_NAMES = [
     "k_gl_df_select_walk",
     "k_gl_df_check_accept",
     "k_gl_kv_copy",
+    "k_gl_nvfp4_gemm_n64",
+    "k_gl_nvfp4_gemm_n16",
+    "k_gl_quant_nvfp4_to_q2",
+    "k_gl_q2_quant_x",
+    "k_gl_lm_head_screen1_q2",
+    "k_gl_lm_head_rescore_nvfp4",
 ]
 
 KERNEL_NAMES = QWEN4_KERNEL_NAMES
