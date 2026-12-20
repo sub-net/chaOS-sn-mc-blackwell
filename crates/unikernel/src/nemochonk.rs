@@ -20,13 +20,15 @@ use inference::nemochonk::{
     GDP_PREFIX_TOTAL_BYTES, GDP_QKVGBD_DIM, GDP_QKV_GATE_DIM, GDP_STATE_S_OFF,
     GDP_TOTAL_STATE_BYTES, HIDDEN_SIZE, KERNEL_VERSION, KernelMeta, LM_HEAD_GRID, MIXER_DSA,
     MIXER_GDP, MOE_ROUTER_DOWN_DIM, NC_MAX_ACTIVE_SLOTS, NC_MAX_BATCH, NC_MAX_VERIFY_BATCH,
-    NUM_BLOCKS, NUM_DSA_LAYERS, NUM_EXPERTS, NUM_KERNELS, NcKernelId, NemoChonkDfHeader,
+    NUM_BLOCKS, NUM_DSA_LAYERS, NUM_EXPERTS, NUM_GDP_LAYERS, NUM_KERNELS, NcKernelId, NemoChonkDfHeader,
     NemoChonkHeader,
-    PNcAddResidualNorm, PNcBf16Linear, PNcBf16TailStrided, PNcBf16ToF32, PNcDfCheckAccept,
+    PNcAddResidualNorm, PNcBf16Linear, PNcBf16TailStrided, PNcBf16ToF32, PNcBootAceGsp, PNcDfCheckAccept,
     PNcDfConv4PostAddNorm, PNcDfConv4Pre, PNcDfInitBlock, PNcDfLmHeadTop32I8, PNcDfQkNormRopeKv,
     PNcDfRmsNorm, PNcDfSelectWalk, PNcDfSwiglu, PNcDfTapCopy, PNcDfWindowGqa,
-    PNcDsaIndexScoreBatch, PNcDsaMqaReduce, PNcDsaMqaSplitk, PNcDsaStoreFp8, PNcDsaTopk2048Batch,
-    PNcEmbedLookup, PNcGdpConvSilu, PNcGdpConvSiluPar, PNcGdpConvSiluSnap, PNcGdpGatedNorm,
+    PNcDsaIndexScoreBatch, PNcDsaIndexTopkFused, PNcDsaMqaGroupPf, PNcDsaMqaReduce,
+    PNcDsaMqaSplitk, PNcDsaStoreFp8, PNcDsaTopk2048Batch,
+    PNcEmbedLookup, PNcGdpCommitFactors, PNcGdpConvSilu, PNcGdpConvSiluPar, PNcGdpConvSiluSnap,
+    PNcGdpGatedNorm,
     PNcGdpHistCommit, PNcGdpRecur, PNcGdpRecurSnap, PNcGdpRollback, PNcGdpStatePack,
     PNcGdpWyPrep, PNcGdpWyRecur, PNcInitWide, PNcLayerNorm, PNcLmHeadSample1I8,
     PNcLmHeadScreen2I8, PNcMbDsaIndexScore, PNcMbDsaMqaSplitk, PNcMbDsaStoreFp8,
@@ -49,7 +51,6 @@ const MQA_SPLITS_DECODE: u32 = 32;
 const MQA_SPLITS_VERIFY: u32 = 16;
 const MQA_SPLITS_MB: u32 = 8;
 const MQA_SPLITS_PREFILL: u32 = 2;
-const IDX_SCORES_BUDGET_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB reserved for IDX_SCORES (B=512 at 256K / B=256 at 512K!)
 const MTP_H_BYTES: u64 = (HIDDEN_SIZE as u64) * 4;
 const MTP_H_SLOT_STRIDE: u64 = 16 * 1024;
 const RELU2_FLAG: u32 = 0x8000_0000;
@@ -192,6 +193,7 @@ pub struct NemoChonkEngine {
     mtp_up_nvfp4: u64,
     lm_head_q2_va: u64,
     lm_head_q2_scales_va: u64,
+    block_ace_gsp: [u64; NUM_BLOCKS],
     embed_va: u64,
     embed_total_bytes: u64,
     embed_uploaded: bool,
@@ -206,6 +208,7 @@ pub struct NemoChonkEngine {
     mb_gemm_preferred: bool,
     gdp_pack_fp8_slice: GraphSlice,
     gdp_unpack_fp8_slice: GraphSlice,
+    gdp_commit_slice: GraphSlice,
     mtp_draft_body: GraphSlice,
     mtp_sync_body: GraphSlice,
     mtp_prep0: GraphSlice,
@@ -341,6 +344,7 @@ impl NemoChonkEngine {
             mtp_up_nvfp4: 0,
             lm_head_q2_va: 0,
             lm_head_q2_scales_va: 0,
+            block_ace_gsp: [0; NUM_BLOCKS],
             embed_va: 0,
             embed_total_bytes: 0,
             embed_uploaded: false,
@@ -354,6 +358,7 @@ impl NemoChonkEngine {
             mb_gemm_preferred: false,
             gdp_pack_fp8_slice: GraphSlice::default(),
             gdp_unpack_fp8_slice: GraphSlice::default(),
+            gdp_commit_slice: GraphSlice::default(),
             mtp_draft_body: GraphSlice::default(),
             mtp_sync_body: GraphSlice::default(),
             mtp_prep0: GraphSlice::default(),
@@ -2567,6 +2572,46 @@ impl NemoChonkEngine {
                     },
                     true,
                 )?;
+            } else if max_b >= 16 {
+                // LiteTopK + LiteDSA (arXiv:2607.11976): fused zero-materialization indexer+top-2048
+                // (unlocks pf1024 to 256K ctx!) + 4-query grouped shared-KV MQA (4x less KV traffic!).
+                self.push_k(
+                    NcKernelId::DsaIndexTopkFused,
+                    [max_b, 1, 1],
+                    [512, 1, 1],
+                    &PNcDsaIndexTopkFused {
+                        topk_ids_out: s + scratch::IDX_TOPK_IDS,
+                        cand_buf: s + scratch::IDX_SCORES,
+                        iq: s + scratch::IDX_IQ,
+                        idx_kw: s + scratch::IDX_KW,
+                        ik_layer_base: ik_base,
+                        ik_sc_layer_base: ik_sc_base,
+                        active_slot_ptr: s + scratch::SCALAR_ACTIVE_SLOT,
+                        slot_stride: self.dsa_slot_bytes,
+                        pos_ptr: s + scratch::SCALAR_POS,
+                        batch_ptr: s + scratch::SCALAR_BATCH,
+                    },
+                    true,
+                )?;
+                self.push_k(
+                    NcKernelId::DsaMqaGroupPf,
+                    [n_splits, max_b.div_ceil(4), 1],
+                    [512, 1, 1],
+                    &PNcDsaMqaGroupPf {
+                        split_out: s + scratch::MQA_SPLIT,
+                        qkv: s + scratch::MIX_QKVGBD,
+                        kv_layer_base: kv_base,
+                        active_slot_ptr: s + scratch::SCALAR_ACTIVE_SLOT,
+                        slot_stride: self.dsa_slot_bytes,
+                        topk_ids: s + scratch::IDX_TOPK_IDS,
+                        union_scratch: s + scratch::IDX_SCORES,
+                        pos_ptr: s + scratch::SCALAR_POS,
+                        batch_ptr: s + scratch::SCALAR_BATCH,
+                        n_splits,
+                        _pad: 0,
+                    },
+                    true,
+                )?;
             } else {
                 self.push_k(
                     NcKernelId::DsaIndexScoreBatch,
@@ -2769,6 +2814,8 @@ impl NemoChonkEngine {
                             batch_ptr: s + scratch::SCALAR_BATCH,
                             routed_scale: hdr.routed_scale,
                             _pad: 0,
+                            gsp_layer: self.block_ace_gsp[bi],
+                            ace_thresh_ptr: s + scratch::SCALAR_ACE_THRESH,
                         },
                         false,
                     )?;
@@ -2887,6 +2934,8 @@ impl NemoChonkEngine {
                             batch_ptr: s + scratch::SCALAR_BATCH,
                             routed_scale: hdr.routed_scale,
                             _pad: 0,
+                            gsp_layer: self.block_ace_gsp[bi],
+                            ace_thresh_ptr: s + scratch::SCALAR_ACE_THRESH,
                         },
                         false,
                     )?;
@@ -3117,6 +3166,8 @@ impl NemoChonkEngine {
                             batch_ptr: s + scratch::SCALAR_BATCH,
                             routed_scale: hdr.routed_scale,
                             _pad: NUM_EXPERTS as u32,
+                            gsp_layer: self.block_ace_gsp[bi],
+                            ace_thresh_ptr: s + scratch::SCALAR_ACE_THRESH,
                         },
                         false,
                     )?;
@@ -3937,16 +3988,15 @@ impl NemoChonkEngine {
             true,
         )?;
         self.push_k(
-            NcKernelId::GdpRollback,
-            [128, 1, 1],
+            NcKernelId::GdpCommitFactors,
+            [8, 24, NUM_GDP_LAYERS as u32],
             [256, 1, 1],
-            &PNcGdpRollback {
-                dst_base: self.active_gdp_va(0),
-                src_base: self.gdp_snap_va,
-                idx_ptr: s + scratch::SCALAR_DF_ROLLBACK,
-                stride_bytes: GDP_TOTAL_STATE_BYTES,
-                n_u4: (GDP_TOTAL_STATE_BYTES / 16) as u32,
-                mode: 0,
+            &PNcGdpCommitFactors {
+                state_base: self.active_gdp_va(0),
+                snap_base: self.gdp_snap_va,
+                accept_ptr: s + scratch::SCALAR_DF_ACCEPT,
+                layer_stride: GDP_LAYER_STATE_BYTES,
+                snap_stride: GDP_TOTAL_STATE_BYTES,
             },
             true,
         )?;
@@ -4222,6 +4272,8 @@ impl NemoChonkEngine {
                 batch_ptr: s + scratch::SCALAR_BATCH,
                 routed_scale: hdr.routed_scale,
                 _pad: 0,
+                gsp_layer: 0,
+                ace_thresh_ptr: 0,
             },
             false,
         )?;
@@ -4721,13 +4773,42 @@ impl NemoChonkEngine {
                     true,
                 )?;
             }
+            // Calibration-free ACE Global Spectral Proxy table (`28 MoE layers x 512 experts = 56 KiB`)
+            let mut moe_idx = 0usize;
+            for bi in 0..NUM_BLOCKS {
+                let b = &hdr.blocks[bi];
+                if b.ffn_kind == FFN_MOE {
+                    let gsp_va = self.scratch_va + scratch::ACE_GSP_TABLE + (moe_idx as u64) * 2048;
+                    self.block_ace_gsp[bi] = gsp_va;
+                    moe_idx += 1;
+                    self.push_k(
+                        NcKernelId::BootAceGsp,
+                        [NUM_EXPERTS as u32, 1, 1],
+                        [128, 1, 1],
+                        &PNcBootAceGsp {
+                            gsp_out: gsp_va,
+                            experts_base: w + b.experts_off,
+                        },
+                        true,
+                    )?;
+                }
+            }
             let q_slice = self.rt.end_chained_graph_slice(s_q)?;
             self.rt.sync_graphs_to_vram(bar0, bar1)?;
             let q_ns = self
                 .rt
                 .submit_slices_and_wait(bar0, bar1, &[q_slice], 4_000_000_000)?;
+            // Initialize HybridSpec/ACE control scalars to 0.0 (exact K=10 & full-depth boot benchmark)
+            self.rt.memset_vram_dma(
+                bar0,
+                bar1,
+                self.scratch_va + scratch::SCALAR_MTP_CONF,
+                160,
+                0,
+            )?;
             kprintln!(
-                "[nc]   boot-quant NVFP4 (32 GDP + 12 Dense + 28 MoE shared + 5 MTP) + MXFP8 (28 MoE up) + Q2 (lm_head proxy) in {}us",
+                "[nc]   boot-quant NVFP4 (32 GDP + 12 Dense + 28 MoE shared + 5 MTP) + MXFP8 (28 MoE up) + Q2 (lm_head proxy) + ACE GSP ({} MoE) in {}us",
+                moe_idx,
                 q_ns / 1000
             );
         }
@@ -5075,21 +5156,37 @@ impl NemoChonkEngine {
                         true,
                     )?;
                     self.push_k(
-                        NcKernelId::GdpRollback,
-                        [128, 1, 1],
+                        NcKernelId::GdpCommitFactors,
+                        [8, 24, NUM_GDP_LAYERS as u32],
                         [256, 1, 1],
-                        &PNcGdpRollback {
-                            dst_base: self.active_gdp_va(0),
-                            src_base: self.gdp_snap_va,
-                            idx_ptr: s + scratch::SCALAR_NEED_ROLLBACK,
-                            stride_bytes: GDP_TOTAL_STATE_BYTES,
-                            n_u4: (GDP_TOTAL_STATE_BYTES / 16) as u32,
-                            mode: 0,
+                        &PNcGdpCommitFactors {
+                            state_base: self.active_gdp_va(0),
+                            snap_base: self.gdp_snap_va,
+                            accept_ptr: s + scratch::SCALAR_ACCEPT,
+                            layer_stride: GDP_LAYER_STATE_BYTES,
+                            snap_stride: GDP_TOTAL_STATE_BYTES,
                         },
                         true,
                     )?;
                     self.mtp_post_check[di] = self.end_pdl_slice(spc)?;
                 }
+
+                // Standalone 1-launch 32-layer Twig/HybridSpec commit slice (for host `step_verify`)
+                let sgc = self.begin_pdl_slice();
+                self.push_k(
+                    NcKernelId::GdpCommitFactors,
+                    [8, 24, NUM_GDP_LAYERS as u32],
+                    [256, 1, 1],
+                    &PNcGdpCommitFactors {
+                        state_base: self.active_gdp_va(0),
+                        snap_base: self.gdp_snap_va,
+                        accept_ptr: s + scratch::SCALAR_ACCEPT,
+                        layer_stride: GDP_LAYER_STATE_BYTES,
+                        snap_stride: GDP_TOTAL_STATE_BYTES,
+                    },
+                    true,
+                )?;
+                self.gdp_commit_slice = self.end_pdl_slice(sgc)?;
 
                 // post_commit: copy H_RAW_BUF[accept - 1] -> MTP_H_LAST AFTER mtp_sync_body!
                 let spm = self.begin_pdl_slice();
@@ -5468,6 +5565,33 @@ impl NemoChonkEngine {
             } else {
                 (0, 0, 0, 0)
             };
+            // Calibrate HybridSpec/EVICT Dinkelbach cost curve C_tgt[0..=8] (us) & arm rho for live serving!
+            let d1_f = (dec_ns / 1000) as f32;
+            let v4_f = (v4 / 1000) as f32;
+            let v4g_f = (v4_gemm / 1000) as f32;
+            let v8g_f = (v8_gemm / 1000) as f32;
+            let mut cost_bytes = [0u8; 40]; // rho (4B) + cost_curve[9] (36B)
+            // Conservative Dinkelbach rho: 1 token worth ~3,100 us (only truncates genuinely low-prob tails!)
+            let rho = 1.0f32 / (d1_f.max(3000.0) * 0.90f32);
+            cost_bytes[0..4].copy_from_slice(&rho.to_le_bytes());
+            let mut c = [0.0f32; 9];
+            c[1] = d1_f;
+            c[2] = d1_f + (v4_f - d1_f) * 0.35f32;
+            c[3] = d1_f + (v4_f - d1_f) * 0.70f32;
+            c[4] = v4_f;
+            c[5] = v4g_f + (v8g_f - v4g_f) * 0.25f32;
+            c[6] = v4g_f + (v8g_f - v4g_f) * 0.50f32;
+            c[7] = v4g_f + (v8g_f - v4g_f) * 0.75f32;
+            c[8] = v8g_f;
+            for i in 0..9 {
+                cost_bytes[4 + i * 4..8 + i * 4].copy_from_slice(&c[i].to_le_bytes());
+            }
+            self.rt.upload_vram_dma(
+                bar0,
+                bar1,
+                self.scratch_va + scratch::SCALAR_HYBRID_RHO,
+                &cost_bytes,
+            )?;
             (m1, v4, sp3, sp4, sp6, sp8)
         } else {
             (0, 0, 0, 0, 0, 0)
@@ -5549,6 +5673,23 @@ impl NemoChonkEngine {
                     df16 / 1000
                 );
             }
+        }
+        // Quick boot-time ACE+RScale A/B profile (dec1 at exact K=10 vs ace=0.35 / 0.50), then restore 0.0 (exact K=10)!
+        {
+            self.write_solo_scalars(bar0, bar1, 0, 0, 1)?;
+            self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_ACE_THRESH, &0.35f32.to_le_bytes())?;
+            let d_ace35 = self.rt.submit_slices_and_wait(bar0, bar1, &[self.decode_body, self.lm_head_sample], 2_000_000_000)? / 1000;
+            self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_ACE_THRESH, &0.50f32.to_le_bytes())?;
+            let d_ace50 = self.rt.submit_slices_and_wait(bar0, bar1, &[self.decode_body, self.lm_head_sample], 2_000_000_000)? / 1000;
+            self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_ACE_THRESH, &0.0f32.to_le_bytes())?;
+            kprintln!(
+                "[nc]   ace-profile: dec1(exact K=10)={}us | dec1(ace=0.35)={}us ({} tok/s) | dec1(ace=0.50)={}us ({} tok/s) [live default=0.0 exact]",
+                dec_ns / 1000,
+                d_ace35,
+                if d_ace35 > 0 { 1_000_000 / d_ace35 } else { 0 },
+                d_ace50,
+                if d_ace50 > 0 { 1_000_000 / d_ace50 } else { 0 },
+            );
         }
         self.rt
             .memset_vram_dma(bar0, bar1, self.gdp_slots_va, total_gdp_bytes, 0)?;
@@ -6492,14 +6633,19 @@ impl NemoChonkEngine {
         while accept < b && out_toks[accept - 1] == draft_ids[accept - 1] {
             accept += 1;
         }
-        if accept < b {
-            let snap_va = self.gdp_snap_va + ((accept - 1) as u64) * GDP_TOTAL_STATE_BYTES;
-            self.rt.copy_vram_dma_batch(
-                bar0,
-                bar1,
-                &[(self.active_gdp_va(0), snap_va, GDP_TOTAL_STATE_BYTES)],
-            )?;
-        }
+        // Commit accepted GDP state across all 32 layers in ONE Twig/HybridSpec launch
+        self.rt.upload_vram_dma(
+            bar0,
+            bar1,
+            self.scratch_va + scratch::SCALAR_ACCEPT,
+            &(accept as u32).to_le_bytes(),
+        )?;
+        total_ns = total_ns.saturating_add(self.rt.submit_slices_and_wait(
+            bar0,
+            bar1,
+            &[self.gdp_commit_slice],
+            2_000_000_000,
+        )?);
         if start_pos > 0 {
             self.rt.copy_vram_dma_batch(
                 bar0,
@@ -6587,20 +6733,10 @@ impl NemoChonkEngine {
     }
 
     #[inline]
-    fn pf_chunk_cap(&self, pos: u32) -> usize {
-        let mut b = self.pf_max_batch;
-        while b > 1 {
-            let stride = pos
-                .saturating_add(b as u32)
-                .next_multiple_of(64)
-                .max(64)
-                .min(self.max_seq_len) as u64;
-            if (b as u64) * stride * 2 <= IDX_SCORES_BUDGET_BYTES {
-                return b;
-            }
-            b /= 2;
-        }
-        1
+    fn pf_chunk_cap(&self, _pos: u32) -> usize {
+        // LiteTopK (`k_nc_dsa_index_topk_fused`) eliminates the O(B * seq_len) IDX_SCORES
+        // matrix, unlocking full `pf_max_batch = 1024` all the way to `256K` context!
+        self.pf_max_batch
     }
 
     pub fn step_slot_prefill(

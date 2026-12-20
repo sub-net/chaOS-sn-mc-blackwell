@@ -22,8 +22,8 @@ pub const FLAG_NATIVE_MXFP8: u32 = 1 << 2;
 pub const FLAG_HAS_DFLASH2: u32 = 1 << 3;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
-pub const KERNEL_VERSION: u32 = 23;
-pub const NUM_KERNELS: usize = 99;
+pub const KERNEL_VERSION: u32 = 24;
+pub const NUM_KERNELS: usize = 103;
 
 pub const HIDDEN_SIZE: usize = 3072;
 pub const VOCAB_SIZE: usize = 262_144;
@@ -472,6 +472,10 @@ pub enum NcKernelId {
     MoeMxfp4DownTcM8 = 96,
     MoeRouteAndGroup = 97,
     Nvfp4GemmPf128 = 98,
+    DsaIndexTopkFused = 99,
+    DsaMqaGroupPf = 100,
+    GdpCommitFactors = 101,
+    BootAceGsp = 102,
 }
 
 impl NcKernelId {
@@ -491,6 +495,7 @@ impl NcKernelId {
                 | Self::QuantMxfp8ToNvfp4
                 | Self::GdpStatePackFp8
                 | Self::GdpStateUnpackFp8
+                | Self::BootAceGsp
         )
     }
 }
@@ -537,6 +542,15 @@ pub mod scratch {
     pub const SCALAR_DF_ROLLBACK: u64 = SCALARS + 596;  // u32 (596..600: snap_idx 0..15 or 0xFFFFFFFF)
     pub const SCALAR_DF_VERIFY_B: u64 = SCALARS + 600;  // u32 (600..604: active verify block size 2..=16)
     pub const SCALAR_DF_ZEROS: u64 = SCALARS + 640;     // 128 B of all zeros (16 x u64) for greedy draft screen
+    // HybridSpec / EVICT confidence-gated verification + ACE/RScale MoE control scalars (768..912)
+    pub const SCALAR_MTP_CONF: u64 = SCALARS + 768;     // f32[16] (768..832: exact top-1 softmax prob from Screen2I8)
+    pub const SCALAR_MTP_PREFIX_P: u64 = SCALARS + 832; // f32[8]  (832..864: running prefix acceptance probs P[0..7])
+    pub const SCALAR_EXEC_DEPTH: u64 = SCALARS + 864;   // u32     (864..868: Dinkelbach-selected actual verify batch)
+    pub const SCALAR_ACE_THRESH: u64 = SCALARS + 868;   // f32     (868..872: ACE+RScale skip threshold, 0.0 = exact K=10)
+    pub const SCALAR_HYBRID_RHO: u64 = SCALARS + 872;   // f32     (872..876: Dinkelbach rho tok/us, 0.0 = disabled)
+    pub const SCALAR_HYBRID_COST: u64 = SCALARS + 876;  // f32[9]  (876..912: boot-measured C_tgt[0..8] in us)
+    // Calibration-free ACE Global Spectral Proxy table (`28 MoE layers x 512 experts x f32 = 56 KiB`)
+    pub const ACE_GSP_TABLE: u64 = SCALARS + 0x1000;    // 0x1000..0xF000 < 0x10000 (EMBED_BF16)
 
     pub const EMBED_BF16: u64 = 0x0001_0000;        // 6.0 MiB  [1024, 3072] BF16
     pub const MTP_EMBED_IN: u64 = 0x0061_0000;      // 64 KiB   [1, 3072] BF16 (MTP single-step input)
@@ -931,6 +945,8 @@ pub struct PNcMoeRouter {
     pub batch_ptr: u64,
     pub routed_scale: f32,
     pub _pad: u32,
+    pub gsp_layer: u64,      // 0 for MTP/exact; ACE_GSP_TABLE + moe_idx * 2048 for MoE layers
+    pub ace_thresh_ptr: u64, // SCALAR_ACE_THRESH (0.0 = exact full K=10)
 }
 
 #[repr(C)]
@@ -1671,6 +1687,54 @@ pub struct PNcMoeRouteAndGroup {
     pub rd_stride: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcDsaIndexTopkFused {
+    pub topk_ids_out: u64,
+    pub cand_buf: u64,
+    pub iq: u64,
+    pub idx_kw: u64,
+    pub ik_layer_base: u64,
+    pub ik_sc_layer_base: u64,
+    pub active_slot_ptr: u64,
+    pub slot_stride: u64,
+    pub pos_ptr: u64,
+    pub batch_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcDsaMqaGroupPf {
+    pub split_out: u64,
+    pub qkv: u64,
+    pub kv_layer_base: u64,
+    pub active_slot_ptr: u64,
+    pub slot_stride: u64,
+    pub topk_ids: u64,
+    pub union_scratch: u64,
+    pub pos_ptr: u64,
+    pub batch_ptr: u64,
+    pub n_splits: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcGdpCommitFactors {
+    pub state_base: u64,
+    pub snap_base: u64,
+    pub accept_ptr: u64,
+    pub layer_stride: u64,
+    pub snap_stride: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcBootAceGsp {
+    pub gsp_out: u64,
+    pub experts_base: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1693,6 +1757,12 @@ mod tests {
         assert!(size_of::<PNcWideWriteReadNorm>() <= 128);
         assert!(size_of::<PNcWideReadNormDual>() <= 128);
         assert!(size_of::<PNcMoeRouteAndGroup>() <= 128);
+        assert!(size_of::<PNcMoeRouter>() <= 128);
+        assert!(size_of::<PNcDsaIndexTopkFused>() <= 128);
+        assert!(size_of::<PNcDsaMqaGroupPf>() <= 128);
+        assert!(size_of::<PNcGdpCommitFactors>() <= 128);
+        assert!(size_of::<PNcBootAceGsp>() <= 128);
+        assert!(scratch::ACE_GSP_TABLE + 28 * 512 * 4 <= scratch::EMBED_BF16);
         assert!(scratch::X_MXFP8_DATA + 1024 * 3072 <= scratch::SKIP_MXFP4_DATA);
         assert!(scratch::SKIP_MXFP4_DATA + 1024 * 1536 <= scratch::SKIP_MXFP4_SCALES);
         assert!(scratch::SKIP_MXFP4_SCALES + 1024 * 192 <= scratch::X_MXFP8_SCALES);
