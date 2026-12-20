@@ -834,9 +834,9 @@ impl NemoChonkEngine {
         match mode {
             LinearMode::Decode1 => self.push_k(
                 NcKernelId::Nvfp4Matvec,
-                // 8 KiB smem, 128T -> 6 CTAs/SM: unclamped n_out/4 eliminates straggler tails & 2x-occupies N=768/3072!
-                [n_out.div_ceil(4), max_b, 1],
-                [128, 1, 1],
+                // 8 KiB smem, 256T, 5 CTAs/SM (940 concurrent): 768 divides 18,432 (3 rows/warp) & 12,288 (2 rows/warp) with ZERO tail!
+                [n_out.div_ceil(8).min(768), max_b, 1],
+                [256, 1, 1],
                 &PNcMxfp4Matvec {
                     out,
                     x,
@@ -1929,11 +1929,11 @@ impl NemoChonkEngine {
                 )?;
             } else if lin_mode == LinearMode::Multi4 {
                 // Multi4 (B<=8): X_MXFP4 is already ready from fused WideWriteReadNorm!
-                // Overlap 4-token weight-shared exact FP32 Bf16TailM4 (48/96 CTAs) behind Nvfp4GemmN32(wq)!
+                // Overlap 256T Bf16TailStrided (48/96 CTAs, 0.56 MiB weight L2-resident) behind Nvfp4GemmN32(wq)!
                 self.push_k(
-                    NcKernelId::Bf16TailM4,
-                    [(GDP_BETA_DECAY_DIM as u32).div_ceil(2), max_b.div_ceil(4), 1],
-                    [64, 1, 1],
+                    NcKernelId::Bf16TailStrided,
+                    [(GDP_BETA_DECAY_DIM as u32).div_ceil(8), max_b, 1],
+                    [256, 1, 1],
                     &PNcBf16TailStrided {
                         out: s + scratch::MIX_QKVGBD,
                         x: s + scratch::X_BUF,
@@ -1960,11 +1960,11 @@ impl NemoChonkEngine {
                 )?;
             } else {
                 // Gemm (prefill): X_MXFP4 is already ready from fused WideWriteReadNorm!
-                // Overlap 4-token exact FP32 Bf16TailM4 directly with Nvfp4GemmPf128(wq) (disjoint columns, -32 barriers!).
+                // Overlap 256T 4-token exact FP32 Bf16TailM4 directly with Nvfp4GemmPf128(wq) (disjoint columns, -32 barriers!).
                 self.push_k(
                     NcKernelId::Bf16TailM4,
-                    [(GDP_BETA_DECAY_DIM as u32).div_ceil(2), max_b.div_ceil(4), 1],
-                    [64, 1, 1],
+                    [(GDP_BETA_DECAY_DIM as u32).div_ceil(8), max_b.div_ceil(4), 1],
+                    [256, 1, 1],
                     &PNcBf16TailStrided {
                         out: s + scratch::MIX_QKVGBD,
                         x: s + scratch::X_BUF,
@@ -2143,7 +2143,7 @@ impl NemoChonkEngine {
                 )?;
                 self.push_k(
                     NcKernelId::GdpWyRecur,
-                    [8, 24, 1],
+                    [4, 24, 1],
                     [128, 1, 1],
                     &PNcGdpWyRecur {
                         y: s + scratch::MIX_Y,
@@ -2801,7 +2801,7 @@ impl NemoChonkEngine {
                     )?;
                     self.push_k(
                         NcKernelId::MoeMxfp4UpDecode,
-                        [128, 10, 1],
+                        [32, 10, 1],
                         [256, 1, 1],
                         &PNcMoeMxfp4Decode {
                             out: s + scratch::MOE_MID_BF16,
@@ -2815,7 +2815,7 @@ impl NemoChonkEngine {
                     )?;
                     self.push_k(
                         NcKernelId::MoeMxfp4DownDecode,
-                        [96, 10, 1],
+                        [48, 10, 1],
                         [128, 1, 1],
                         &PNcMoeMxfp4Decode {
                             out: s + scratch::MOE_PARTIAL,
@@ -2858,11 +2858,11 @@ impl NemoChonkEngine {
                 LinearMode::Multi4 => {
                     // Both SKIP_BUF (+ MOE_X_MXFP4) and X_BUF (+ X_MXFP4) are ALREADY ready from fused WideWriteReadNorm!
                     // Collapsed 6-wave schedule (-84 full GPU barriers across 28 MoE layers!):
-                    // Wave 1 (3-way parallel): Bf16TailM4(router, 4x less weight DRAM!) // down_proj(N16) // shared_w1(N16 + relu2)
+                    // Wave 1 (3-way parallel): Bf16TailStrided(router, 256T L2-resident!) // down_proj(N16) // shared_w1(N16 + relu2)
                     self.push_k(
-                        NcKernelId::Bf16TailM4,
-                        [(NUM_EXPERTS as u32).div_ceil(2), max_b.div_ceil(4), 1],
-                        [64, 1, 1],
+                        NcKernelId::Bf16TailStrided,
+                        [(NUM_EXPERTS as u32).div_ceil(8), max_b, 1],
+                        [256, 1, 1],
                         &PNcBf16TailStrided {
                             out: s + scratch::ROUTER_DOWN,
                             x: s + scratch::SKIP_BUF,
@@ -4244,7 +4244,7 @@ impl NemoChonkEngine {
         )?;
         self.push_k(
             NcKernelId::MoeMxfp4UpDecode,
-            [128, 10, 1],
+            [32, 10, 1],
             [256, 1, 1],
             &PNcMoeMxfp4Decode {
                 out: s + scratch::MOE_MID_BF16,
@@ -4258,7 +4258,7 @@ impl NemoChonkEngine {
         )?;
         self.push_k(
             NcKernelId::MoeMxfp4DownDecode,
-            [96, 10, 1],
+            [48, 10, 1],
             [128, 1, 1],
             &PNcMoeMxfp4Decode {
                 out: s + scratch::MOE_PARTIAL,
@@ -4842,7 +4842,7 @@ impl NemoChonkEngine {
                 wy_buf: s + scratch::WY_SCRATCH, qkvgbd: s + scratch::IDX_SCORES,
                 batch_ptr: s + scratch::SCALAR_BATCH,
             }, true)?;
-            self.push_k(NcKernelId::GdpWyRecur, [8, 24, 1], [128, 1, 1], &PNcGdpWyRecur {
+            self.push_k(NcKernelId::GdpWyRecur, [4, 24, 1], [128, 1, 1], &PNcGdpWyRecur {
                 y: s + scratch::MIX_Y, wy_buf: s + scratch::WY_SCRATCH, state_s: st_gm + GDP_STATE_S_OFF,
                 active_slot_ptr: s + scratch::SCALAR_ACTIVE_SLOT, slot_stride: GDP_TOTAL_STATE_BYTES,
                 batch_ptr: s + scratch::SCALAR_BATCH,
