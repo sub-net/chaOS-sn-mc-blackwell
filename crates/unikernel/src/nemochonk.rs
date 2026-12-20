@@ -18,10 +18,10 @@ use inference::nemochonk::{
     DSA_IK_SC_BYTES, DSA_KV_ROW_BYTES, DSA_QKV_DIM, DSA_TOKEN_ALL_LAYERS_BYTES, EXPERT_INTER,
     EXPERT_LATENT, FFN_DENSE, FFN_MOE, GDP_BETA_DECAY_DIM, GDP_LAYER_STATE_BYTES,
     GDP_PREFIX_TOTAL_BYTES, GDP_QKVGBD_DIM, GDP_QKV_GATE_DIM, GDP_STATE_S_OFF,
-    GDP_TOTAL_STATE_BYTES, HIDDEN_SIZE, KERNEL_VERSION, KernelMeta, LM_HEAD_GRID, LM_HEAD_Q2_GRID,
-    MIXER_DSA, MIXER_GDP, MOE_ROUTER_DOWN_DIM, NC_MAX_ACTIVE_SLOTS, NC_MAX_BATCH,
-    NC_MAX_VERIFY_BATCH, NUM_BLOCKS, NUM_DSA_LAYERS, NUM_EXPERTS, NUM_KERNELS, NcKernelId,
-    NemoChonkDfHeader, NemoChonkHeader,
+    GDP_TOTAL_STATE_BYTES, HIDDEN_SIZE, KERNEL_VERSION, KernelMeta, LM_HEAD_GRID, MIXER_DSA,
+    MIXER_GDP, MOE_ROUTER_DOWN_DIM, NC_MAX_ACTIVE_SLOTS, NC_MAX_BATCH, NC_MAX_VERIFY_BATCH,
+    NUM_BLOCKS, NUM_DSA_LAYERS, NUM_EXPERTS, NUM_KERNELS, NcKernelId, NemoChonkDfHeader,
+    NemoChonkHeader,
     PNcAddResidualNorm, PNcBf16Linear, PNcBf16TailStrided, PNcBf16ToF32, PNcDfCheckAccept,
     PNcDfConv4PostAddNorm, PNcDfConv4Pre, PNcDfInitBlock, PNcDfLmHeadTop32I8, PNcDfQkNormRopeKv,
     PNcDfRmsNorm, PNcDfSelectWalk, PNcDfSwiglu, PNcDfTapCopy, PNcDfWindowGqa,
@@ -3865,7 +3865,7 @@ impl NemoChonkEngine {
         let x_draft_rows = s + scratch::DF_XN + (HIDDEN_SIZE * 4) as u64;
         self.push_k(
             NcKernelId::LmHeadScreen1Q2Multi,
-            [LM_HEAD_Q2_GRID, slots.div_ceil(8), 1],
+            [LM_HEAD_GRID, slots.div_ceil(8), 1],
             [128, 1, 1],
             &PNcLmHeadSample1I8 {
                 vals_out: s + scratch::SCREEN_CAND_VALS,
@@ -5154,7 +5154,7 @@ impl NemoChonkEngine {
         let s_head = self.begin_pdl_slice();
         self.push_k(
             NcKernelId::LmHeadScreen1Q2,
-            [LM_HEAD_Q2_GRID, 1, 1],
+            [LM_HEAD_GRID, 1, 1],
             [128, 1, 1],
             &PNcLmHeadSample1I8 {
                 vals_out: s + scratch::SCREEN_CAND_VALS,
@@ -5194,7 +5194,7 @@ impl NemoChonkEngine {
         let s_head_mb = self.begin_pdl_slice();
         self.push_k(
             NcKernelId::LmHeadScreen1Q2Multi,
-            [LM_HEAD_Q2_GRID, mb_max.div_ceil(8), 1],
+            [LM_HEAD_GRID, mb_max.div_ceil(8), 1],
             [128, 1, 1],
             &PNcLmHeadSample1I8 {
                 vals_out: s + scratch::SCREEN_CAND_VALS,
@@ -5235,7 +5235,7 @@ impl NemoChonkEngine {
             let s_head_ver = self.begin_pdl_slice();
             self.push_k(
                 NcKernelId::LmHeadScreen1Q2Multi,
-                [LM_HEAD_Q2_GRID, (NC_MAX_VERIFY_BATCH as u32).div_ceil(8), 1],
+                [LM_HEAD_GRID, (NC_MAX_VERIFY_BATCH as u32).div_ceil(8), 1],
                 [128, 1, 1],
                 &PNcLmHeadSample1I8 {
                     vals_out: s + scratch::SCREEN_CAND_VALS,
@@ -5277,7 +5277,7 @@ impl NemoChonkEngine {
             let s_head_ver4 = self.begin_pdl_slice();
             self.push_k(
                 NcKernelId::LmHeadScreen1Q2Multi,
-                [LM_HEAD_Q2_GRID, 1, 1],
+                [LM_HEAD_GRID, 1, 1],
                 [128, 1, 1],
                 &PNcLmHeadSample1I8 {
                     vals_out: s + scratch::SCREEN_CAND_VALS,
@@ -5318,7 +5318,7 @@ impl NemoChonkEngine {
             let s_head_mtp = self.begin_pdl_slice();
             self.push_k(
                 NcKernelId::LmHeadScreen1Q2,
-                [LM_HEAD_Q2_GRID, 1, 1],
+                [LM_HEAD_GRID, 1, 1],
                 [128, 1, 1],
                 &PNcLmHeadSample1I8 {
                     vals_out: s + scratch::SCREEN_CAND_VALS,

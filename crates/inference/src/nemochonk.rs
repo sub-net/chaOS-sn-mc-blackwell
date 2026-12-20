@@ -101,8 +101,6 @@ pub const FFN_MOE: u32 = 2;
 pub const NC_MAX_BATCH: usize = 1024;
 /// Stage-1 LM head grid size (`4 * 188` SMs on RTX PRO 6000 = zero tail wave).
 pub const LM_HEAD_GRID: u32 = 752;
-/// Basalt 2-bit Q2 screen grid (`6 * 188` SMs on RTX PRO 6000 = full 6 CTAs/SM under 64 KiB SMEM).
-pub const LM_HEAD_Q2_GRID: u32 = 1128;
 /// Maximum simultaneous tokens sampled in one `LmHeadSample1/2` pass (multi-batch / MTP verify).
 pub const NC_MAX_SAMPLE_BATCH: usize = 16;
 /// Maximum concurrent continuous-batching active slots.
