@@ -12,26 +12,31 @@ use chaos::gb202::runtime::{BlackwellRuntime, GraphSlice};
 use chaos::kprintln;
 use chaos::pci::MmioRegion;
 use inference::nemochonk::{
-    DENSE_INTER, DSA_IDX_KW_DIM, DSA_IK_ROW_BYTES, DSA_IK_SC_BYTES, DSA_KV_ROW_BYTES, DSA_QKV_DIM,
-    DSA_TOKEN_ALL_LAYERS_BYTES, EXPERT_INTER, EXPERT_LATENT, FFN_DENSE, FFN_MOE,
-    GDP_BETA_DECAY_DIM, GDP_LAYER_STATE_BYTES, GDP_PREFIX_TOTAL_BYTES, GDP_QKVGBD_DIM,
-    GDP_QKV_GATE_DIM, GDP_STATE_S_OFF, GDP_TOTAL_STATE_BYTES, HIDDEN_SIZE, KERNEL_VERSION,
-    KernelMeta, LM_HEAD_GRID, MIXER_DSA, MIXER_GDP, MOE_ROUTER_DOWN_DIM, NC_MAX_ACTIVE_SLOTS,
-    NC_MAX_BATCH, NC_MAX_VERIFY_BATCH, NUM_BLOCKS, NUM_DSA_LAYERS, NUM_EXPERTS, NUM_KERNELS,
-    NcKernelId, NemoChonkHeader, PNcAddResidualNorm, PNcBf16Linear, PNcBf16TailStrided,
-    PNcBf16ToF32, PNcDsaIndexScoreBatch, PNcDsaMqaReduce, PNcDsaMqaSplitk, PNcDsaStoreFp8,
-    PNcDsaTopk2048Batch, PNcEmbedLookup, PNcGdpConvSilu, PNcGdpConvSiluPar, PNcGdpConvSiluSnap,
-    PNcGdpGatedNorm, PNcGdpHistCommit, PNcGdpRecur, PNcGdpRecurSnap, PNcGdpRollback,
-    PNcGdpStatePack, PNcGdpWyPrep, PNcGdpWyRecur, PNcInitWide, PNcLayerNorm, PNcLmHeadSample1I8,
-    PNcLmHeadScreen2I8, PNcMbDsaIndexScore, PNcMbDsaMqaSplitk, PNcMbDsaStoreFp8, PNcMbDsaTopk2048,
-    PNcMbGdpConvSilu, PNcMbGdpConvSiluSnap, PNcMbGdpRecur, PNcMbGdpRecurSnap, PNcMoeGroupTiles, PNcMoeMixNormBatch, PNcMoeMxfp4DownMulti,
-    PNcMoeMxfp4DownTc, PNcMoeMxfp4UpMulti, PNcMoeMxfp4UpTc, PNcMoeRouter, PNcMtpCheckAccept,
-    PNcMtpCombine, PNcMtpStepCtrl, PNcMxfp4Gemm, PNcMxfp4Matvec, PNcMxfp8Gemm, PNcMxfp8Matvec,
+    DENSE_INTER, DF_BLOCK_SIZE, DF_CONV_PROJ_DIM, DF_INTER, DF_KV_DIM, DF_NUM_DRAFTS,
+    DF_NUM_LAYERS, DF_NUM_TAPS, DF_Q_DIM, DF_Q_HEADS, DF_QKV_DIM, DF_RING_LAYER_OFFS,
+    DF_RING_SLOT_BYTES, DF_RMS_NORM_EPS, DF_SEL_RANK, DSA_IDX_KW_DIM, DSA_IK_ROW_BYTES,
+    DSA_IK_SC_BYTES, DSA_KV_ROW_BYTES, DSA_QKV_DIM, DSA_TOKEN_ALL_LAYERS_BYTES, EXPERT_INTER,
+    EXPERT_LATENT, FFN_DENSE, FFN_MOE, GDP_BETA_DECAY_DIM, GDP_LAYER_STATE_BYTES,
+    GDP_PREFIX_TOTAL_BYTES, GDP_QKVGBD_DIM, GDP_QKV_GATE_DIM, GDP_STATE_S_OFF,
+    GDP_TOTAL_STATE_BYTES, HIDDEN_SIZE, KERNEL_VERSION, KernelMeta, LM_HEAD_GRID, MIXER_DSA,
+    MIXER_GDP, MOE_ROUTER_DOWN_DIM, NC_MAX_ACTIVE_SLOTS, NC_MAX_BATCH, NC_MAX_VERIFY_BATCH,
+    NUM_BLOCKS, NUM_DSA_LAYERS, NUM_EXPERTS, NUM_KERNELS, NcKernelId, NemoChonkHeader,
+    PNcAddResidualNorm, PNcBf16Linear, PNcBf16TailStrided, PNcBf16ToF32, PNcDfCheckAccept,
+    PNcDfConv4PostAddNorm, PNcDfConv4Pre, PNcDfInitBlock, PNcDfLmHeadTop32I8, PNcDfQkNormRopeKv,
+    PNcDfRmsNorm, PNcDfSelectWalk, PNcDfSwiglu, PNcDfTapCopy, PNcDfWindowGqa,
+    PNcDsaIndexScoreBatch, PNcDsaMqaReduce, PNcDsaMqaSplitk, PNcDsaStoreFp8, PNcDsaTopk2048Batch,
+    PNcEmbedLookup, PNcGdpConvSilu, PNcGdpConvSiluPar, PNcGdpConvSiluSnap, PNcGdpGatedNorm,
+    PNcGdpHistCommit, PNcGdpRecur, PNcGdpRecurSnap, PNcGdpRollback, PNcGdpStatePack,
+    PNcGdpWyPrep, PNcGdpWyRecur, PNcInitWide, PNcLayerNorm, PNcLmHeadSample1I8,
+    PNcLmHeadScreen2I8, PNcMbDsaIndexScore, PNcMbDsaMqaSplitk, PNcMbDsaStoreFp8,
+    PNcMbDsaTopk2048, PNcMbGdpConvSilu, PNcMbGdpConvSiluSnap, PNcMbGdpRecur, PNcMbGdpRecurSnap,
+    PNcMoeGroupTiles, PNcMoeMixNormBatch, PNcMoeMxfp4DownMulti, PNcMoeMxfp4DownTc,
+    PNcMoeMxfp4UpMulti, PNcMoeMxfp4UpTc, PNcMoeRouter, PNcMtpCheckAccept, PNcMtpCombine,
+    PNcMtpStepCtrl, PNcMxfp4Gemm, PNcMxfp4Matvec, PNcMxfp8Gemm, PNcMxfp8Matvec,
     PNcQuantBf16ToMxfp8, PNcQuantI8ToQ2, PNcQuantMxfp4, PNcQuantMxfp8, PNcQuantMxfp8ToNvfp4,
-    PNcRmsNormDual,
-    PNcVisActOrCast, PNcVisMha, PNcVisPatchMerge, PNcVisRmsNorm, PNcVisRope2d, PNcVisSwiglu,
-    PNcWideReadNorm, PNcWideReadNormDual, PNcWideReadNormRaw, PNcWideWrite, VOCAB_SIZE, nc_vis,
-    parse_kernel_bundle, scratch,
+    PNcRmsNormDual, PNcVisActOrCast, PNcVisMha, PNcVisPatchMerge, PNcVisRmsNorm, PNcVisRope2d,
+    PNcVisSwiglu, PNcWideReadNorm, PNcWideReadNormDual, PNcWideReadNormRaw, PNcWideWrite,
+    VOCAB_SIZE, nc_vis, parse_kernel_bundle, scratch,
 };
 use inference::ipc::MAX_BATCH_SLOTS;
 
@@ -88,8 +93,10 @@ struct NcPrefixSlot {
     dsa_va: u64,
     mtp_dsa_va: u64,
     mtp_h_va: u64,
+    df_ring_va: u64,
     saved_pos: u32,
     has_mtp_kv: bool,
+    has_df_ring: bool,
     valid: bool,
 }
 
@@ -99,6 +106,7 @@ struct NcActiveSlot {
     inv_temp: f32,
     rng_seed: u64,
     mtp_synced: bool,
+    df_synced: bool,
 }
 
 impl Default for NcActiveSlot {
@@ -108,6 +116,7 @@ impl Default for NcActiveSlot {
             inv_temp: 0.0,
             rng_seed: 1,
             mtp_synced: false,
+            df_synced: false,
         }
     }
 }
@@ -146,6 +155,10 @@ pub struct NemoChonkEngine {
     mtp_dsa_va: u64,
     gdp_snap_va: u64,
     prefix_mtp_h_va: u64,
+    // Embedded 5-layer DFlash-2 speculative drafter state (slots 0..NC_MTP_SLOTS)
+    df_enabled: bool,
+    df_taps_va: u64,
+    df_rings_va: u64,
     // Pixtral 30-layer 1540px Ring-0 ViT state (allocated only when want_vision == true)
     vis_weights_va: u64,
     vis_scratch_va: u64,
@@ -189,6 +202,10 @@ pub struct NemoChonkEngine {
     mtp_prep_fin: [GraphSlice; 4],
     mtp_post_check: [GraphSlice; 4],
     mtp_post_commit: GraphSlice,
+    df_commit_pf_slice: GraphSlice,
+    df_commit_ver_slice: GraphSlice,
+    df_draft_slice: GraphSlice,
+    df_post_slice: GraphSlice,
     vis_encode_body: GraphSlice,
     lm_head_sample: GraphSlice,
     lm_head_sample_mtp: GraphSlice,
@@ -292,6 +309,9 @@ impl NemoChonkEngine {
             mtp_dsa_va: 0,
             gdp_snap_va: 0,
             prefix_mtp_h_va: 0,
+            df_enabled: false,
+            df_taps_va: 0,
+            df_rings_va: 0,
             vis_weights_va: 0,
             vis_scratch_va: 0,
             boot_mxfp8_va: 0,
@@ -330,6 +350,10 @@ impl NemoChonkEngine {
             mtp_prep_fin: [GraphSlice::default(); 4],
             mtp_post_check: [GraphSlice::default(); 4],
             mtp_post_commit: GraphSlice::default(),
+            df_commit_pf_slice: GraphSlice::default(),
+            df_commit_ver_slice: GraphSlice::default(),
+            df_draft_slice: GraphSlice::default(),
+            df_post_slice: GraphSlice::default(),
             vis_encode_body: GraphSlice::default(),
             lm_head_sample: GraphSlice::default(),
             lm_head_sample_mtp: GraphSlice::default(),
@@ -1055,10 +1079,21 @@ impl NemoChonkEngine {
             let dsa_slot_bytes = (NUM_DSA_LAYERS as u64) * dsa_layer_stride;
             let per_slot_bytes = GDP_TOTAL_STATE_BYTES + dsa_slot_bytes;
 
+            let has_df = hdr.has_dflash2();
+            let df_taps_bytes =
+                (NC_MAX_BATCH as u64) * (DF_NUM_TAPS as u64) * (HIDDEN_SIZE as u64) * 4;
+            let df_rings_bytes = (NC_MTP_SLOTS as u64) * DF_RING_SLOT_BYTES;
             let mtp_extra = if has_mtp {
                 (NC_MTP_SLOTS as u64) * dsa_layer_stride
-                    + (NC_MAX_VERIFY_BATCH as u64) * GDP_TOTAL_STATE_BYTES
                     + ((MAX_NC_PREFIX_SLOTS + NC_MTP_SLOTS) as u64) * MTP_H_SLOT_STRIDE
+            } else {
+                0
+            } + if has_mtp || has_df {
+                (NC_MAX_VERIFY_BATCH as u64) * GDP_TOTAL_STATE_BYTES
+            } else {
+                0
+            } + if has_df {
+                df_taps_bytes + df_rings_bytes
             } else {
                 0
             };
@@ -1079,15 +1114,10 @@ impl NemoChonkEngine {
             let (_, dsa_slots_va) =
                 self.rt.alloc_vram_mapped_deferred(bar0, total_dsa_bytes, 2 * 1024 * 1024)?;
 
-            let (mtp_dsa_va, gdp_snap_va, prefix_mtp_h_va) = if has_mtp {
+            let (mtp_dsa_va, prefix_mtp_h_va) = if has_mtp {
                 let (_, mdsa) = self.rt.alloc_vram_mapped_deferred(
                     bar0,
                     (NC_MTP_SLOTS as u64) * dsa_layer_stride,
-                    2 * 1024 * 1024,
-                )?;
-                let (_, gsnap) = self.rt.alloc_vram_mapped_deferred(
-                    bar0,
-                    (NC_MAX_VERIFY_BATCH as u64) * GDP_TOTAL_STATE_BYTES,
                     2 * 1024 * 1024,
                 )?;
                 let (_, pmh) = self.rt.alloc_vram_mapped_deferred(
@@ -1095,15 +1125,36 @@ impl NemoChonkEngine {
                     ((MAX_NC_PREFIX_SLOTS + NC_MTP_SLOTS) as u64) * MTP_H_SLOT_STRIDE,
                     0x1000,
                 )?;
-                (mdsa, gsnap, pmh)
+                (mdsa, pmh)
             } else {
-                (0, 0, 0)
+                (0, 0)
+            };
+            let gdp_snap_va = if has_mtp || has_df {
+                let (_, gsnap) = self.rt.alloc_vram_mapped_deferred(
+                    bar0,
+                    (NC_MAX_VERIFY_BATCH as u64) * GDP_TOTAL_STATE_BYTES,
+                    2 * 1024 * 1024,
+                )?;
+                gsnap
+            } else {
+                0
+            };
+            let (df_taps_va, df_rings_va) = if has_df {
+                let (_, dtaps) =
+                    self.rt.alloc_vram_mapped_deferred(bar0, df_taps_bytes, 2 * 1024 * 1024)?;
+                let (_, drings) =
+                    self.rt.alloc_vram_mapped_deferred(bar0, df_rings_bytes, 2 * 1024 * 1024)?;
+                (dtaps, drings)
+            } else {
+                (0, 0)
             };
 
             // Allocate prefix cache slots from remaining VRAM while keeping reserve.
             // GDP prefix state is FP8 E4M3 compressed (`12.38 MiB` vs `30.25 MiB` active FP32!).
-            let per_prefix_bytes =
-                GDP_PREFIX_TOTAL_BYTES + dsa_slot_bytes + if has_mtp { dsa_layer_stride } else { 0 };
+            let per_prefix_bytes = GDP_PREFIX_TOTAL_BYTES
+                + dsa_slot_bytes
+                + if has_mtp { dsa_layer_stride } else { 0 }
+                + if has_df { DF_RING_SLOT_BYTES } else { 0 };
             let mut n_prefix = 0usize;
             while n_prefix < MAX_NC_PREFIX_SLOTS
                 && self.rt.free_vram_bytes() >= per_prefix_bytes.saturating_add(reserve)
@@ -1122,6 +1173,14 @@ impl NemoChonkEngine {
                 } else {
                     0
                 };
+                let pdf_ring = if has_df {
+                    let (_, va) = self
+                        .rt
+                        .alloc_vram_mapped_deferred(bar0, DF_RING_SLOT_BYTES, 2 * 1024 * 1024)?;
+                    va
+                } else {
+                    0
+                };
                 self.prefix_slots[n_prefix] = NcPrefixSlot {
                     gdp_state_va: pgdp,
                     dsa_va: pdsa,
@@ -1131,8 +1190,10 @@ impl NemoChonkEngine {
                     } else {
                         0
                     },
+                    df_ring_va: pdf_ring,
                     saved_pos: 0,
                     has_mtp_kv: false,
+                    has_df_ring: false,
                     valid: false,
                 };
                 n_prefix += 1;
@@ -1154,6 +1215,9 @@ impl NemoChonkEngine {
             self.mtp_dsa_va = mtp_dsa_va;
             self.gdp_snap_va = gdp_snap_va;
             self.prefix_mtp_h_va = prefix_mtp_h_va;
+            self.df_enabled = has_df;
+            self.df_taps_va = df_taps_va;
+            self.df_rings_va = df_rings_va;
             self.max_seq_len = max_seq;
             // Dynamic SCALAR_SCORE_STRIDE = ceil64(pos + batch) fits full B=1024 up to 128K
             // context inside the 256 MiB IDX_SCORES budget; above 128K, `pf_chunk_cap(pos)`
@@ -1164,12 +1228,13 @@ impl NemoChonkEngine {
                 .memset_vram_dma(bar0, bar1, gdp_slots_va, total_gdp_bytes, 0)?;
 
             kprintln!(
-                "[nc]   VRAM mapped v4 ({}blk/H={}/{}E/K={}/MTP={}): weights={} MiB | ActiveSlots={} ({}K)={} MiB | pf_max_b={} | PrefixSlots={} ({} MiB free)",
+                "[nc]   VRAM mapped v4 ({}blk/H={}/{}E/K={}/MTP={}/DF2={}): weights={} MiB | ActiveSlots={} ({}K)={} MiB | pf_max_b={} | PrefixSlots={} ({} MiB free)",
                 hdr.num_blocks,
                 hdr.hidden_size,
                 hdr.num_experts,
                 hdr.top_k,
                 has_mtp as u8,
+                has_df as u8,
                 w_bytes / (1024 * 1024),
                 num_active_slots,
                 max_seq / 1024,
@@ -1614,6 +1679,7 @@ impl NemoChonkEngine {
         lin_mode: LinearMode,
         multi_slot: bool,
         snap_gdp: bool,
+        capture_taps: bool,
         max_b: u32,
     ) -> Result<(), ExecError> {
         let batched = lin_mode != LinearMode::Decode1;
@@ -1653,6 +1719,27 @@ impl NemoChonkEngine {
                 },
                 true,
             )?;
+        }
+
+        // Capture DFlash-2 `block_readout` tap for completed target block `bi - 1` (`[0, 10, 19, 29]` -> `bi in [1, 11, 20, 30]`)
+        if capture_taps && self.df_enabled && bi > 0 {
+            for (slot_idx, &tl) in hdr.dflash2.target_layers.iter().enumerate() {
+                if tl + 1 == bi as u32 {
+                    self.push_k(
+                        NcKernelId::DfTapCopy,
+                        [3, max_b, 1],
+                        [256, 1, 1],
+                        &PNcDfTapCopy {
+                            taps_out: self.df_taps_va,
+                            x_in: s + scratch::X_BUF,
+                            batch_ptr: s + scratch::SCALAR_BATCH,
+                            tap_idx: slot_idx as u32,
+                            _pad: 0,
+                        },
+                        true,
+                    )?;
+                }
+            }
         }
 
         // 2. Mixer
@@ -3148,12 +3235,14 @@ impl NemoChonkEngine {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_body(
         &mut self,
         hdr: &NemoChonkHeader,
         lin_mode: LinearMode,
         multi_slot: bool,
         snap_gdp: bool,
+        capture_taps: bool,
         max_b: u32,
     ) -> Result<GraphSlice, ExecError> {
         let w = self.weights_va;
@@ -3171,7 +3260,7 @@ impl NemoChonkEngine {
             true,
         )?;
         for bi in 0..NUM_BLOCKS {
-            self.record_block(hdr, bi, lin_mode, multi_slot, snap_gdp, max_b)?;
+            self.record_block(hdr, bi, lin_mode, multi_slot, snap_gdp, capture_taps, max_b)?;
         }
         if (!multi_slot || snap_gdp) && self.mtp_enabled {
             self.push_k(
@@ -3203,6 +3292,651 @@ impl NemoChonkEngine {
                 true,
             )?;
         }
+        // Final block_readout tap (`tl == 39` -> `h_final` in `X_BUF`)
+        if capture_taps && self.df_enabled {
+            for (slot_idx, &tl) in hdr.dflash2.target_layers.iter().enumerate() {
+                if tl as usize == NUM_BLOCKS - 1 {
+                    self.push_k(
+                        NcKernelId::DfTapCopy,
+                        [3, max_b, 1],
+                        [256, 1, 1],
+                        &PNcDfTapCopy {
+                            taps_out: self.df_taps_va,
+                            x_in: s + scratch::X_BUF,
+                            batch_ptr: s + scratch::SCALAR_BATCH,
+                            tap_idx: slot_idx as u32,
+                            _pad: 0,
+                        },
+                        true,
+                    )?;
+                }
+            }
+        }
+        self.end_pdl_slice(slice)
+    }
+
+    fn record_df_commit(
+        &mut self,
+        hdr: &NemoChonkHeader,
+        max_b: u32,
+        use_n32: bool,
+    ) -> Result<GraphSlice, ExecError> {
+        let dfh = &hdr.dflash2;
+        let w = self.weights_va;
+        let s = self.scratch_va;
+        let taps_k = (DF_NUM_TAPS * HIDDEN_SIZE) as u32; // 15,360
+        let h = HIDDEN_SIZE as u32;
+        let kv_out = (2 * DF_KV_DIM) as u32; // 2,048
+
+        let slice = self.begin_pdl_slice();
+        // 1. Quantize DF_TAPS[0..B, 15360] -> MXFP8
+        self.push_k(
+            NcKernelId::QuantMxfp8,
+            [taps_k.div_ceil(128), max_b, 1],
+            [128, 1, 1],
+            &PNcQuantMxfp8 {
+                out_data: s + scratch::DF_FC_X_DATA,
+                out_scales: s + scratch::DF_FC_X_SCALES,
+                x: self.df_taps_va,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+                k_in: taps_k,
+                x_stride: taps_k,
+                x_col_off: 0,
+                _pad: 0,
+            },
+            true,
+        )?;
+        // 2. fc [3072, 15360] MXFP8 -> DF_HCTX
+        let fc_d = w + dfh.fc;
+        let fc_sc = fc_d + (HIDDEN_SIZE * DF_NUM_TAPS * HIDDEN_SIZE) as u64;
+        if use_n32 {
+            self.push_k(
+                NcKernelId::Mxfp8GemmN32,
+                [h.div_ceil(32), 1, 1],
+                [128, 1, 1],
+                &PNcMxfp8Gemm {
+                    out: s + scratch::DF_HCTX,
+                    x_data: s + scratch::DF_FC_X_DATA,
+                    x_scales: s + scratch::DF_FC_X_SCALES,
+                    w_data: fc_d,
+                    w_scales: fc_sc,
+                    batch_ptr: s + scratch::SCALAR_BATCH,
+                    n_out: h,
+                    k_in: taps_k,
+                },
+                true,
+            )?;
+        } else {
+            self.push_k(
+                NcKernelId::Mxfp8Gemm,
+                [h.div_ceil(64), max_b.div_ceil(32), 1],
+                [128, 1, 1],
+                &PNcMxfp8Gemm {
+                    out: s + scratch::DF_HCTX,
+                    x_data: s + scratch::DF_FC_X_DATA,
+                    x_scales: s + scratch::DF_FC_X_SCALES,
+                    w_data: fc_d,
+                    w_scales: fc_sc,
+                    batch_ptr: s + scratch::SCALAR_BATCH,
+                    n_out: h,
+                    k_in: taps_k,
+                },
+                true,
+            )?;
+        }
+        // 3. hidden_norm -> DF_HCTX_NORM + quantize once for all 5 layers' KV projections
+        self.push_k(
+            NcKernelId::DfRmsNorm,
+            [max_b, 1, 1],
+            [256, 1, 1],
+            &PNcDfRmsNorm {
+                out_f32: s + scratch::DF_HCTX_NORM,
+                x_f32: s + scratch::DF_HCTX,
+                norm_w: w + dfh.hidden_norm,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+                eps: DF_RMS_NORM_EPS,
+                _pad: 0,
+            },
+            true,
+        )?;
+        self.push_k(
+            NcKernelId::QuantMxfp8,
+            [h.div_ceil(128), max_b, 1],
+            [128, 1, 1],
+            &PNcQuantMxfp8 {
+                out_data: s + scratch::X_MXFP8_DATA,
+                out_scales: s + scratch::X_MXFP8_SCALES,
+                x: s + scratch::DF_HCTX_NORM,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+                k_in: h,
+                x_stride: h,
+                x_col_off: 0,
+                _pad: 0,
+            },
+            true,
+        )?;
+        // 4. For each of 5 DFlash-2 layers: KV slice of fused w_qkv -> k_norm + optional RoPE + FP8 ring
+        for dl in 0..DF_NUM_LAYERS {
+            let dlo = &dfh.layers[dl];
+            let kv_w_d = w + dlo.w_qkv + (DF_Q_DIM * HIDDEN_SIZE) as u64;
+            let kv_w_sc = w
+                + dlo.w_qkv
+                + (DF_QKV_DIM * HIDDEN_SIZE) as u64
+                + (DF_Q_DIM * (HIDDEN_SIZE / 32)) as u64;
+            if use_n32 {
+                self.push_k(
+                    NcKernelId::Mxfp8GemmN32,
+                    [kv_out.div_ceil(32), 1, 1],
+                    [128, 1, 1],
+                    &PNcMxfp8Gemm {
+                        out: s + scratch::DF_KV_OUT,
+                        x_data: s + scratch::X_MXFP8_DATA,
+                        x_scales: s + scratch::X_MXFP8_SCALES,
+                        w_data: kv_w_d,
+                        w_scales: kv_w_sc,
+                        batch_ptr: s + scratch::SCALAR_BATCH,
+                        n_out: kv_out,
+                        k_in: h,
+                    },
+                    true,
+                )?;
+            } else {
+                self.push_k(
+                    NcKernelId::Mxfp8Gemm,
+                    [kv_out.div_ceil(64), max_b.div_ceil(32), 1],
+                    [128, 1, 1],
+                    &PNcMxfp8Gemm {
+                        out: s + scratch::DF_KV_OUT,
+                        x_data: s + scratch::X_MXFP8_DATA,
+                        x_scales: s + scratch::X_MXFP8_SCALES,
+                        w_data: kv_w_d,
+                        w_scales: kv_w_sc,
+                        batch_ptr: s + scratch::SCALAR_BATCH,
+                        n_out: kv_out,
+                        k_in: h,
+                    },
+                    true,
+                )?;
+            }
+            self.push_k(
+                NcKernelId::DfQkNormRopeKv,
+                [8, max_b, 1],
+                [32, 1, 1],
+                &PNcDfQkNormRopeKv {
+                    qkv_in: s + scratch::DF_KV_OUT,
+                    q_norm: w + dlo.q_norm,
+                    k_norm: w + dlo.k_norm,
+                    q_rot_out: 0,
+                    k_or_ring: self.df_rings_va + DF_RING_LAYER_OFFS[dl],
+                    v_blk_out: 0,
+                    pos_ptr: s + scratch::SCALAR_POS,
+                    batch_ptr: s + scratch::SCALAR_BATCH,
+                    active_slot_ptr: s + scratch::SCALAR_ACTIVE_SLOT,
+                    ring_slot_stride: DF_RING_SLOT_BYTES,
+                    ring_len: dlo.window_len,
+                    use_rope: dlo.use_rope,
+                    mode: 0,
+                    eps: DF_RMS_NORM_EPS,
+                },
+                true,
+            )?;
+        }
+        self.end_pdl_slice(slice)
+    }
+
+    fn record_df_draft(&mut self, hdr: &NemoChonkHeader) -> Result<GraphSlice, ExecError> {
+        let dfh = &hdr.dflash2;
+        let w = self.weights_va;
+        let s = self.scratch_va;
+        let h = HIDDEN_SIZE as u32;
+        let bs = DF_BLOCK_SIZE as u32;
+        let slots = DF_NUM_DRAFTS as u32;
+        let lm_head_i8 = w + hdr.lm_head_off;
+        let lm_head_scales = lm_head_i8 + (VOCAB_SIZE * HIDDEN_SIZE) as u64;
+
+        let slice = self.begin_pdl_slice();
+        // 1. Init DF_X[0..15] from anchor + mask_token_id & write SCALAR_DF_DRAFT_IDS[0] = anchor
+        self.push_k(
+            NcKernelId::DfInitBlock,
+            [bs, 1, 1],
+            [256, 1, 1],
+            &PNcDfInitBlock {
+                out_buf: s + scratch::DF_X,
+                embed_table: self.embed_va,
+                ids_or_anchor: s + scratch::SCALAR_DF_ANCHOR,
+                draft_ids_out: s + scratch::SCALAR_DF_DRAFT_IDS,
+                mask_token_id: dfh.mask_token_id,
+                mode: 0,
+            },
+            true,
+        )?;
+        // 2. Layer-0 input RMSNorm -> DF_XN
+        self.push_k(
+            NcKernelId::DfRmsNorm,
+            [bs, 1, 1],
+            [256, 1, 1],
+            &PNcDfRmsNorm {
+                out_f32: s + scratch::DF_XN,
+                x_f32: s + scratch::DF_X,
+                norm_w: w + dfh.layers[0].in_norm,
+                batch_ptr: s + scratch::SCALAR_DF_BATCH16,
+                eps: DF_RMS_NORM_EPS,
+                _pad: 0,
+            },
+            true,
+        )?;
+
+        // 3. Five DFlash-2 layers (4-tap dynamic convs + MXFP8 QMMA.SF + bidirectional SWA/Global GQA)
+        for dl in 0..DF_NUM_LAYERS {
+            let dlo = &dfh.layers[dl];
+            // Attention conv pre
+            self.push_k(
+                NcKernelId::Bf16Gemm,
+                [(DF_CONV_PROJ_DIM as u32).div_ceil(64), 1, 1],
+                [128, 1, 1],
+                &PNcBf16Linear {
+                    out: s + scratch::DF_DYN,
+                    x: s + scratch::DF_XN,
+                    w: w + dlo.attn_conv_proj,
+                    batch_ptr: s + scratch::SCALAR_DF_BATCH16,
+                    n_out: DF_CONV_PROJ_DIM as u32,
+                    k_in: h,
+                },
+                true,
+            )?;
+            self.push_k(
+                NcKernelId::DfConv4Pre,
+                [12, bs, 1],
+                [256, 1, 1],
+                &PNcDfConv4Pre {
+                    conv_out: s + scratch::DF_CONV,
+                    x_in: s + scratch::DF_XN,
+                    dyn_in: s + scratch::DF_DYN,
+                    base_bf16: w + dlo.attn_conv_base,
+                    block_size: bs,
+                    _pad: 0,
+                },
+                true,
+            )?;
+            // QKV MXFP8
+            self.push_k(
+                NcKernelId::QuantMxfp8,
+                [h.div_ceil(128), bs, 1],
+                [128, 1, 1],
+                &PNcQuantMxfp8 {
+                    out_data: s + scratch::X_MXFP8_DATA,
+                    out_scales: s + scratch::X_MXFP8_SCALES,
+                    x: s + scratch::DF_CONV,
+                    batch_ptr: s + scratch::SCALAR_DF_BATCH16,
+                    k_in: h,
+                    x_stride: h,
+                    x_col_off: 0,
+                    _pad: 0,
+                },
+                true,
+            )?;
+            let qkv_d = w + dlo.w_qkv;
+            let qkv_sc = qkv_d + (DF_QKV_DIM * HIDDEN_SIZE) as u64;
+            self.push_k(
+                NcKernelId::Mxfp8GemmN32,
+                [(DF_QKV_DIM as u32).div_ceil(32), 1, 1],
+                [128, 1, 1],
+                &PNcMxfp8Gemm {
+                    out: s + scratch::DF_QKV,
+                    x_data: s + scratch::X_MXFP8_DATA,
+                    x_scales: s + scratch::X_MXFP8_SCALES,
+                    w_data: qkv_d,
+                    w_scales: qkv_sc,
+                    batch_ptr: s + scratch::SCALAR_DF_BATCH16,
+                    n_out: DF_QKV_DIM as u32,
+                    k_in: h,
+                },
+                true,
+            )?;
+            // QK-norm + optional RoPE
+            self.push_k(
+                NcKernelId::DfQkNormRopeKv,
+                [32, bs, 1],
+                [32, 1, 1],
+                &PNcDfQkNormRopeKv {
+                    qkv_in: s + scratch::DF_QKV,
+                    q_norm: w + dlo.q_norm,
+                    k_norm: w + dlo.k_norm,
+                    q_rot_out: s + scratch::DF_Q_ROT,
+                    k_or_ring: s + scratch::DF_K_BLK,
+                    v_blk_out: s + scratch::DF_V_BLK,
+                    pos_ptr: s + scratch::SCALAR_DF_CTX_LEN,
+                    batch_ptr: s + scratch::SCALAR_DF_BATCH16,
+                    active_slot_ptr: 0,
+                    ring_slot_stride: 0,
+                    ring_len: dlo.window_len,
+                    use_rope: dlo.use_rope,
+                    mode: 1,
+                    eps: DF_RMS_NORM_EPS,
+                },
+                true,
+            )?;
+            // Bidirectional Window/Global GQA (24 Q / 8 KV)
+            self.push_k(
+                NcKernelId::DfWindowGqa,
+                [DF_Q_HEADS as u32, 1, 1],
+                [256, 1, 1],
+                &PNcDfWindowGqa {
+                    attn_out: s + scratch::DF_ATTN_OUT,
+                    q_rot: s + scratch::DF_Q_ROT,
+                    k_blk: s + scratch::DF_K_BLK,
+                    v_blk: s + scratch::DF_V_BLK,
+                    ring_layer: self.df_rings_va + DF_RING_LAYER_OFFS[dl],
+                    ctx_len_ptr: s + scratch::SCALAR_DF_CTX_LEN,
+                    active_slot_ptr: s + scratch::SCALAR_ACTIVE_SLOT,
+                    ring_slot_stride: DF_RING_SLOT_BYTES,
+                    window_len: dlo.window_len,
+                    ring_len: dlo.window_len,
+                    block_size: bs,
+                    _pad: 0,
+                },
+                true,
+            )?;
+            // o_proj MXFP8
+            self.push_k(
+                NcKernelId::QuantMxfp8,
+                [(DF_Q_DIM as u32).div_ceil(128), bs, 1],
+                [128, 1, 1],
+                &PNcQuantMxfp8 {
+                    out_data: s + scratch::X_MXFP8_DATA,
+                    out_scales: s + scratch::X_MXFP8_SCALES,
+                    x: s + scratch::DF_ATTN_OUT,
+                    batch_ptr: s + scratch::SCALAR_DF_BATCH16,
+                    k_in: DF_Q_DIM as u32,
+                    x_stride: DF_Q_DIM as u32,
+                    x_col_off: 0,
+                    _pad: 0,
+                },
+                true,
+            )?;
+            let o_d = w + dlo.w_o;
+            let o_sc = o_d + (HIDDEN_SIZE * DF_Q_DIM) as u64;
+            self.push_k(
+                NcKernelId::Mxfp8GemmN32,
+                [h.div_ceil(32), 1, 1],
+                [128, 1, 1],
+                &PNcMxfp8Gemm {
+                    out: s + scratch::DF_SUB_OUT,
+                    x_data: s + scratch::X_MXFP8_DATA,
+                    x_scales: s + scratch::X_MXFP8_SCALES,
+                    w_data: o_d,
+                    w_scales: o_sc,
+                    batch_ptr: s + scratch::SCALAR_DF_BATCH16,
+                    n_out: h,
+                    k_in: DF_Q_DIM as u32,
+                },
+                true,
+            )?;
+            // Attention conv post + residual add + post_attn_norm
+            self.push_k(
+                NcKernelId::DfConv4PostAddNorm,
+                [bs, 1, 1],
+                [256, 1, 1],
+                &PNcDfConv4PostAddNorm {
+                    res_inout: s + scratch::DF_X,
+                    h_out: s + scratch::DF_XN,
+                    sub_in: s + scratch::DF_SUB_OUT,
+                    dyn_in: s + scratch::DF_DYN,
+                    base_bf16: w + dlo.attn_conv_base,
+                    norm_w: w + dlo.post_attn_norm,
+                    block_size: bs,
+                    eps: DF_RMS_NORM_EPS,
+                },
+                true,
+            )?;
+
+            // MLP conv pre
+            self.push_k(
+                NcKernelId::Bf16Gemm,
+                [(DF_CONV_PROJ_DIM as u32).div_ceil(64), 1, 1],
+                [128, 1, 1],
+                &PNcBf16Linear {
+                    out: s + scratch::DF_DYN,
+                    x: s + scratch::DF_XN,
+                    w: w + dlo.mlp_conv_proj,
+                    batch_ptr: s + scratch::SCALAR_DF_BATCH16,
+                    n_out: DF_CONV_PROJ_DIM as u32,
+                    k_in: h,
+                },
+                true,
+            )?;
+            self.push_k(
+                NcKernelId::DfConv4Pre,
+                [12, bs, 1],
+                [256, 1, 1],
+                &PNcDfConv4Pre {
+                    conv_out: s + scratch::DF_CONV,
+                    x_in: s + scratch::DF_XN,
+                    dyn_in: s + scratch::DF_DYN,
+                    base_bf16: w + dlo.mlp_conv_base,
+                    block_size: bs,
+                    _pad: 0,
+                },
+                true,
+            )?;
+            // Gate+Up MXFP8
+            self.push_k(
+                NcKernelId::QuantMxfp8,
+                [h.div_ceil(128), bs, 1],
+                [128, 1, 1],
+                &PNcQuantMxfp8 {
+                    out_data: s + scratch::X_MXFP8_DATA,
+                    out_scales: s + scratch::X_MXFP8_SCALES,
+                    x: s + scratch::DF_CONV,
+                    batch_ptr: s + scratch::SCALAR_DF_BATCH16,
+                    k_in: h,
+                    x_stride: h,
+                    x_col_off: 0,
+                    _pad: 0,
+                },
+                true,
+            )?;
+            let gu_d = w + dlo.w_gu;
+            let gu_sc = gu_d + (2 * DF_INTER * HIDDEN_SIZE) as u64;
+            self.push_k(
+                NcKernelId::Mxfp8GemmN32,
+                [((2 * DF_INTER) as u32).div_ceil(32), 1, 1],
+                [128, 1, 1],
+                &PNcMxfp8Gemm {
+                    out: s + scratch::DF_MLP_GU,
+                    x_data: s + scratch::X_MXFP8_DATA,
+                    x_scales: s + scratch::X_MXFP8_SCALES,
+                    w_data: gu_d,
+                    w_scales: gu_sc,
+                    batch_ptr: s + scratch::SCALAR_DF_BATCH16,
+                    n_out: (2 * DF_INTER) as u32,
+                    k_in: h,
+                },
+                true,
+            )?;
+            self.push_k(
+                NcKernelId::DfSwiglu,
+                [(DF_INTER as u32) / 256, bs, 1],
+                [256, 1, 1],
+                &PNcDfSwiglu {
+                    out_f32: s + scratch::DF_MLP_ACT,
+                    gu_f32: s + scratch::DF_MLP_GU,
+                    block_size: bs,
+                    _pad: 0,
+                },
+                true,
+            )?;
+            // Down MXFP8
+            self.push_k(
+                NcKernelId::QuantMxfp8,
+                [(DF_INTER as u32).div_ceil(128), bs, 1],
+                [128, 1, 1],
+                &PNcQuantMxfp8 {
+                    out_data: s + scratch::X_MXFP8_DATA,
+                    out_scales: s + scratch::X_MXFP8_SCALES,
+                    x: s + scratch::DF_MLP_ACT,
+                    batch_ptr: s + scratch::SCALAR_DF_BATCH16,
+                    k_in: DF_INTER as u32,
+                    x_stride: DF_INTER as u32,
+                    x_col_off: 0,
+                    _pad: 0,
+                },
+                true,
+            )?;
+            let dn_d = w + dlo.w_down;
+            let dn_sc = dn_d + (HIDDEN_SIZE * DF_INTER) as u64;
+            self.push_k(
+                NcKernelId::Mxfp8GemmN32,
+                [h.div_ceil(32), 1, 1],
+                [128, 1, 1],
+                &PNcMxfp8Gemm {
+                    out: s + scratch::DF_SUB_OUT,
+                    x_data: s + scratch::X_MXFP8_DATA,
+                    x_scales: s + scratch::X_MXFP8_SCALES,
+                    w_data: dn_d,
+                    w_scales: dn_sc,
+                    batch_ptr: s + scratch::SCALAR_DF_BATCH16,
+                    n_out: h,
+                    k_in: DF_INTER as u32,
+                },
+                true,
+            )?;
+            // MLP conv post + residual add + next layer in_norm (or final_norm)
+            let next_norm = if dl + 1 < DF_NUM_LAYERS {
+                w + dfh.layers[dl + 1].in_norm
+            } else {
+                w + dfh.final_norm
+            };
+            self.push_k(
+                NcKernelId::DfConv4PostAddNorm,
+                [bs, 1, 1],
+                [256, 1, 1],
+                &PNcDfConv4PostAddNorm {
+                    res_inout: s + scratch::DF_X,
+                    h_out: s + scratch::DF_XN,
+                    sub_in: s + scratch::DF_SUB_OUT,
+                    dyn_in: s + scratch::DF_DYN,
+                    base_bf16: w + dlo.mlp_conv_base,
+                    norm_w: next_norm,
+                    block_size: bs,
+                    eps: DF_RMS_NORM_EPS,
+                },
+                true,
+            )?;
+        }
+
+        // 4. Basalt Q2 LM head screen + exact INT8 top-32 on DF_XN[1..15] (15 draft slots)
+        let x_draft_rows = s + scratch::DF_XN + (HIDDEN_SIZE * 4) as u64;
+        self.push_k(
+            NcKernelId::LmHeadScreen1Q2Multi,
+            [LM_HEAD_GRID, slots.div_ceil(8), 1],
+            [128, 1, 1],
+            &PNcLmHeadSample1I8 {
+                vals_out: s + scratch::SCREEN_CAND_VALS,
+                ids_out: s + scratch::SCREEN_CAND_IDS,
+                x_final: x_draft_rows,
+                lm_head_i8: self.lm_head_q2_va,
+                lm_head_scales: self.lm_head_q2_scales_va,
+                batch_ptr: s + scratch::SCALAR_DF_SLOTS15,
+                sample_cnt_ptr: s + scratch::SCALAR_DF_SLOTS15,
+                inv_temp_arr: s + scratch::SCALAR_DF_ZEROS,
+                seed_arr: s + scratch::SCALAR_DF_ZEROS,
+                pos_arr: s + scratch::SCALAR_DF_ZEROS,
+            },
+            true,
+        )?;
+        self.push_k(
+            NcKernelId::DfLmHeadTop32I8,
+            [slots, 1, 1],
+            [512, 1, 1],
+            &PNcDfLmHeadTop32I8 {
+                vals_out: s + scratch::DF_TOP32_VALS,
+                ids_out: s + scratch::DF_TOP32_IDS,
+                cand_vals: s + scratch::SCREEN_CAND_VALS,
+                cand_ids: s + scratch::SCREEN_CAND_IDS,
+                x_final: x_draft_rows,
+                lm_head_i8,
+                lm_head_scales,
+                num_slots: slots,
+                _pad: 0,
+            },
+            true,
+        )?;
+        // 5. CandidateSelector hidden_projection [256, 3072] + 32-warp greedy walk
+        self.push_k(
+            NcKernelId::Bf16Gemm,
+            [(DF_SEL_RANK as u32).div_ceil(64), 1, 1],
+            [128, 1, 1],
+            &PNcBf16Linear {
+                out: s + scratch::DF_SEL_H,
+                x: x_draft_rows,
+                w: w + dfh.sel_h_proj,
+                batch_ptr: s + scratch::SCALAR_DF_SLOTS15,
+                n_out: DF_SEL_RANK as u32,
+                k_in: h,
+            },
+            true,
+        )?;
+        self.push_k(
+            NcKernelId::DfSelectWalk,
+            [1, 1, 1],
+            [1024, 1, 1],
+            &PNcDfSelectWalk {
+                draft_ids_out: s + scratch::SCALAR_DF_DRAFT_IDS,
+                cand_vals: s + scratch::DF_TOP32_VALS,
+                cand_ids: s + scratch::DF_TOP32_IDS,
+                sel_h: s + scratch::DF_SEL_H,
+                pred_cb: w + dfh.sel_pred_cb,
+                succ_cb: w + dfh.sel_succ_cb,
+                num_slots: slots,
+                _pad: 0,
+            },
+            true,
+        )?;
+        // 6. Stage EMBED_BF16[0..verify_b-1] from VRAM embed_va for zero-host-roundtrip target verify!
+        self.push_k(
+            NcKernelId::DfInitBlock,
+            [bs, 1, 1],
+            [256, 1, 1],
+            &PNcDfInitBlock {
+                out_buf: s + scratch::EMBED_BF16,
+                embed_table: self.embed_va,
+                ids_or_anchor: s + scratch::SCALAR_DF_DRAFT_IDS,
+                draft_ids_out: s + scratch::SCALAR_DF_VERIFY_B,
+                mask_token_id: dfh.mask_token_id,
+                mode: 1,
+            },
+            true,
+        )?;
+        self.end_pdl_slice(slice)
+    }
+
+    fn record_df_post(&mut self) -> Result<GraphSlice, ExecError> {
+        let s = self.scratch_va;
+        let slice = self.begin_pdl_slice();
+        self.push_k(
+            NcKernelId::DfCheckAccept,
+            [1, 1, 1],
+            [32, 1, 1],
+            &PNcDfCheckAccept {
+                scalars_base: s + scratch::SCALARS,
+            },
+            true,
+        )?;
+        self.push_k(
+            NcKernelId::GdpRollback,
+            [128, 1, 1],
+            [256, 1, 1],
+            &PNcGdpRollback {
+                dst_base: self.active_gdp_va(0),
+                src_base: self.gdp_snap_va,
+                idx_ptr: s + scratch::SCALAR_DF_ROLLBACK,
+                stride_bytes: GDP_TOTAL_STATE_BYTES,
+                n_u4: (GDP_TOTAL_STATE_BYTES / 16) as u32,
+                mode: 0,
+            },
+            true,
+        )?;
         self.end_pdl_slice(slice)
     }
 
@@ -4002,25 +4736,25 @@ impl NemoChonkEngine {
             let pf_b = (self.pf_max_batch as u32).min(1024);
             self.rt.begin_compute_batch();
             let s0 = self.begin_pdl_slice();
-            self.record_block(&hdr, bi_gdp_dense, LinearMode::Decode1, false, false, 1)?;
+            self.record_block(&hdr, bi_gdp_dense, LinearMode::Decode1, false, false, false, 1)?;
             let p_d1_gd = self.end_pdl_slice(s0)?;
             let s1 = self.begin_pdl_slice();
-            self.record_block(&hdr, bi_gdp_moe, LinearMode::Decode1, false, false, 1)?;
+            self.record_block(&hdr, bi_gdp_moe, LinearMode::Decode1, false, false, false, 1)?;
             let p_d1_gm = self.end_pdl_slice(s1)?;
             let s2 = self.begin_pdl_slice();
-            self.record_block(&hdr, bi_dsa_moe, LinearMode::Decode1, false, false, 1)?;
+            self.record_block(&hdr, bi_dsa_moe, LinearMode::Decode1, false, false, false, 1)?;
             let p_d1_dm = self.end_pdl_slice(s2)?;
             let s3 = self.begin_pdl_slice();
-            self.record_block(&hdr, bi_gdp_moe, LinearMode::Multi4, false, self.mtp_enabled, 4)?;
+            self.record_block(&hdr, bi_gdp_moe, LinearMode::Multi4, false, self.mtp_enabled, false, 4)?;
             let p_v4_gm = self.end_pdl_slice(s3)?;
             let s4 = self.begin_pdl_slice();
-            self.record_block(&hdr, bi_dsa_moe, LinearMode::Multi4, false, self.mtp_enabled, 4)?;
+            self.record_block(&hdr, bi_dsa_moe, LinearMode::Multi4, false, self.mtp_enabled, false, 4)?;
             let p_v4_dm = self.end_pdl_slice(s4)?;
             let s5 = self.begin_pdl_slice();
-            self.record_block(&hdr, bi_gdp_moe, LinearMode::Gemm, false, false, pf_b)?;
+            self.record_block(&hdr, bi_gdp_moe, LinearMode::Gemm, false, false, false, pf_b)?;
             let p_pf_gm = self.end_pdl_slice(s5)?;
             let s6 = self.begin_pdl_slice();
-            self.record_block(&hdr, bi_dsa_moe, LinearMode::Gemm, false, false, pf_b)?;
+            self.record_block(&hdr, bi_dsa_moe, LinearMode::Gemm, false, false, false, pf_b)?;
             let p_pf_dm = self.end_pdl_slice(s6)?;
             let b_gm = &hdr.blocks[bi_gdp_moe];
             let st_gm = self.gdp_slots_va + (b_gm.mixer_idx as u64) * GDP_LAYER_STATE_BYTES;
@@ -4147,20 +4881,26 @@ impl NemoChonkEngine {
         self.recorded_qmds = 0;
 
         // 1. Solo decode body (B = 1, any active slot; persistent matvecs)
-        self.decode_body = self.record_body(hdr, LinearMode::Decode1, false, false, 1)?;
+        self.decode_body = self.record_body(hdr, LinearMode::Decode1, false, false, true, 1)?;
 
         // 2. Unified dense + sparse batched prefill body (B <= pf_max_batch, Tensor Core GEMM)
-        self.prefill_body =
-            self.record_body(hdr, LinearMode::Gemm, false, false, self.pf_max_batch as u32)?;
+        self.prefill_body = self.record_body(
+            hdr,
+            LinearMode::Gemm,
+            false,
+            false,
+            true,
+            self.pf_max_batch as u32,
+        )?;
 
         // 3. Multi-slot continuous-batching decode bodies:
         //    - `mb_decode_body` (`Multi4`, B <= 4): 4-token-shared persistent matvecs
         //    - `mb_decode_gemm_body` (`Gemm`, B = 5..8): Tensor Core QMMA/OMMA reads weights ONCE!
         let mb_max = self.num_active_slots as u32;
-        self.mb_decode_body = self.record_body(hdr, LinearMode::Multi4, true, false, mb_max)?;
+        self.mb_decode_body = self.record_body(hdr, LinearMode::Multi4, true, false, false, mb_max)?;
         if mb_max >= 5 {
             self.mb_decode_gemm_body =
-                self.record_body(hdr, LinearMode::Gemm, true, false, mb_max)?;
+                self.record_body(hdr, LinearMode::Gemm, true, false, false, mb_max)?;
         }
 
         // 3b. Indirect-pointer FP8 E4M3 GDP prefix state pack / unpack slices (1 QMD each, ~24us!)
@@ -4194,21 +4934,35 @@ impl NemoChonkEngine {
 
         // 4. Speculative verify bodies:
         //    - `verify4_body` (`B <= 4`): 4-token-shared persistent matvecs (hot path for MTP depth-3!)
-        //    - `verify_body` (`B <= 16`): Tensor Core GEMM (for host suffix/grammar drafts B=5..16)
-        if self.mtp_enabled {
-            self.verify4_body = self.record_body(hdr, LinearMode::Multi4, false, true, 4)?;
+        //    - `verify_body` (`B <= 16`): Tensor Core GEMM (for DFlash-2 & host suffix/grammar drafts)
+        if self.mtp_enabled || self.df_enabled {
             self.verify_body = self.record_body(
                 hdr,
                 LinearMode::Gemm,
                 false,
                 true,
+                true,
                 NC_MAX_VERIFY_BATCH as u32,
             )?;
+        }
+        if self.df_enabled {
+            self.df_commit_pf_slice =
+                self.record_df_commit(hdr, self.pf_max_batch as u32, false)?;
+            self.df_commit_ver_slice =
+                self.record_df_commit(hdr, NC_MAX_VERIFY_BATCH as u32, true)?;
+            if self.embed_va != 0 {
+                self.df_draft_slice = self.record_df_draft(hdr)?;
+                self.df_post_slice = self.record_df_post()?;
+            }
+        }
+        if self.mtp_enabled {
+            self.verify4_body = self.record_body(hdr, LinearMode::Multi4, false, true, false, 4)?;
             self.mb_verify_body = self.record_body(
                 hdr,
                 LinearMode::Gemm,
                 true,
                 true,
+                false,
                 NC_MAX_VERIFY_BATCH as u32,
             )?;
             self.mtp_draft_body = self.record_mtp_draft(hdr)?;
@@ -4441,6 +5195,48 @@ impl NemoChonkEngine {
         )?;
         self.lm_head_sample_mb = self.end_pdl_slice(s_head_mb)?;
 
+        if self.mtp_enabled || self.df_enabled {
+            let s_head_ver = self.begin_pdl_slice();
+            self.push_k(
+                NcKernelId::LmHeadScreen1Q2Multi,
+                [LM_HEAD_GRID, (NC_MAX_VERIFY_BATCH as u32).div_ceil(8), 1],
+                [128, 1, 1],
+                &PNcLmHeadSample1I8 {
+                    vals_out: s + scratch::SCREEN_CAND_VALS,
+                    ids_out: s + scratch::SCREEN_CAND_IDS,
+                    x_final: s + scratch::X_BUF,
+                    lm_head_i8: lm_head_q2,
+                    lm_head_scales: lm_head_q2_sc,
+                    batch_ptr: s + scratch::SCALAR_BATCH,
+                    sample_cnt_ptr: s + scratch::SCALAR_SAMPLE_CNT,
+                    inv_temp_arr: s + scratch::SCALAR_SLOT_INV_TEMP,
+                    seed_arr: s + scratch::SCALAR_SLOT_SEED,
+                    pos_arr: s + scratch::SCALAR_SLOT_POS,
+                },
+                true,
+            )?;
+            self.push_k(
+                NcKernelId::LmHeadScreen2I8,
+                [NC_MAX_VERIFY_BATCH as u32, 1, 1],
+                [512, 1, 1],
+                &PNcLmHeadScreen2I8 {
+                    out_toks_ptr: s + scratch::SCALAR_OUT_TOK,
+                    cand_vals: s + scratch::SCREEN_CAND_VALS,
+                    cand_ids: s + scratch::SCREEN_CAND_IDS,
+                    x_final: s + scratch::X_BUF,
+                    lm_head_i8,
+                    lm_head_scales,
+                    batch_ptr: s + scratch::SCALAR_BATCH,
+                    sample_cnt_ptr: s + scratch::SCALAR_SAMPLE_CNT,
+                    inv_temp_ptr: s + scratch::SCALAR_SLOT_INV_TEMP,
+                    seed_ptr: s + scratch::SCALAR_SLOT_SEED,
+                    pos_ptr: s + scratch::SCALAR_SLOT_POS,
+                },
+                true,
+            )?;
+            self.lm_head_sample_ver = self.end_pdl_slice(s_head_ver)?;
+        }
+
         if self.mtp_enabled {
             let s_head_ver4 = self.begin_pdl_slice();
             self.push_k(
@@ -4481,46 +5277,6 @@ impl NemoChonkEngine {
                 true,
             )?;
             self.lm_head_sample_ver4 = self.end_pdl_slice(s_head_ver4)?;
-
-            let s_head_ver = self.begin_pdl_slice();
-            self.push_k(
-                NcKernelId::LmHeadScreen1Q2Multi,
-                [LM_HEAD_GRID, (NC_MAX_VERIFY_BATCH as u32).div_ceil(8), 1],
-                [128, 1, 1],
-                &PNcLmHeadSample1I8 {
-                    vals_out: s + scratch::SCREEN_CAND_VALS,
-                    ids_out: s + scratch::SCREEN_CAND_IDS,
-                    x_final: s + scratch::X_BUF,
-                    lm_head_i8: lm_head_q2,
-                    lm_head_scales: lm_head_q2_sc,
-                    batch_ptr: s + scratch::SCALAR_BATCH,
-                    sample_cnt_ptr: s + scratch::SCALAR_SAMPLE_CNT,
-                    inv_temp_arr: s + scratch::SCALAR_SLOT_INV_TEMP,
-                    seed_arr: s + scratch::SCALAR_SLOT_SEED,
-                    pos_arr: s + scratch::SCALAR_SLOT_POS,
-                },
-                true,
-            )?;
-            self.push_k(
-                NcKernelId::LmHeadScreen2I8,
-                [NC_MAX_VERIFY_BATCH as u32, 1, 1],
-                [512, 1, 1],
-                &PNcLmHeadScreen2I8 {
-                    out_toks_ptr: s + scratch::SCALAR_OUT_TOK,
-                    cand_vals: s + scratch::SCREEN_CAND_VALS,
-                    cand_ids: s + scratch::SCREEN_CAND_IDS,
-                    x_final: s + scratch::X_BUF,
-                    lm_head_i8,
-                    lm_head_scales,
-                    batch_ptr: s + scratch::SCALAR_BATCH,
-                    sample_cnt_ptr: s + scratch::SCALAR_SAMPLE_CNT,
-                    inv_temp_ptr: s + scratch::SCALAR_SLOT_INV_TEMP,
-                    seed_ptr: s + scratch::SCALAR_SLOT_SEED,
-                    pos_ptr: s + scratch::SCALAR_SLOT_POS,
-                },
-                true,
-            )?;
-            self.lm_head_sample_ver = self.end_pdl_slice(s_head_ver)?;
 
             // Exact two-stage INT8 draft LM head for MTP (~165 us vs 255 us MXFP4 + higher acceptance!)
             let s_head_mtp = self.begin_pdl_slice();
@@ -4706,6 +5462,83 @@ impl NemoChonkEngine {
             (0, 0, 0, 0, 0, 0)
         };
         let total_gdp_bytes = (self.num_active_slots as u64) * GDP_TOTAL_STATE_BYTES;
+        if self.df_enabled {
+            self.rt.upload_vram_dma(
+                bar0,
+                bar1,
+                self.scratch_va + scratch::SCALAR_DF_BATCH16,
+                &(DF_BLOCK_SIZE as u32).to_le_bytes(),
+            )?;
+            self.rt.upload_vram_dma(
+                bar0,
+                bar1,
+                self.scratch_va + scratch::SCALAR_DF_SLOTS15,
+                &(DF_NUM_DRAFTS as u32).to_le_bytes(),
+            )?;
+            self.rt.memset_vram_dma(
+                bar0,
+                bar1,
+                self.scratch_va + scratch::SCALAR_DF_ZEROS,
+                128,
+                0,
+            )?;
+            if self.embed_va != 0 && self.embed_uploaded {
+                // Boot-profile DFlash-2 draft, ver16, commit, and fused B=8 / B=16 steps!
+                self.write_df_scalars(bar0, bar1, 1, 1, 16)?;
+                let df_dr = self.rt.submit_slices_and_wait(
+                    bar0,
+                    bar1,
+                    &[self.df_draft_slice],
+                    2_000_000_000,
+                )?;
+                let v16 = self.rt.submit_slices_and_wait(
+                    bar0,
+                    bar1,
+                    &[self.verify_body, self.lm_head_sample_ver],
+                    2_000_000_000,
+                )?;
+                let df_c = self.rt.submit_slices_and_wait(
+                    bar0,
+                    bar1,
+                    &[self.df_post_slice, self.df_commit_ver_slice],
+                    2_000_000_000,
+                )?;
+                self.write_df_scalars(bar0, bar1, 1, 1, 8)?;
+                let df8 = self.rt.submit_slices_and_wait(
+                    bar0,
+                    bar1,
+                    &[
+                        self.df_draft_slice,
+                        self.verify_body,
+                        self.lm_head_sample_ver,
+                        self.df_post_slice,
+                        self.df_commit_ver_slice,
+                    ],
+                    4_000_000_000,
+                )?;
+                self.write_df_scalars(bar0, bar1, 1, 1, 16)?;
+                let df16 = self.rt.submit_slices_and_wait(
+                    bar0,
+                    bar1,
+                    &[
+                        self.df_draft_slice,
+                        self.verify_body,
+                        self.lm_head_sample_ver,
+                        self.df_post_slice,
+                        self.df_commit_ver_slice,
+                    ],
+                    4_000_000_000,
+                )?;
+                kprintln!(
+                    "[nc]   dflash2-profile: draft={}us | ver16={}us | post+commit={}us | fused_b8={}us | fused_b16={}us",
+                    df_dr / 1000,
+                    v16 / 1000,
+                    df_c / 1000,
+                    df8 / 1000,
+                    df16 / 1000
+                );
+            }
+        }
         self.rt
             .memset_vram_dma(bar0, bar1, self.gdp_slots_va, total_gdp_bytes, 0)?;
         if self.mtp_enabled {
@@ -5005,6 +5838,24 @@ impl NemoChonkEngine {
         } else {
             0
         };
+        if self.df_enabled
+            && slot_id < NC_MTP_SLOTS
+            && (pos == 0 || self.active_slots[slot_id].df_synced)
+        {
+            // SCALAR_POS, SCALAR_BATCH, SCALAR_ACTIVE_SLOT are still live from `body`!
+            let df_slice = if batch <= (NC_MAX_VERIFY_BATCH as u32) {
+                self.df_commit_ver_slice
+            } else {
+                self.df_commit_pf_slice
+            };
+            dt_ns = dt_ns.saturating_add(self.rt.submit_slices_and_wait(
+                bar0,
+                bar1,
+                &[df_slice],
+                4_000_000_000,
+            )?);
+            self.active_slots[slot_id].df_synced = true;
+        }
         if self.mtp_enabled && slot_id < NC_MTP_SLOTS {
             let h_slot_va = self.active_mtp_h_va(slot_id);
             if pos == 0 {
@@ -5249,6 +6100,130 @@ impl NemoChonkEngine {
         }
         self.active_slots[0].pos = start_pos.saturating_add(accept);
         self.active_slots[0].mtp_synced = true;
+        self.active_slots[0].df_synced = false;
+        Ok((accept, out_toks, total_ns))
+    }
+
+    fn write_df_scalars(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        start_pos: u32,
+        anchor_tok: u32,
+        verify_b: u32,
+    ) -> Result<(), ExecError> {
+        let slot = self.active_slots[0];
+        let mut pkt = [0u8; (scratch::SCALAR_SLOT_SEED as usize) + 16 * 8];
+        pkt[scratch::SCALAR_POS as usize..scratch::SCALAR_POS as usize + 4]
+            .copy_from_slice(&start_pos.to_le_bytes());
+        pkt[scratch::SCALAR_BATCH as usize..scratch::SCALAR_BATCH as usize + 4]
+            .copy_from_slice(&verify_b.to_le_bytes());
+        pkt[scratch::SCALAR_INV_TEMP as usize..scratch::SCALAR_INV_TEMP as usize + 4]
+            .copy_from_slice(&slot.inv_temp.to_le_bytes());
+        pkt[scratch::SCALAR_SEED as usize..scratch::SCALAR_SEED as usize + 8]
+            .copy_from_slice(&slot.rng_seed.to_le_bytes());
+        pkt[scratch::SCALAR_SAMPLE_CNT as usize..scratch::SCALAR_SAMPLE_CNT as usize + 4]
+            .copy_from_slice(&verify_b.to_le_bytes());
+        let score_stride = start_pos
+            .saturating_add(verify_b)
+            .next_multiple_of(64)
+            .max(64)
+            .min(self.max_seq_len);
+        pkt[scratch::SCALAR_SCORE_STRIDE as usize..scratch::SCALAR_SCORE_STRIDE as usize + 4]
+            .copy_from_slice(&score_stride.to_le_bytes());
+        pkt[scratch::SCALAR_ACTIVE_SLOT as usize..scratch::SCALAR_ACTIVE_SLOT as usize + 4]
+            .copy_from_slice(&0u32.to_le_bytes());
+        for r in 0..(verify_b as usize) {
+            let po = (scratch::SCALAR_SLOT_POS as usize) + r * 4;
+            pkt[po..po + 4].copy_from_slice(&(start_pos + r as u32).to_le_bytes());
+            let io = (scratch::SCALAR_SLOT_INV_TEMP as usize) + r * 4;
+            pkt[io..io + 4].copy_from_slice(&slot.inv_temp.to_le_bytes());
+            let so = (scratch::SCALAR_SLOT_SEED as usize) + r * 8;
+            pkt[so..so + 8].copy_from_slice(&slot.rng_seed.to_le_bytes());
+        }
+        self.rt
+            .upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
+        let mut df_ctl = [0u8; 8];
+        df_ctl[0..4].copy_from_slice(&start_pos.to_le_bytes()); // SCALAR_DF_CTX_LEN
+        df_ctl[4..8].copy_from_slice(&anchor_tok.to_le_bytes()); // SCALAR_DF_ANCHOR
+        self.rt.upload_vram_dma(
+            bar0,
+            bar1,
+            self.scratch_va + scratch::SCALAR_DF_CTX_LEN,
+            &df_ctl,
+        )?;
+        self.rt.upload_vram_dma(
+            bar0,
+            bar1,
+            self.scratch_va + scratch::SCALAR_DF_VERIFY_B,
+            &verify_b.to_le_bytes(),
+        )
+    }
+
+    /// Single-submit fused DFlash-2 (`block_size=16`, configurable verify `B=2..=16`) on slot 0:
+    /// 5L DFlash-2 draft + CandidateSelector walk + VRAM embed stage + 40-block target verify
+    /// + on-GPU accept check + conditional GDP rollback + DFlash-2 FP8 KV ring commit.
+    pub fn step_nc_df16(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        anchor_tok: u32,
+        verify_b_req: u32,
+    ) -> Result<(u32, [u32; 16], u64), ExecError> {
+        if !self.graph_ready
+            || !self.df_enabled
+            || !self.embed_uploaded
+            || self.embed_va == 0
+            || !self.active_slots[0].df_synced
+        {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let verify_b = verify_b_req.clamp(2, DF_BLOCK_SIZE as u32);
+        let start_pos = self.active_slots[0].pos;
+        if start_pos == 0 || start_pos.saturating_add(verify_b) > self.max_seq_len {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        self.write_df_scalars(bar0, bar1, start_pos, anchor_tok, verify_b)?;
+        let total_ns = self.rt.submit_slices_and_wait(
+            bar0,
+            bar1,
+            &[
+                self.df_draft_slice,
+                self.verify_body,
+                self.lm_head_sample_ver,
+                self.df_post_slice,
+                self.df_commit_ver_slice,
+            ],
+            4_000_000_000,
+        )?;
+        let mut raw_toks = [0u8; 64];
+        let mut raw_acc = [0u8; 4];
+        self.rt.download_vram_dma(
+            bar0,
+            bar1,
+            self.scratch_va + scratch::SCALAR_OUT_TOK,
+            &mut raw_toks[..(verify_b as usize) * 4],
+        )?;
+        self.rt.download_vram_dma(
+            bar0,
+            bar1,
+            self.scratch_va + scratch::SCALAR_DF_ACCEPT,
+            &mut raw_acc,
+        )?;
+        let accept = u32::from_le_bytes(raw_acc).clamp(1, verify_b);
+        let mut out_toks = [0u32; 16];
+        for r in 0..(verify_b as usize) {
+            let v = u32::from_le_bytes(raw_toks[r * 4..r * 4 + 4].try_into().unwrap());
+            out_toks[r] = if (r as u32) < accept {
+                self.check_tok(0, v)
+            } else {
+                v & 0x7FFF_FFFF
+            };
+        }
+        self.active_slots[0].pos = start_pos.saturating_add(accept);
+        self.active_slots[0].rng_seed = self.active_slots[0].rng_seed.wrapping_add(verify_b as u64);
+        self.active_slots[0].df_synced = true;
+        self.active_slots[0].mtp_synced = false;
         Ok((accept, out_toks, total_ns))
     }
 
@@ -5445,6 +6420,7 @@ impl NemoChonkEngine {
                 &[(h_slot_va, last_h_src, MTP_H_BYTES)],
             )?;
             self.active_slots[sid].pos = start_pos.saturating_add(acc as u32);
+            self.active_slots[sid].df_synced = false;
         }
 
         Ok((accepts, out_toks, total_ns))
@@ -5538,6 +6514,7 @@ impl NemoChonkEngine {
         )?;
         self.active_slots[0].pos = start_pos.saturating_add(accept as u32);
         self.active_slots[0].mtp_synced = true;
+        self.active_slots[0].df_synced = false;
         Ok((accept as u32, out_toks, [0u32; 26], total_ns))
     }
 
@@ -5570,6 +6547,7 @@ impl NemoChonkEngine {
             inv_temp: if temp > 1.0e-6 { 1.0 / temp } else { 0.0 },
             rng_seed: seed.max(1),
             mtp_synced: false,
+            df_synced: false,
         };
         Ok(())
     }
@@ -5721,6 +6699,7 @@ impl NemoChonkEngine {
             let s = sid as usize;
             self.active_slots[s].pos = self.active_slots[s].pos.saturating_add(1);
             self.active_slots[s].mtp_synced = false;
+            self.active_slots[s].df_synced = false;
         }
         let mut raw = [0u8; MAX_BATCH_SLOTS * 4];
         self.rt.download_vram_dma(
@@ -5885,7 +6864,7 @@ impl NemoChonkEngine {
         let kv_copy = (pos as u64) * (DSA_KV_ROW_BYTES as u64);
         let ik_copy = (pos as u64) * (DSA_IK_ROW_BYTES as u64);
         let sc_copy = (pos as u64) * (DSA_IK_SC_BYTES as u64);
-        let mut ops = [(0u64, 0u64, 0u64); NUM_DSA_LAYERS * 3 + 4];
+        let mut ops = [(0u64, 0u64, 0u64); NUM_DSA_LAYERS * 3 + 5];
         let mut n_ops = NUM_DSA_LAYERS * 3;
         for d in 0..NUM_DSA_LAYERS {
             let loff = (d as u64) * self.dsa_layer_stride;
@@ -5914,12 +6893,25 @@ impl NemoChonkEngine {
             );
             n_ops += 4;
         }
+        let save_df = self.df_enabled
+            && aid < NC_MTP_SLOTS
+            && self.active_slots[aid].df_synced
+            && self.prefix_slots[idx].df_ring_va != 0;
+        if save_df {
+            ops[n_ops] = (
+                self.prefix_slots[idx].df_ring_va,
+                self.df_rings_va + (aid as u64) * DF_RING_SLOT_BYTES,
+                DF_RING_SLOT_BYTES,
+            );
+            n_ops += 1;
+        }
         let t0 = chaos::time::now_ns();
         self.exec_gdp_fp8_transfer(bar0, bar1, dst_gdp, src_gdp, false)?;
         self.rt.copy_vram_dma_batch(bar0, bar1, &ops[..n_ops])?;
         let dt = chaos::time::now_ns().saturating_sub(t0);
         self.prefix_slots[idx].saved_pos = pos;
         self.prefix_slots[idx].has_mtp_kv = save_mtp;
+        self.prefix_slots[idx].has_df_ring = save_df;
         self.prefix_slots[idx].valid = true;
         Ok((pos, dt))
     }
@@ -5950,7 +6942,7 @@ impl NemoChonkEngine {
         let kv_copy = (slot.saved_pos as u64) * (DSA_KV_ROW_BYTES as u64);
         let ik_copy = (slot.saved_pos as u64) * (DSA_IK_ROW_BYTES as u64);
         let sc_copy = (slot.saved_pos as u64) * (DSA_IK_SC_BYTES as u64);
-        let mut ops = [(0u64, 0u64, 0u64); NUM_DSA_LAYERS * 3 + 4];
+        let mut ops = [(0u64, 0u64, 0u64); NUM_DSA_LAYERS * 3 + 5];
         let mut n_ops = NUM_DSA_LAYERS * 3;
         for d in 0..NUM_DSA_LAYERS {
             let loff = (d as u64) * self.dsa_layer_stride;
@@ -5976,6 +6968,15 @@ impl NemoChonkEngine {
             );
             n_ops += 4;
         }
+        let restore_df = self.df_enabled && aid < NC_MTP_SLOTS && slot.has_df_ring;
+        if restore_df {
+            ops[n_ops] = (
+                self.df_rings_va + (aid as u64) * DF_RING_SLOT_BYTES,
+                slot.df_ring_va,
+                DF_RING_SLOT_BYTES,
+            );
+            n_ops += 1;
+        }
         let t0 = chaos::time::now_ns();
         self.exec_gdp_fp8_transfer(bar0, bar1, dst_gdp, slot.gdp_state_va, true)?;
         self.rt.copy_vram_dma_batch(bar0, bar1, &ops[..n_ops])?;
@@ -5985,6 +6986,7 @@ impl NemoChonkEngine {
             inv_temp: if temp > 1.0e-6 { 1.0 / temp } else { 0.0 },
             rng_seed: seed.max(1),
             mtp_synced: restore_mtp,
+            df_synced: restore_df,
         };
         Ok((slot.saved_pos, dt))
     }
@@ -6059,6 +7061,7 @@ impl NemoChonkEngine {
         let has_mtp_kv = use_t1 && self.mtp_enabled && self.prefix_slots[idx].mtp_dsa_va != 0;
         self.prefix_slots[idx].saved_pos = saved_pos;
         self.prefix_slots[idx].has_mtp_kv = has_mtp_kv;
+        self.prefix_slots[idx].has_df_ring = false;
         self.prefix_slots[idx].valid = false;
         let (_, _, total_bytes) = self.prefix_slot_regions(self.prefix_slots[idx]);
         Ok((total_bytes, 0))

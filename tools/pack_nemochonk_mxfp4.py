@@ -26,10 +26,24 @@ from pathlib import Path
 import numpy as np
 
 MODEL_MAGIC = b"CHNC4MX4"
-MODEL_VERSION = 2
+MODEL_VERSION = 3
 FLAG_HAS_MTP = 1 << 0
 FLAG_I8_LM_HEAD = 1 << 1
 FLAG_NATIVE_MXFP8 = 1 << 2
+FLAG_HAS_DFLASH2 = 1 << 3
+
+DF_NUM_LAYERS = 5
+DF_NUM_TAPS = 5
+DF_Q_DIM = 3072
+DF_KV_DIM = 1024
+DF_INTER = 12_288
+DF_CONV_TAPS = 4
+DF_CONV_PROJ_DIM = 1536
+DF_SWA_WINDOW = 4096
+DF_GLOBAL_WINDOW = 16_384
+DF_SEL_RANK = 256
+DF_SEL_TOPK = 32
+DF_HEADER_BYTES = 656
 
 PATTERN = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
 HIDDEN_SIZE = 3072
@@ -168,6 +182,45 @@ def pack_mxfp8_fused(items: list[tuple[bytes, bytes, int, str]], k_in: int) -> b
     return b"".join(data_chunks) + b"".join(scale_chunks)
 
 
+def pack_bf16_to_mxfp8(w_bf16_raw: bytes, n_out: int, k_in: int, name: str) -> bytes:
+    """Quantize a pure BF16 [N, K] matrix into native MXFP8 (E4M3FN data + block-32 UE8M0 scales)."""
+    assert k_in % 32 == 0
+    w = bf16_bytes_to_f32_arr(w_bf16_raw, [n_out, k_in]).reshape(n_out, k_in // 32, 32)
+    amax = np.max(np.abs(w), axis=2)
+    nonzero = amax > 0.0
+    # Compute smallest power-of-2 scale `2^(e - 127) >= amax / 448.0` (matching k_nc_quant_mxfp8)
+    raw_sc = np.where(nonzero, amax / np.float32(448.0), np.float32(1.0)).astype(np.float32)
+    rbits = raw_sc.view(np.uint32)
+    # Ceil to next power-of-2: if mantissa != 0, bump biased exponent by +1
+    exp = ((rbits >> 23) & 0xFF).astype(np.int32) + ((rbits & 0x007FFFFF) != 0).astype(np.int32)
+    exp = np.clip(exp, 0, 254).astype(np.uint8)
+    ue8m0 = np.where(nonzero, exp, np.uint8(0x7F))
+    qs = (ue8m0.astype(np.uint32) << 23).view(np.float32)
+
+    safe_qs = np.where(nonzero, qs, np.float32(1.0))[:, :, None]
+    q_u8 = f32_to_e4m3fn(w / safe_qs)
+    q_u8 = np.where(nonzero[:, :, None], q_u8, np.uint8(0))
+
+    rec = E4M3FN_LUT[q_u8] * np.where(nonzero, qs, np.float32(0.0))[:, :, None]
+    denom = float(np.mean(np.abs(w)))
+    rel_err = float(np.mean(np.abs(w - rec))) / max(denom, 1e-12)
+    if rel_err > 0.045:
+        raise ValueError(f"{name}: BF16->MXFP8 mean rel error {rel_err:.4f} > 0.045!")
+    return q_u8.tobytes() + ue8m0.tobytes()
+
+
+def pack_bf16_to_mxfp8_fused(items: list[tuple[bytes, int, str]], k_in: int) -> bytes:
+    """Quantize and vertically fuse pure BF16 matrices into contiguous [E4M3FN data] + [UE8M0 scales]."""
+    data_chunks = []
+    scale_chunks = []
+    for w_raw, n_rows, name in items:
+        packed = pack_bf16_to_mxfp8(w_raw, n_rows, k_in, name)
+        d_len = n_rows * k_in
+        data_chunks.append(packed[:d_len])
+        scale_chunks.append(packed[d_len:])
+    return b"".join(data_chunks) + b"".join(scale_chunks)
+
+
 def pack_i8_rowwise(w_bf16_raw: bytes, n_out: int, k_in: int) -> bytes:
     """Pack BF16 [N, K] into per-row INT8 [N, K] + f32[N] row scales (chunked for low RAM)."""
     u16 = np.frombuffer(w_bf16_raw, dtype=np.uint16).reshape(n_out, k_in)
@@ -192,7 +245,9 @@ class SafetensorsIndex:
         self.fds: dict[Path, object] = {}
         shards = sorted(src_dir.glob("consolidated*.safetensors"))
         if not shards:
-            raise RuntimeError(f"No consolidated*.safetensors found in {src_dir}")
+            shards = sorted(src_dir.glob("*.safetensors"))
+        if not shards:
+            raise RuntimeError(f"No *.safetensors found in {src_dir}")
         for p in shards:
             f = p.open("rb")
             self.fds[p] = f
@@ -370,14 +425,213 @@ def pack_mtp_struct(m: dict) -> bytes:
     )
 
 
+def pack_dflash2(df_dir: Path, reg_a: RegionWriter) -> bytes:
+    """Pack TensorFold/NemoChonk-Nano-95B-A7B-DFlash2 into Region A (MXFP8 linears + BF16 convs/selector)."""
+    cfg = json.loads((df_dir / "config.json").read_text())
+    dfc = cfg["dflash_config"]
+    assert cfg["num_hidden_layers"] == DF_NUM_LAYERS
+    assert cfg["hidden_size"] == HIDDEN_SIZE
+    assert cfg["intermediate_size"] == DF_INTER
+    assert dfc["block_size"] == 16
+    assert dfc["conv_kernel_size"] == DF_CONV_TAPS
+    assert dfc["conv_group_size"] == 16
+    assert dfc["selector_rank"] == DF_SEL_RANK
+    assert dfc["selector_top_k"] == DF_SEL_TOPK
+    taps = [int(x) for x in dfc["target_layer_ids"]]
+    assert len(taps) == DF_NUM_TAPS, f"bad taps {taps}"
+    no_rope = set(int(x) for x in cfg.get("no_rope_layers", []))
+    layer_types = cfg.get("layer_types", ["sliding_attention"] * 4 + ["full_attention"])
+
+    df_idx = SafetensorsIndex(df_dir)
+    try:
+        start_cur = reg_a.cursor
+        fc_off = reg_a.append(
+            pack_bf16_to_mxfp8(
+                df_idx.read_raw("fc.weight", "BF16", [HIDDEN_SIZE, DF_NUM_TAPS * HIDDEN_SIZE]),
+                HIDDEN_SIZE,
+                DF_NUM_TAPS * HIDDEN_SIZE,
+                "df.fc",
+            )
+        )
+        hidden_norm_off = reg_a.append(df_idx.read_f32_vec("hidden_norm.weight", [HIDDEN_SIZE]))
+        final_norm_off = reg_a.append(df_idx.read_f32_vec("norm.weight", [HIDDEN_SIZE]))
+        sel_h_proj_off = reg_a.append(
+            df_idx.read_raw("candidate_selector.hidden_projection.weight", "BF16", [DF_SEL_RANK, HIDDEN_SIZE])
+        )
+        sel_pred_off = reg_a.append(
+            df_idx.read_raw("candidate_selector.predecessor_codebook", "BF16", [VOCAB_SIZE, DF_SEL_RANK])
+        )
+        sel_succ_off = reg_a.append(
+            df_idx.read_raw("candidate_selector.successor_codebook", "BF16", [VOCAB_SIZE, DF_SEL_RANK])
+        )
+
+        layer_recs = []
+        for dl in range(DF_NUM_LAYERS):
+            lp = f"layers.{dl}."
+            use_rope = 0 if dl in no_rope else 1
+            win_len = DF_GLOBAL_WINDOW if layer_types[dl] == "full_attention" else DF_SWA_WINDOW
+            in_n = reg_a.append(df_idx.read_f32_vec(lp + "input_layernorm.weight", [HIDDEN_SIZE]))
+            pa_n = reg_a.append(df_idx.read_f32_vec(lp + "post_attention_layernorm.weight", [HIDDEN_SIZE]))
+            qn = reg_a.append(df_idx.read_f32_vec(lp + "self_attn.q_norm.weight", [128]))
+            kn = reg_a.append(df_idx.read_f32_vec(lp + "self_attn.k_norm.weight", [128]))
+            acb = reg_a.append(df_idx.read_raw(lp + "attention_conv.base_kernel", "BF16", [2, DF_CONV_TAPS, HIDDEN_SIZE]))
+            acp = reg_a.append(df_idx.read_raw(lp + "attention_conv.kernel_projection.weight", "BF16", [DF_CONV_PROJ_DIM, HIDDEN_SIZE]))
+            mcb = reg_a.append(df_idx.read_raw(lp + "mlp_conv.base_kernel", "BF16", [2, DF_CONV_TAPS, HIDDEN_SIZE]))
+            mcp = reg_a.append(df_idx.read_raw(lp + "mlp_conv.kernel_projection.weight", "BF16", [DF_CONV_PROJ_DIM, HIDDEN_SIZE]))
+            w_qkv = reg_a.append(
+                pack_bf16_to_mxfp8_fused(
+                    [
+                        (df_idx.read_raw(lp + "self_attn.q_proj.weight", "BF16", [DF_Q_DIM, HIDDEN_SIZE]), DF_Q_DIM, lp + "q_proj"),
+                        (df_idx.read_raw(lp + "self_attn.k_proj.weight", "BF16", [DF_KV_DIM, HIDDEN_SIZE]), DF_KV_DIM, lp + "k_proj"),
+                        (df_idx.read_raw(lp + "self_attn.v_proj.weight", "BF16", [DF_KV_DIM, HIDDEN_SIZE]), DF_KV_DIM, lp + "v_proj"),
+                    ],
+                    HIDDEN_SIZE,
+                )
+            )
+            w_o = reg_a.append(
+                pack_bf16_to_mxfp8(
+                    df_idx.read_raw(lp + "self_attn.o_proj.weight", "BF16", [HIDDEN_SIZE, DF_Q_DIM]),
+                    HIDDEN_SIZE,
+                    DF_Q_DIM,
+                    lp + "o_proj",
+                )
+            )
+            w_gu = reg_a.append(
+                pack_bf16_to_mxfp8_fused(
+                    [
+                        (df_idx.read_raw(lp + "mlp.gate_proj.weight", "BF16", [DF_INTER, HIDDEN_SIZE]), DF_INTER, lp + "gate_proj"),
+                        (df_idx.read_raw(lp + "mlp.up_proj.weight", "BF16", [DF_INTER, HIDDEN_SIZE]), DF_INTER, lp + "up_proj"),
+                    ],
+                    HIDDEN_SIZE,
+                )
+            )
+            w_down = reg_a.append(
+                pack_bf16_to_mxfp8(
+                    df_idx.read_raw(lp + "mlp.down_proj.weight", "BF16", [HIDDEN_SIZE, DF_INTER]),
+                    HIDDEN_SIZE,
+                    DF_INTER,
+                    lp + "down_proj",
+                )
+            )
+            layer_recs.append(
+                struct.pack(
+                    "<2I13Q",
+                    use_rope,
+                    win_len,
+                    in_n, pa_n, qn, kn,
+                    acb, acp, mcb, mcp,
+                    w_qkv, w_o, w_gu, w_down,
+                    0,
+                )
+            )
+        df_bytes = (reg_a.cursor - start_cur) / (1024**2)
+        print(f"[pack] Embedded DFlash-2 packed (+{df_bytes:.1f} MiB MXFP8/BF16, taps={taps})", flush=True)
+        prefix = struct.pack(
+            "<12I6Q",
+            1,
+            int(dfc["block_size"]),
+            int(dfc["mask_token_id"]),
+            DF_SEL_RANK,
+            DF_SEL_TOPK,
+            0,
+            taps[0], taps[1], taps[2], taps[3], taps[4],
+            0,
+            fc_off,
+            hidden_norm_off,
+            final_norm_off,
+            sel_h_proj_off,
+            sel_pred_off,
+            sel_succ_off,
+        )
+        out = prefix + b"".join(layer_recs)
+        assert len(out) == DF_HEADER_BYTES, f"bad df header len {len(out)}"
+        return out
+    finally:
+        df_idx.close()
+
+
+def upgrade_v2_with_dflash2(base_path: Path, df_dir: Path, out_path: Path) -> None:
+    """Fast NVMe upgrade: copy an existing CHNC4MX4 v2 Region A, append DFlash-2, copy Region B, write v3 header."""
+    t0 = time.monotonic()
+    with base_path.open("rb") as src_f:
+        raw_hdr = src_f.read(HEADER_PAD_SIZE)
+        magic, ver, flags = struct.unpack_from("<8sII", raw_hdr, 0)
+        if magic != MODEL_MAGIC or ver != 2:
+            raise RuntimeError(f"Expected CHNC4MX4 v2 in {base_path}, got {magic!r} v{ver}")
+        vram_file_off, vram_total_bytes, embed_file_off, embed_total_bytes = struct.unpack_from("<4Q", raw_hdr, 72)
+        assert vram_file_off == HEADER_PAD_SIZE
+
+        tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with tmp_path.open("wb") as out_f:
+            out_f.write(b"\x00" * HEADER_PAD_SIZE)
+            # Stream Region A verbatim (64 MiB chunks)
+            src_f.seek(vram_file_off)
+            rem = vram_total_bytes
+            chunk_sz = 64 * 1024 * 1024
+            while rem > 0:
+                buf = src_f.read(min(rem, chunk_sz))
+                if not buf:
+                    raise IOError("Unexpected EOF copying Region A")
+                out_f.write(buf)
+                rem -= len(buf)
+            print(f"[upgrade] Copied Region A ({vram_total_bytes / (1024**3):.2f} GiB) in {time.monotonic() - t0:.1f}s", flush=True)
+
+            reg_a = RegionWriter(out_f, HEADER_PAD_SIZE)
+            reg_a.cursor = vram_total_bytes
+            hdr_df = pack_dflash2(df_dir, reg_a)
+            new_vram_total = reg_a.finish_aligned()
+
+            # Stream Region B verbatim
+            new_embed_off = HEADER_PAD_SIZE + new_vram_total
+            out_f.seek(new_embed_off)
+            src_f.seek(embed_file_off)
+            rem = embed_total_bytes
+            while rem > 0:
+                buf = src_f.read(min(rem, chunk_sz))
+                if not buf:
+                    raise IOError("Unexpected EOF copying Region B")
+                out_f.write(buf)
+                rem -= len(buf)
+
+            # Patch header v2 -> v3 in-place (append 656 B NemoChonkDfHeader right after blocks[40])
+            hdr_v2_len = 168 + 192 + NUM_BLOCKS * 320  # 13,160 B
+            hdr_mut = bytearray(raw_hdr[:hdr_v2_len])
+            struct.pack_into("<II", hdr_mut, 8, MODEL_VERSION, flags | FLAG_HAS_DFLASH2)
+            struct.pack_into("<4Q", hdr_mut, 72, HEADER_PAD_SIZE, new_vram_total, new_embed_off, embed_total_bytes)
+            hdr_bytes = bytes(hdr_mut) + hdr_df
+            assert len(hdr_bytes) <= HEADER_PAD_SIZE
+            out_f.seek(0)
+            out_f.write(hdr_bytes)
+
+    os.replace(tmp_path, out_path)
+    dt = time.monotonic() - t0
+    total_gib = out_path.stat().st_size / (1024**3)
+    print(
+        f"[upgrade] DONE {out_path} ({total_gib:.3f} GiB total, RegionA={new_vram_total/(1024**3):.3f} GiB, "
+        f"RegionB={embed_total_bytes/(1024**3):.3f} GiB, hdr={len(hdr_bytes)} B) in {dt:.1f}s",
+        flush=True,
+    )
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--src", required=True, help="Directory with NemoChonk-Nano-95B safetensors + params.json")
+    ap.add_argument("--src", help="Directory with NemoChonk-Nano-95B safetensors + params.json")
+    ap.add_argument("--upgrade-from", help="Existing CHNC4MX4 v2 .chaosbin to fast-upgrade with --dflash2")
+    ap.add_argument("--dflash2", help="Optional directory with NemoChonk-Nano-95B-A7B-DFlash2 safetensors + config.json")
     ap.add_argument("--out", required=True, help="Output .chaosbin path")
     args = ap.parse_args()
 
-    src_dir = Path(args.src)
     out_path = Path(args.out)
+    if args.upgrade_from:
+        if not args.dflash2:
+            raise SystemExit("--upgrade-from requires --dflash2")
+        upgrade_v2_with_dflash2(Path(args.upgrade_from), Path(args.dflash2), out_path)
+        return
+    if not args.src:
+        raise SystemExit("Either --src or --upgrade-from is required")
+
+    src_dir = Path(args.src)
     params = json.loads((src_dir / "params.json").read_text())
     if params.get("hybrid_layer_pattern") != PATTERN:
         raise RuntimeError(f"Unexpected hybrid_layer_pattern: {params.get('hybrid_layer_pattern')}")
@@ -569,6 +823,12 @@ def main() -> None:
             lm_head_off = reg_a.append(
                 pack_i8_rowwise(idx.read_raw("output.weight", "BF16", [VOCAB_SIZE, HIDDEN_SIZE]), VOCAB_SIZE, HIDDEN_SIZE)
             )
+            flags = FLAG_HAS_MTP | FLAG_I8_LM_HEAD | FLAG_NATIVE_MXFP8
+            if args.dflash2:
+                hdr_df = pack_dflash2(Path(args.dflash2), reg_a)
+                flags |= FLAG_HAS_DFLASH2
+            else:
+                hdr_df = b"\x00" * DF_HEADER_BYTES
             vram_total_bytes = reg_a.finish_aligned()
 
             # Region B: host-mmapped tok_embeddings.weight (BF16 [262144, 3072])
@@ -578,7 +838,6 @@ def main() -> None:
             out_f.write(emb_raw)
             embed_total_bytes = len(emb_raw)
 
-            flags = FLAG_HAS_MTP | FLAG_I8_LM_HEAD | FLAG_NATIVE_MXFP8
             hdr_fixed = struct.pack(
                 "<8s15If12Q",
                 MODEL_MAGIC,
@@ -609,7 +868,7 @@ def main() -> None:
             )
             hdr_mtp = pack_mtp_struct(mtp)
             hdr_blocks = b"".join(pack_block_struct(b) for b in blocks)
-            hdr_bytes = hdr_fixed + hdr_mtp + hdr_blocks
+            hdr_bytes = hdr_fixed + hdr_mtp + hdr_blocks + hdr_df
             assert len(hdr_bytes) <= HEADER_PAD_SIZE, f"Header overflow: {len(hdr_bytes)}"
             out_f.seek(0)
             out_f.write(hdr_bytes)

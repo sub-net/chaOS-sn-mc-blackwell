@@ -1694,6 +1694,34 @@ fn ipc_poll_loop(
                                     }
                                 }
                             }
+                            inference::ipc::STEP_MODE_NC_DF16 => {
+                                let verify_b = if p.len() >= 12 {
+                                    u32::from_le_bytes(p[8..12].try_into().unwrap())
+                                } else {
+                                    16
+                                };
+                                match eng.step_nc_df16(bar0, bar1.as_ref(), arg0, verify_b) {
+                                    Ok((accept, toks, gpu_ns)) => {
+                                        if let Some(out_bulk) = shm_bulk_slice_mut(shm, 64) {
+                                            for i in 0..16 {
+                                                out_bulk[i * 4..i * 4 + 4]
+                                                    .copy_from_slice(&toks[i].to_le_bytes());
+                                            }
+                                        }
+                                        let mut out = [0u8; 12];
+                                        out[0..4].copy_from_slice(&accept.to_le_bytes());
+                                        out[4..12].copy_from_slice(&gpu_ns.to_le_bytes());
+                                        push_reply(
+                                            shm,
+                                            Message::new(MsgType::OutputToken, msg.seq, &out),
+                                        );
+                                    }
+                                    Err(err) => {
+                                        kprintln!("[nc]   NcDf16 failed: {:?}", err);
+                                        send_error(shm, msg.seq, 56);
+                                    }
+                                }
+                            }
                             inference::ipc::STEP_MODE_GL_MB_DF16 => {
                                 let l_cnt = (arg0 as usize).min(4);
                                 if l_cnt >= 1 && p.len() >= 12 + l_cnt * 4 {

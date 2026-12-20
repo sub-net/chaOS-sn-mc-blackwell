@@ -506,6 +506,7 @@ struct Scheduler {
     slot0_max_seq: usize,
     extra_slot_max_seq: usize,
     use_dflash2: bool,
+    nc_df_verify_b: u32,
     spec_draft_len: usize,
     has_ple: bool,
     adaptive_df2: bool,
@@ -533,6 +534,21 @@ impl Scheduler {
         let slot0_max_seq = client.max_seq_len() as usize;
         let extra_slot_max_seq = slot0_max_seq.min(client.aux_slot_max_seq());
         let use_dflash2 = model.has_dflash2();
+        let nc_df_verify_b: u32 = if model.nc_has_dflash2() {
+            std::env::var("CHAOS_NC_DF_B")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .map(|v| if v == 0 { 0 } else { v.clamp(2, 16) })
+                .unwrap_or(16)
+        } else {
+            0
+        };
+        if nc_df_verify_b > 0 {
+            eprintln!(
+                "[sched] NemoChonk DFlash-2 enabled (verify_b={}, override via CHAOS_NC_DF_B=0|2..16)",
+                nc_df_verify_b
+            );
+        }
         let spec_draft_len = model.spec_draft_len();
         let has_ple = model.has_ple();
         let adaptive_df2 = use_dflash2;
@@ -556,6 +572,7 @@ impl Scheduler {
             slot0_max_seq,
             extra_slot_max_seq,
             use_dflash2,
+            nc_df_verify_b,
             spec_draft_len,
             has_ple,
             adaptive_df2,
@@ -946,6 +963,8 @@ impl Scheduler {
                 // let the host suffix drafter preempt it on long exact-copy bursts (>=12 tok).
                 let use_host = if is_gl {
                     host_k >= 12
+                } else if is_nc && self.nc_df_verify_b >= 2 {
+                    false
                 } else {
                     host_k >= if is_nc { 3 } else { 4 }
                         || (matches!(host_src, DraftSource::Numeric | DraftSource::Grammar)
@@ -974,6 +993,55 @@ impl Scheduler {
                         }
                         (toks, dt_ns, p2, p1)
                     })
+                } else if self.model.engine_kind() == inference::ipc::EngineKind::NemoChonk
+                    && self.nc_df_verify_b >= 2
+                    && rem >= 2
+                    && seq_headroom >= 2
+                {
+                    let vb = self
+                        .nc_df_verify_b
+                        .min(rem as u32)
+                        .min(seq_headroom as u32)
+                        .clamp(2, 16);
+                    let df_res = self.client.step_nc_df16(last_tok, vb).map(|(toks, dt_ns)| {
+                        let (mut p2, mut p1) = (aj.prev2, aj.prev1);
+                        let mut cur = last_tok;
+                        for &t in &toks {
+                            p2 = p1;
+                            p1 = cur;
+                            cur = t;
+                        }
+                        (toks, dt_ns, p2, p1)
+                    });
+                    match df_res {
+                        Ok(ok) => Ok(ok),
+                        Err(_) if rem >= 3 && seq_headroom >= 3 => {
+                            // Fallback to MTP if slot 0 DFlash-2 ring was not synced (e.g. DDR5 prefix import)
+                            let avail = rem.min(seq_headroom);
+                            let max_d = if avail >= 8 {
+                                8u32
+                            } else if avail >= 6 {
+                                6u32
+                            } else if avail >= 4 {
+                                4u32
+                            } else {
+                                3u32
+                            };
+                            let depth = aj.nc_spec_depth.min(max_d);
+                            nc_used_depth = depth;
+                            self.client.step_nc_spec(last_tok, depth).map(|(toks, dt_ns)| {
+                                let (mut p2, mut p1) = (aj.prev2, aj.prev1);
+                                let mut cur = last_tok;
+                                for &t in &toks {
+                                    p2 = p1;
+                                    p1 = cur;
+                                    cur = t;
+                                }
+                                (toks, dt_ns, p2, p1)
+                            })
+                        }
+                        Err(e) => Err(e),
+                    }
                 } else if self.model.engine_kind() == inference::ipc::EngineKind::NemoChonk
                     && rem >= 3
                     && seq_headroom >= 3

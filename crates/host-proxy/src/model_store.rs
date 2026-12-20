@@ -589,6 +589,11 @@ impl MappedModel {
     }
 
     #[inline]
+    pub fn nc_has_dflash2(&self) -> bool {
+        self.nc_header().is_some_and(|h| h.has_dflash2())
+    }
+
+    #[inline]
     pub fn hidraft_page_bytes(&self) -> usize {
         let kv = self
             .header()
@@ -2113,6 +2118,28 @@ impl ShmClient {
             return Err("truncated GlDf16 reply".into());
         }
         let accept = (rp.u32_at(0) as usize).clamp(1, 16);
+        let gpu_ns = rp.u64_at(4);
+        let out_bulk = self.bulk_slice(64);
+        let mut toks = Vec::with_capacity(accept);
+        for i in 0..accept {
+            toks.push(u32::from_le_bytes(out_bulk[i * 4..i * 4 + 4].try_into().unwrap()));
+        }
+        self.slot_pos[0] += accept;
+        Ok((toks, gpu_ns))
+    }
+
+    /// Single-RPC, single-GPU-submit fused DFlash-2 (`block_size=16`, configurable verify `B=2..=16`)
+    /// for Mistral 5 NemoChonk-Nano-95B.
+    pub fn step_nc_df16(&mut self, anchor: u32, verify_b: u32) -> Result<(Vec<u32>, u64), String> {
+        let vb = verify_b.clamp(2, 16);
+        let mut dp = PayloadWriter::new();
+        dp.u32(anchor).u32(inference::ipc::STEP_MODE_NC_DF16).u32(vb);
+        let resp = self.rpc(MsgType::TokenStep, dp.as_slice(), Duration::from_secs(30))?;
+        let rp = ReplySlice(resp.payload_slice());
+        if rp.len() < 12 {
+            return Err("truncated NcDf16 reply".into());
+        }
+        let accept = (rp.u32_at(0) as usize).clamp(1, vb as usize);
         let gpu_ns = rp.u64_at(4);
         let out_bulk = self.bulk_slice(64);
         let mut toks = Vec::with_capacity(accept);

@@ -626,6 +626,19 @@ impl ActiveEngine {
         }
     }
 
+    pub fn step_nc_df16(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        anchor_tok: u32,
+        verify_b: u32,
+    ) -> Result<(u32, [u32; 16], u64), ExecError> {
+        match self {
+            Self::Qwen4(_) | Self::Glimmer(_) => Err(ExecError::MissingStaticInfo),
+            Self::NemoChonk(e) => e.step_nc_df16(bar0, bar1, anchor_tok, verify_b),
+        }
+    }
+
     pub fn step_gl_df16(
         &mut self,
         bar0: &MmioRegion,

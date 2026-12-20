@@ -14,15 +14,16 @@ use core::mem::size_of;
 pub use crate::bundle::KernelMeta;
 
 pub const MODEL_MAGIC: [u8; 8] = *b"CHNC4MX4";
-pub const MODEL_VERSION: u32 = 2;
+pub const MODEL_VERSION: u32 = 3;
 
 pub const FLAG_HAS_MTP: u32 = 1 << 0;
 pub const FLAG_I8_LM_HEAD: u32 = 1 << 1;
 pub const FLAG_NATIVE_MXFP8: u32 = 1 << 2;
+pub const FLAG_HAS_DFLASH2: u32 = 1 << 3;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
-pub const KERNEL_VERSION: u32 = 19;
-pub const NUM_KERNELS: usize = 82;
+pub const KERNEL_VERSION: u32 = 20;
+pub const NUM_KERNELS: usize = 93;
 
 pub const HIDDEN_SIZE: usize = 3072;
 pub const VOCAB_SIZE: usize = 262_144;
@@ -104,8 +105,98 @@ pub const LM_HEAD_GRID: u32 = 752;
 pub const NC_MAX_SAMPLE_BATCH: usize = 16;
 /// Maximum concurrent continuous-batching active slots.
 pub const NC_MAX_ACTIVE_SLOTS: usize = 8;
-/// Maximum speculative verify batch size (1 anchor + up to 15 drafts: 3 MTP + host suffix/grammar).
+/// Maximum speculative verify batch size (1 anchor + up to 15 drafts: DFlash-2 / MTP + host suffix).
 pub const NC_MAX_VERIFY_BATCH: usize = 16;
+
+// Embedded DFlash-2 assistant constants (`TensorFold/NemoChonk-Nano-95B-A7B-DFlash2`).
+pub const DF_NUM_LAYERS: usize = 5;
+pub const DF_NUM_TAPS: usize = 5;
+pub const DF_TARGET_LAYERS: [u32; DF_NUM_TAPS] = [0, 10, 19, 29, 39];
+pub const DF_BLOCK_SIZE: usize = 16;
+pub const DF_NUM_DRAFTS: usize = DF_BLOCK_SIZE - 1; // 15
+pub const DF_MASK_TOKEN_ID: u32 = 999;
+pub const DF_Q_HEADS: usize = 24;
+pub const DF_KV_HEADS: usize = 8;
+pub const DF_HEAD_DIM: usize = 128;
+pub const DF_Q_DIM: usize = DF_Q_HEADS * DF_HEAD_DIM; // 3,072
+pub const DF_KV_DIM: usize = DF_KV_HEADS * DF_HEAD_DIM; // 1,024
+pub const DF_QKV_DIM: usize = DF_Q_DIM + 2 * DF_KV_DIM; // 5,120
+pub const DF_INTER: usize = 12_288;
+pub const DF_GATE_UP_DIM: usize = 2 * DF_INTER; // 24,576
+pub const DF_CONV_TAPS: usize = 4;
+pub const DF_CONV_GROUP: usize = 16;
+pub const DF_CONV_GROUPS: usize = HIDDEN_SIZE / DF_CONV_GROUP; // 192
+pub const DF_CONV_PROJ_DIM: usize = 2 * DF_CONV_TAPS * DF_CONV_GROUPS; // 1,536
+pub const DF_SWA_WINDOW: usize = 4096;
+pub const DF_GLOBAL_WINDOW: usize = 16_384;
+pub const DF_SEL_RANK: usize = 256;
+pub const DF_SEL_TOPK: usize = 32;
+pub const DF_ROPE_THETA: f32 = 10_000.0;
+pub const DF_RMS_NORM_EPS: f32 = 1e-6;
+/// Per-token DFlash-2 FP8 E4M3FN KV row (`K[1024] + V[1024] + 2*8*f32 scales = 2,112 B`).
+pub const DF_KV_ROW_BYTES: usize = 2 * DF_KV_DIM + 2 * DF_KV_HEADS * 4;
+/// Byte offsets of each DFlash-2 layer inside one per-slot FP8 KV ring (`66.0 MiB/slot`).
+pub const DF_RING_LAYER_OFFS: [u64; DF_NUM_LAYERS] = [
+    0,
+    (DF_SWA_WINDOW * DF_KV_ROW_BYTES) as u64,
+    (2 * DF_SWA_WINDOW * DF_KV_ROW_BYTES) as u64,
+    (3 * DF_SWA_WINDOW * DF_KV_ROW_BYTES) as u64,
+    (4 * DF_SWA_WINDOW * DF_KV_ROW_BYTES) as u64,
+];
+pub const DF_RING_SLOT_BYTES: u64 =
+    ((4 * DF_SWA_WINDOW + DF_GLOBAL_WINDOW) * DF_KV_ROW_BYTES) as u64; // 69,206,016 B
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct NemoChonkDfLayerOffsets {
+    pub use_rope: u32,       // 1 for layers 0..3, 0 for layer 4 (no_rope_layers=[4])
+    pub window_len: u32,     // 4096 for layers 0..3, 16384 for layer 4
+    pub in_norm: u64,        // FP32 [3072]
+    pub post_attn_norm: u64, // FP32 [3072]
+    pub q_norm: u64,         // FP32 [128]
+    pub k_norm: u64,         // FP32 [128]
+    pub attn_conv_base: u64, // BF16 [2, 4, 3072]
+    pub attn_conv_proj: u64, // BF16 [1536, 3072]
+    pub mlp_conv_base: u64,  // BF16 [2, 4, 3072]
+    pub mlp_conv_proj: u64,  // BF16 [1536, 3072]
+    pub w_qkv: u64,          // MXFP8 [5120, 3072] (Q@0..3072, K@3072..4096, V@4096..5120)
+    pub w_o: u64,            // MXFP8 [3072, 3072]
+    pub w_gu: u64,           // MXFP8 [24576, 3072] (gate@0..12288, up@12288..24576)
+    pub w_down: u64,         // MXFP8 [3072, 12288]
+    pub _pad: u64,
+}
+
+impl Default for NemoChonkDfLayerOffsets {
+    fn default() -> Self {
+        unsafe { core::mem::zeroed() }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct NemoChonkDfHeader {
+    pub enabled: u32,
+    pub block_size: u32,
+    pub mask_token_id: u32,
+    pub sel_rank: u32,
+    pub sel_topk: u32,
+    pub _pad0: u32,
+    pub target_layers: [u32; DF_NUM_TAPS],
+    pub _pad1: u32,
+    pub fc: u64,          // MXFP8 [3072, 15360]
+    pub hidden_norm: u64, // FP32 [3072]
+    pub final_norm: u64,  // FP32 [3072]
+    pub sel_h_proj: u64,  // BF16 [256, 3072]
+    pub sel_pred_cb: u64, // BF16 [262144, 256]
+    pub sel_succ_cb: u64, // BF16 [262144, 256]
+    pub layers: [NemoChonkDfLayerOffsets; DF_NUM_LAYERS],
+}
+
+impl Default for NemoChonkDfHeader {
+    fn default() -> Self {
+        unsafe { core::mem::zeroed() }
+    }
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -234,6 +325,7 @@ pub struct NemoChonkHeader {
     pub _reserved: [u64; 5],
     pub mtp: NemoChonkMtpOffsets,
     pub blocks: [NemoChonkBlockOffsets; NUM_BLOCKS],
+    pub dflash2: NemoChonkDfHeader,
 }
 
 impl NemoChonkHeader {
@@ -247,7 +339,7 @@ impl NemoChonkHeader {
             return None;
         }
         let ver = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
-        if ver != MODEL_VERSION {
+        if ver != MODEL_VERSION && ver != 2 {
             return None;
         }
         // SAFETY: `NemoChonkHeader` is `#[repr(C)]` POD with validated magic/version and length.
@@ -269,6 +361,11 @@ impl NemoChonkHeader {
     #[inline]
     pub const fn has_mtp(&self) -> bool {
         (self.flags & FLAG_HAS_MTP) != 0 && self.mtp.experts_off != 0
+    }
+
+    #[inline]
+    pub const fn has_dflash2(&self) -> bool {
+        (self.flags & FLAG_HAS_DFLASH2) != 0 && self.dflash2.enabled != 0 && self.dflash2.fc != 0
     }
 }
 
@@ -358,6 +455,17 @@ pub enum NcKernelId {
     MbGdpRecurSnap = 79,
     Nvfp4GemmPf = 80,
     Bf16TailM4 = 81,
+    DfTapCopy = 82,
+    DfInitBlock = 83,
+    DfRmsNorm = 84,
+    DfConv4Pre = 85,
+    DfConv4PostAddNorm = 86,
+    DfQkNormRopeKv = 87,
+    DfWindowGqa = 88,
+    DfSwiglu = 89,
+    DfLmHeadTop32I8 = 90,
+    DfSelectWalk = 91,
+    DfCheckAccept = 92,
 }
 
 impl NcKernelId {
@@ -415,6 +523,16 @@ pub mod scratch {
     pub const SCALAR_NEED_ROLLBACK: u64 = SCALARS + 468; // u32   (468..472: snap_idx 0..7 or 0xFFFFFFFF)
     pub const SCALAR_GDP_PACK_DST: u64 = SCALARS + 472; // u64    (472..480: indirect dst VA for FP8 pack/unpack)
     pub const SCALAR_GDP_PACK_SRC: u64 = SCALARS + 480; // u64    (480..488: indirect src VA for FP8 pack/unpack)
+    // DFlash-2 control & output scalars (512..624)
+    pub const SCALAR_DF_CTX_LEN: u64 = SCALARS + 512;   // u32 (512..516: committed ring len before current block)
+    pub const SCALAR_DF_ANCHOR: u64 = SCALARS + 516;    // u32 (516..520: anchor token id)
+    pub const SCALAR_DF_BATCH16: u64 = SCALARS + 520;   // u32 (520..524: constant 16 for draft block)
+    pub const SCALAR_DF_SLOTS15: u64 = SCALARS + 524;   // u32 (524..528: constant 15 for LM head / selector)
+    pub const SCALAR_DF_DRAFT_IDS: u64 = SCALARS + 528; // u32[16] (528..592: [anchor, d1..d15])
+    pub const SCALAR_DF_ACCEPT: u64 = SCALARS + 592;    // u32 (592..596: accepted count 1..=16)
+    pub const SCALAR_DF_ROLLBACK: u64 = SCALARS + 596;  // u32 (596..600: snap_idx 0..15 or 0xFFFFFFFF)
+    pub const SCALAR_DF_VERIFY_B: u64 = SCALARS + 600;  // u32 (600..604: active verify block size 2..=16)
+    pub const SCALAR_DF_ZEROS: u64 = SCALARS + 640;     // 128 B of all zeros (16 x u64) for greedy draft screen
 
     pub const EMBED_BF16: u64 = 0x0001_0000;        // 6.0 MiB  [1024, 3072] BF16
     pub const MTP_EMBED_IN: u64 = 0x0061_0000;      // 64 KiB   [1, 3072] BF16 (MTP single-step input)
@@ -487,6 +605,30 @@ pub mod scratch {
     pub const MTP_H_LAST: u64 = 0x17D8_0000;        // 64 KiB   [3072] FP32
     pub const MTP_H_CUR: u64 = 0x17D9_0000;         // 12.0 MiB [1024, 3072] FP32
     pub const MTP_Z: u64 = 0x1899_0000;             // 24.0 MiB [1024, 6144] FP32
+
+    // DFlash-2 commit aliases (backbone is idle during df_commit; fits B <= 1024):
+    pub const DF_FC_X_DATA: u64 = MIX_QKVGBD;                 // 15.0 MiB [1024, 15360] E4M3
+    pub const DF_FC_X_SCALES: u64 = MIX_QKVGBD + 0x0100_0000; // 480 KiB  [1024, 480] UE8M0
+    pub const DF_HCTX: u64 = X_BUF;                           // 12.0 MiB [1024, 3072] FP32
+    pub const DF_HCTX_NORM: u64 = UPDATE_BUF;                 // 12.0 MiB [1024, 3072] FP32
+    pub const DF_KV_OUT: u64 = FFN_HIDDEN;                    //  8.0 MiB [1024, 2048] FP32
+
+    // DFlash-2 draft aliases (inside dead 36 MiB STREAMS; leaves MIX_QKVGBD free for LM-head screen!):
+    pub const DF_X: u64 = STREAMS;                            // 192 KiB [16, 3072] FP32
+    pub const DF_XN: u64 = STREAMS + 0x0004_0000;             // 192 KiB [16, 3072] FP32
+    pub const DF_DYN: u64 = STREAMS + 0x0008_0000;            //  96 KiB [16, 1536] FP32
+    pub const DF_CONV: u64 = STREAMS + 0x000A_0000;           // 192 KiB [16, 3072] FP32
+    pub const DF_QKV: u64 = STREAMS + 0x000E_0000;            // 320 KiB [16, 5120] FP32
+    pub const DF_Q_ROT: u64 = STREAMS + 0x0014_0000;          // 192 KiB [16, 3072] FP32
+    pub const DF_K_BLK: u64 = STREAMS + 0x0018_0000;          //  64 KiB [16, 1024] FP32
+    pub const DF_V_BLK: u64 = STREAMS + 0x0019_0000;          //  64 KiB [16, 1024] FP32
+    pub const DF_ATTN_OUT: u64 = STREAMS + 0x001A_0000;       // 192 KiB [16, 3072] FP32
+    pub const DF_SUB_OUT: u64 = STREAMS + 0x001E_0000;        // 192 KiB [16, 3072] FP32
+    pub const DF_MLP_GU: u64 = STREAMS + 0x0022_0000;         // 1.5 MiB [16, 24576] FP32
+    pub const DF_MLP_ACT: u64 = STREAMS + 0x003A_0000;        // 768 KiB [16, 12288] FP32
+    pub const DF_SEL_H: u64 = STREAMS + 0x0046_0000;          //  16 KiB [16, 256] FP32
+    pub const DF_TOP32_VALS: u64 = STREAMS + 0x0047_0000;     //   4 KiB [16, 32] FP32
+    pub const DF_TOP32_IDS: u64 = STREAMS + 0x0047_1000;      //   4 KiB [16, 32] u32
 }
 
 /// Pixtral 30-layer 1540px Ring-0 ViT (`vision_encoder` + `patch_merger` + `vision_language_adapter`)
@@ -1337,6 +1479,140 @@ pub struct PNcMbGdpRecurSnap {
     pub batch_ptr: u64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcDfTapCopy {
+    pub taps_out: u64,
+    pub x_in: u64,
+    pub batch_ptr: u64,
+    pub tap_idx: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcDfInitBlock {
+    pub out_buf: u64,      // mode 0: DF_X F32[16, 3072]; mode 1: EMBED_BF16 u16[verify_b, 3072]
+    pub embed_table: u64,  // VRAM BF16 [262144, 3072]
+    pub ids_or_anchor: u64,// mode 0: SCALAR_DF_ANCHOR; mode 1: SCALAR_DF_DRAFT_IDS
+    pub draft_ids_out: u64,// mode 0: SCALAR_DF_DRAFT_IDS (writes [0]=anchor); mode 1: count_ptr (SCALAR_DF_VERIFY_B)
+    pub mask_token_id: u32,
+    pub mode: u32,         // 0 = init draft DF_X[0..15] F32; 1 = stage EMBED_BF16[0..verify_b-1] BF16
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcDfRmsNorm {
+    pub out_f32: u64,
+    pub x_f32: u64,
+    pub norm_w: u64,
+    pub batch_ptr: u64,
+    pub eps: f32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcDfConv4Pre {
+    pub conv_out: u64,
+    pub x_in: u64,
+    pub dyn_in: u64,
+    pub base_bf16: u64,
+    pub block_size: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcDfConv4PostAddNorm {
+    pub res_inout: u64,
+    pub h_out: u64,
+    pub sub_in: u64,
+    pub dyn_in: u64,
+    pub base_bf16: u64,
+    pub norm_w: u64,
+    pub block_size: u32,
+    pub eps: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcDfQkNormRopeKv {
+    pub qkv_in: u64,       // mode 0: DF_KV_OUT [B, 2048]; mode 1: DF_QKV [16, 5120]
+    pub q_norm: u64,       // FP32 [128] (mode 1 only)
+    pub k_norm: u64,       // FP32 [128]
+    pub q_rot_out: u64,    // mode 1: DF_Q_ROT [16, 3072]
+    pub k_or_ring: u64,    // mode 0: ring_layer_base; mode 1: DF_K_BLK [16, 1024]
+    pub v_blk_out: u64,    // mode 1: DF_V_BLK [16, 1024]
+    pub pos_ptr: u64,      // SCALAR_POS (mode 0) or SCALAR_DF_CTX_LEN (mode 1)
+    pub batch_ptr: u64,    // SCALAR_BATCH (mode 0) or SCALAR_DF_BATCH16 (mode 1)
+    pub active_slot_ptr: u64,
+    pub ring_slot_stride: u64,
+    pub ring_len: u32,
+    pub use_rope: u32,
+    pub mode: u32,         // 0 = commit KV to FP8 ring; 1 = draft Q/K/V
+    pub eps: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcDfWindowGqa {
+    pub attn_out: u64,
+    pub q_rot: u64,
+    pub k_blk: u64,
+    pub v_blk: u64,
+    pub ring_layer: u64,
+    pub ctx_len_ptr: u64,
+    pub active_slot_ptr: u64,
+    pub ring_slot_stride: u64,
+    pub window_len: u32,
+    pub ring_len: u32,
+    pub block_size: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcDfSwiglu {
+    pub out_f32: u64,
+    pub gu_f32: u64,
+    pub block_size: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcDfLmHeadTop32I8 {
+    pub vals_out: u64,
+    pub ids_out: u64,
+    pub cand_vals: u64,
+    pub cand_ids: u64,
+    pub x_final: u64,
+    pub lm_head_i8: u64,
+    pub lm_head_scales: u64,
+    pub num_slots: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcDfSelectWalk {
+    pub draft_ids_out: u64,
+    pub cand_vals: u64,
+    pub cand_ids: u64,
+    pub sel_h: u64,
+    pub pred_cb: u64,
+    pub succ_cb: u64,
+    pub num_slots: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcDfCheckAccept {
+    pub scalars_base: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1354,5 +1630,7 @@ mod tests {
         assert!(NemoChonkHeader::SIZE <= 16_384);
         assert_eq!(size_of::<NemoChonkBlockOffsets>(), 320);
         assert_eq!(size_of::<NemoChonkMtpOffsets>(), 192);
+        assert_eq!(size_of::<NemoChonkDfLayerOffsets>(), 112);
+        assert_eq!(size_of::<NemoChonkDfHeader>(), 656);
     }
 }
