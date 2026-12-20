@@ -2175,8 +2175,8 @@ impl NemoChonkEngine {
                 )?;
                 self.push_k(
                     NcKernelId::GdpRecur,
-                    [4, 24, 1],
-                    [512, 1, 1],
+                    [8, 24, 1],
+                    [256, 1, 1],
                     &PNcGdpRecur {
                         y: s + scratch::MIX_Y,
                         qkvgbd: s + scratch::MIX_QKVGBD,
