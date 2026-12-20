@@ -34,6 +34,38 @@ struct MbBatchDesc {
 };
 static_assert(sizeof(MbBatchDesc) == 720, "MbBatchDesc ABI mismatch");
 
+// Unified 16-node Bilinear Lattice Draft Tree descriptor stored at scratch::TREE_DESC (SCALARS + 0x200).
+// During df_draft, `accept_path` holds calibrated path probabilities (float bit-cast to u32).
+// During verify_mode == 2 (tree verify), `accept_path` is written by `k_df_check_accept` with the
+// strictly increasing winning node indices [0 .. accept_len-1].
+struct Q4TreeDesc {
+    uint32_t tree_tok[16];      // [0..64)    node token IDs (tree_tok[0] = anchor)
+    uint32_t tree_parent[16];   // [64..128)  parent[0] = 0xFFFFFFFFu, parent[i] < i
+    uint32_t tree_depth[16];    // [128..192) depth[0] = 0, depth[i] = depth[parent[i]] + 1
+    uint32_t tree_anc_mask[16]; // [192..256) bit j set iff j is ancestor of i or j == i
+    uint32_t accept_path[16];   // [256..320) winning node path (verify) / prob_f32 (draft)
+};
+static_assert(sizeof(Q4TreeDesc) == 320, "Q4TreeDesc ABI mismatch");
+
+__device__ __forceinline__ const Q4TreeDesc *q4_tree_from_pos(const uint32_t *pos_ptr) {
+    return reinterpret_cast<const Q4TreeDesc *>(reinterpret_cast<const uint8_t *>(pos_ptr) + 0x200u);
+}
+__device__ __forceinline__ const Q4TreeDesc *q4_tree_from_vmode(const uint32_t *vmode_ptr) {
+    return reinterpret_cast<const Q4TreeDesc *>(reinterpret_cast<const uint8_t *>(vmode_ptr) + (0x200u - 24u));
+}
+__device__ __forceinline__ const Q4TreeDesc *q4_tree_from_acc(const uint32_t *acc_ptr) {
+    return reinterpret_cast<const Q4TreeDesc *>(reinterpret_cast<const uint8_t *>(acc_ptr) + (0x200u - 28u));
+}
+__device__ __forceinline__ Q4TreeDesc *q4_tree_mut_from_acc(uint32_t *acc_ptr) {
+    return reinterpret_cast<Q4TreeDesc *>(reinterpret_cast<uint8_t *>(acc_ptr) + (0x200u - 28u));
+}
+__device__ __forceinline__ uint32_t q4_vmode_from_pos(const uint32_t *pos_ptr) {
+    return *(pos_ptr + 6u); // SCALAR_VERIFY_MODE = SCALARS + 24
+}
+__device__ __forceinline__ uint32_t q4_vmode_from_acc(const uint32_t *acc_ptr) {
+    return *(acc_ptr - 1u); // SCALAR_VERIFY_MODE = SCALAR_ACCEPT_LEN - 4
+}
+
 // ---------------------------------------------------------------------------
 // Inline Blackwell (sm_120a) conversion & warp reduction helpers
 // ---------------------------------------------------------------------------
@@ -2790,6 +2822,20 @@ extern "C" __global__ void k_b_ple_fused(
         float sig_g = sigmoid_f32(sgn * sqrtf(fmaxf(fabsf(g), 1e-6f)));
         float inv_gv = rsqrtf((sig_g * sig_g * tot_v) * inv_h + 1e-6f);
         uint32_t pos = pos0 + b;
+        uint32_t anc3 = 0xFFFFFFFFu;
+        uint32_t anc6 = 0xFFFFFFFFu;
+        uint32_t anc9 = 0xFFFFFFFFu;
+        if (verify_mode == 2u) {
+            const Q4TreeDesc *td = q4_tree_from_pos(pos_ptr);
+            pos = pos0 + td->tree_depth[b];
+            uint32_t u = b;
+            for (uint32_t hop = 1u; hop <= 9u && u != 0xFFFFFFFFu; ++hop) {
+                u = td->tree_parent[u];
+                if (hop == 3u) anc3 = u;
+                else if (hop == 6u) anc6 = u;
+                else if (hop == 9u) anc9 = u;
+            }
+        }
         uint32_t slot0 = pos % 9u;
         uint32_t slot1 = (pos + 3u) % 9u;
         uint32_t slot2 = (pos + 6u) % 9u;
@@ -2804,12 +2850,25 @@ extern "C" __global__ void k_b_ple_fused(
             float w2 = bf16_to_f32(conv_w[ch * 4u + 2u]);
             float w3 = bf16_to_f32(conv_w[ch * 4u + 3u]);
 
-            float s0 = conv_state[static_cast<uint64_t>(slot0) * hc_dim + ch];
-            float s1 = conv_state[static_cast<uint64_t>(slot1) * hc_dim + ch];
-            float s2 = conv_state[static_cast<uint64_t>(slot2) * hc_dim + ch];
+            float s0, s1, s2;
+            if (verify_mode == 2u) {
+                s0 = (anc9 != 0xFFFFFFFFu)
+                    ? ple_gvn_save[static_cast<uint64_t>(anc9) * hc_dim + ch]
+                    : conv_backup[static_cast<uint64_t>(slot0) * hc_dim + ch];
+                s1 = (anc6 != 0xFFFFFFFFu)
+                    ? ple_gvn_save[static_cast<uint64_t>(anc6) * hc_dim + ch]
+                    : conv_backup[static_cast<uint64_t>(slot1) * hc_dim + ch];
+                s2 = (anc3 != 0xFFFFFFFFu)
+                    ? ple_gvn_save[static_cast<uint64_t>(anc3) * hc_dim + ch]
+                    : conv_backup[static_cast<uint64_t>(slot2) * hc_dim + ch];
+            } else {
+                s0 = conv_state[static_cast<uint64_t>(slot0) * hc_dim + ch];
+                s1 = conv_state[static_cast<uint64_t>(slot1) * hc_dim + ch];
+                s2 = conv_state[static_cast<uint64_t>(slot2) * hc_dim + ch];
+                conv_state[static_cast<uint64_t>(slot0) * hc_dim + ch] = gvn;
+            }
             float cv = w0 * s0 + w1 * s1 + w2 * s2 + w3 * gvn;
 
-            conv_state[static_cast<uint64_t>(slot0) * hc_dim + ch] = gvn;
             if (verify_mode != 0u) {
                 ple_gvn_save[static_cast<uint64_t>(b) * hc_dim + ch] = gvn;
             }
@@ -3009,6 +3068,27 @@ extern "C" __global__ void k_b_gdn_conv_silu(
         float w2 = bf16_to_f32(static_cast<uint16_t>(cw.y & 0xFFFFu));
         float w3 = bf16_to_f32(static_cast<uint16_t>(cw.y >> 16));
         pdl_wait();
+
+        if (verify_mode == 2u) {
+            const Q4TreeDesc *td = q4_tree_from_vmode(verify_mode_ptr);
+            float s_m3 = s0, s_m2 = s1, s_m1 = s2;
+            for (uint32_t b = 0u; b < B; ++b) {
+                uint64_t idx = static_cast<uint64_t>(b) * gdn_qkv + ch;
+                float x = qkv[idx];
+                uint32_t p1 = td->tree_parent[b];
+                uint32_t p2 = (p1 != 0xFFFFFFFFu) ? td->tree_parent[p1] : 0xFFFFFFFFu;
+                uint32_t p3 = (p2 != 0xFFFFFFFFu) ? td->tree_parent[p2] : 0xFFFFFFFFu;
+                float x2 = (p1 != 0xFFFFFFFFu) ? save_conv_in[static_cast<uint64_t>(p1) * gdn_qkv + ch] : s_m1;
+                float x1 = (p2 != 0xFFFFFFFFu) ? save_conv_in[static_cast<uint64_t>(p2) * gdn_qkv + ch] : ((p1 != 0xFFFFFFFFu) ? s_m1 : s_m2);
+                float x0 = (p3 != 0xFFFFFFFFu) ? save_conv_in[static_cast<uint64_t>(p3) * gdn_qkv + ch] : ((p2 != 0xFFFFFFFFu) ? s_m1 : ((p1 != 0xFFFFFFFFu) ? s_m2 : s_m3));
+                float y = w0 * x0 + w1 * x1 + w2 * x2 + w3 * x;
+                float out_v = silu_f32(y);
+                qkv[idx] = out_v;
+                save_conv_in[idx] = x;
+                save_qkv[idx] = out_v;
+            }
+            return;
+        }
 
         for (uint32_t b = 0u; b < B; ++b) {
             uint64_t idx = static_cast<uint64_t>(b) * gdn_qkv + ch;
@@ -3370,6 +3450,16 @@ extern "C" __global__ void k_b_gdn_delta_rule(
     __shared__ float s_red_o[4];
     __shared__ float s_decay;
     __shared__ float s_beta;
+    __shared__ float s_br_k[8][128];
+    __shared__ float s_br_d[8][128];
+    __shared__ float s_br_decay[8];
+    __shared__ uint32_t s_parent[16];
+    __shared__ uint32_t s_spine_root[16];
+    __shared__ uint32_t s_spine_len;
+    __shared__ uint32_t s_chain[8];
+    __shared__ float s_P_j[8];
+    __shared__ uint32_t s_chain_m;
+    __shared__ float s_P_root;
 
     uint32_t h = blockIdx.x;
     uint32_t v_per_k = gdn_v_heads / gdn_k_heads;
@@ -3397,12 +3487,236 @@ extern "C" __global__ void k_b_gdn_delta_rule(
     float a_log_h = a_log[h];
     float dt_bias_h = dt_bias[h];
 
-    gdn_delta_rule_loop(
-        out_i8, out_sc, qkv, z, a_in, b_in, save_ab, S, s_reg,
-        s_q, s_k, s_v, s_part, s_part2, s_red_q, s_red_k, s_red_o, s_decay, s_beta,
-        a_log_h, dt_bias_h, nw_v, 0u, B, verify_mode,
-        h, kh, k_off, v_off, v_dim, ab_stride, gdn_qkv, gdn_v_heads, g, v, k_base
-    );
+    if (verify_mode != 2u) {
+        gdn_delta_rule_loop(
+            out_i8, out_sc, qkv, z, a_in, b_in, save_ab, S, s_reg,
+            s_q, s_k, s_v, s_part, s_part2, s_red_q, s_red_k, s_red_o, s_decay, s_beta,
+            a_log_h, dt_bias_h, nw_v, 0u, B, verify_mode,
+            h, kh, k_off, v_off, v_dim, ab_stride, gdn_qkv, gdn_v_heads, g, v, k_base
+        );
+        return;
+    }
+
+    // Exact Tree-GDN (verify_mode == 2): spine nodes 0..S-1 advance `s_reg[32]` in place,
+    // and every off-spine subtree rooted at spine node `t` is evaluated via the exact
+    // Rank-1 Sherman-Morrison Woodbury identity with ZERO copies or mutation of `s_reg`!
+    const Q4TreeDesc *td = q4_tree_from_vmode(verify_mode_ptr);
+    if (tid == 0u) {
+        uint32_t sp = 0u;
+        for (uint32_t i = 0u; i < B; ++i) {
+            uint32_t p = td->tree_parent[i];
+            s_parent[i] = p;
+            if (i == 0u) {
+                sp = 1u;
+            } else if (sp == i && p == i - 1u) {
+                sp = i + 1u;
+            }
+        }
+        s_spine_len = sp;
+        for (uint32_t i = sp; i < B; ++i) {
+            uint32_t u = s_parent[i];
+            while (u >= sp && u != 0xFFFFFFFFu) {
+                u = s_parent[u];
+            }
+            s_spine_root[i] = u;
+        }
+    }
+    __syncthreads();
+    uint32_t spine_len = s_spine_len;
+
+    auto stage_tok = [&](uint32_t bi) {
+        const float *qkv_b = qkv + static_cast<uint64_t>(bi) * gdn_qkv;
+        const float *a_b   = a_in + static_cast<uint64_t>(bi) * gdn_v_heads;
+        const float *b_b   = b_in + static_cast<uint64_t>(bi) * gdn_v_heads;
+        float qv = qkv_b[kh * 128u + v];
+        float kv = qkv_b[k_off + kh * 128u + v];
+        s_q[v] = qv;
+        s_k[v] = kv;
+        s_v[v] = qkv_b[v_off + h * 128u + v];
+        float sq_q = warp_sum(qv * qv);
+        float sq_k = warp_sum(kv * kv);
+        if ((v & 31u) == 0u) {
+            s_red_q[v >> 5] = sq_q;
+            s_red_k[v >> 5] = sq_k;
+        }
+        if (v == 0u) {
+            float a_val = a_b[h];
+            float b_val = b_b[h];
+            save_ab[static_cast<uint64_t>(bi) * ab_stride + h] = a_val;
+            save_ab[static_cast<uint64_t>(bi) * ab_stride + gdn_v_heads + h] = b_val;
+            s_beta = sigmoid_f32(b_val);
+            float dt_in = a_val + dt_bias_h;
+            float sp = (dt_in > 20.0f) ? dt_in : log1pf(expf(dt_in));
+            s_decay = expf(-expf(a_log_h) * sp);
+        }
+    };
+
+    auto finish_norm_quant = [&](uint32_t bi, float ov) {
+        const float *z_b = z + static_cast<uint64_t>(bi) * v_dim;
+        int8_t *out_b    = out_i8 + static_cast<uint64_t>(bi) * v_dim;
+        float z_val = z_b[h * 128u + v];
+        float sq_o = warp_sum(ov * ov);
+        if ((v & 31u) == 0u) s_red_o[v >> 5] = sq_o;
+        asm volatile("bar.sync 1, 128;" ::: "memory");
+        float inv_o = rsqrtf((s_red_o[0] + s_red_o[1] + s_red_o[2] + s_red_o[3]) * (1.0f / 128.0f) + 1e-6f);
+        float val = ov * inv_o * nw_v * (1.0f / (1.0f + __expf(-z_val)));
+        float am = warp_max(fabsf(val));
+        if ((v & 31u) == 0u) s_red_o[v >> 5] = am;
+        asm volatile("bar.sync 1, 128;" ::: "memory");
+        float mx = fmaxf(fmaxf(s_red_o[0], s_red_o[1]), fmaxf(s_red_o[2], s_red_o[3]));
+        float sc = fmaxf(mx, 1e-12f) * (1.0f / 127.0f);
+        out_b[h * 128u + v] = f32_to_i8(val, 1.0f / sc);
+        if (v == 0u) out_sc[static_cast<uint64_t>(bi) * gdn_v_heads + h] = sc;
+    };
+
+    for (uint32_t t = 0u; t < spine_len; ++t) {
+        // 1. Advance spine state s_reg[32] to node t
+        if (g == 0u) stage_tok(t);
+        __syncthreads();
+
+        float inv_q = rsqrtf(s_red_q[0] + s_red_q[1] + s_red_q[2] + s_red_q[3] + 1e-6f) * 0.08838834764831845f;
+        float inv_k = rsqrtf(s_red_k[0] + s_red_k[1] + s_red_k[2] + s_red_k[3] + 1e-6f);
+
+        float kv0 = 0.0f, kv1 = 0.0f, kv2 = 0.0f, kv3 = 0.0f;
+        #pragma unroll
+        for (uint32_t j = 0u; j < 32u; j += 4u) {
+            float4 sk4 = *reinterpret_cast<const float4 *>(&s_k[k_base + j]);
+            kv0 = fmaf(s_reg[j + 0u], sk4.x, kv0);
+            kv1 = fmaf(s_reg[j + 1u], sk4.y, kv1);
+            kv2 = fmaf(s_reg[j + 2u], sk4.z, kv2);
+            kv3 = fmaf(s_reg[j + 3u], sk4.w, kv3);
+        }
+        s_part[g * 128u + v] = ((kv0 + kv1) + (kv2 + kv3)) * inv_k;
+        __syncthreads();
+
+        float decay = s_decay;
+        float beta = s_beta;
+        float kv_mem = (s_part[v] + s_part[128u + v] + s_part[256u + v] + s_part[384u + v]) * decay;
+        float delta = (s_v[v] - kv_mem) * beta * inv_k;
+
+        float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+        #pragma unroll
+        for (uint32_t j = 0u; j < 32u; j += 4u) {
+            float4 sk4 = *reinterpret_cast<const float4 *>(&s_k[k_base + j]);
+            float4 sq4 = *reinterpret_cast<const float4 *>(&s_q[k_base + j]);
+            float sn0 = fmaf(s_reg[j + 0u], decay, sk4.x * delta);
+            float sn1 = fmaf(s_reg[j + 1u], decay, sk4.y * delta);
+            float sn2 = fmaf(s_reg[j + 2u], decay, sk4.z * delta);
+            float sn3 = fmaf(s_reg[j + 3u], decay, sk4.w * delta);
+            s_reg[j + 0u] = sn0;
+            s_reg[j + 1u] = sn1;
+            s_reg[j + 2u] = sn2;
+            s_reg[j + 3u] = sn3;
+            o0 = fmaf(sn0, sq4.x, o0);
+            o1 = fmaf(sn1, sq4.y, o1);
+            o2 = fmaf(sn2, sq4.z, o2);
+            o3 = fmaf(sn3, sq4.w, o3);
+        }
+        s_part2[g * 128u + v] = ((o0 + o1) + (o2 + o3)) * inv_q;
+        __syncthreads();
+
+        if (g == 0u) {
+            float ov = s_part2[v] + s_part2[128u + v] + s_part2[256u + v] + s_part2[384u + v];
+            finish_norm_quant(t, ov);
+        }
+        __syncthreads();
+
+        // 2. Evaluate all off-spine fork nodes rooted at spine node `t` (read-only over `s_reg`)
+        for (uint32_t c = spine_len; c < B; ++c) {
+            if (s_spine_root[c] != t) continue;
+            uint32_t ci = c - spine_len;
+            if (ci >= 8u) break;
+
+            if (g == 0u) stage_tok(c);
+            __syncthreads();
+
+            float c_inv_q = rsqrtf(s_red_q[0] + s_red_q[1] + s_red_q[2] + s_red_q[3] + 1e-6f) * 0.08838834764831845f;
+            float c_inv_k = rsqrtf(s_red_k[0] + s_red_k[1] + s_red_k[2] + s_red_k[3] + 1e-6f);
+
+            float sk0 = 0.0f, sk1 = 0.0f, sq0 = 0.0f, sq1 = 0.0f;
+            #pragma unroll
+            for (uint32_t j = 0u; j < 32u; j += 2u) {
+                float2 sk2 = *reinterpret_cast<const float2 *>(&s_k[k_base + j]);
+                float2 sq2 = *reinterpret_cast<const float2 *>(&s_q[k_base + j]);
+                sk0 = fmaf(s_reg[j + 0u], sk2.x, sk0);
+                sk1 = fmaf(s_reg[j + 1u], sk2.y, sk1);
+                sq0 = fmaf(s_reg[j + 0u], sq2.x, sq0);
+                sq1 = fmaf(s_reg[j + 1u], sq2.y, sq1);
+            }
+            s_part[g * 128u + v]  = (sk0 + sk1) * c_inv_k;
+            s_part2[g * 128u + v] = (sq0 + sq1);
+            __syncthreads();
+
+            if (g == 0u) {
+                float s0_k = (s_part[v] + s_part[128u + v]) + (s_part[256u + v] + s_part[384u + v]);
+                float s0_q = (s_part2[v] + s_part2[128u + v]) + (s_part2[256u + v] + s_part2[384u + v]);
+                float kh_c = s_k[v] * c_inv_k;
+                float q_c_v = s_q[v];
+
+                if (v == 0u) {
+                    uint32_t m_cnt = 0u;
+                    uint32_t u = s_parent[c];
+                    while (u >= spine_len && u != 0xFFFFFFFFu && m_cnt < 8u) {
+                        s_chain[m_cnt++] = u - spine_len;
+                        u = s_parent[u];
+                    }
+                    // Reverse s_chain[0..m_cnt-1] into root-to-parent order
+                    for (uint32_t r = 0u; r < (m_cnt >> 1); ++r) {
+                        uint32_t tmp = s_chain[r];
+                        s_chain[r] = s_chain[m_cnt - 1u - r];
+                        s_chain[m_cnt - 1u - r] = tmp;
+                    }
+                    float prod = 1.0f;
+                    for (int r = static_cast<int>(m_cnt) - 1; r >= 0; --r) {
+                        s_P_j[r] = prod;
+                        prod *= s_br_decay[s_chain[r]];
+                    }
+                    s_chain_m = m_cnt;
+                    s_P_root = prod;
+                }
+                asm volatile("bar.sync 1, 128;" ::: "memory");
+                uint32_t m = s_chain_m;
+                float P_root = s_P_root;
+
+                float kv_corr = 0.0f;
+                float oq_corr = 0.0f;
+                for (uint32_t r = 0u; r < m; ++r) {
+                    uint32_t ui = s_chain[r];
+                    float bk = s_br_k[ui][v];
+                    float dk = warp_sum(bk * kh_c);
+                    float dq = warp_sum(bk * q_c_v);
+                    if ((v & 31u) == 0u) {
+                        s_red_k[v >> 5] = dk;
+                        s_red_q[v >> 5] = dq;
+                    }
+                    asm volatile("bar.sync 1, 128;" ::: "memory");
+                    float dot_k = (s_red_k[0] + s_red_k[1]) + (s_red_k[2] + s_red_k[3]);
+                    float dot_q = (s_red_q[0] + s_red_q[1]) + (s_red_q[2] + s_red_q[3]);
+                    float bd = s_br_d[ui][v] * s_P_j[r];
+                    kv_corr = fmaf(bd, dot_k, kv_corr);
+                    oq_corr = fmaf(bd, dot_q, oq_corr);
+                    asm volatile("bar.sync 1, 128;" ::: "memory");
+                }
+
+                float dkq = warp_sum(kh_c * q_c_v);
+                if ((v & 31u) == 0u) s_red_o[v >> 5] = dkq;
+                asm volatile("bar.sync 1, 128;" ::: "memory");
+                float dot_kq = (s_red_o[0] + s_red_o[1]) + (s_red_o[2] + s_red_o[3]);
+                asm volatile("bar.sync 1, 128;" ::: "memory");
+
+                float c_decay = s_decay;
+                float c_beta = s_beta;
+                float c_kv_mem = c_decay * fmaf(P_root, s0_k, kv_corr);
+                float c_delta = (s_v[v] - c_kv_mem) * c_beta;
+                s_br_k[ci][v] = kh_c;
+                s_br_d[ci][v] = c_delta;
+                if (v == 0u) s_br_decay[ci] = c_decay;
+                float ov = fmaf(c_decay, fmaf(P_root, s0_q, oq_corr), c_delta * dot_kq) * c_inv_q;
+                finish_norm_quant(c, ov);
+            }
+            __syncthreads();
+        }
+    }
 }
 
 extern "C" __global__ void k_b_qsa_qkv_proj(
@@ -3548,6 +3862,9 @@ extern "C" __global__ void k_b_qsa_qk_rope_cache(
     uint32_t b = blockIdx.x;
     uint32_t d = threadIdx.x;
     uint32_t pos = (*pos_ptr) + bi;
+    uint32_t rope_base_pos = (q4_vmode_from_pos(pos_ptr) == 2u)
+        ? ((*pos_ptr) + q4_tree_from_pos(pos_ptr)->tree_depth[bi])
+        : pos;
     uint32_t mrope_mode = *mrope_mode_ptr;
     int32_t rope_delta = *rope_delta_ptr;
     uint32_t q_dim = q_heads * 256u;
@@ -3559,7 +3876,7 @@ extern "C" __global__ void k_b_qsa_qk_rope_cache(
         uint32_t pair = d & 31u;
         uint32_t rope_pos = (mrope_mode != 0u)
             ? __ldg(mrope_pos + bi * 3u + (pair % 3u))
-            : static_cast<uint32_t>(static_cast<int32_t>(pos) + rope_delta);
+            : static_cast<uint32_t>(static_cast<int32_t>(rope_base_pos) + rope_delta);
         float inv_freq = __expf(-static_cast<float>(pair * 2u) * 0.25184524454622375f);
         float ang = static_cast<float>(rope_pos) * inv_freq;
         __sincosf(ang, &rope_s, &rope_c);
@@ -3682,7 +3999,9 @@ __device__ __forceinline__ void qsa_gqa_nvfp4_stage1(
     uint32_t t_start,
     uint32_t t_end,
     uint32_t max_splits,
-    uint32_t sk
+    uint32_t sk,
+    uint32_t tree_mode = 0u,
+    const uint32_t *tree_anc_mask = nullptr
 ) {
     __shared__ __half s_V[32][256];
     __shared__ uint8_t s_Q[64 * KV_NVFP4_K_ROW_BYTES];
@@ -3734,7 +4053,15 @@ __device__ __forceinline__ void qsa_gqa_nvfp4_stage1(
     uint32_t lim1 = (qr0 + 8u < q_tile_len)
         ? ((pos_base + (q_base + qr0 + 8u) / q_per_kv + 1u < t_end) ? (pos_base + (q_base + qr0 + 8u) / q_per_kv + 1u) : t_end)
         : 0u;
-    uint32_t tile_min_seq = pos_base + (q_base / q_per_kv) + 1u;
+    uint32_t anc0 = (tree_mode != 0u && qr0 < q_tile_len)
+        ? __ldg(tree_anc_mask + (q_base + qr0) / q_per_kv)
+        : 0u;
+    uint32_t anc1 = (tree_mode != 0u && (qr0 + 8u) < q_tile_len)
+        ? __ldg(tree_anc_mask + (q_base + qr0 + 8u) / q_per_kv)
+        : 0u;
+    uint32_t tile_min_seq = (tree_mode != 0u)
+        ? pos_base
+        : (pos_base + (q_base / q_per_kv) + 1u);
 
     constexpr float Q_LOG2_SCALE = 0.0625f * 1.4426950408889634f;
     float m0 = -1e30f;
@@ -3911,10 +4238,23 @@ __device__ __forceinline__ void qsa_gqa_nvfp4_stage1(
             s_acc[ni][3] = (s_acc[ni][3] + o1.y) * Q_LOG2_SCALE;
             if (!full_unmasked) {
                 uint32_t k0 = t0 + ni * 8u + l_t4 * 2u;
-                if (k0      >= lim0) s_acc[ni][0] = -1e30f;
-                if (k0 + 1u >= lim0) s_acc[ni][1] = -1e30f;
-                if (k0      >= lim1) s_acc[ni][2] = -1e30f;
-                if (k0 + 1u >= lim1) s_acc[ni][3] = -1e30f;
+                if (tree_mode != 0u) {
+                    auto allow_tree_k = [&](uint32_t k, uint32_t anc) -> bool {
+                        if (k >= t_end) return false;
+                        if (k < pos_base) return true;
+                        uint32_t kb = k - pos_base;
+                        return (kb < 16u) && (((anc >> kb) & 1u) != 0u);
+                    };
+                    if (!allow_tree_k(k0,      anc0)) s_acc[ni][0] = -1e30f;
+                    if (!allow_tree_k(k0 + 1u, anc0)) s_acc[ni][1] = -1e30f;
+                    if (!allow_tree_k(k0,      anc1)) s_acc[ni][2] = -1e30f;
+                    if (!allow_tree_k(k0 + 1u, anc1)) s_acc[ni][3] = -1e30f;
+                } else {
+                    if (k0      >= lim0) s_acc[ni][0] = -1e30f;
+                    if (k0 + 1u >= lim0) s_acc[ni][1] = -1e30f;
+                    if (k0      >= lim1) s_acc[ni][2] = -1e30f;
+                    if (k0 + 1u >= lim1) s_acc[ni][3] = -1e30f;
+                }
             }
             rmax0 = fmaxf(rmax0, fmaxf(s_acc[ni][0], s_acc[ni][1]));
             rmax1 = fmaxf(rmax1, fmaxf(s_acc[ni][2], s_acc[ni][3]));
@@ -4095,9 +4435,13 @@ extern "C" __global__ __launch_bounds__(256, 2) void k_b_qsa_gqa_prefill(
     const uint32_t *head_bt = block_table + static_cast<uint64_t>(kh) * max_blocks;
     uint32_t q_tile_len = (total_q - q_base < 64u) ? (total_q - q_base) : 64u;
 
+    uint32_t vmode = q4_vmode_from_pos(pos_ptr);
+    const uint32_t *tree_anc = (vmode == 2u) ? q4_tree_from_pos(pos_ptr)->tree_anc_mask : nullptr;
+
     qsa_gqa_nvfp4_stage1(
         partial_buf, q, kv_pool, head_bt,
-        kh, q_heads, q_per_kv, 0u, pos0, q_base, q_tile_len, t_start, t_end, max_splits, sk
+        kh, q_heads, q_per_kv, 0u, pos0, q_base, q_tile_len, t_start, t_end, max_splits, sk,
+        (vmode == 2u) ? 1u : 0u, tree_anc
     );
 }
 
@@ -4995,15 +5339,18 @@ extern "C" __global__ void k_gdn_commit_conv_all(
     uint32_t n = *accept_len_ptr;
     if (n == 0u) return;
 
+    uint32_t vmode = q4_vmode_from_acc(accept_len_ptr);
+    const Q4TreeDesc *td = (vmode == 2u) ? q4_tree_from_acc(accept_len_ptr) : nullptr;
     float *st = gdn_conv_base + static_cast<uint64_t>(layer) * (static_cast<uint64_t>(gdn_qkv) * 3ULL) + ch * 3u;
     const float *src = save_conv_in_base + static_cast<uint64_t>(layer) * (16ULL * static_cast<uint64_t>(gdn_qkv));
     float s0 = st[0];
     float s1 = st[1];
     float s2 = st[2];
     for (uint32_t b = 0u; b < n; ++b) {
+        uint32_t sb = (td != nullptr) ? td->accept_path[b] : b;
         s0 = s1;
         s1 = s2;
-        s2 = src[static_cast<uint64_t>(b) * gdn_qkv + ch];
+        s2 = src[static_cast<uint64_t>(sb) * gdn_qkv + ch];
     }
     st[0] = s0;
     st[1] = s1;
@@ -5027,7 +5374,8 @@ __device__ __forceinline__ void gdn_commit_s_head(
     uint32_t tid,
     uint32_t g,
     uint32_t v,
-    uint32_t k_base
+    uint32_t k_base,
+    const uint32_t *accept_path = nullptr
 ) {
     __shared__ float s_k[2][128];
     __shared__ float s_v[2][128];
@@ -5044,8 +5392,9 @@ __device__ __forceinline__ void gdn_commit_s_head(
 
     for (uint32_t b = 0u; b < n; ++b) {
         uint32_t buf = b & 1u;
-        const float *qkv_b = qkv_start + static_cast<uint64_t>(b) * gdn_qkv;
-        const float *ab_b  = ab_start  + static_cast<uint64_t>(b) * ab_stride;
+        uint32_t sb = (accept_path != nullptr) ? accept_path[b] : b;
+        const float *qkv_b = qkv_start + static_cast<uint64_t>(sb) * gdn_qkv;
+        const float *ab_b  = ab_start  + static_cast<uint64_t>(sb) * ab_stride;
         if (g == 0u) {
             float kv = qkv_b[k_off + kh * 128u + v];
             s_k[buf][v] = kv;
@@ -5120,9 +5469,11 @@ extern "C" __global__ void k_gdn_commit_s_all(
     const float *a_log     = reinterpret_cast<const float *>(gdn_param_ptrs[layer * 2u + 0u]);
     const float *dt_bias   = reinterpret_cast<const float *>(gdn_param_ptrs[layer * 2u + 1u]);
 
+    uint32_t vmode = q4_vmode_from_acc(accept_len_ptr);
+    const uint32_t *acc_path = (vmode == 2u) ? q4_tree_from_acc(accept_len_ptr)->accept_path : nullptr;
     gdn_commit_s_head(
         S, qkv_layer, ab_layer, a_log[h], dt_bias[h], n,
-        h, kh, k_off, k_off * 2u, ab_stride, gdn_qkv, gdn_v_heads, tid, g, v, g * 32u
+        h, kh, k_off, k_off * 2u, ab_stride, gdn_qkv, gdn_v_heads, tid, g, v, g * 32u, acc_path
     );
 }
 
@@ -5147,11 +5498,14 @@ extern "C" __global__ void k_ple_commit_conv(
         }
     }
     __syncthreads();
+    uint32_t vmode = q4_vmode_from_acc(accept_len_ptr);
+    const Q4TreeDesc *td = (vmode == 2u) ? q4_tree_from_acc(accept_len_ptr) : nullptr;
     for (uint32_t b = 0u; b < n; ++b) {
+        uint32_t sb = (td != nullptr) ? td->accept_path[b] : b;
         uint32_t slot0 = (pos0 + b) % 9u;
         for (uint32_t i = tid; i < H; i += 256u) {
             uint32_t ch = base + i;
-            conv_state[static_cast<uint64_t>(slot0) * hc_dim + ch] = ple_gvn_save[static_cast<uint64_t>(b) * hc_dim + ch];
+            conv_state[static_cast<uint64_t>(slot0) * hc_dim + ch] = ple_gvn_save[static_cast<uint64_t>(sb) * hc_dim + ch];
         }
     }
 }
@@ -11649,18 +12003,45 @@ extern "C" __global__ void k_df_pair_scores(
 }
 
 // ---------------------------------------------------------------------------
-// 93. 1-Warp DFlash2 Candidate Walk over Precomputed Pair Scores
-//     Grid: (1, 1, 1), Block: (32, 1, 1) — bitwise identical to k_df_select_path
+// 93. 1-Warp DFlash2 Candidate Walk + 16-Node Bilinear Lattice Tree Builder
+//     Grid: (1, 1, 1), Block: (32, 1, 1) — spine [0..7] bitwise identical to
+//     linear walk, plus nodes [8..15] best-first off-spine bilinear forks!
 // ---------------------------------------------------------------------------
 extern "C" __global__ void k_df_select_walk(
     uint32_t *__restrict__ draft_ids,      // [7] U32 draft IDs + [8..15] F32 softmax confidences
     const float *__restrict__ cand_vals,   // [7, 16] F32
     const uint32_t *__restrict__ cand_ids, // [7, 16] U32
-    const float *__restrict__ pair_dots    // [7, 16, 16] F32
+    const float *__restrict__ pair_dots,   // [7, 16, 16] F32
+    const uint32_t *__restrict__ anchor_id_ptr,
+    Q4TreeDesc *__restrict__ tree_desc
 ) {
+    __shared__ uint32_t s_depth[16];
+    __shared__ uint32_t s_cand[16];
+    __shared__ uint32_t s_anc[16];
+    __shared__ float s_logp[16];
+    __shared__ uint32_t s_used[16];
+
     uint32_t lane = threadIdx.x;
-    uint32_t prev_p = 0u;
     pdl_wait();
+
+    if (lane == 0u) {
+        uint32_t anchor = (anchor_id_ptr != nullptr) ? *anchor_id_ptr : 0u;
+        if (tree_desc != nullptr) {
+            tree_desc->tree_tok[0] = anchor;
+            tree_desc->tree_parent[0] = 0xFFFFFFFFu;
+            tree_desc->tree_depth[0] = 0u;
+            tree_desc->tree_anc_mask[0] = 1u;
+        }
+        s_depth[0] = 0u;
+        s_cand[0] = 0u;
+        s_anc[0] = 1u;
+        s_logp[0] = 0.0f;
+        s_used[0] = 0u;
+    }
+    __syncwarp();
+
+    uint32_t prev_p = 0u;
+    float spine_lp = 0.0f;
     for (uint32_t d = 0u; d < 7u; ++d) {
         float sc = -1e38f;
         uint32_t id = 0xFFFFFFFFu;
@@ -11687,12 +12068,103 @@ extern "C" __global__ void k_df_select_walk(
         for (int off = 8; off > 0; off >>= 1) {
             ex += __shfl_down_sync(0xFFFFFFFFu, ex, off);
         }
+        uint32_t best_c = __shfl_sync(0xFFFFFFFFu, idx, 0);
         if (lane == 0u) {
             draft_ids[d] = id;
             float conf = (ex > 0.0f && best_sc > -1e30f) ? (1.0f / ex) : 0.0f;
             draft_ids[8u + d] = __float_as_uint(conf);
+            float step_lp = (ex > 0.0f && best_sc > -1e30f) ? -__logf(ex) : -30.0f;
+            spine_lp += step_lp;
+            uint32_t nid = d + 1u;
+            uint32_t anc = s_anc[d] | (1u << nid);
+            if (tree_desc != nullptr) {
+                tree_desc->tree_tok[nid] = id;
+                tree_desc->tree_parent[nid] = d;
+                tree_desc->tree_depth[nid] = nid;
+                tree_desc->tree_anc_mask[nid] = anc;
+            }
+            s_depth[nid] = nid;
+            s_cand[nid] = best_c;
+            s_anc[nid] = anc;
+            s_logp[nid] = spine_lp;
+            s_used[nid] = 0u;
+            s_used[d] |= (1u << best_c);
         }
-        prev_p = __shfl_sync(0xFFFFFFFFu, idx, 0);
+        prev_p = best_c;
+        __syncwarp();
+    }
+
+    if (tree_desc == nullptr) return;
+
+    // Best-first expansion of 8 optimal off-spine fork branches (nodes 8..15)
+    for (uint32_t n = 8u; n < 16u; ++n) {
+        float my_score = -1e30f;
+        uint32_t my_best_c = 0u;
+        if (lane < n) {
+            uint32_t d = s_depth[lane];
+            if (d < 7u) {
+                uint32_t p_idx = (d == 0u) ? 0u : s_cand[lane];
+                uint32_t used = s_used[lane];
+                const float *cv = cand_vals + d * 16u;
+                const float *pd = pair_dots + (d * 16u + p_idx) * 16u;
+                float vals[16];
+                float mv = -1e30f;
+                float best_unused = -1e30f;
+                uint32_t bc = 0u;
+                #pragma unroll
+                for (uint32_t c = 0u; c < 16u; ++c) {
+                    float v = cv[c] + pd[c];
+                    vals[c] = v;
+                    if (v > mv) mv = v;
+                    if (((used >> c) & 1u) == 0u && v > best_unused) {
+                        best_unused = v;
+                        bc = c;
+                    }
+                }
+                if (best_unused > -1e29f) {
+                    float se = 0.0f;
+                    #pragma unroll
+                    for (uint32_t c = 0u; c < 16u; ++c) {
+                        se += __expf(vals[c] - mv);
+                    }
+                    float lse = mv + __logf(fmaxf(se, 1e-30f));
+                    my_score = s_logp[lane] + (best_unused - lse);
+                    my_best_c = bc;
+                }
+            }
+        }
+        float bv = my_score;
+        uint32_t bp = lane;
+        uint32_t bc = my_best_c;
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, o);
+            uint32_t op = __shfl_xor_sync(0xFFFFFFFFu, bp, o);
+            uint32_t oc = __shfl_xor_sync(0xFFFFFFFFu, bc, o);
+            if (ov > bv || (ov == bv && op < bp)) {
+                bv = ov; bp = op; bc = oc;
+            }
+        }
+        if (lane == 0u) {
+            uint32_t pd = s_depth[bp];
+            uint32_t nd = pd + 1u;
+            uint32_t anc = s_anc[bp] | (1u << n);
+            tree_desc->tree_tok[n] = cand_ids[pd * 16u + bc];
+            tree_desc->tree_parent[n] = bp;
+            tree_desc->tree_depth[n] = nd;
+            tree_desc->tree_anc_mask[n] = anc;
+            s_depth[n] = nd;
+            s_cand[n] = bc;
+            s_anc[n] = anc;
+            s_logp[n] = bv;
+            s_used[n] = 0u;
+            s_used[bp] |= (1u << bc);
+        }
+        __syncwarp();
+    }
+
+    if (lane < 16u) {
+        tree_desc->accept_path[lane] = __float_as_uint(__expf(s_logp[lane]));
     }
 }
 
@@ -12126,16 +12598,52 @@ extern "C" __global__ void k_b_nvfp4_swiglu_1w(
 extern "C" __global__ void k_df_check_accept(
     uint32_t *__restrict__ accept_len_out,
     uint32_t *__restrict__ df_batch_out,
-    const uint32_t *__restrict__ out_argmax,
+    uint32_t *__restrict__ out_argmax,
     const uint32_t *__restrict__ draft_ids,
     const uint32_t *__restrict__ batch_ptr
 ) {
     if (threadIdx.x != 0u) return;
     uint32_t batch = *batch_ptr;
+    uint32_t vmode = q4_vmode_from_acc(accept_len_out);
+    Q4TreeDesc *td = q4_tree_mut_from_acc(accept_len_out);
+    if (vmode == 2u) {
+        uint32_t win[16];
+        uint32_t path[16];
+        uint32_t cur = 0u;
+        uint32_t acc = 1u;
+        uint32_t last_tok = out_argmax[0];
+        path[0] = 0u;
+        win[0] = last_tok;
+        for (uint32_t step = 0u; step < 15u; ++step) {
+            if ((last_tok & 0x80000000u) != 0u) break;
+            uint32_t found = 0u;
+            for (uint32_t n = cur + 1u; n < batch; ++n) {
+                if (td->tree_parent[n] == cur && td->tree_tok[n] == last_tok) {
+                    found = n;
+                    break;
+                }
+            }
+            if (found == 0u) break;
+            cur = found;
+            path[acc] = cur;
+            last_tok = out_argmax[cur];
+            win[acc] = last_tok;
+            acc += 1u;
+        }
+        for (uint32_t k = 0u; k < acc; ++k) {
+            out_argmax[k] = win[k];
+            td->accept_path[k] = path[k];
+        }
+        *accept_len_out = acc;
+        *df_batch_out = acc;
+        return;
+    }
     uint32_t acc = 1u;
+    td->accept_path[0] = 0u;
     while (acc < batch) {
         uint32_t idx = acc - 1u;
         if (out_argmax[idx] == draft_ids[idx]) {
+            td->accept_path[acc] = acc;
             acc += 1u;
         } else {
             break;
@@ -15758,6 +16266,7 @@ extern "C" __global__ void __launch_bounds__(128, 6) k_q4_lm_head_screen1_q2(
     __shared__ float sm_red[4][16][32]; // 8,192 B
     __shared__ float sm_tv[16][2];      //   128 B
     __shared__ uint32_t sm_ti[16][2];   //   128 B
+    __shared__ uint32_t sm_pos[16];     //    64 B
 
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
@@ -15765,15 +16274,20 @@ extern "C" __global__ void __launch_bounds__(128, 6) k_q4_lm_head_screen1_q2(
     const uint32_t r = lane >> 2;
     const uint32_t t = lane & 3u;
 
+    const float base_it = (mode == 0u && inv_temp_ptr != nullptr) ? *inv_temp_ptr : 0.0f;
+    const uint64_t base_sd = (mode == 0u && seed_ptr != nullptr) ? *seed_ptr : 0ULL;
     if (tid < 32u) {
         sm_tv[tid >> 1][tid & 1u] = -1.0e30f;
         sm_ti[tid >> 1][tid & 1u] = 0u;
     }
+    if (tid < scnt) {
+        const uint32_t bp = (mode == 0u && pos_ptr != nullptr) ? *pos_ptr : 0u;
+        const uint32_t po = (mode == 0u && pos_ptr != nullptr && q4_vmode_from_pos(pos_ptr) == 2u)
+            ? q4_tree_from_pos(pos_ptr)->tree_depth[tid]
+            : tid;
+        sm_pos[tid] = bp + po;
+    }
     __syncthreads();
-
-    const float base_it = (mode == 0u && inv_temp_ptr != nullptr) ? *inv_temp_ptr : 0.0f;
-    const uint64_t base_sd = (mode == 0u && seed_ptr != nullptr) ? *seed_ptr : 0ULL;
-    const uint32_t base_pos = (mode == 0u && pos_ptr != nullptr) ? *pos_ptr : 0u;
 
     const uint32_t nw4 = hidden_size >> 6; // 32 (H=2048) or 40 (H=2560)
     const uint32_t nw = nw4 >> 2;          // 8 or 10 exact!
@@ -15929,7 +16443,7 @@ extern "C" __global__ void __launch_bounds__(128, 6) k_q4_lm_head_screen1_q2(
                  + (sm_red[2][col][lane] + sm_red[3][col][lane]))
                 : -1.0e30f;
             if (base_it > 0.0f && row < vocab_size) {
-                uint64_t step_seed = base_sd + static_cast<uint64_t>(base_pos + col) * 0x9E3779B97F4A7C15ULL;
+                uint64_t step_seed = base_sd + static_cast<uint64_t>(sm_pos[col]) * 0x9E3779B97F4A7C15ULL;
                 v = v * base_it + gumbel_noise(step_seed, row);
             }
             #pragma unroll
@@ -16091,8 +16605,11 @@ extern "C" __global__ void __launch_bounds__(512, 1) k_q4_lm_head_rescore_i8(
     const float *w_scales = i8_scales(w_i8, static_cast<uint64_t>(vocab_size), static_cast<uint64_t>(hidden_size));
     const float xsc = __ldg(x_sc + s);
     const float inv_temp = (mode == 0u && inv_temp_ptr != nullptr) ? *inv_temp_ptr : 0.0f;
+    const uint32_t res_pos_off = (mode == 0u && pos_ptr != nullptr && q4_vmode_from_pos(pos_ptr) == 2u)
+        ? q4_tree_from_pos(pos_ptr)->tree_depth[s]
+        : s;
     const uint64_t step_seed = (mode == 0u && seed_ptr != nullptr && pos_ptr != nullptr)
-        ? ((*seed_ptr) + static_cast<uint64_t>((*pos_ptr) + s) * 0x9E3779B97F4A7C15ULL)
+        ? ((*seed_ptr) + static_cast<uint64_t>((*pos_ptr) + res_pos_off) * 0x9E3779B97F4A7C15ULL)
         : 0ULL;
     const uint4 *xp = reinterpret_cast<const uint4 *>(s_xi8);
 
@@ -16168,6 +16685,89 @@ extern "C" __global__ void __launch_bounds__(512, 1) k_q4_lm_head_rescore_i8(
                     s_top_val[bpos] = -1.0e30f;
                 }
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 128: k_qsa_commit_kv_all — Tree-QSA in-place KV compaction along accept_path
+//      Grid: (kv_heads, n_qsa_active, 1), Block: (256, 1, 1).
+//      No-op when verify_mode != 2 or winning path stayed on spine.
+// ---------------------------------------------------------------------------
+extern "C" __global__ void k_qsa_commit_kv_all(
+    uint8_t *__restrict__ kv_pool,
+    const uint32_t *__restrict__ block_table_base,
+    const uint32_t *__restrict__ pos_ptr,
+    const uint32_t *__restrict__ accept_len_ptr,
+    uint32_t max_blocks,
+    uint32_t kv_heads
+) {
+    if (q4_vmode_from_acc(accept_len_ptr) != 2u) return;
+    uint32_t acc = *accept_len_ptr;
+    if (acc <= 1u) return;
+    const Q4TreeDesc *td = q4_tree_from_acc(accept_len_ptr);
+    uint32_t pos0 = *pos_ptr;
+    uint32_t kh = blockIdx.x;
+    uint32_t qsa_layer = blockIdx.y;
+    uint32_t tid = threadIdx.x;
+    const uint32_t *head_bt = block_table_base
+        + (static_cast<uint64_t>(qsa_layer) * kv_heads + kh) * max_blocks;
+
+    for (uint32_t k = 0u; k < acc; ++k) {
+        uint32_t sb = td->accept_path[k];
+        if (sb != k) {
+            uint32_t src_pos = pos0 + sb;
+            uint32_t dst_pos = pos0 + k;
+            uint32_t src_blk = head_bt[src_pos >> KV_BLOCK_SHIFT];
+            uint32_t dst_blk = head_bt[dst_pos >> KV_BLOCK_SHIFT];
+            uint64_t src_base = static_cast<uint64_t>(src_blk) * KV_BLOCK_BYTES;
+            uint64_t dst_base = static_cast<uint64_t>(dst_blk) * KV_BLOCK_BYTES;
+            uint64_t src_row = static_cast<uint64_t>(src_pos & KV_BLOCK_MASK) * KV_NVFP4_K_ROW_BYTES;
+            uint64_t dst_row = static_cast<uint64_t>(dst_pos & KV_BLOCK_MASK) * KV_NVFP4_K_ROW_BYTES;
+            if (tid < 36u) {
+                const uint32_t *sk = reinterpret_cast<const uint32_t *>(kv_pool + src_base + src_row);
+                uint32_t *dk = reinterpret_cast<uint32_t *>(kv_pool + dst_base + dst_row);
+                dk[tid] = sk[tid];
+            } else if (tid < 72u) {
+                uint32_t w = tid - 36u;
+                const uint32_t *sv = reinterpret_cast<const uint32_t *>(kv_pool + src_base + KV_BLOCK_K_BYTES + src_row);
+                uint32_t *dv = reinterpret_cast<uint32_t *>(kv_pool + dst_base + KV_BLOCK_K_BYTES + dst_row);
+                dv[w] = sv[w];
+            }
+            __syncthreads();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 129: k_q4_df_compact_ctx — Tree-mode in-place compaction of DFlash-2 CTX_I8/SC
+//      Grid: (1, 1, 1), Block: (256, 1, 1).
+//      Runs right after k_df_check_accept before record_df_kv_commit_parallel.
+// ---------------------------------------------------------------------------
+extern "C" __global__ void k_q4_df_compact_ctx(
+    int8_t *__restrict__ ctx_i8,
+    float *__restrict__ ctx_sc,
+    const uint32_t *__restrict__ accept_len_ptr,
+    uint32_t df_h,
+    uint32_t _pad
+) {
+    (void)_pad;
+    if (q4_vmode_from_acc(accept_len_ptr) != 2u) return;
+    uint32_t acc = *accept_len_ptr;
+    if (acc <= 1u) return;
+    const Q4TreeDesc *td = q4_tree_from_acc(accept_len_ptr);
+    uint32_t tid = threadIdx.x;
+    uint32_t n_u32 = df_h >> 2;
+    for (uint32_t k = 0u; k < acc; ++k) {
+        uint32_t sb = td->accept_path[k];
+        if (sb != k) {
+            const uint32_t *src = reinterpret_cast<const uint32_t *>(ctx_i8 + static_cast<uint64_t>(sb) * df_h);
+            uint32_t *dst = reinterpret_cast<uint32_t *>(ctx_i8 + static_cast<uint64_t>(k) * df_h);
+            for (uint32_t i = tid; i < n_u32; i += 256u) {
+                dst[i] = src[i];
+            }
+            if (tid == 0u) ctx_sc[k] = ctx_sc[sb];
+            __syncthreads();
         }
     }
 }

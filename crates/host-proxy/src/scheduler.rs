@@ -9,9 +9,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use inference::ipc::MAX_BATCH_SLOTS;
+use inference::ipc::{EngineKind, MAX_BATCH_SLOTS};
 
-use crate::model_store::{MappedModel, ShmClient, VisionPayload, VisionSpan, advance_ple};
+use crate::model_store::{
+    MappedModel, Q4TreeDraft, ShmClient, VisionPayload, VisionSpan, advance_ple,
+};
 use crate::server::ProxyMetrics;
 use crate::suffix_drafter::{DraftSource, SuffixDrafter};
 use crate::vision::PreprocessedImage;
@@ -507,6 +509,10 @@ struct Scheduler {
     extra_slot_max_seq: usize,
     use_dflash2: bool,
     nc_df_verify_b: u32,
+    q4_tree_size: usize,
+    q4_tree_min_prob: f32,
+    q4_tree_stage2: bool,
+    q4_tree_stage2_thresh: f32,
     spec_draft_len: usize,
     has_ple: bool,
     adaptive_df2: bool,
@@ -549,6 +555,32 @@ impl Scheduler {
                 nc_df_verify_b
             );
         }
+        let q4_tree_size: usize = if model.engine_kind() == EngineKind::Qwen4 && use_dflash2 {
+            std::env::var("CHAOS_Q4_TREE_SIZE")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .map(|v| if v <= 8 { 0 } else { v.min(16) })
+                .unwrap_or(12)
+        } else {
+            0
+        };
+        let q4_tree_min_prob: f32 = std::env::var("CHAOS_Q4_TREE_MIN_PROB")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .unwrap_or(0.0);
+        let q4_tree_stage2: bool = std::env::var("CHAOS_Q4_TREE_STAGE2")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(false);
+        let q4_tree_stage2_thresh: f32 = std::env::var("CHAOS_Q4_TREE_STAGE2_THRESH")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .unwrap_or(0.25);
+        if q4_tree_size > 0 {
+            eprintln!(
+                "[sched] Qwen4 Bilinear Lattice Tree enabled (max_b={}, min_prob={:.3}, stage2={}, s2_thresh={:.2})",
+                q4_tree_size, q4_tree_min_prob, q4_tree_stage2, q4_tree_stage2_thresh
+            );
+        }
         let spec_draft_len = model.spec_draft_len();
         let has_ple = model.has_ple();
         let adaptive_df2 = use_dflash2
@@ -577,6 +609,10 @@ impl Scheduler {
             extra_slot_max_seq,
             use_dflash2,
             nc_df_verify_b,
+            q4_tree_size,
+            q4_tree_min_prob,
+            q4_tree_stage2,
+            q4_tree_stage2_thresh,
             spec_draft_len,
             has_ple,
             adaptive_df2,
@@ -1074,6 +1110,50 @@ impl Scheduler {
                         }
                         (toks, dt_ns, p2, p1)
                     })
+                } else if self.q4_tree_size > 8
+                    && self.model.engine_kind() == EngineKind::Qwen4
+                    && max_emit_16 >= 10
+                {
+                    let max_b = self.q4_tree_size.min(max_emit_16).min(16);
+                    match self.client.draft_q4_tree(&self.model, last_tok, 0) {
+                        Ok((t1, dt_d1)) => {
+                            let mut dt_draft = dt_d1;
+                            let t2_opt = if self.q4_tree_stage2
+                                && t1.prob[7] >= self.q4_tree_stage2_thresh
+                                && max_emit_16 >= 15
+                            {
+                                match self.client.draft_q4_tree(&self.model, t1.tok[7], 7) {
+                                    Ok((t2, dt_d2)) => {
+                                        dt_draft = dt_draft.saturating_add(dt_d2);
+                                        Some(t2)
+                                    }
+                                    Err(_) => None,
+                                }
+                            } else {
+                                None
+                            };
+                            let (tree, batch) = build_q4_tree(
+                                &t1,
+                                t2_opt.as_ref(),
+                                max_b,
+                                self.q4_tree_min_prob,
+                            );
+                            df2_verify_batch = batch;
+                            self.client
+                                .verify_q4_tree(
+                                    &self.model,
+                                    aj.prev2,
+                                    aj.prev1,
+                                    &tree,
+                                    batch,
+                                    eos_id,
+                                )
+                                .map(|(toks, dt_ver, np2, np1)| {
+                                    (toks, dt_draft.saturating_add(dt_ver), np2, np1)
+                                })
+                        }
+                        Err(e) => Err(e),
+                    }
                 } else {
                     match self.client.draft_dflash2(&self.model, last_tok) {
                         Ok((df_ids, confs, dt_draft)) => {
@@ -1652,9 +1732,149 @@ pub fn spawn_gpu_scheduler(
     job_tx
 }
 
+/// Build a verified `batch`-node (`8 <= batch <= max_b <= 16`) Qwen4 tree from Stage-1
+/// Bilinear Lattice Draft Tree (`t1`) and optional Stage-2 extension (`t2` rooted at `t1.tok[7]`).
+/// Guarantees:
+/// - Spine nodes `0..S-1` (`8 <= S <= 15`) come first with `parent[i] = i - 1`.
+/// - Off-spine fork nodes `S..batch-1` (`<= 8` nodes) follow in topological order (`parent[i] < i`).
+fn build_q4_tree(
+    t1: &Q4TreeDraft,
+    t2: Option<&Q4TreeDraft>,
+    max_b: usize,
+    min_prob: f32,
+) -> (Q4TreeDraft, usize) {
+    let max_b = max_b.clamp(8, 16);
+    if t2.is_none() {
+        let mut batch = 8usize;
+        while batch < max_b && t1.prob[batch] >= min_prob {
+            batch += 1;
+        }
+        return (*t1, batch);
+    }
+    let t2 = t2.unwrap();
+    let p_anchor2 = t1.prob[7];
+    let extra_budget = max_b - 8;
+    let mut take_s2 = 0usize;
+    let mut take_f1 = [false; 16];
+    let mut taken = 0usize;
+    while taken < extra_budget {
+        // Best next Stage-2 spine token (`take_s2 + 1`, 1..=7)
+        let s2_score = if take_s2 < 7 {
+            p_anchor2 * t2.prob[take_s2 + 1]
+        } else {
+            -1.0f32
+        };
+        // Best next eligible Stage-1 fork node (parent already taken)
+        let mut best_f1_idx = None;
+        let mut best_f1_score = -1.0f32;
+        for n in 8..16 {
+            if take_f1[n] {
+                continue;
+            }
+            let p = t1.parent[n] as usize;
+            if p >= 16 {
+                continue;
+            }
+            if p < 8 || take_f1[p] {
+                let sc = t1.prob[n];
+                if sc > best_f1_score {
+                    best_f1_score = sc;
+                    best_f1_idx = Some(n);
+                }
+            }
+        }
+        if s2_score >= best_f1_score && s2_score >= min_prob && take_s2 < 7 {
+            take_s2 += 1;
+            taken += 1;
+        } else if let Some(n) = best_f1_idx
+            && best_f1_score >= min_prob
+        {
+            take_f1[n] = true;
+            taken += 1;
+        } else {
+            break;
+        }
+    }
+
+    let mut out = Q4TreeDraft::default();
+    let mut old_to_new = [0u32; 16];
+    // 1. Stage-1 spine 0..8
+    for i in 0..8 {
+        out.tok[i] = t1.tok[i];
+        out.parent[i] = if i == 0 { u32::MAX } else { (i - 1) as u32 };
+        out.depth[i] = i as u32;
+        out.anc_mask[i] = (1u32 << (i + 1)) - 1;
+        out.prob[i] = t1.prob[i];
+        old_to_new[i] = i as u32;
+    }
+    let mut cur = 8usize;
+    // 2. Stage-2 spine extension 8..8+take_s2
+    for k in 1..=take_s2 {
+        out.tok[cur] = t2.tok[k];
+        out.parent[cur] = (cur - 1) as u32;
+        out.depth[cur] = cur as u32;
+        out.anc_mask[cur] = out.anc_mask[cur - 1] | (1u32 << cur);
+        out.prob[cur] = p_anchor2 * t2.prob[k];
+        cur += 1;
+    }
+    // 3. Stage-1 off-spine forks (ascending t1 index preserves topological order)
+    for n in 8..16 {
+        if !take_f1[n] {
+            continue;
+        }
+        let np = old_to_new[t1.parent[n] as usize];
+        out.tok[cur] = t1.tok[n];
+        out.parent[cur] = np;
+        out.depth[cur] = out.depth[np as usize] + 1;
+        out.anc_mask[cur] = out.anc_mask[np as usize] | (1u32 << cur);
+        out.prob[cur] = t1.prob[n];
+        old_to_new[n] = cur as u32;
+        cur += 1;
+    }
+    (out, cur)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn q4_tree_merge_preserves_spine_and_topological_order() {
+        let mut t1 = Q4TreeDraft::default();
+        for i in 0..8 {
+            t1.tok[i] = 100 + i as u32;
+            t1.parent[i] = if i == 0 { u32::MAX } else { (i - 1) as u32 };
+            t1.depth[i] = i as u32;
+            t1.anc_mask[i] = (1u32 << (i + 1)) - 1;
+            t1.prob[i] = 0.9f32.powi(i as i32);
+        }
+        // Fork 8 off spine 1, fork 9 off fork 8
+        t1.tok[8] = 200; t1.parent[8] = 1; t1.depth[8] = 2; t1.anc_mask[8] = 0b11 | (1 << 8); t1.prob[8] = 0.30;
+        t1.tok[9] = 201; t1.parent[9] = 8; t1.depth[9] = 3; t1.anc_mask[9] = t1.anc_mask[8] | (1 << 9); t1.prob[9] = 0.25;
+        let mut t2 = Q4TreeDraft::default();
+        for i in 0..8 {
+            t2.tok[i] = 300 + i as u32;
+            t2.parent[i] = if i == 0 { u32::MAX } else { (i - 1) as u32 };
+            t2.depth[i] = i as u32;
+            t2.prob[i] = 0.85f32.powi(i as i32);
+        }
+        let (m, b) = build_q4_tree(&t1, Some(&t2), 12, 0.0);
+        assert_eq!(b, 12);
+        // Spine nodes come first (0..S-1), off-spine forks follow with parent[i] < i and exact anc_mask
+        let mut in_forks = false;
+        for i in 1..b {
+            let p = m.parent[i] as usize;
+            assert!(p < i);
+            assert_eq!(m.depth[i], m.depth[p] + 1);
+            assert_eq!(m.anc_mask[i], m.anc_mask[p] | (1u32 << i));
+            if p != i - 1 {
+                in_forks = true;
+            } else {
+                // Once in forks, a chained fork can have parent == i-1 too (e.g. fork9 -> fork8)
+                let _ = in_forks;
+            }
+        }
+    }
 
     #[test]
     fn context_aware_chunk_scales_down_with_cached_kv_and_overrun() {

@@ -259,6 +259,34 @@ impl ActiveEngine {
         }
     }
 
+    pub fn step_q4_tree_draft(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        anchor_id: u32,
+        pos_offset: u32,
+        anchor_bf16: &[u8],
+    ) -> Result<([u8; 320], u64), ExecError> {
+        match self {
+            Self::Qwen4(e) => e.step_tree_draft(bar0, bar1, anchor_id, pos_offset, anchor_bf16),
+            Self::NemoChonk(_) | Self::Glimmer(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
+    pub fn step_q4_tree_verify(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        pairs_bytes: &[u8],
+        batch: u32,
+        tree_desc_256: &[u8; 256],
+    ) -> Result<(u32, [u32; 16], [u32; 26], u64), ExecError> {
+        match self {
+            Self::Qwen4(e) => e.step_tree_verify(bar0, bar1, pairs_bytes, batch, tree_desc_256),
+            Self::NemoChonk(_) | Self::Glimmer(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
     pub fn save_prefix_slot_from_active(
         &mut self,
         bar0: &MmioRegion,

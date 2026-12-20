@@ -1065,6 +1065,113 @@ fn ipc_poll_loop(
                                 out[28..32].copy_from_slice(&(r.mclk_max_khz as u32).to_le_bytes());
                                 push_reply(shm, Message::new(MsgType::ModelAck, msg.seq, &out));
                             }
+                            inference::ipc::STEP_MODE_SET_POWER_LIMIT => {
+                                let mut lsink = chaos::serial::LogWriter;
+                                let eff_mw = eng.runtime_mut().set_power_limit_mw(
+                                    bar0,
+                                    session,
+                                    arg0,
+                                    &mut lsink,
+                                );
+                                push_reply(
+                                    shm,
+                                    Message::new(MsgType::ModelAck, msg.seq, &eff_mw.to_le_bytes()),
+                                );
+                            }
+                            inference::ipc::STEP_MODE_Q4_TREE_DRAFT => {
+                                let embed_bytes = eng.embed_bytes();
+                                let pos_offset = if p.len() >= 12 {
+                                    u32::from_le_bytes(p[8..12].try_into().unwrap())
+                                } else {
+                                    0
+                                };
+                                if let Some(bulk) = shm_bulk_slice(shm, embed_bytes) {
+                                    match eng.step_q4_tree_draft(
+                                        bar0,
+                                        bar1.as_ref(),
+                                        arg0,
+                                        pos_offset,
+                                        bulk,
+                                    ) {
+                                        Ok((tree_raw, gpu_ns)) => {
+                                            if let Some(out_bulk) = shm_bulk_slice_mut(shm, 320) {
+                                                out_bulk.copy_from_slice(&tree_raw);
+                                            }
+                                            push_reply(
+                                                shm,
+                                                Message::new(
+                                                    MsgType::OutputToken,
+                                                    msg.seq,
+                                                    &gpu_ns.to_le_bytes(),
+                                                ),
+                                            );
+                                        }
+                                        Err(err) => {
+                                            kprintln!("[q4]   Q4TreeDraft failed: {:?}", err);
+                                            send_error(shm, msg.seq, 51);
+                                        }
+                                    }
+                                } else {
+                                    send_error(shm, msg.seq, 52);
+                                }
+                            }
+                            inference::ipc::STEP_MODE_Q4_TREE_VERIFY => {
+                                let byte_len = (arg0 as usize).saturating_mul(eng.pair_bytes());
+                                if let Some(bulk) = shm_bulk_slice(shm, byte_len.saturating_add(256))
+                                {
+                                    let mut td = [0u8; 256];
+                                    td.copy_from_slice(&bulk[byte_len..byte_len + 256]);
+                                    match eng.step_q4_tree_verify(
+                                        bar0,
+                                        bar1.as_ref(),
+                                        &bulk[..byte_len],
+                                        arg0,
+                                        &td,
+                                    ) {
+                                        Ok((accept_len, toks, hidraft_sel, gpu_ns)) => {
+                                            if let Some(out_bulk) =
+                                                shm_bulk_slice_mut(shm, 64 + 26 * 4)
+                                            {
+                                                for i in 0..16 {
+                                                    out_bulk[i * 4..i * 4 + 4]
+                                                        .copy_from_slice(&toks[i].to_le_bytes());
+                                                }
+                                                for i in 0..26 {
+                                                    let o = 64 + i * 4;
+                                                    out_bulk[o..o + 4].copy_from_slice(
+                                                        &hidraft_sel[i].to_le_bytes(),
+                                                    );
+                                                }
+                                            }
+                                            let mut out = [0u8; 12];
+                                            out[0..4].copy_from_slice(&accept_len.to_le_bytes());
+                                            out[4..12].copy_from_slice(&gpu_ns.to_le_bytes());
+                                            push_reply(
+                                                shm,
+                                                Message::new(MsgType::OutputToken, msg.seq, &out),
+                                            );
+                                        }
+                                        Err(err) => {
+                                            let (gg, gp, pb, qm) =
+                                                eng.runtime().debug_gr_state(bar0);
+                                            kprintln!(
+                                                "[q4]   Q4TreeVerify failed: {:?} (GP_GET={} GP_PUT={} pb={}B qmds={})",
+                                                err,
+                                                gg,
+                                                gp,
+                                                pb,
+                                                qm
+                                            );
+                                            let mut lsink = chaos::serial::LogWriter;
+                                            session.log_rm.drain_to(&mut lsink);
+                                            session.log_intr.drain_to(&mut lsink);
+                                            send_error(shm, msg.seq, 53);
+                                        }
+                                    }
+                                } else {
+                                    send_error(shm, msg.seq, 54);
+                                }
+                            }
                             inference::ipc::STEP_MODE_HIDRAFT_EXPORT => {
                                 if p.len() < 16 {
                                     send_error(shm, msg.seq, 41);

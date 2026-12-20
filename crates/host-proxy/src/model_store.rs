@@ -20,7 +20,8 @@ use inference::ipc::{
     STEP_MODE_EMBED_UPLOAD, STEP_MODE_GL_DF16, STEP_MODE_HIDRAFT_EXPORT,
     STEP_MODE_HIDRAFT_INSTALL, STEP_MODE_MB_DF_DRAFT, STEP_MODE_NC_SPEC4,
     STEP_MODE_MB_DF_VERIFY, STEP_MODE_MB_STEP, STEP_MODE_PF_EXEC, STEP_MODE_PF_STAGE,
-    STEP_MODE_PREFILL, STEP_MODE_SAMPLE, STEP_MODE_SET_CLK_OFFSETS, STEP_MODE_SET_MROPE,
+    STEP_MODE_PREFILL, STEP_MODE_Q4_TREE_DRAFT, STEP_MODE_Q4_TREE_VERIFY, STEP_MODE_SAMPLE,
+    STEP_MODE_SET_CLK_OFFSETS, STEP_MODE_SET_MROPE, STEP_MODE_SET_POWER_LIMIT,
     STEP_MODE_SLOT_CACHE_RESTORE, STEP_MODE_SLOT_PREFILL, STEP_MODE_SLOT_RESET, STEP_MODE_VIS_EXEC,
     STEP_MODE_VIS_STAGE, STEP_MODE_VIS_UPLOAD,
 };
@@ -827,6 +828,28 @@ fn plan_hidraft_installs(
 }
 
 /// Low-level `ivshmem` bulk-capable IPC client talking to the Ring-0 `chaOS` unikernel.
+/// 16-node Qwen4 Bilinear Lattice Draft Tree (matching GPU `Q4TreeDesc` layout).
+#[derive(Clone, Copy, Debug)]
+pub struct Q4TreeDraft {
+    pub tok: [u32; 16],
+    pub parent: [u32; 16],
+    pub depth: [u32; 16],
+    pub anc_mask: [u32; 16],
+    pub prob: [f32; 16],
+}
+
+impl Default for Q4TreeDraft {
+    fn default() -> Self {
+        Self {
+            tok: [0; 16],
+            parent: [u32::MAX; 16],
+            depth: [0; 16],
+            anc_mask: [0; 16],
+            prob: [0.0; 16],
+        }
+    }
+}
+
 pub struct ShmClient {
     base_ptr: *mut u8,
     len: usize,
@@ -975,6 +998,31 @@ impl ShmClient {
             }
             Err(e) => {
                 eprintln!("[clk]  clock offset probe/set skipped: {e}");
+            }
+        }
+    }
+
+    /// Opt-in live TGP power limit override via `CHAOS_POWER_LIMIT_W` (e.g. `575`).
+    /// When unset, leaves the Ring-0 default (`450 W`) untouched.
+    pub fn apply_env_power_limit(&self) {
+        let Ok(raw) = std::env::var("CHAOS_POWER_LIMIT_W") else {
+            return;
+        };
+        let Ok(watts) = raw.trim().parse::<u32>() else {
+            eprintln!("[pwr]  ignoring invalid CHAOS_POWER_LIMIT_W={raw:?}");
+            return;
+        };
+        let target_mw = watts.clamp(150, 600).saturating_mul(1000);
+        let mut p = PayloadWriter::new();
+        p.u32(target_mw).u32(STEP_MODE_SET_POWER_LIMIT);
+        match self.rpc(MsgType::TokenStep, p.as_slice(), Duration::from_secs(10)) {
+            Ok(resp) => {
+                let rp = ReplySlice(resp.payload_slice());
+                let eff_mw = if rp.len() >= 4 { rp.u32_at(0) } else { 0 };
+                eprintln!("[pwr]  req={}W -> effective={}W", watts, eff_mw / 1000);
+            }
+            Err(e) => {
+                eprintln!("[pwr]  set power limit ({watts}W) failed: {e}");
             }
         }
     }
@@ -1253,6 +1301,7 @@ impl ShmClient {
         let (cache_slots, eff_max_seq, kv_tok_bytes) =
             self.query_cache_info().unwrap_or((0, max_seq_len, 512));
         self.apply_env_clock_offsets();
+        self.apply_env_power_limit();
         eprintln!(
             "[load] READY ({}) in {:.2}s ({} pre-recorded sm_120a QMDs, dflash2={}, loop_T={}, prefix_slots={}, max_seq={}, kv_row={}B, pf_cap={})",
             model.engine_kind().as_str(),
@@ -2085,6 +2134,112 @@ impl ShmClient {
             None
         };
         Ok((draft_ids, confs, dt_draft))
+    }
+
+    /// Run Qwen4 DFlash-2 draft at `pos + pos_offset` and return the 16-node Bilinear Lattice
+    /// Draft Tree (`tok[16]`, `parent[16]`, `depth[16]`, `anc_mask[16]`, `prob[16]`) + `gpu_ns`.
+    pub fn draft_q4_tree(
+        &mut self,
+        model: &MappedModel,
+        anchor: u32,
+        pos_offset: u32,
+    ) -> Result<(Q4TreeDraft, u64), String> {
+        let embed_bytes = model.embed_bytes();
+        {
+            let bulk = self.bulk_mut(embed_bytes);
+            model.fill_embed_only(anchor, bulk);
+        }
+        let mut dp = PayloadWriter::new();
+        dp.u32(anchor).u32(STEP_MODE_Q4_TREE_DRAFT).u32(pos_offset);
+        let dresp = self.rpc(MsgType::TokenStep, dp.as_slice(), Duration::from_secs(30))?;
+        let drp = ReplySlice(dresp.payload_slice());
+        if drp.len() < 8 {
+            return Err("truncated Q4TreeDraft reply".into());
+        }
+        let gpu_ns = drp.u64_at(0);
+        let raw = self.bulk_slice(320);
+        let mut t = Q4TreeDraft::default();
+        for i in 0..16 {
+            t.tok[i] = u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
+            t.parent[i] = u32::from_le_bytes(raw[64 + i * 4..64 + i * 4 + 4].try_into().unwrap());
+            t.depth[i] = u32::from_le_bytes(raw[128 + i * 4..128 + i * 4 + 4].try_into().unwrap());
+            t.anc_mask[i] = u32::from_le_bytes(raw[192 + i * 4..192 + i * 4 + 4].try_into().unwrap());
+            t.prob[i] = f32::from_le_bytes(raw[256 + i * 4..256 + i * 4 + 4].try_into().unwrap());
+        }
+        Ok((t, gpu_ns))
+    }
+
+    /// Verify a `batch`-node (`2 <= batch <= 16`) Qwen4 Bilinear Lattice Draft Tree via
+    /// Tree-PLE + Tree-GDN + Tree-QSA + on-GPU tree accept + commit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_q4_tree(
+        &mut self,
+        model: &MappedModel,
+        prev2: u32,
+        prev1: u32,
+        tree: &Q4TreeDraft,
+        batch: usize,
+        eos_id: u32,
+    ) -> Result<(Vec<u32>, u64, u32, u32), String> {
+        let batch = batch.clamp(2, 16);
+        let pair_bytes = model.pair_bytes();
+        let mut hist_after = [(eos_id, eos_id); 16];
+        let mut triples = [(0u32, 0u32, 0u32); 16];
+        for k in 0..batch {
+            let (p2, p1) = if k == 0 {
+                (prev2, prev1)
+            } else {
+                hist_after[tree.parent[k] as usize]
+            };
+            let tok = tree.tok[k];
+            triples[k] = (p2, p1, tok);
+            hist_after[k] = advance_ple(p1, tok, eos_id);
+        }
+        {
+            let pairs_len = batch * pair_bytes;
+            let bulk = self.bulk_mut(pairs_len + 256);
+            model.fill_token_pairs_par(&triples[..batch], &mut bulk[..pairs_len]);
+            for i in 0..16 {
+                let o = pairs_len + i * 4;
+                bulk[o..o + 4].copy_from_slice(&tree.tok[i].to_le_bytes());
+                bulk[o + 64..o + 68].copy_from_slice(&tree.parent[i].to_le_bytes());
+                bulk[o + 128..o + 132].copy_from_slice(&tree.depth[i].to_le_bytes());
+                bulk[o + 192..o + 196].copy_from_slice(&tree.anc_mask[i].to_le_bytes());
+            }
+        }
+        let mut vp = PayloadWriter::new();
+        vp.u32(batch as u32).u32(STEP_MODE_Q4_TREE_VERIFY);
+        let vresp = self.rpc(MsgType::TokenStep, vp.as_slice(), Duration::from_secs(30))?;
+        let vrp = ReplySlice(vresp.payload_slice());
+        if vrp.len() < 12 {
+            return Err("truncated Q4TreeVerify reply".into());
+        }
+        let accept_len = (vrp.u32_at(0) as usize).clamp(1, batch);
+        let dt_verify = vrp.u64_at(4);
+        let (out_toks, hidraft_sel) = {
+            let out_bulk = self.bulk_slice(64 + 26 * 4);
+            let mut toks = Vec::with_capacity(accept_len);
+            for i in 0..accept_len {
+                toks.push(u32::from_le_bytes(out_bulk[i * 4..i * 4 + 4].try_into().unwrap()));
+            }
+            let mut hsel = [0u32; 26];
+            for i in 0..26 {
+                let o = 64 + i * 4;
+                hsel[i] = u32::from_le_bytes(out_bulk[o..o + 4].try_into().unwrap());
+            }
+            (toks, hsel)
+        };
+        self.slot_pos[0] += accept_len;
+        if self.hidraft_enabled && model.has_dflash2() && self.slot_pos[0] >= DF2_WINDOW as usize {
+            self.hidraft_archive_completed(model, 0);
+            self.hidraft_apply_selection(model, 0, &hidraft_sel);
+        }
+        // Advance rolling PLE history along the accepted input path [root, out_toks[0..acc-1]]
+        let (mut np2, mut np1) = advance_ple(prev1, tree.tok[0], eos_id);
+        for &tok in &out_toks[..accept_len.saturating_sub(1)] {
+            (np2, np1) = advance_ple(np1, tok, eos_id);
+        }
+        Ok((out_toks, dt_verify, np2, np1))
     }
 
     /// Single-RPC, single-GPU-submit fused N-step MTP draft + verify (`depth in {4, 6, 8}`) +

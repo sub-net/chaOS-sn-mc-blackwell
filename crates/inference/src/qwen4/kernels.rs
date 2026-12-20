@@ -8,7 +8,7 @@ use crate::ipc::MAX_BATCH_SLOTS;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHQ4KERN";
 pub const KERNEL_VERSION: u32 = 1;
-pub const NUM_KERNELS: usize = 128;
+pub const NUM_KERNELS: usize = 130;
 
 /// Basalt 2-bit Q2 LM-head screening grid (`6 * 170` SMs on RTX 5090 -> 6 CTAs/SM).
 pub const Q4_LM_HEAD_GRID: u32 = 1020;
@@ -153,6 +153,8 @@ pub enum KernelId {
     Q4Q2QuantX = 125,
     Q4LmHeadScreen1Q2 = 126,
     Q4LmHeadRescoreI8 = 127,
+    Q4QsaCommitKvAll = 128,
+    Q4DfCompactCtx = 129,
 }
 
 impl KernelId {
@@ -289,6 +291,7 @@ pub mod scratch {
     pub const SCALAR_ROPE_DELTA: u64 = SCALARS + 52;  // i32 (mRoPE decode offset: rope_pos = pos + delta)
     pub const SCALAR_MROPE_MODE: u64 = SCALARS + 56;  // u32 (0 = 1D pos+delta, 1 = 3D MROPE_POS)
     pub const GDN_SNAP_DESC: u64 = 0x0000_4100;       // 32 B GdnSnapDesc for FP8 GDN S prefix snapshots
+    pub const TREE_DESC: u64 = 0x0000_4200;           // 320 B Q4TreeDesc (tok[16], parent[16], depth[16], anc_mask[16], accept_path/prob[16])
     pub const MB_DESC: u64 = 0x0000_4400;             // 720 B MbBatchDesc for multi-slot batching
 
     pub const RES_HC: u64 = 0x0001_0000;          // 64 KiB [4, <=2560] F32
@@ -1814,6 +1817,8 @@ pub struct PDfSelectWalk {
     pub cand_vals: u64,
     pub cand_ids: u64,
     pub pair_dots: u64,
+    pub anchor_id_ptr: u64,
+    pub tree_desc: u64,
 }
 
 #[repr(C)]
@@ -2154,5 +2159,26 @@ pub struct PQ4LmHeadRescoreI8 {
     pub flags_grid: u32,
     pub vocab_size: u32,
     pub hidden_size: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PQ4QsaCommitKvAll {
+    pub kv_pool: u64,
+    pub block_table_base: u64,
+    pub pos_ptr: u64,
+    pub accept_len_ptr: u64,
+    pub max_blocks: u32,
+    pub kv_heads: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PQ4DfCompactCtx {
+    pub ctx_i8: u64,
+    pub ctx_sc: u64,
+    pub accept_len_ptr: u64,
+    pub df_h: u32,
     pub _pad: u32,
 }

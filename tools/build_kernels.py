@@ -155,6 +155,8 @@ QWEN4_KERNEL_NAMES = [
     "k_q4_q2_quant_x",
     "k_q4_lm_head_screen1_q2",
     "k_q4_lm_head_rescore_i8",
+    "k_qsa_commit_kv_all",
+    "k_q4_df_compact_ctx",
 ]
 
 # Canonical NemoChonk kernel order — MUST match `NcKernelId` in `crates/inference/src/nemochonk.rs`.

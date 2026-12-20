@@ -13,8 +13,8 @@ use inference::qwen4::kernels::{
     PDfSelectWalk, PDfSwigluQuant, PDfTop16Stage1Mapped, PDfTop16Stage2, PDfWindowGqa,
     PGdnCommitConvAll, PGdnCommitSAll, PMbDfCheckAccept, PMbDfInitBlock, PMbDfQkRopeRing,
     PMbDfSelectPath, PMbDfWindowGqa, PMbGdnCommitConvAll, PMbGdnCommitSAll, PMbPleCommitConv,
-    PPleCommitConv, PQ4LmHeadRescoreI8, PQ4LmHeadScreen1Q2, PQ4Q2QuantX, PQ4QuantI8ToQ2,
-    Q4_LM_HEAD_GRID, df, scratch,
+    PPleCommitConv, PQ4DfCompactCtx, PQ4LmHeadRescoreI8, PQ4LmHeadScreen1Q2, PQ4Q2QuantX,
+    PQ4QsaCommitKvAll, PQ4QuantI8ToQ2, Q4_LM_HEAD_GRID, df, scratch,
 };
 
 use super::{DF_ROW_IDS_BUF, Qwen4Engine, ln_f32};
@@ -488,6 +488,7 @@ impl Qwen4Engine {
         let gdn_k_heads = hdr.linear_num_k_heads;
         let gdn_v_heads = hdr.linear_num_v_heads;
         let n_gdn_y = if is_t1 { self.n_gdn_t1 } else { self.n_gdn_active };
+        let n_qsa_y = if is_t1 && self.has_dual_t1 { self.n_qsa_t1 } else { self.n_qsa_total };
         let gdn_param_ptrs = db + if is_t1 { df::GDN_PARAM_PTRS_T1 } else { df::GDN_PARAM_PTRS };
 
         let vc_start = self.rt.begin_chained_graph_slice();
@@ -503,6 +504,33 @@ impl Qwen4Engine {
                 batch_ptr: bp,
             },
             true,
+        )?;
+        self.push_k(
+            KernelId::Q4DfCompactCtx,
+            [1, 1, 1],
+            [256, 1, 1],
+            &PQ4DfCompactCtx {
+                ctx_i8: db + df::CTX_I8,
+                ctx_sc: db + df::CTX_SC,
+                accept_len_ptr: acc_p,
+                df_h: df.h,
+                _pad: 0,
+            },
+            true,
+        )?;
+        self.push_k(
+            KernelId::Q4QsaCommitKvAll,
+            [hdr.num_kv_heads, n_qsa_y, 1],
+            [256, 1, 1],
+            &PQ4QsaCommitKvAll {
+                kv_pool: self.kv_pool_va,
+                block_table_base: self.active_slots[0].block_table_va,
+                pos_ptr: sb + scratch::SCALAR_POS,
+                accept_len_ptr: acc_p,
+                max_blocks: self.kv_max_blocks,
+                kv_heads: hdr.num_kv_heads,
+            },
+            false,
         )?;
         self.push_k(
             KernelId::GdnCommitConvAll,
@@ -1128,6 +1156,8 @@ impl Qwen4Engine {
                     cand_vals: db + df::CAND_VALS,
                     cand_ids: db + df::CAND_IDS,
                     pair_dots: db + df::PAIR_DOTS,
+                    anchor_id_ptr: sb + scratch::SCALAR_DF_ANCHOR_ID,
+                    tree_desc: sb + scratch::TREE_DESC,
                 },
                 true,
             )?;
@@ -1287,6 +1317,135 @@ impl Qwen4Engine {
                 break;
             }
         }
+        self.pos += accept_len;
+        self.active_slots[0].pos = self.pos;
+        for &tok in &target_toks[..(accept_len as usize).min(16)] {
+            self.queue_df_ctx_token(tok);
+        }
+        Ok((accept_len, target_toks, hidraft_sel, dt_total))
+    }
+
+    /// Run DFlash-2 draft at `self.pos + pos_offset` and return the full 320 B `Q4TreeDesc`
+    /// (`tree_tok[16]`, `tree_parent[16]`, `tree_depth[16]`, `tree_anc_mask[16]`, `prob_f32[16]`).
+    pub fn step_tree_draft(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        anchor_id: u32,
+        pos_offset: u32,
+        anchor_bf16: &[u8],
+    ) -> Result<([u8; 320], u64), ExecError> {
+        let hdr = self.header.ok_or(ExecError::MissingStaticInfo)?;
+        let emb_bytes = hdr.embed_bytes();
+        if !self.graph_ready || !self.df_enabled || anchor_bf16.len() < emb_bytes {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        if pos_offset == 0 {
+            self.queue_df_ctx_token(anchor_id);
+        }
+        let draft_pos = self.pos.saturating_add(pos_offset);
+        let pkt = Self::make_scalar_pkt(draft_pos, self.inv_temp, self.rng_seed, 8, 0, 0, 8, anchor_id);
+        let mut ops: [(u64, &[u8]); 34] = [(0, &[]); 34];
+        let mut n_ops = 0usize;
+        if pos_offset == 0 {
+            for i in 0..self.df_ctx_pending_len {
+                ops[n_ops] = (self.df_ctx_pending[i].0, &self.df_ctx_pending[i].1);
+                n_ops += 1;
+            }
+            self.df_ctx_pending_len = 0;
+        }
+        ops[n_ops] = (self.df_va + df::ANCHOR_BF16, &anchor_bf16[..emb_bytes]);
+        n_ops += 1;
+        ops[n_ops] = (self.scratch_va + scratch::SCALARS, &pkt);
+        n_ops += 1;
+        self.rt.upload_vram_dma_batch(bar0, bar1, &ops[..n_ops])?;
+
+        let dt = self.rt.submit_slices_and_wait(bar0, bar1, &[self.df_draft], 500_000_000)?;
+        let mut tree_raw = [0u8; 320];
+        self.rt.download_vram_dma(bar0, bar1, self.scratch_va + scratch::TREE_DESC, &mut tree_raw)?;
+        Ok((tree_raw, dt))
+    }
+
+    /// Verify a `B`-node Bilinear Lattice Draft Tree (`2 <= batch <= 16`, `verify_mode = 2`) in a
+    /// single chained GPU submit: Tree-PLE + Tree-GDN (Sherman-Morrison) + Tree-QSA + Basalt Q2
+    /// verify_head + on-GPU tree accept + Tree-GDN/PLE/QSA/DFlash2 commit!
+    pub fn step_tree_verify(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        pairs_bytes: &[u8],
+        batch: u32,
+        tree_desc_256: &[u8; 256],
+    ) -> Result<(u32, [u32; 16], [u32; 26], u64), ExecError> {
+        let hdr = self.header.ok_or(ExecError::MissingStaticInfo)?;
+        if !self.graph_ready || !self.df_enabled || batch < 2 || batch > 16 {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let byte_len = (batch as usize) * hdr.pair_bytes();
+        if pairs_bytes.len() < byte_len {
+            return Err(ExecError::DmaOutOfMemory);
+        }
+        if self.pos.saturating_add(batch) > self.max_seq_len {
+            return Err(ExecError::DmaOutOfMemory);
+        }
+        self.ensure_slot_kv_writable(bar0, bar1, 0, self.pos, batch, self.active_use_t1)?;
+
+        let pkt = Self::make_scalar_pkt_rope(
+            self.pos,
+            self.inv_temp,
+            self.rng_seed,
+            batch,
+            2, // verify_mode = 2 (Tree-PLE + Tree-GDN + Tree-QSA + Tree-Commit)
+            0,
+            batch,
+            0,
+            self.rope_delta,
+            0,
+        );
+        let mut ops: [(u64, &[u8]); 35] = [(0, &[]); 35];
+        let mut n_ops = 0usize;
+        for i in 0..self.df_ctx_pending_len {
+            ops[n_ops] = (self.df_ctx_pending[i].0, &self.df_ctx_pending[i].1);
+            n_ops += 1;
+        }
+        ops[n_ops] = (self.scratch_va + scratch::B_PAIRS_BF16, &pairs_bytes[..byte_len]);
+        n_ops += 1;
+        ops[n_ops] = (self.scratch_va + scratch::TREE_DESC, tree_desc_256);
+        n_ops += 1;
+        ops[n_ops] = (self.scratch_va + scratch::SCALARS, &pkt);
+        n_ops += 1;
+        self.rt.upload_vram_dma_batch(bar0, bar1, &ops[..n_ops])?;
+        self.df_ctx_pending_len = 0;
+
+        let prefill_s = self.active_prefill_batch();
+        let vc_s = self.active_verify_commit();
+        let dt_total = self.rt.submit_slices_and_wait(
+            bar0,
+            bar1,
+            &[prefill_s, self.verify_head, vc_s],
+            2_000_000_000,
+        )?;
+
+        let mut acc_raw = [0u8; 4];
+        self.rt.download_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_ACCEPT_LEN, &mut acc_raw)?;
+        let accept_len = u32::from_le_bytes(acc_raw).clamp(1, batch);
+
+        let mut raw = [0u8; 64];
+        self.rt.download_vram_dma(bar0, bar1, self.df_va + df::OUT_ARGMAX, &mut raw)?;
+        let mut hidraft_sel = [0u32; 26];
+        if self.pos >= 2048 {
+            let mut hraw = [0u8; 26 * 4];
+            self.rt.download_vram_dma(bar0, bar1, self.df_va + df::HIDRAFT_SEL, &mut hraw)?;
+            for i in 0..26 {
+                hidraft_sel[i] = u32::from_le_bytes(hraw[i * 4..i * 4 + 4].try_into().unwrap());
+            }
+        }
+        let mut target_toks = [0u32; 16];
+        for i in 0..(accept_len as usize) {
+            let raw_tok = u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
+            target_toks[i] = self.sanitize_gpu_tok(raw_tok, "tree_verify");
+        }
+
         self.pos += accept_len;
         self.active_slots[0].pos = self.pos;
         for &tok in &target_toks[..(accept_len as usize).min(16)] {
