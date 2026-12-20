@@ -755,6 +755,8 @@ pub struct PGlGqaVerSplitk {
     pub active_slot_ptr: u64,
     pub slot_kv_stride: u64,
     pub num_splits: u32,
+    pub is_swa: u32,
+    pub swa_window: u32,
     pub attn_scale: f32,
 }
 

@@ -740,11 +740,14 @@ impl GlimmerEngine {
                         },
                         true,
                     )?;
-                    if matches!(kind, BodyKind::Verify16) && is_swa == 0 {
-                        const VER_SPLITS: u32 = 32;
+                    if matches!(kind, BodyKind::Verify16) {
+                        // Q_TILE=8 Shared-KV FlashDecoding Split-K for ALL 52 layers (both 39 SWA-2048 & 13 Global-NoPE!):
+                        // SWA: 16 splits (64 CTAs, 8x less SWA KV traffic, ~0.4ms total across 39 layers!)
+                        // Global: 32 splits (128 CTAs, 8x less QK4V8 DRAM traffic, ~2.2ms total at 64K!)
+                        let ver_splits: u32 = if is_swa != 0 { 16 } else { 32 };
                         self.push_k(
                             GlKernelId::GqaVerSplitk,
-                            [KV_HEADS as u32, max_b.div_ceil(8), VER_SPLITS],
+                            [KV_HEADS as u32, max_b.div_ceil(8), ver_splits],
                             [256, 1, 1],
                             &PGlGqaVerSplitk {
                                 partial_out: sb + scratch::SPLITK_PARTIAL,
@@ -754,7 +757,9 @@ impl GlimmerEngine {
                                 batch_ptr,
                                 active_slot_ptr: sb + scratch::SCALAR_ACTIVE_SLOT,
                                 slot_kv_stride,
-                                num_splits: VER_SPLITS,
+                                num_splits: ver_splits,
+                                is_swa,
+                                swa_window: SWA_WINDOW as u32,
                                 attn_scale: QK_ATTN_SCALE,
                             },
                             true,
@@ -771,7 +776,7 @@ impl GlimmerEngine {
                                 out_data: sb + scratch::ACT_NVFP4_DATA,
                                 out_scales: sb + scratch::ACT_NVFP4_SC,
                                 out_s2: sb + scratch::ACT_NVFP4_S2,
-                                num_splits: VER_SPLITS,
+                                num_splits: ver_splits,
                                 _pad: 0,
                             },
                             true,
@@ -824,7 +829,7 @@ impl GlimmerEngine {
                     )?;
                     self.push_k(
                         GlKernelId::MbVerGqa,
-                        [KV_HEADS as u32, max_b.div_ceil(8), 1],
+                        [KV_HEADS as u32, max_b, 1],
                         [256, 1, 1],
                         &PGlMbVerGqa {
                             attn_out: sb + scratch::ATTN_OUT,
@@ -2257,11 +2262,14 @@ impl GlimmerEngine {
                     &PGlQkNormRopeCache { q_rot_out: sb + scratch::Q_ROT, kv_cache_layer: kv0, qkvg_in: sb + scratch::QKVG_OUT,
                         pos_ptr, batch_ptr: b16, active_slot_ptr: sb + scratch::SCALAR_ACTIVE_SLOT, slot_kv_stride: s_kv,
                         is_swa: 1, swa_window: SWA_WINDOW as u32, rope_inv_step: ROPE_INV_STEP_500K, eps: RMS_NORM_EPS }, true)?;
-                self.push_k(GlKernelId::GqaPrefill, [KV_HEADS as u32, 2, 1], [256, 1, 1],
-                    &PGlGqaPrefill { attn_out: sb + scratch::ATTN_OUT, q_rot: sb + scratch::Q_ROT, kv_cache_layer: kv0,
-                        qkvg_in: sb + scratch::QKVG_OUT, pos_ptr, batch_ptr: b16, active_slot_ptr: sb + scratch::SCALAR_ACTIVE_SLOT,
-                        slot_kv_stride: s_kv, out_data: sb + scratch::ACT_NVFP4_DATA, out_scales: sb + scratch::ACT_NVFP4_SC,
-                        out_s2: sb + scratch::ACT_NVFP4_S2, is_swa: 1, swa_window: SWA_WINDOW as u32, attn_scale: QK_ATTN_SCALE, _pad: 0 }, true)?;
+                self.push_k(GlKernelId::GqaVerSplitk, [KV_HEADS as u32, 2, 16], [256, 1, 1],
+                    &PGlGqaVerSplitk { partial_out: sb + scratch::SPLITK_PARTIAL, q_rot: sb + scratch::Q_ROT, kv_cache_layer: kv0,
+                        pos_ptr, batch_ptr: b16, active_slot_ptr: sb + scratch::SCALAR_ACTIVE_SLOT, slot_kv_stride: s_kv,
+                        num_splits: 16, is_swa: 1, swa_window: SWA_WINDOW as u32, attn_scale: QK_ATTN_SCALE }, true)?;
+                self.push_k(GlKernelId::GqaReduceGate, [Q_HEADS as u32, 16, 1], [128, 1, 1],
+                    &PGlGqaReduceGate { attn_out: sb + scratch::ATTN_OUT, partial_in: sb + scratch::SPLITK_PARTIAL,
+                        qkvg_in: sb + scratch::QKVG_OUT, batch_ptr: b16, out_data: sb + scratch::ACT_NVFP4_DATA,
+                        out_scales: sb + scratch::ACT_NVFP4_SC, out_s2: sb + scratch::ACT_NVFP4_S2, num_splits: 16, _pad: 0 }, true)?;
                 self.end_pdl_slice(s)?
             };
             let p_swiglu = {
