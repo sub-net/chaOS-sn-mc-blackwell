@@ -25,8 +25,8 @@ pub const FLAG_HAS_DFLASH2: u32 = 1 << 0;
 pub const FLAG_HAS_VISION: u32 = 1 << 1;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHGLKERN";
-pub const KERNEL_VERSION: u32 = 2;
-pub const NUM_KERNELS: usize = 50;
+pub const KERNEL_VERSION: u32 = 3;
+pub const NUM_KERNELS: usize = 51;
 
 pub const HIDDEN_SIZE: usize = 6656;
 pub const INTERMEDIATE_SIZE: usize = 19_968;
@@ -341,6 +341,7 @@ pub enum GlKernelId {
     VisW4a16Gemm = 47,
     VisPostOps = 48,
     MbVerGqa = 49,
+    GqaVerSplitk = 50,
 }
 
 impl GlKernelId {
@@ -736,8 +737,25 @@ pub struct PGlGqaReduceGate {
     pub partial_in: u64,
     pub qkvg_in: u64,
     pub batch_ptr: u64,
+    pub out_data: u64,
+    pub out_scales: u64,
+    pub out_s2: u64,
     pub num_splits: u32,
     pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PGlGqaVerSplitk {
+    pub partial_out: u64,
+    pub q_rot: u64,
+    pub kv_cache_layer: u64,
+    pub pos_ptr: u64,
+    pub batch_ptr: u64,
+    pub active_slot_ptr: u64,
+    pub slot_kv_stride: u64,
+    pub num_splits: u32,
+    pub attn_scale: f32,
 }
 
 #[repr(C)]
@@ -1293,5 +1311,7 @@ mod tests {
         assert!(size_of::<PGlDfWindowGqa>() <= 128);
         assert!(size_of::<PGlDfSelectWalk>() <= 128);
         assert!(size_of::<PGlMbVerGqa>() <= 128);
+        assert!(size_of::<PGlGqaReduceGate>() <= 128);
+        assert!(size_of::<PGlGqaVerSplitk>() <= 128);
     }
 }

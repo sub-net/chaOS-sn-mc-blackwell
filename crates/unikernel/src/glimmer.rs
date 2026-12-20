@@ -30,7 +30,8 @@ use inference::glimmer::{
     PGlDfCheckAccept, PGlDfConv2Apply, PGlDfConv2PostAddNorm, PGlDfConv2ProjPre, PGlDfHiddenProjBf16,
     PGlDfInitBlock, PGlDfPairScores, PGlDfQkRopeRing, PGlDfSelectWalk, PGlDfTop16Stage1,
     PGlDfTop16Stage2, PGlDfWindowGqa, PGlEmbedLookupNvfp4, PGlGqaDecodeSplitk, PGlGqaPrefill,
-    PGlGqaReduceGate, PGlKvCopy, PGlLmHeadRescoreNvfp4, PGlLmHeadSample1, PGlLmHeadSample2,
+    PGlGqaReduceGate, PGlGqaVerSplitk, PGlKvCopy, PGlLmHeadRescoreNvfp4, PGlLmHeadSample1,
+    PGlLmHeadSample2,
     PGlLmHeadScreen1Q2, PGlMbGqaDecode, PGlMbLmHeadSample1, PGlMbQkNormRopeCache, PGlMbVerGqa,
     PGlNvfp4Gemm,
     PGlNvfp4Matvec, PGlNvfp4W4a16GemmB16, PGlPostNormAddPreNorm, PGlQ2QuantX, PGlQkNormRopeCache,
@@ -704,6 +705,9 @@ impl GlimmerEngine {
                             partial_in: sb + scratch::SPLITK_PARTIAL,
                             qkvg_in: sb + scratch::QKVG_OUT,
                             batch_ptr,
+                            out_data: 0,
+                            out_scales: 0,
+                            out_s2: 0,
                             num_splits: splits,
                             _pad: 0,
                         },
@@ -711,8 +715,10 @@ impl GlimmerEngine {
                     )?;
                 }
                 BodyKind::Verify16 | BodyKind::Prefill => {
-                    // Native sm_120a BF16 TC GQA-16 FlashAttention + fused sigmoid(Gate):
-                    // 32 CTAs/layer (vs 4,608 CTAs for SplitK+ReduceGate), 16x less KV reads, 0 ReduceGate!
+                    // Native sm_120a TC GQA-16 FlashAttention + fused sigmoid(Gate) + inline NVFP4 quant:
+                    // - Verify16 Global-NoPE: FlashDecoding Split-K (2x16x8 = 256 CTAs saturating 170 SMs!)
+                    //   with native OMMA.SF.16864 FP4 Q@K^T + fused ReduceGate+QuantNvfp4.
+                    // - SWA-2048 & Prefill: single-CTA GqaPrefill (native OMMA.SF.16864 on Global prefill).
                     self.push_k(
                         GlKernelId::QkNormRopeCache,
                         [34, max_b, 1],
@@ -732,29 +738,67 @@ impl GlimmerEngine {
                         },
                         true,
                     )?;
-                    self.push_k(
-                        GlKernelId::GqaPrefill,
-                        [KV_HEADS as u32, max_b, 1],
-                        [256, 1, 1],
-                        &PGlGqaPrefill {
-                            attn_out: sb + scratch::ATTN_OUT,
-                            q_rot: sb + scratch::Q_ROT,
-                            kv_cache_layer: kv_va,
-                            qkvg_in: sb + scratch::QKVG_OUT,
-                            pos_ptr,
-                            batch_ptr,
-                            active_slot_ptr: sb + scratch::SCALAR_ACTIVE_SLOT,
-                            slot_kv_stride,
-                            out_data: sb + scratch::ACT_NVFP4_DATA,
-                            out_scales: sb + scratch::ACT_NVFP4_SC,
-                            out_s2: sb + scratch::ACT_NVFP4_S2,
-                            is_swa,
-                            swa_window: SWA_WINDOW as u32,
-                            attn_scale: QK_ATTN_SCALE,
-                            _pad: 0,
-                        },
-                        true,
-                    )?;
+                    if matches!(kind, BodyKind::Verify16) && is_swa == 0 {
+                        const VER_SPLITS: u32 = 8;
+                        self.push_k(
+                            GlKernelId::GqaVerSplitk,
+                            [KV_HEADS as u32, max_b, VER_SPLITS],
+                            [256, 1, 1],
+                            &PGlGqaVerSplitk {
+                                partial_out: sb + scratch::SPLITK_PARTIAL,
+                                q_rot: sb + scratch::Q_ROT,
+                                kv_cache_layer: kv_va,
+                                pos_ptr,
+                                batch_ptr,
+                                active_slot_ptr: sb + scratch::SCALAR_ACTIVE_SLOT,
+                                slot_kv_stride,
+                                num_splits: VER_SPLITS,
+                                attn_scale: QK_ATTN_SCALE,
+                            },
+                            true,
+                        )?;
+                        self.push_k(
+                            GlKernelId::GqaReduceGate,
+                            [Q_HEADS as u32, max_b, 1],
+                            [128, 1, 1],
+                            &PGlGqaReduceGate {
+                                attn_out: sb + scratch::ATTN_OUT,
+                                partial_in: sb + scratch::SPLITK_PARTIAL,
+                                qkvg_in: sb + scratch::QKVG_OUT,
+                                batch_ptr,
+                                out_data: sb + scratch::ACT_NVFP4_DATA,
+                                out_scales: sb + scratch::ACT_NVFP4_SC,
+                                out_s2: sb + scratch::ACT_NVFP4_S2,
+                                num_splits: VER_SPLITS,
+                                _pad: 0,
+                            },
+                            true,
+                        )?;
+                    } else {
+                        self.push_k(
+                            GlKernelId::GqaPrefill,
+                            [KV_HEADS as u32, max_b, 1],
+                            [256, 1, 1],
+                            &PGlGqaPrefill {
+                                attn_out: sb + scratch::ATTN_OUT,
+                                q_rot: sb + scratch::Q_ROT,
+                                kv_cache_layer: kv_va,
+                                qkvg_in: sb + scratch::QKVG_OUT,
+                                pos_ptr,
+                                batch_ptr,
+                                active_slot_ptr: sb + scratch::SCALAR_ACTIVE_SLOT,
+                                slot_kv_stride,
+                                out_data: sb + scratch::ACT_NVFP4_DATA,
+                                out_scales: sb + scratch::ACT_NVFP4_SC,
+                                out_s2: sb + scratch::ACT_NVFP4_S2,
+                                is_swa,
+                                swa_window: SWA_WINDOW as u32,
+                                attn_scale: QK_ATTN_SCALE,
+                                _pad: 0,
+                            },
+                            true,
+                        )?;
+                    }
                 }
                 BodyKind::MbVerify16 => {
                     self.push_k(

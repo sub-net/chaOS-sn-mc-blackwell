@@ -316,6 +316,7 @@ GLIMMER_KERNEL_NAMES = [
     "k_gl_vis_w4a16_gemm",
     "k_gl_vis_post_ops",
     "k_gl_mb_ver_gqa",
+    "k_gl_gqa_ver_splitk",
 ]
 
 KERNEL_NAMES = QWEN4_KERNEL_NAMES
@@ -335,7 +336,7 @@ TARGETS = {
     },
     "glimmer": {
         "magic": b"CHGLKERN",
-        "version": 2,
+        "version": 3,
         "kernels": GLIMMER_KERNEL_NAMES,
         "cubin": "glimmer.cubin",
     },
