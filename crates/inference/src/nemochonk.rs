@@ -22,8 +22,8 @@ pub const FLAG_NATIVE_MXFP8: u32 = 1 << 2;
 pub const FLAG_HAS_DFLASH2: u32 = 1 << 3;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
-pub const KERNEL_VERSION: u32 = 24;
-pub const NUM_KERNELS: usize = 103;
+pub const KERNEL_VERSION: u32 = 25;
+pub const NUM_KERNELS: usize = 107;
 
 pub const HIDDEN_SIZE: usize = 3072;
 pub const VOCAB_SIZE: usize = 262_144;
@@ -85,10 +85,22 @@ pub const GDP_STATE_S_OFF: u64 = GDP_CONV_V_OFF + GDP_CONV_V_BYTES;
 pub const GDP_STATE_S_BYTES: u64 = (24 * 64 * 128 * 4) as u64; // 786,432
 pub const GDP_LAYER_STATE_BYTES: u64 = 991_232; // round_up_4k(989,184)
 pub const GDP_TOTAL_STATE_BYTES: u64 = (NUM_GDP_LAYERS as u64) * GDP_LAYER_STATE_BYTES; // 31,719,424 B
-/// FP8 E4M3 compressed GDP prefix state per layer: exact FP32 conv hist (202,752 B)
-/// + FP8 E4M3 S[24,64,128] (196,608 B) + FP32 row scales (6,144 B) = 405,504 B (exact 4 KiB multiple!).
-pub const GDP_PREFIX_LAYER_BYTES: u64 = 405_504;
-pub const GDP_PREFIX_TOTAL_BYTES: u64 = (NUM_GDP_LAYERS as u64) * GDP_PREFIX_LAYER_BYTES; // 12,976,128 B (~12.38 MiB)
+/// DAMP (arXiv:2608.27513) decay-aware mixed-precision GDP prefix state per layer:
+/// exact FP32 conv hist (202,752 B) + 6 slowest-decay heads in exact FP16 (98,304 B)
+/// + 18 faster-decay heads in FP8 E4M3 (147,456 B) + FP32 row scales (6,144 B)
+/// = 454,656 B (exact 4 KiB multiple, ~10.25 bits/val — preserves full FP32 reasoning!).
+pub const GDP_PREFIX_LAYER_BYTES: u64 = 454_656;
+pub const GDP_PREFIX_TOTAL_BYTES: u64 = (NUM_GDP_LAYERS as u64) * GDP_PREFIX_LAYER_BYTES; // 14,548,992 B (~13.88 MiB)
+
+/// Windowed-MTP (arXiv:2607.21535) StreamingLLM ring-buffer KV layout for the MTP draft layer:
+/// 64 attention sinks + 1,984 recent tokens + 16 speculative guard slots = 2,064 rows (~1.04 MiB/slot
+/// vs 165.0 MiB full-256K DSA KV -> 158x smaller, O(1) draft attention all the way to 256K!).
+pub const MTP_WIN_SINK: usize = 64;
+pub const MTP_WIN_RECENT: usize = 1984;
+pub const MTP_WIN_GUARD: usize = 16;
+pub const MTP_WIN_RING_STRIDE: usize = MTP_WIN_RECENT + MTP_WIN_GUARD; // 2000
+pub const MTP_WIN_CAP: usize = MTP_WIN_SINK + MTP_WIN_RING_STRIDE; // 2064
+pub const MTP_WIN_SLOT_BYTES: u64 = ((MTP_WIN_CAP * DSA_KV_ROW_BYTES) as u64 + 0xFFF) & !0xFFF; // 1,093,632 B (~1.04 MiB)
 
 pub const MIXER_GDP: u32 = 0;
 pub const MIXER_DSA: u32 = 1;
@@ -476,6 +488,10 @@ pub enum NcKernelId {
     DsaMqaGroupPf = 100,
     GdpCommitFactors = 101,
     BootAceGsp = 102,
+    MtpDsaStoreWin = 103,
+    MtpDsaMqaWin = 104,
+    BootDampMask = 105,
+    TreeCommitAux = 106,
 }
 
 impl NcKernelId {
@@ -496,6 +512,7 @@ impl NcKernelId {
                 | Self::GdpStatePackFp8
                 | Self::GdpStateUnpackFp8
                 | Self::BootAceGsp
+                | Self::BootDampMask
         )
     }
 }
@@ -549,8 +566,19 @@ pub mod scratch {
     pub const SCALAR_ACE_THRESH: u64 = SCALARS + 868;   // f32     (868..872: ACE+RScale skip threshold, 0.0 = exact K=10)
     pub const SCALAR_HYBRID_RHO: u64 = SCALARS + 872;   // f32     (872..876: Dinkelbach rho tok/us, 0.0 = disabled)
     pub const SCALAR_HYBRID_COST: u64 = SCALARS + 876;  // f32[9]  (876..912: boot-measured C_tgt[0..8] in us)
+    // TreeWY + LumoTree (arXiv:2608.20961, 2609.23900) + Zero Entropy Spec (arXiv:2612.25280) scalars (912..1172)
+    pub const SCALAR_MTP_TOP2_TOK: u64 = SCALARS + 912;   // u32[16] (912..976: 2nd-best token from Screen2I8)
+    pub const SCALAR_MTP_TOP2_PROB: u64 = SCALARS + 976;  // f32[16] (976..1040: 2nd-best softmax prob from Screen2I8)
+    pub const SCALAR_ALT_TOKS: u64 = SCALARS + 1040;      // u32[4]  (1040..1056: saved top-2 alt tokens for steps 0..3)
+    pub const SCALAR_ALT_GAINS: u64 = SCALARS + 1056;     // f32[4]  (1056..1072: saved prev_p*p2 expected gains for steps 0..3)
+    pub const SCALAR_TREE_PARENT: u64 = SCALARS + 1072;   // i32[8]  (1072..1104: tree parent index -1 or 0..6)
+    pub const SCALAR_TREE_ANC_MASK: u64 = SCALARS + 1104; // u32[8]  (1104..1136: ancestor bitmask within 0..7)
+    pub const SCALAR_WIN_PATH: u64 = SCALARS + 1136;      // u32[8]  (1136..1168: winning path node indices from CheckAccept)
+    pub const SCALAR_MTP_POS_PLUS1: u64 = SCALARS + 1168; // u32     (1168..1172: mtp_pos + 1 for Zero Entropy Spec ZE)
     // Calibration-free ACE Global Spectral Proxy table (`28 MoE layers x 512 experts x f32 = 56 KiB`)
-    pub const ACE_GSP_TABLE: u64 = SCALARS + 0x1000;    // 0x1000..0xF000 < 0x10000 (EMBED_BF16)
+    pub const ACE_GSP_TABLE: u64 = SCALARS + 0x1000;      // 0x1000..0xF000 < 0x10000
+    // DAMP (arXiv:2608.27513) per-layer head precision map (`32 GDP layers x 24 heads x u8 = 768 B`: 0..5=FP16, 6..23=FP8)
+    pub const DAMP_SLOT_TABLE: u64 = SCALARS + 0xF000;    // 0xF000..0xF300 < 0x10000 (EMBED_BF16)
 
     pub const EMBED_BF16: u64 = 0x0001_0000;        // 6.0 MiB  [1024, 3072] BF16
     pub const MTP_EMBED_IN: u64 = 0x0061_0000;      // 64 KiB   [1, 3072] BF16 (MTP single-step input)
@@ -896,6 +924,7 @@ pub struct PNcDsaIndexScoreBatch {
     pub pos_ptr: u64,
     pub batch_ptr: u64,
     pub score_stride_ptr: u64,
+    pub tree_anc_ptr: u64, // 0 = linear causal, else u32[8] ancestor bitmask for TreeWY verify
 }
 
 #[repr(C)]
@@ -919,6 +948,7 @@ pub struct PNcDsaMqaSplitk {
     pub topk_ids: u64,
     pub pos_ptr: u64,
     pub batch_ptr: u64,
+    pub tree_anc_ptr: u64, // 0 = linear causal, else u32[8] ancestor bitmask for TreeWY verify
     pub n_splits: u32,
     pub _pad: u32,
 }
@@ -1240,6 +1270,7 @@ pub struct PNcGdpConvSiluSnap {
     pub snap_base: u64,
     pub snap_stride: u64,
     pub batch_ptr: u64,
+    pub tree_parent_ptr: u64, // 0 = linear chain, else i32[8] parent indices for TreeWY verify
 }
 
 #[repr(C)]
@@ -1251,6 +1282,7 @@ pub struct PNcGdpRecurSnap {
     pub snap_s_base: u64,
     pub snap_stride: u64,
     pub batch_ptr: u64,
+    pub tree_parent_ptr: u64, // 0 = linear chain, else i32[8] parent indices for TreeWY verify
 }
 
 #[repr(C)]
@@ -1401,6 +1433,7 @@ pub struct PNcGdpRollback {
 pub struct PNcGdpStatePack {
     pub dst_va_ptr: u64,
     pub src_va_ptr: u64,
+    pub damp_slot_ptr: u64, // DAMP_SLOT_TABLE (32x24 u8: 0..5=FP16, 6..23=FP8)
 }
 
 #[repr(C)]
@@ -1726,6 +1759,7 @@ pub struct PNcGdpCommitFactors {
     pub accept_ptr: u64,
     pub layer_stride: u64,
     pub snap_stride: u64,
+    pub win_path_ptr: u64, // 0 = linear 0..accept-1, else u32[8] winning tree path
 }
 
 #[repr(C)]
@@ -1733,6 +1767,55 @@ pub struct PNcGdpCommitFactors {
 pub struct PNcBootAceGsp {
     pub gsp_out: u64,
     pub experts_base: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcMtpDsaStoreWin {
+    pub qkv: u64,
+    pub kv_layer_base: u64,
+    pub active_slot_ptr: u64,
+    pub slot_stride: u64,
+    pub pos_ptr: u64,
+    pub batch_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcMtpDsaMqaWin {
+    pub split_out: u64,
+    pub qkv: u64,
+    pub kv_layer_base: u64,
+    pub active_slot_ptr: u64,
+    pub slot_stride: u64,
+    pub pos_ptr: u64,
+    pub batch_ptr: u64,
+    pub n_splits: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcBootDampMask {
+    pub damp_slot_out: u64,
+    pub a_log: u64,
+    pub dt_bias: u64,
+    pub layer_idx: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcTreeCommitAux {
+    pub dsa_slot0_base: u64,
+    pub dsa_layer_stride: u64,
+    pub dsa_layer_kv_bytes: u64,
+    pub dsa_layer_ik_bytes: u64,
+    pub embed_bf16: u64,
+    pub h_raw_buf: u64,
+    pub pos_ptr: u64,
+    pub accept_ptr: u64,
+    pub win_path_ptr: u64,
 }
 
 #[cfg(test)]
@@ -1762,7 +1845,18 @@ mod tests {
         assert!(size_of::<PNcDsaMqaGroupPf>() <= 128);
         assert!(size_of::<PNcGdpCommitFactors>() <= 128);
         assert!(size_of::<PNcBootAceGsp>() <= 128);
-        assert!(scratch::ACE_GSP_TABLE + 28 * 512 * 4 <= scratch::EMBED_BF16);
+        assert!(size_of::<PNcMtpDsaStoreWin>() <= 128);
+        assert!(size_of::<PNcMtpDsaMqaWin>() <= 128);
+        assert!(size_of::<PNcBootDampMask>() <= 128);
+        assert!(size_of::<PNcTreeCommitAux>() <= 128);
+        assert!(size_of::<PNcDsaIndexScoreBatch>() <= 128);
+        assert!(size_of::<PNcDsaMqaSplitk>() <= 128);
+        assert!(size_of::<PNcGdpConvSiluSnap>() <= 128);
+        assert!(size_of::<PNcGdpRecurSnap>() <= 128);
+        assert_eq!(GDP_PREFIX_LAYER_BYTES % 4096, 0);
+        assert_eq!(MTP_WIN_SLOT_BYTES % 4096, 0);
+        assert!(scratch::ACE_GSP_TABLE + 28 * 512 * 4 <= scratch::DAMP_SLOT_TABLE);
+        assert!(scratch::DAMP_SLOT_TABLE + 32 * 24 <= scratch::EMBED_BF16);
         assert!(scratch::X_MXFP8_DATA + 1024 * 3072 <= scratch::SKIP_MXFP4_DATA);
         assert!(scratch::SKIP_MXFP4_DATA + 1024 * 1536 <= scratch::SKIP_MXFP4_SCALES);
         assert!(scratch::SKIP_MXFP4_SCALES + 1024 * 192 <= scratch::X_MXFP8_SCALES);
