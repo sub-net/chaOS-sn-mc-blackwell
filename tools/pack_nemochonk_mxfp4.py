@@ -579,6 +579,7 @@ def upgrade_v2_with_dflash2(base_path: Path, df_dir: Path, out_path: Path) -> No
 
             reg_a = RegionWriter(out_f, HEADER_PAD_SIZE)
             reg_a.cursor = vram_total_bytes
+            out_f.seek(HEADER_PAD_SIZE + vram_total_bytes)
             hdr_df = pack_dflash2(df_dir, reg_a)
             new_vram_total = reg_a.finish_aligned()
 
