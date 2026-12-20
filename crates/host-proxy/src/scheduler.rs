@@ -1534,16 +1534,17 @@ impl Scheduler {
             }
         }
 
-        // NemoChonk multi-slot depth-4 MTP speculative decoding (`L == 2`, slots 0..1:
-        // live silicon Pareto sweet spot — +30% per-stream at B=2, while B=3..8 use mb3..mb8!).
+        // NemoChonk multi-slot depth-4 MTP speculative decoding (`2 <= L <= 4`, slots 0..3):
+        // Windowed-MTP (v0.34.0) unlocked 4 dedicated MTP KV slots (1.04 MiB/slot) so c=2..4
+        // verify 4*L <= 16 tokens in ONE 52 GiB weight read, while c=5..8 use non-spec mb5..mb8!
         let can_mb_nc_spec = self.model.engine_kind() == inference::ipc::EngineKind::NemoChonk
-            && selected.len() == 2
+            && (2..=4).contains(&selected.len())
             && selected.iter().all(|&idx| {
                 let aj = &self.active[idx];
                 let rem = aj.job.max_tokens.saturating_sub(aj.comp_tokens) as usize;
                 let cur_len = aj.job.prompt_tokens.len() + (aj.comp_tokens as usize);
                 let head = aj.slot_max_seq.saturating_sub(cur_len + 1);
-                aj.slot_id < 2 && rem >= 4 && head >= 4
+                aj.slot_id < 4 && rem >= 4 && head >= 4
             });
         if can_mb_nc_spec {
             if let Ok((lane_results, dt_ns)) = self.client.step_nc_mb_spec4(&lanes) {

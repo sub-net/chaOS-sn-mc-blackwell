@@ -5812,12 +5812,17 @@ impl NemoChonkEngine {
             .upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)
     }
 
-    fn write_mb_greedy_head_scalars(
+    /// Zero Entropy Spec (arXiv:2612.25280) multi-slot draft head scalars:
+    /// aligns each lane's draft step `d` (`0..2`) to the exact `(pos + d, inv_temp, rng_seed)`
+    /// used by `write_mb_ver_scalars` during target verification (greedy when `inv_temp == 0`).
+    fn write_mb_draft_head_scalars(
         &mut self,
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
-        n_lanes: u32,
+        lane_slots: &[u32],
+        draft_step: u32,
     ) -> Result<(), ExecError> {
+        let n_lanes = lane_slots.len() as u32;
         let mut pkt = [0u8; (scratch::SCALAR_SLOT_SEED as usize) + 16 * 8];
         pkt[scratch::SCALAR_BATCH as usize..scratch::SCALAR_BATCH as usize + 4]
             .copy_from_slice(&n_lanes.to_le_bytes());
@@ -5825,6 +5830,18 @@ impl NemoChonkEngine {
             .copy_from_slice(&n_lanes.to_le_bytes());
         pkt[scratch::SCALAR_SCORE_STRIDE as usize..scratch::SCALAR_SCORE_STRIDE as usize + 4]
             .copy_from_slice(&self.max_seq_len.to_le_bytes());
+        let pos_base = scratch::SCALAR_SLOT_POS as usize;
+        let inv_base = scratch::SCALAR_SLOT_INV_TEMP as usize;
+        let seed_base = scratch::SCALAR_SLOT_SEED as usize;
+        for (li, &sid) in lane_slots.iter().enumerate() {
+            let st = self.active_slots[sid as usize];
+            pkt[pos_base + li * 4..pos_base + li * 4 + 4]
+                .copy_from_slice(&st.pos.saturating_add(draft_step).to_le_bytes());
+            pkt[inv_base + li * 4..inv_base + li * 4 + 4]
+                .copy_from_slice(&st.inv_temp.to_le_bytes());
+            pkt[seed_base + li * 8..seed_base + li * 8 + 8]
+                .copy_from_slice(&st.rng_seed.to_le_bytes());
+        }
         self.rt
             .upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)
     }
@@ -6433,13 +6450,13 @@ impl NemoChonkEngine {
                     ],
                 )?;
             }
-            // Sample all L draft tokens in ONE shared lm_head_sample_mb pass!
+            // Sample all L draft tokens in ONE shared lm_head_sample_mb pass with ZE bit alignment!
             self.rt.copy_vram_dma_batch(
                 bar0,
                 bar1,
                 &[(s + scratch::X_BUF, x_mb_base, (l_cnt as u64) * MTP_H_BYTES)],
             )?;
-            self.write_mb_greedy_head_scalars(bar0, bar1, l_cnt as u32)?;
+            self.write_mb_draft_head_scalars(bar0, bar1, lane_slots, d as u32)?;
             total_ns = total_ns.saturating_add(self.rt.submit_slices_and_wait(
                 bar0,
                 bar1,
