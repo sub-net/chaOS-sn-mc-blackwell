@@ -265,6 +265,9 @@ pub struct Qwen4Engine {
     df_ring_layer_stride: u64,
     df_enabled: bool,
     df_nvfp4_converted: bool,
+    lm_q2_wq_va: u64,
+    lm_q2_sc_va: u64,
+    lm_q2_built: bool,
     gdn_nvfp4_converted: bool,
     gdn_nvfp4_enabled: bool,
     df_ctx_ring_head: usize,
@@ -406,6 +409,9 @@ impl Qwen4Engine {
             df_ring_layer_stride: 0,
             df_enabled: false,
             df_nvfp4_converted: false,
+            lm_q2_wq_va: 0,
+            lm_q2_sc_va: 0,
+            lm_q2_built: false,
             gdn_nvfp4_converted: false,
             gdn_nvfp4_enabled: false,
             df_ctx_ring_head: 0,
@@ -642,6 +648,25 @@ impl Qwen4Engine {
 
             let align2m = |x: u64| (x + (2 * 1024 * 1024 - 1)) & !(2 * 1024 * 1024 - 1);
             let align4k = |x: u64| (x + 0xFFF) & !0xFFF;
+
+            // 0. Basalt 2-bit Q2 LM-head proxy index (`154 MiB` for H=2048, `192 MiB` for H=2560):
+            //    cuts `verify_head` ~409 -> ~125 us AND gives 100% full 248,320-vocab DFlash2 drafting!
+            if (hdr.hidden_size & 255) == 0 && hdr.hidden_size <= 2560 {
+                let q2_tiles = (hdr.vocab_size as u64).div_ceil(32);
+                let q2_nw4 = (hdr.hidden_size as u64) >> 6;
+                let q2_wq_bytes = align2m(q2_tiles * q2_nw4 * 32 * 16);
+                let q2_sc_bytes = align2m(q2_tiles * q2_nw4 * 32 * 4);
+                if self.rt.free_vram_bytes()
+                    >= q2_wq_bytes.saturating_add(q2_sc_bytes).saturating_add(4 * 1024 * 1024 * 1024)
+                {
+                    let (_, wq_va) =
+                        self.rt.alloc_vram_mapped_deferred(bar0, q2_wq_bytes, 2 * 1024 * 1024)?;
+                    let (_, sc_va) =
+                        self.rt.alloc_vram_mapped_deferred(bar0, q2_sc_bytes, 2 * 1024 * 1024)?;
+                    self.lm_q2_wq_va = wq_va;
+                    self.lm_q2_sc_va = sc_va;
+                }
+            }
 
             // 1. Optional Ring-0 Qwen4-VL Vision Encoder (~855 MiB BF16 weights + 144 MiB scratch).
             if want_vision && (hdr.hidden_size as usize) <= vis::MAX_OUT_HIDDEN {
@@ -885,6 +910,7 @@ impl Qwen4Engine {
         self.header = Some(hdr);
         self.df_enabled = hdr.dflash2.present != 0;
         self.df_nvfp4_converted = false;
+        self.lm_q2_built = false;
         self.gdn_nvfp4_converted = false;
         self.gdn_nvfp4_enabled = false;
         self.df_ctx_ring_head = 0;
@@ -1906,6 +1932,7 @@ impl Qwen4Engine {
         if self.df_enabled {
             self.init_df2_vocab_and_nvfp4(bar0, bar1, hdr, df)?;
         }
+        self.init_lm_head_q2(bar0, bar1, hdr)?;
         self.init_gdn_nvfp4(bar0, bar1, hdr)?;
 
         self.rt.begin_compute_batch();

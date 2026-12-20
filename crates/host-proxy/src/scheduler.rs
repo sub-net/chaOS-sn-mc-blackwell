@@ -551,7 +551,11 @@ impl Scheduler {
         }
         let spec_draft_len = model.spec_draft_len();
         let has_ple = model.has_ple();
-        let adaptive_df2 = use_dflash2;
+        let adaptive_df2 = use_dflash2
+            && match std::env::var("CHAOS_ADAPTIVE_DF2") {
+                Ok(v) => v != "0" && !v.eq_ignore_ascii_case("false"),
+                Err(_) => false,
+            };
         let host_draft_enabled = std::env::var("CHAOS_HOST_DRAFT")
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
             .unwrap_or(true);

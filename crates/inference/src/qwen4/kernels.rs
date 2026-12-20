@@ -8,7 +8,10 @@ use crate::ipc::MAX_BATCH_SLOTS;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHQ4KERN";
 pub const KERNEL_VERSION: u32 = 1;
-pub const NUM_KERNELS: usize = 124;
+pub const NUM_KERNELS: usize = 128;
+
+/// Basalt 2-bit Q2 LM-head screening grid (`6 * 170` SMs on RTX 5090 -> 6 CTAs/SM).
+pub const Q4_LM_HEAD_GRID: u32 = 1020;
 
 /// DFlash2 draft-vocabulary head mapping (`64 chunks x 657 cols = 42,048` rows).
 pub const DF2_DRAFT_VOCAB_N: usize = 42_048;
@@ -146,6 +149,10 @@ pub enum KernelId {
     QsaHiDraftScore = 121,
     HiDraftTopk24 = 122,
     DfHiDraftXfer = 123,
+    Q4QuantI8ToQ2 = 124,
+    Q4Q2QuantX = 125,
+    Q4LmHeadScreen1Q2 = 126,
+    Q4LmHeadRescoreI8 = 127,
 }
 
 impl KernelId {
@@ -244,6 +251,9 @@ impl KernelId {
                 | Self::BGdnOutProjNvfp4Hc
                 | Self::PfNvfp4Gemm
                 | Self::PGdnChunk64RecurV48
+                | Self::Q4Q2QuantX
+                | Self::Q4LmHeadScreen1Q2
+                | Self::Q4LmHeadRescoreI8
         )
     }
 }
@@ -426,6 +436,13 @@ pub mod df {
     pub const GDN_SAVE_CONV_IN: u64 = 0x00F0_0000; // 68 MiB   [<=54, 32, <=10240] F32
     pub const GDN_SAVE_QKV: u64 = 0x0530_0000;     // 68 MiB   [<=54, 32, <=10240] F32
     pub const LOGITS_B8: u64 = 0x0970_0000;        // 32 MiB   [32, 248320] F32
+    // Basalt Q2 LM-head scratch aliased inside `LOGITS_B8` (never live concurrently with dense logits or MLP UP).
+    pub const Q2_XI: u64 = LOGITS_B8 + 0x0000_0000;        // 64 KiB  [<=80, 16, 8] S32
+    pub const Q2_XD: u64 = LOGITS_B8 + 0x0001_0000;        // 16 KiB  [<=80, 16] F32
+    pub const Q2_XS: u64 = LOGITS_B8 + 0x0001_4000;        // 16 KiB  [<=80, 16] F32
+    pub const Q2_BAD: u64 = LOGITS_B8 + 0x0001_8000;       // 4 KiB   [16] U32
+    pub const Q2_CAND_VALS: u64 = LOGITS_B8 + 0x0002_0000; // 256 KiB [16, 1020, 2] F32
+    pub const Q2_CAND_IDS: u64 = LOGITS_B8 + 0x0006_0000;  // 256 KiB [16, 1020, 2] U32
     pub const DRAFT_ROW_IDS: u64 = 0x0B70_0000;    // 256 KiB  [42048] U32 (40960 base + 64 spec + 1024 ctx ring)
     pub const PAIR_DOTS: u64 = 0x0B74_0000;        // 16 KiB   [7, 16, 16] F32
     pub const ANCHOR_BF16: u64 = 0x0B75_0000;      // 64 KiB   [8, <=2560] BF16 (up to 8 anchors for MB-DF2)
@@ -2071,4 +2088,71 @@ pub struct HiDraftXferDesc {
 #[derive(Clone, Copy)]
 pub struct PDfHiDraftXfer {
     pub desc: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PQ4QuantI8ToQ2 {
+    pub wq_out: u64,
+    pub sc_out: u64,
+    pub w_i8: u64,
+    pub vocab_size: u32,
+    pub hidden_size: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PQ4Q2QuantX {
+    pub q2_xi: u64,
+    pub q2_xd: u64,
+    pub q2_xs: u64,
+    pub q2_bad: u64,
+    pub x_f32: u64,
+    pub batch_ptr: u64,
+    pub fixed_cnt: u32,
+    pub hidden_size: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PQ4LmHeadScreen1Q2 {
+    pub cand_vals: u64,
+    pub cand_ids: u64,
+    pub q2_xi: u64,
+    pub q2_xd: u64,
+    pub q2_xs: u64,
+    pub wq: u64,
+    pub sc: u64,
+    pub batch_ptr: u64,
+    pub inv_temp_ptr: u64,
+    pub seed_ptr: u64,
+    pub pos_ptr: u64,
+    pub fixed_cnt: u32,
+    pub mode: u32,
+    pub vocab_size: u32,
+    pub hidden_size: u32,
+    pub num_tiles: u32,
+    pub grid_x: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PQ4LmHeadRescoreI8 {
+    pub out_a: u64,
+    pub out_b: u64,
+    pub out_argmax: u64,
+    pub cand_vals: u64,
+    pub cand_ids: u64,
+    pub x_i8: u64,
+    pub x_sc: u64,
+    pub w_i8: u64,
+    pub q2_bad: u64,
+    pub batch_ptr: u64,
+    pub inv_temp_ptr: u64,
+    pub seed_ptr: u64,
+    pub pos_ptr: u64,
+    pub flags_grid: u32,
+    pub vocab_size: u32,
+    pub hidden_size: u32,
+    pub _pad: u32,
 }

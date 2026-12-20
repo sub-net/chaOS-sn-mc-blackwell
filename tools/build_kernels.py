@@ -151,6 +151,10 @@ QWEN4_KERNEL_NAMES = [
     "k_qsa_hidraft_score",
     "k_hidraft_topk24",
     "k_df_hidraft_xfer",
+    "k_q4_quant_i8_to_q2",
+    "k_q4_q2_quant_x",
+    "k_q4_lm_head_screen1_q2",
+    "k_q4_lm_head_rescore_i8",
 ]
 
 # Canonical NemoChonk kernel order — MUST match `NcKernelId` in `crates/inference/src/nemochonk.rs`.
