@@ -7055,7 +7055,7 @@ static constexpr uint32_t NC_Q2_NB = (uint32_t)(NC_WIDTH / 32);    // 96 groups 
 static constexpr uint32_t NC_Q2_NW4 = (uint32_t)(NC_WIDTH / 64);   // 48 uint4s (2 groups/uint4)
 static constexpr uint32_t NC_Q2_TILES = (uint32_t)(NC_VOCAB / 32); // 8192 tiles of 32 rows
 static constexpr uint32_t NC_Q2_CAND_PER_CTA = 4u;                 // 752 * 4 = 3008 candidates
-static constexpr uint32_t NC_Q2_RESCORE_MAX = 128u;
+static constexpr uint32_t NC_Q2_RESCORE_MAX = 64u;
 
 __device__ __forceinline__ uint32_t nc_div48_small(uint32_t x) {
     return ((x >> 4) * 171u) >> 9; // exact for 0 <= x <= 8191
@@ -7703,19 +7703,24 @@ extern "C" __global__ void __launch_bounds__(512, 1) k_nc_lm_head_screen2_i8(
     const uint32_t pos = (sample_cnt == 1u) ? (pos_ptr[0] + row_tok) : pos_ptr[s_idx];
     const float4* sx4 = reinterpret_cast<const float4*>(s_x);
 
+    const uint64_t evict_pol = nc_l2_evict_first_policy();
     float best_v = -1.0e30f;
     uint32_t best_id = 0u;
     for (uint32_t c = warp; c < n_rescore; c += 16u) {
         const uint32_t row = sm_list[c];
         const uint4* w_row = reinterpret_cast<const uint4*>(lm_head_i8 + (size_t)row * NC_WIDTH);
         float acc = 0.0f;
+        uint4 w_cur = nc_ld_v4_evict(w_row + lane, evict_pol);
 #pragma unroll
         for (uint32_t it = 0u; it < 6u; ++it) {
-            const uint32_t i = it * 32u + lane;
-            const uint4 wv = w_row[i];
-            const float4* xp = sx4 + i * 4u;
-            acc += nc_dot4_s8(wv.x, xp[0]) + nc_dot4_s8(wv.y, xp[1])
-                 + nc_dot4_s8(wv.z, xp[2]) + nc_dot4_s8(wv.w, xp[3]);
+            uint4 w_nxt;
+            if (it + 1u < 6u) {
+                w_nxt = nc_ld_v4_evict(w_row + (it + 1u) * 32u + lane, evict_pol);
+            }
+            const float4* xp = sx4 + (it * 32u + lane) * 4u;
+            acc += nc_dot4_s8(w_cur.x, xp[0]) + nc_dot4_s8(w_cur.y, xp[1])
+                 + nc_dot4_s8(w_cur.z, xp[2]) + nc_dot4_s8(w_cur.w, xp[3]);
+            w_cur = w_nxt;
         }
         acc = nc_warp_sum(acc) * __ldg(lm_head_scales + row);
         if (lane == 0u) {
@@ -9142,20 +9147,19 @@ extern "C" __global__ void __launch_bounds__(256, 4) k_nc_wide_write_read_norm(
     const float* __restrict__ norm_w1,
     const uint32_t* __restrict__ batch_ptr,
     uint32_t mode,
-    uint32_t _pad,
+    uint32_t q0_sc_off,
     uint8_t* __restrict__ out_q0_data,
-    uint8_t* __restrict__ out_q0_scales,
-    uint8_t* __restrict__ out_q1_data,
-    uint8_t* __restrict__ out_q1_scales
+    uint8_t* __restrict__ out_q1_data
 ) {
     nc_pdl_wait();
-    (void)_pad;
     const uint32_t r = blockIdx.x;
     if (r >= *batch_ptr) return;
     __shared__ float s_sum0[8];
     __shared__ float s_sum1[8];
     const uint32_t t = threadIdx.x;
     const uint32_t lane = t & 31u;
+    uint8_t* __restrict__ out_q0_scales = (out_q0_data != nullptr) ? (out_q0_data + q0_sc_off) : nullptr;
+    uint8_t* __restrict__ out_q1_scales = (out_q1_data != nullptr) ? (out_q1_data + 0x00180000u) : nullptr;
 
     const float ret0 = 1.0f - 0.1f * nc_sigmoid(-retention_logit[0]);
     const float ret1 = 1.0f - 0.1f * nc_sigmoid(-retention_logit[1]);

@@ -547,7 +547,10 @@ pub mod scratch {
     pub const ROUTED_BUF: u64 = 0x04E2_0000;        // 12.0 MiB [1024, 3072] FP32
 
     // Quantized activation buffers for MXFP8 & NVFP4/MXFP4 Tensor Core GEMMs (`B <= 1024`)
-    pub const X_MXFP8_DATA: u64 = 0x05A2_0000;      // 12.0 MiB [1024, 12288] FP8 E4M3
+    pub const X_MXFP8_DATA: u64 = 0x05A2_0000;      // 9.875 MiB [1024, 3072] FP8 E4M3 (DSA uses 3.0 MiB)
+    // Dedicated SKIP_BUF NVFP4 buffer (alias upper 1.75 MiB of X_MXFP8_DATA, dead during all mixers & FFN!)
+    pub const SKIP_MXFP4_DATA: u64 = 0x0640_0000;   // 1.5 MiB  [1024, 3072/2] E2M1
+    pub const SKIP_MXFP4_SCALES: u64 = 0x0658_0000; // 256 KiB  [1024, 3072/16] UE4M3 (ends 0x065C_0000 < 0x0662_0000)
     pub const X_MXFP8_SCALES: u64 = 0x0662_0000;    // 384 KiB  [1024, 384] UE8M0
     pub const X_MXFP4_DATA: u64 = 0x0668_0000;      // 8.0 MiB  [1024, 16384/2] E2M1
     pub const X_MXFP4_SCALES: u64 = 0x06E8_0000;    // 1.0 MiB  [1024, 16384/16] UE4M3/UE8M0
@@ -1645,11 +1648,9 @@ pub struct PNcWideWriteReadNorm {
     pub norm_w1: u64,       // mode=1 only
     pub batch_ptr: u64,
     pub mode: u32,          // 0=single, 1=dual, 2=single+raw
-    pub _pad: u32,
+    pub q0_sc_off: u32,     // byte delta from out_q0_data to out_q0_scales (0x0080_0000)
     pub out_q0_data: u64,   // 0 to skip inline NVFP4 quant of out_x0
-    pub out_q0_scales: u64,
-    pub out_q1_data: u64,   // mode=1 only, 0 to skip inline NVFP4 quant of out_x1
-    pub out_q1_scales: u64,
+    pub out_q1_data: u64,   // mode=1 only, 0 to skip inline NVFP4 quant of out_x1 (scales at +0x0018_0000)
 }
 
 #[repr(C)]
@@ -1689,5 +1690,11 @@ mod tests {
         assert_eq!(size_of::<NemoChonkMtpOffsets>(), 192);
         assert_eq!(size_of::<NemoChonkDfLayerOffsets>(), 112);
         assert_eq!(size_of::<NemoChonkDfHeader>(), 656);
+        assert!(size_of::<PNcWideWriteReadNorm>() <= 128);
+        assert!(size_of::<PNcWideReadNormDual>() <= 128);
+        assert!(size_of::<PNcMoeRouteAndGroup>() <= 128);
+        assert!(scratch::X_MXFP8_DATA + 1024 * 3072 <= scratch::SKIP_MXFP4_DATA);
+        assert!(scratch::SKIP_MXFP4_DATA + 1024 * 1536 <= scratch::SKIP_MXFP4_SCALES);
+        assert!(scratch::SKIP_MXFP4_SCALES + 1024 * 192 <= scratch::X_MXFP8_SCALES);
     }
 }
