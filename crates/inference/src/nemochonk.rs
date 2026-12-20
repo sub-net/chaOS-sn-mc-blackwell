@@ -22,8 +22,8 @@ pub const FLAG_NATIVE_MXFP8: u32 = 1 << 2;
 pub const FLAG_HAS_DFLASH2: u32 = 1 << 3;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
-pub const KERNEL_VERSION: u32 = 22;
-pub const NUM_KERNELS: usize = 97;
+pub const KERNEL_VERSION: u32 = 23;
+pub const NUM_KERNELS: usize = 99;
 
 pub const HIDDEN_SIZE: usize = 3072;
 pub const VOCAB_SIZE: usize = 262_144;
@@ -470,6 +470,8 @@ pub enum NcKernelId {
     Nvfp4GemmN16 = 94,
     MoeMxfp4UpTcM8 = 95,
     MoeMxfp4DownTcM8 = 96,
+    MoeRouteAndGroup = 97,
+    Nvfp4GemmPf128 = 98,
 }
 
 impl NcKernelId {
@@ -712,6 +714,8 @@ pub struct PNcWideReadNorm {
     pub read_logit: u64,
     pub norm_w: u64,
     pub batch_ptr: u64,
+    pub out_q_data: u64,   // 0 to skip inline NVFP4 quant
+    pub out_q_scales: u64,
 }
 
 #[repr(C)]
@@ -725,6 +729,10 @@ pub struct PNcWideReadNormDual {
     pub read_logit1: u64,
     pub norm_w1: u64,
     pub batch_ptr: u64,
+    pub out_q0_data: u64,   // 0 to skip inline NVFP4 quant of out_x0
+    pub out_q0_scales: u64,
+    pub out_q1_data: u64,   // 0 to skip inline NVFP4 quant of out_x1
+    pub out_q1_scales: u64,
 }
 
 #[repr(C)]
@@ -828,6 +836,8 @@ pub struct PNcGdpGatedNorm {
     pub y: u64,
     pub o_norm: u64,
     pub batch_ptr: u64,
+    pub out_q_data: u64,   // 0 to skip inline NVFP4 quant
+    pub out_q_scales: u64,
 }
 
 #[repr(C)]
@@ -904,6 +914,8 @@ pub struct PNcDsaMqaReduce {
     pub batch_ptr: u64,
     pub n_splits: u32,
     pub _pad: u32,
+    pub out_q_data: u64,   // 0 to skip inline NVFP4 quant
+    pub out_q_scales: u64,
 }
 
 #[repr(C)]
@@ -1041,6 +1053,8 @@ pub struct PNcMoeMixNormBatch {
     pub top_weights: u64,
     pub latent_norm: u64,
     pub batch_ptr: u64,
+    pub out_q_data: u64,   // 0 to skip inline NVFP4 quant
+    pub out_q_scales: u64,
 }
 
 #[repr(C)]
@@ -1632,6 +1646,28 @@ pub struct PNcWideWriteReadNorm {
     pub batch_ptr: u64,
     pub mode: u32,          // 0=single, 1=dual, 2=single+raw
     pub _pad: u32,
+    pub out_q0_data: u64,   // 0 to skip inline NVFP4 quant of out_x0
+    pub out_q0_scales: u64,
+    pub out_q1_data: u64,   // mode=1 only, 0 to skip inline NVFP4 quant of out_x1
+    pub out_q1_scales: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcMoeRouteAndGroup {
+    pub router_down: u64,
+    pub bias: u64,
+    pub ids_out: u64,
+    pub weights_out: u64,
+    pub csr_offsets: u64,
+    pub csr_tok: u64,
+    pub csr_dst: u64,
+    pub tile_meta: u64,
+    pub tile_off: u64,
+    pub num_tiles: u64,
+    pub batch_ptr: u64,
+    pub routed_scale: f32,
+    pub rd_stride: u32,
 }
 
 #[cfg(test)]
