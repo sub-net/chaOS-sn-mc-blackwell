@@ -5489,7 +5489,7 @@ impl NemoChonkEngine {
                 2_000_000_000,
             )?;
             // Boot-profile multi-slot verify (2 slots x 4 = 8 tokens)
-            self.write_mb_ver_scalars(bar0, bar1, &[0, 1])?;
+            self.write_mb_ver_scalars(bar0, bar1, &[0, 1], 4)?;
             let mbv8 = self.rt.submit_slices_and_wait(
                 bar0,
                 bar1,
@@ -5781,9 +5781,10 @@ impl NemoChonkEngine {
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
         lane_slots: &[u32],
+        depth: usize,
     ) -> Result<(), ExecError> {
         let l_cnt = lane_slots.len();
-        let total = (l_cnt * 4) as u32;
+        let total = (l_cnt * depth) as u32;
         let mut pkt = [0u8; (scratch::SCALAR_SLOT_SEED as usize) + 16 * 8];
         pkt[scratch::SCALAR_BATCH as usize..scratch::SCALAR_BATCH as usize + 4]
             .copy_from_slice(&total.to_le_bytes());
@@ -5797,8 +5798,8 @@ impl NemoChonkEngine {
         let seed_base = scratch::SCALAR_SLOT_SEED as usize;
         for (li, &sid) in lane_slots.iter().enumerate() {
             let st = self.active_slots[sid as usize];
-            for r in 0..4usize {
-                let row = li * 4 + r;
+            for r in 0..depth {
+                let row = li * depth + r;
                 pkt[id_base + row * 4..id_base + row * 4 + 4].copy_from_slice(&sid.to_le_bytes());
                 pkt[pos_base + row * 4..pos_base + row * 4 + 4]
                     .copy_from_slice(&(st.pos + r as u32).to_le_bytes());
@@ -6410,11 +6411,16 @@ impl NemoChonkEngine {
         let h_raw_save = s + scratch::PF_STAGE_BF16 + 0x2_0000;
         let embed_save = s + scratch::PF_STAGE_BF16 + 0x5_0000;
 
+        // Adaptive multi-slot depth keeps total verify batch `B = L * depth <= 8` so 512E MoE
+        // never triggers the B=16 expert-activation explosion (`L=2 -> depth=4 (B=8)`, `L=3,4 -> depth=2 (B=6,8)`).
+        let depth: usize = if l_cnt == 2 { 4 } else { 2 };
+        let n_drafts: usize = depth - 1;
+
         let mut drafts = [[0u32; 3]; NC_MTP_SLOTS];
         let mut total_ns = 0u64;
 
-        // 1. 3 draft steps across all L lanes (108 us mtp_draft_body/lane + 1 shared lm_head_sample_mb!)
-        for d in 0..3usize {
+        // 1. `n_drafts` draft steps across all L lanes (1 shared lm_head_sample_mb per step with ZE!)
+        for d in 0..n_drafts {
             for li in 0..l_cnt {
                 let sid = lane_slots[li] as usize;
                 let tok = if d == 0 { anchors[li] } else { drafts[li][d - 1] };
@@ -6470,12 +6476,12 @@ impl NemoChonkEngine {
             }
         }
 
-        // 2. Stage all N = 4*L embeddings on GPU DMA and run ONE mb_verify_body + lm_head_sample_ver!
-        let n_tok = l_cnt * 4;
+        // 2. Stage all N = depth*L <= 8 embeddings on GPU DMA and run ONE mb_verify_body + lm_head_sample_ver!
+        let n_tok = l_cnt * depth;
         let mut emb_ops = [(0u64, 0u64, 0u64); 16];
         for li in 0..l_cnt {
-            for r in 0..4usize {
-                let row = li * 4 + r;
+            for r in 0..depth {
+                let row = li * depth + r;
                 let tok = if r == 0 { anchors[li] } else { drafts[li][r - 1] };
                 let tok_clamped = tok.min((VOCAB_SIZE - 1) as u32) as u64;
                 emb_ops[row] = (
@@ -6486,7 +6492,7 @@ impl NemoChonkEngine {
             }
         }
         self.rt.copy_vram_dma_batch(bar0, bar1, &emb_ops[..n_tok])?;
-        self.write_mb_ver_scalars(bar0, bar1, lane_slots)?;
+        self.write_mb_ver_scalars(bar0, bar1, lane_slots, depth)?;
         total_ns = total_ns.saturating_add(self.rt.submit_slices_and_wait(
             bar0,
             bar1,
@@ -6497,7 +6503,7 @@ impl NemoChonkEngine {
         let mut raw_ver = [0u8; 64];
         self.rt.download_vram_dma(bar0, bar1, s + scratch::SCALAR_OUT_TOK, &mut raw_ver[..n_tok * 4])?;
 
-        // Save H_RAW_BUF[0..N] and EMBED_BF16[0..N] before per-lane mtp_sync overwrites row 0..3
+        // Save H_RAW_BUF[0..N] and EMBED_BF16[0..N] before per-lane mtp_sync overwrites row 0..depth-1
         self.rt.copy_vram_dma_batch(
             bar0,
             bar1,
@@ -6513,19 +6519,19 @@ impl NemoChonkEngine {
             let sid = lane_slots[li] as usize;
             let start_pos = self.active_slots[sid].pos;
             let mut acc = 1usize;
-            for r in 0..4usize {
-                let row = li * 4 + r;
+            for r in 0..depth {
+                let row = li * depth + r;
                 let v = u32::from_le_bytes(raw_ver[row * 4..row * 4 + 4].try_into().unwrap());
                 let t = self.check_tok(sid, v);
-                out_toks[row] = t;
-                if r + 1 == acc && r < 3 && t == drafts[li][r] {
+                out_toks[li * 4 + r] = t;
+                if r + 1 == acc && r < n_drafts && t == drafts[li][r] {
                     acc += 1;
                 }
             }
             accepts[li] = acc as u8;
-            // Rollback GDP state if < 4 accepted
-            if acc < 4 {
-                let snap_row = li * 4 + (acc - 1);
+            // Rollback GDP state if < depth accepted
+            if acc < depth {
+                let snap_row = li * depth + (acc - 1);
                 let src_snap = self.gdp_snap_va + (snap_row as u64) * GDP_TOTAL_STATE_BYTES;
                 self.rt.copy_vram_dma_batch(
                     bar0,
@@ -6535,7 +6541,7 @@ impl NemoChonkEngine {
             }
             // Sync MTP layer 0 KV for `acc` committed tokens + update active_mtp_h_va(sid)
             let h_slot_va = self.active_mtp_h_va(sid);
-            let row0 = (li * 4) as u64;
+            let row0 = (li * depth) as u64;
             self.rt.copy_vram_dma_batch(
                 bar0,
                 bar1,
