@@ -3804,6 +3804,35 @@ extern "C" __global__ void k_nc_add_residual_norm(
 //      Same as `k_nc_gdp_conv_silu` for slot 0 verify (B<=16), also snapshots post-token conv hist.
 // ---------------------------------------------------------------------------
 template <int N, int D>
+__device__ __forceinline__ void nc_convolve_head_snap(
+    int head, int lane, float* input, float* hist_base, float* snap_hist, const float* taps
+) {
+    float x[D / 32];
+    float ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < D / 32; ++j) {
+        const int i = head * D + lane + j * 32;
+        const float4 t = reinterpret_cast<const float4*>(taps)[i];
+        float* h0 = hist_base;
+        float* h1 = hist_base + N;
+        float* h2 = hist_base + 2 * N;
+        const float a = h0[i], b = h1[i], c = h2[i], d = input[i];
+        h0[i] = b; h1[i] = c; h2[i] = d;
+        snap_hist[i] = b;
+        snap_hist[N + i] = c;
+        snap_hist[2 * N + i] = d;
+        const float f = fmaf(t.w, d, fmaf(t.z, c, fmaf(t.y, b, t.x * a)));
+        x[j] = f * nc_sigmoid(f);
+        ss = fmaf(x[j], x[j], ss);
+    }
+    const float norm = (D == 128) ? rsqrtf(nc_warp_sum(ss) + 1.0e-6f) : 1.0f;
+#pragma unroll
+    for (int j = 0; j < D / 32; ++j) {
+        input[head * D + lane + j * 32] = x[j] * norm;
+    }
+}
+
+template <int N, int D>
 __device__ __forceinline__ void nc_convolve_head_snap_tree(
     int head, int lane, float* input, const float* src_hist, float* snap_hist, const float* taps
 ) {
@@ -11497,32 +11526,33 @@ extern "C" __global__ void k_nc_boot_damp_mask(
     uint32_t _pad
 ) {
     (void)_pad;
-    if (threadIdx.x != 0u) return;
-    float decay[24];
-    uint8_t used[24];
-    for (int h = 0; h < 24; ++h) {
-        const float dt = dt_bias[h];
+    __shared__ float sm_decay[24];
+    const uint32_t tid = threadIdx.x;
+    if (tid < 24u) {
+        const float dt = dt_bias[tid];
         const float spv = (dt > 20.0f) ? dt : log1pf(__expf(dt));
-        decay[h] = __expf(a_log[h]) * spv;
-        used[h] = 0u;
+        sm_decay[tid] = __expf(a_log[tid]) * spv;
     }
+    __syncthreads();
+    if (tid != 0u) return;
+    uint32_t used_mask = 0u;
     uint8_t* dst = damp_slot_out + (size_t)layer_idx * 24u;
-    // Select 6 slowest-decay heads (smallest `decay[h]`) -> slots 0..5 (FP16)
+    // Select 6 slowest-decay heads (smallest `sm_decay[h]`) -> slots 0..5 (FP16)
     for (uint8_t s = 0u; s < 6u; ++s) {
         int best_h = 0;
         float best_d = 1.0e30f;
         for (int h = 0; h < 24; ++h) {
-            if (!used[h] && decay[h] < best_d) {
-                best_d = decay[h];
+            if (((used_mask >> h) & 1u) == 0u && sm_decay[h] < best_d) {
+                best_d = sm_decay[h];
                 best_h = h;
             }
         }
-        used[best_h] = 1u;
+        used_mask |= (1u << best_h);
         dst[best_h] = s;
     }
     uint8_t fp8_s = 6u;
     for (int h = 0; h < 24; ++h) {
-        if (!used[h]) dst[h] = fp8_s++;
+        if (((used_mask >> h) & 1u) == 0u) dst[h] = fp8_s++;
     }
 }
 
