@@ -32,7 +32,7 @@ use inference::nemochonk::{
     PNcLmHeadScreen2I8, PNcMbDsaIndexScore, PNcMbDsaMqaSplitk, PNcMbDsaStoreFp8,
     PNcMbDsaTopk2048, PNcMbGdpConvSilu, PNcMbGdpConvSiluSnap, PNcMbGdpRecur, PNcMbGdpRecurSnap,
     PNcMoeGroupTiles, PNcMoeMixNormBatch, PNcMoeMxfp4Decode, PNcMoeMxfp4DownMulti,
-    PNcMoeMxfp4DownTc, PNcMoeMxfp4UpMulti, PNcMoeMxfp4UpTc, PNcMoeRouteAndGroup, PNcMoeRouter, PNcMtpCheckAccept, PNcMtpCombine,
+    PNcMoeMxfp4DownTc, PNcMoeMxfp4UpMulti, PNcMoeMxfp4UpTc, PNcMoeRouter, PNcMtpCheckAccept, PNcMtpCombine,
     PNcMtpStepCtrl, PNcMxfp4Gemm, PNcMxfp4Matvec, PNcMxfp8Gemm, PNcMxfp8Matvec,
     PNcQuantBf16ToMxfp8, PNcQuantI8ToQ2, PNcQuantMxfp4, PNcQuantMxfp8, PNcQuantMxfp8ToNvfp4,
     PNcRmsNormDual, PNcVisActOrCast, PNcVisMha, PNcVisPatchMerge, PNcVisRmsNorm, PNcVisRope2d,
@@ -834,8 +834,8 @@ impl NemoChonkEngine {
         match mode {
             LinearMode::Decode1 => self.push_k(
                 NcKernelId::Nvfp4Matvec,
-                // 8 KiB smem, 256T, 5 CTAs/SM (940 concurrent): 768 divides 18,432 (3 rows/warp) & 12,288 (2 rows/warp) with ZERO tail!
-                [n_out.div_ceil(8).min(768), max_b, 1],
+                // 8 KiB smem -> 4 CTAs/SM = 752 concurrent CTAs: exact n_out/8 avoids 2x straggler rows on N=3072/4096/4608!
+                [n_out.div_ceil(8).min(LM_HEAD_GRID), max_b, 1],
                 [256, 1, 1],
                 &PNcMxfp4Matvec {
                     out,
@@ -2065,8 +2065,8 @@ impl NemoChonkEngine {
                 let snap_base = self.gdp_snap_va + (b.mixer_idx as u64) * GDP_LAYER_STATE_BYTES;
                 self.push_k(
                     NcKernelId::GdpConvSiluSnap,
-                    [168, 1, 1],
-                    [32, 1, 1],
+                    [42, 1, 1],
+                    [128, 1, 1],
                     &PNcGdpConvSiluSnap {
                         qkvgbd: s + scratch::MIX_QKVGBD,
                         conv_q_w: w + b.q_conv1d,
@@ -2158,8 +2158,8 @@ impl NemoChonkEngine {
             } else {
                 self.push_k(
                     NcKernelId::GdpConvSilu,
-                    [168, 1, 1],
-                    [32, 1, 1],
+                    [42, 1, 1],
+                    [128, 1, 1],
                     &PNcGdpConvSilu {
                         qkvgbd: s + scratch::MIX_QKVGBD,
                         conv_q_w: w + b.q_conv1d,
@@ -2856,9 +2856,8 @@ impl NemoChonkEngine {
                     )?;
                 }
                 LinearMode::Multi4 => {
-                    // Both SKIP_BUF (+ MOE_X_MXFP4) and X_BUF (+ X_MXFP4) are ALREADY ready from fused WideWriteReadNorm!
-                    // Collapsed 6-wave schedule (-84 full GPU barriers across 28 MoE layers!):
-                    // Wave 1 (3-way parallel): Bf16TailStrided(router, 256T L2-resident!) // down_proj(N16) // shared_w1(N16 + relu2)
+                    // Both SKIP_BUF (+ SKIP_MXFP4) and X_BUF (+ X_MXFP4) are ALREADY ready from fused WideWriteReadNorm!
+                    // Wave 1: Bf16TailStrided(router, 3 MiB L2-resident!) — zero QuantNvfp4 overhead!
                     self.push_k(
                         NcKernelId::Bf16TailStrided,
                         [(NUM_EXPERTS as u32).div_ceil(8), max_b, 1],
@@ -2872,6 +2871,22 @@ impl NemoChonkEngine {
                             k_in: HIDDEN_SIZE as u32,
                             out_stride: MOE_ROUTER_DOWN_DIM as u32,
                             out_col_off: 0,
+                        },
+                        true,
+                    )?;
+                    // Wave 2 (3-way parallel): MoeRouterTopk10 (100% hidden behind shared_w1!) // down_proj(N16) // shared_w1(N16 + relu2)
+                    self.push_k(
+                        NcKernelId::MoeRouterTopk10,
+                        [max_b, 1, 1],
+                        [32, 1, 1],
+                        &PNcMoeRouter {
+                            router_down: s + scratch::ROUTER_DOWN,
+                            bias: w + b.router_bias,
+                            ids_out: s + scratch::TOP_IDS,
+                            weights_out: s + scratch::TOP_WEIGHTS,
+                            batch_ptr: s + scratch::SCALAR_BATCH,
+                            routed_scale: hdr.routed_scale,
+                            _pad: 0,
                         },
                         false,
                     )?;
@@ -2911,16 +2926,13 @@ impl NemoChonkEngine {
                         true,
                         true,
                     )?;
-                    // Wave 2 (3-way parallel): fused MoeRouteAndGroup // QuantMxfp4(down_proj) // QuantNvfp4(FFN_HIDDEN)
+                    // Wave 3 (3-way parallel): MoeGroupTiles // QuantMxfp4(down_proj) // QuantNvfp4(FFN_HIDDEN)
                     self.push_k(
-                        NcKernelId::MoeRouteAndGroup,
+                        NcKernelId::MoeGroupTiles,
                         [1, 1, 1],
                         [512, 1, 1],
-                        &PNcMoeRouteAndGroup {
-                            router_down: s + scratch::ROUTER_DOWN,
-                            bias: w + b.router_bias,
-                            ids_out: s + scratch::TOP_IDS,
-                            weights_out: s + scratch::TOP_WEIGHTS,
+                        &PNcMoeGroupTiles {
+                            top_ids: s + scratch::TOP_IDS,
                             csr_offsets: s + scratch::CSR_OFFSETS,
                             csr_tok: s + scratch::CSR_TOK,
                             csr_dst: s + scratch::CSR_DST,
@@ -2928,8 +2940,6 @@ impl NemoChonkEngine {
                             tile_off: s + scratch::CSR_TILE_OFF,
                             num_tiles: s + scratch::CSR_NUM_TILES,
                             batch_ptr: s + scratch::SCALAR_BATCH,
-                            routed_scale: hdr.routed_scale,
-                            rd_stride: MOE_ROUTER_DOWN_DIM as u32,
                         },
                         false,
                     )?;
@@ -4767,7 +4777,7 @@ impl NemoChonkEngine {
             self.push_nvfp4_linear(LinearMode::Gemm, 32, s + scratch::MIX_QKVGBD, s + scratch::X_BUF, self.block_wq_nvfp4[bi_gdp_moe], GDP_QKV_GATE_DIM as u32, HIDDEN_SIZE as u32, GDP_QKVGBD_DIM as u32, true, true)?;
             let p_v4_wq_gm = self.end_pdl_slice(k1)?;
             let k2 = self.begin_pdl_slice();
-            self.push_k(NcKernelId::GdpConvSiluSnap, [168, 1, 1], [32, 1, 1], &PNcGdpConvSiluSnap {
+            self.push_k(NcKernelId::GdpConvSiluSnap, [42, 1, 1], [128, 1, 1], &PNcGdpConvSiluSnap {
                 qkvgbd: s + scratch::MIX_QKVGBD, conv_q_w: w + b_gm.q_conv1d, conv_k_w: w + b_gm.k_conv1d,
                 conv_v_w: w + b_gm.v_conv1d, a_log: w + b_gm.a_log, dt_bias: w + b_gm.dt_bias,
                 state_base: st_gm, snap_base: sn_gm, snap_stride: GDP_TOTAL_STATE_BYTES, batch_ptr: s + scratch::SCALAR_BATCH,
