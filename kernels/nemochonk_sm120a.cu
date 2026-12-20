@@ -5919,11 +5919,18 @@ extern "C" __global__ void k_nc_mtp_step_ctrl(
         // length selection: w0 = argmax_{w in 2..=target_depth} [1 + sum_{i=1}^{w-1} P_i - rho * C_tgt(w)].
         // 100% lossless; disabled during boot benchmark when rho == 0.0f.
         if (rho > 0.0f && target_depth >= 3u) {
+            // True marginal verification cost per extra draft token INSIDE the pre-recorded graph:
+            // - ver4 (target_depth <= 4): matvec weights are fixed; marginal MoE+GDP+head ~ 18% of (v4 - dec1)
+            // - ver8_gemm (target_depth >= 5): GEMM graph is fixed (no v4->v4_gemm cliff!); marginal = c[8] - c[7]
+            const float dc = (target_depth <= 4u)
+                ? fmaxf((cost_curve[4] - cost_curve[1]) * 0.18f, 120.0f)
+                : fmaxf(cost_curve[8] - cost_curve[7], 120.0f);
+            const float step_pen = rho * dc;
             float sum_p = 0.0f;
             float best_score = -1.0e30f;
             for (uint32_t w = 2u; w <= target_depth; ++w) {
                 sum_p += prefix_p[w - 2u];
-                const float sc = (1.0f + sum_p) - rho * cost_curve[w];
+                const float sc = (1.0f + sum_p) - step_pen * (float)(w - 1u);
                 if (sc > best_score) {
                     best_score = sc;
                     best_w = w;
@@ -10790,12 +10797,12 @@ extern "C" __global__ void __launch_bounds__(512, 2) k_nc_dsa_index_topk_fused(
 }
 
 // ---------------------------------------------------------------------------
-// [100] k_nc_dsa_mqa_group_pf: LiteDSA (arXiv:2607.11976) 4-Query Grouped Shared-KV MQA!
-//       grid=(n_splits, ceil(max_b/4), 1), block=512 (16 warps = 16 heads, 4 queries/CTA).
-//       4x less KV DRAM/SMEM/dequant traffic on dense prefill (`q_pos < 2048`) and lock-free
-//       deduplicated union KV scan + 4-bit membership masks on sparse prefill (`2K..256K`)!
+// [100] k_nc_dsa_mqa_group_pf: LiteDSA (arXiv:2607.11976) 2-Query Paired Shared-KV MQA!
+//       grid=(n_splits, ceil(max_b/4), 1), block=512 (16 warps = 16 heads, 2 CTAs/SM <= 64 regs!).
+//       Processes two 2-query pairs per CTA with longest-first causal scheduling, branchless
+//       full-tile dense inner loop, and lock-free SMEM-hashed 2-query union on sparse `2K..256K`!
 // ---------------------------------------------------------------------------
-extern "C" __global__ void __launch_bounds__(512, 1) k_nc_dsa_mqa_group_pf(
+extern "C" __global__ void __launch_bounds__(512, 2) k_nc_dsa_mqa_group_pf(
     float* __restrict__ split_out,
     const float* __restrict__ qkv,
     const uint8_t* kv_layer_base,
@@ -10811,140 +10818,35 @@ extern "C" __global__ void __launch_bounds__(512, 1) k_nc_dsa_mqa_group_pf(
     nc_pdl_wait();
     (void)_pad;
     const uint32_t B = *batch_ptr;
-    const uint32_t r0 = blockIdx.y * 4u;
-    if (r0 >= B) return;
+    const uint32_t n_grp = (B + 3u) >> 2;
+    if (blockIdx.y >= n_grp) return;
     const uint32_t sp = blockIdx.x;
     if (sp >= n_splits) return;
-    const uint32_t r_cnt = (B - r0 < 4u) ? (B - r0) : 4u;
+    // Longest-first causal scheduling eliminates wave-tail imbalance on dense prefill!
+    const uint32_t grp = (n_grp - 1u) - blockIdx.y;
+    const uint32_t r_base = grp * 4u;
     const uint32_t base_pos = *pos_ptr;
-    const uint32_t q_pos_max = base_pos + r0 + r_cnt - 1u;
     const uint8_t* kv_base = kv_layer_base + (uint64_t)(*active_slot_ptr) * slot_stride;
 
-    __shared__ __align__(16) uint32_t sm_kv[2][16][128]; // 16,384 B
-    __shared__ __align__(16) float sm_sc[2][16][4];      //    512 B
-    __shared__ uint8_t sm_mask[2][16];                   //     32 B
-    __shared__ uint32_t sm_union_cnt;                    //      4 B (Total: 16,932 B!)
+    __shared__ union {
+        uint32_t ht[8192]; // 32,768 B: SMEM lock-free hash table for <=4096 union keys (<=50% load)
+        struct {
+            __align__(16) uint32_t kv[2][16][128]; // 16,384 B
+            __align__(16) float sc[2][16][4];      //    512 B
+            uint8_t mask[2][16];                   //     32 B
+        } s;
+    } sm;
+    __shared__ uint32_t sm_union_cnt; // Total: 32,772 B -> 2 CTAs/SM on GB202 (100 KiB SMEM/SM)!
 
     const uint32_t tid = threadIdx.x;
     const uint32_t head = tid >> 5;
     const uint32_t lane = tid & 31u;
+    const uint32_t cta_id = grp * n_splits + sp;
+    uint32_t* union_list = union_scratch + (size_t)cta_id * 4096u;
 
-    const bool use_union = (q_pos_max >= (uint32_t)NC_DSA_TOPK);
-    const uint32_t cta_id = blockIdx.y * n_splits + sp;
-    uint32_t* ht = union_scratch + (size_t)cta_id * 24576u;
-    uint32_t* union_list = ht + 16384u;
-    uint32_t n_keys = 0u;
-
-    if (!use_union) {
-        n_keys = q_pos_max + 1u;
-    } else {
-        // Build deduplicated union of the <= 4 queries' top-2048 KV lists in lock-free hash table
-        for (uint32_t i = tid; i < 16384u; i += 512u) ht[i] = 0xFFFFFFFFu;
-        if (tid == 0u) sm_union_cnt = 0u;
-        __syncthreads();
-
-        auto insert_key = [&](uint32_t kj, uint32_t bit) {
-            uint32_t slot = (kj * 2654435761u) & 16383u;
-            const uint32_t packed = (kj << 4) | bit;
-            while (true) {
-                const uint32_t cur = ht[slot];
-                if (cur == 0xFFFFFFFFu) {
-                    const uint32_t prev = atomicCAS(&ht[slot], 0xFFFFFFFFu, packed);
-                    if (prev == 0xFFFFFFFFu) return;
-                    if ((prev >> 4) == kj) { atomicOr(&ht[slot], bit); return; }
-                } else if ((cur >> 4) == kj) {
-                    atomicOr(&ht[slot], bit);
-                    return;
-                }
-                slot = (slot + 1u) & 16383u;
-            }
-        };
-
-        for (uint32_t qi = 0u; qi < r_cnt; ++qi) {
-            const uint32_t q_pos = base_pos + r0 + qi;
-            const uint32_t bit = 1u << qi;
-            if (q_pos < (uint32_t)NC_DSA_TOPK) {
-                for (uint32_t j = tid; j <= q_pos; j += 512u) insert_key(j, bit);
-            } else {
-                const uint32_t* row_ids = topk_ids + (size_t)(r0 + qi) * NC_DSA_TOPK;
-                for (uint32_t j = tid; j < (uint32_t)NC_DSA_TOPK; j += 512u) insert_key(row_ids[j], bit);
-            }
-        }
-        __syncthreads();
-
-        for (uint32_t i = tid; i < 16384u; i += 512u) {
-            const uint32_t val = ht[i];
-            if (val != 0xFFFFFFFFu) {
-                const uint32_t dst_i = atomicAdd(&sm_union_cnt, 1u);
-                if (dst_i < 8192u) union_list[dst_i] = val;
-            }
-        }
-        __syncthreads();
-        n_keys = (sm_union_cnt < 8192u) ? sm_union_cnt : 8192u;
-    }
-
-    const uint32_t keys_per_sp = (n_keys + n_splits - 1u) / n_splits;
-    const uint32_t idx_start = sp * keys_per_sp;
-    const uint32_t idx_end = (idx_start + keys_per_sp < n_keys) ? (idx_start + keys_per_sp) : n_keys;
-
-    // Load up to 4 queries for this head into registers
-    float4 q0_0 = make_float4(0.f, 0.f, 0.f, 0.f), q1_0 = q0_0;
-    float4 q0_1 = q0_0, q1_1 = q0_0, q0_2 = q0_0, q1_2 = q0_0, q0_3 = q0_0, q1_3 = q0_0;
-    {
-        const float* p0 = qkv + (size_t)r0 * NC_DSA_QKV + (size_t)head * 256u;
-        q0_0 = *reinterpret_cast<const float4*>(p0 + lane * 4u);
-        q1_0 = *reinterpret_cast<const float4*>(p0 + 128u + lane * 4u);
-        if (r_cnt > 1u) {
-            const float* p1 = qkv + (size_t)(r0 + 1u) * NC_DSA_QKV + (size_t)head * 256u;
-            q0_1 = *reinterpret_cast<const float4*>(p1 + lane * 4u);
-            q1_1 = *reinterpret_cast<const float4*>(p1 + 128u + lane * 4u);
-        }
-        if (r_cnt > 2u) {
-            const float* p2 = qkv + (size_t)(r0 + 2u) * NC_DSA_QKV + (size_t)head * 256u;
-            q0_2 = *reinterpret_cast<const float4*>(p2 + lane * 4u);
-            q1_2 = *reinterpret_cast<const float4*>(p2 + 128u + lane * 4u);
-        }
-        if (r_cnt > 3u) {
-            const float* p3 = qkv + (size_t)(r0 + 3u) * NC_DSA_QKV + (size_t)head * 256u;
-            q0_3 = *reinterpret_cast<const float4*>(p3 + lane * 4u);
-            q1_3 = *reinterpret_cast<const float4*>(p3 + 128u + lane * 4u);
-        }
-    }
-
-    float m0 = -1.0e30f, l0 = 0.0f, m1 = -1.0e30f, l1 = 0.0f, m2 = -1.0e30f, l2 = 0.0f, m3 = -1.0e30f, l3 = 0.0f;
-    float4 o0_0 = make_float4(0.f, 0.f, 0.f, 0.f), o1_0 = o0_0;
-    float4 o0_1 = o0_0, o1_1 = o0_0, o0_2 = o0_0, o1_2 = o0_0, o0_3 = o0_0, o1_3 = o0_0;
-
-    auto issue_kv = [&](uint32_t stg, uint32_t base) {
-        const uint32_t idx = base + head;
-        const bool pred = (idx < idx_end);
-        uint32_t kj = 0u;
-        uint8_t mask = 0u;
-        if (pred) {
-            if (!use_union) {
-                kj = idx;
-                if (kj <= base_pos + r0) mask |= 1u;
-                if (r_cnt > 1u && kj <= base_pos + r0 + 1u) mask |= 2u;
-                if (r_cnt > 2u && kj <= base_pos + r0 + 2u) mask |= 4u;
-                if (r_cnt > 3u && kj <= base_pos + r0 + 3u) mask |= 8u;
-            } else {
-                const uint32_t entry = union_list[idx];
-                kj = entry >> 4;
-                mask = (uint8_t)(entry & 0xFu);
-            }
-        }
-        if (lane == 0u) sm_mask[stg][head] = mask;
-        const uint8_t* row = kv_base + (size_t)kj * NC_DSA_KV_ROW_BYTES;
-        nc_cp_async_ca_16(nc_smem_u32addr(&sm_kv[stg][head][lane * 4u]), row + lane * 16u, pred);
-        if (lane == 0u) {
-            nc_cp_async_ca_16(nc_smem_u32addr(&sm_sc[stg][head][0]), row + 512u, pred);
-        }
-        nc_cp_async_commit();
-    };
-
-    auto accum_q = [&](const float4& q0, const float4& q1, const float4& k0, const float4& k1,
-                       const float4& v0, const float4& v1, float sk0, float sk1, float sv0, float sv1,
-                       float& m_i, float& l_i, float4& o0, float4& o1) {
+    auto accum_q = [](const float4& q0, const float4& q1, const float4& k0, const float4& k1,
+                      const float4& v0, const float4& v1, float sk0, float sk1, float sv0, float sv1,
+                      float& m_i, float& l_i, float4& o0, float4& o1) {
         const float d0 = (q0.x * k0.x + q0.y * k0.y + q0.z * k0.z + q0.w * k0.w) * sk0;
         const float d1 = (q1.x * k1.x + q1.y * k1.y + q1.z * k1.z + q1.w * k1.w) * sk1;
         const float score = nc_warp_sum(d0 + d1) * 0.0625f;
@@ -10965,50 +10867,173 @@ extern "C" __global__ void __launch_bounds__(512, 1) k_nc_dsa_mqa_group_pf(
         o1.w = fmaf(o1.w, alpha, pv1 * v1.w);
     };
 
-    if (idx_start < idx_end) {
-        issue_kv(0u, idx_start);
-        nc_cp_async_wait_group<0>();
-        __syncthreads();
+    for (uint32_t pair = 0u; pair < 2u; ++pair) {
+        const uint32_t pa = r_base + pair * 2u;
+        if (pa >= B) break;
+        const bool has_b = (pa + 1u) < B;
+        const uint32_t pb = has_b ? (pa + 1u) : pa;
+        const uint32_t q_pos_a = base_pos + pa;
+        const uint32_t q_pos_b = base_pos + pb;
+        const bool sparse_any = (q_pos_b >= (uint32_t)NC_DSA_TOPK);
+        const bool use_union = sparse_any && has_b;
+        const uint32_t* solo_ids = (sparse_any && !has_b) ? (topk_ids + (size_t)pa * NC_DSA_TOPK) : nullptr;
 
-        uint32_t stg = 0u;
-        for (uint32_t base = idx_start; base < idx_end; base += 16u, stg ^= 1u) {
-            const uint32_t cnt = (idx_end - base < 16u) ? (idx_end - base) : 16u;
-            const bool has_next = (base + 16u) < idx_end;
-            if (has_next) issue_kv(stg ^ 1u, base + 16u);
+        uint32_t n_keys = 0u;
+        if (!sparse_any) {
+            n_keys = q_pos_b + 1u;
+        } else if (!has_b) {
+            n_keys = (uint32_t)NC_DSA_TOPK;
+        } else {
+            // Lock-free 2-query deduplicated union in SHARED MEMORY (0 global atomics!)
+            for (uint32_t i = tid; i < 8192u; i += 512u) sm.ht[i] = 0xFFFFFFFFu;
+            if (tid == 0u) sm_union_cnt = 0u;
+            __syncthreads();
 
-            for (uint32_t t = 0u; t < cnt; ++t) {
-                const uint8_t mask = sm_mask[stg][t];
-                if (mask == 0u) continue;
-                const float4 k0 = nc_e4m3x4_f32(sm_kv[stg][t][lane]);
-                const float4 k1 = nc_e4m3x4_f32(sm_kv[stg][t][32u + lane]);
-                const float4 v0 = nc_e4m3x4_f32(sm_kv[stg][t][64u + lane]);
-                const float4 v1 = nc_e4m3x4_f32(sm_kv[stg][t][96u + lane]);
-                const float sk0 = sm_sc[stg][t][0], sk1 = sm_sc[stg][t][1];
-                const float sv0 = sm_sc[stg][t][2], sv1 = sm_sc[stg][t][3];
-                if (mask & 1u) accum_q(q0_0, q1_0, k0, k1, v0, v1, sk0, sk1, sv0, sv1, m0, l0, o0_0, o1_0);
-                if (mask & 2u) accum_q(q0_1, q1_1, k0, k1, v0, v1, sk0, sk1, sv0, sv1, m1, l1, o0_1, o1_1);
-                if (mask & 4u) accum_q(q0_2, q1_2, k0, k1, v0, v1, sk0, sk1, sv0, sv1, m2, l2, o0_2, o1_2);
-                if (mask & 8u) accum_q(q0_3, q1_3, k0, k1, v0, v1, sk0, sk1, sv0, sv1, m3, l3, o0_3, o1_3);
+            auto insert_key = [&](uint32_t kj, uint32_t bit) {
+                uint32_t slot = (kj * 2654435761u) & 8191u;
+                const uint32_t packed = (kj << 2) | bit;
+                while (true) {
+                    const uint32_t cur = sm.ht[slot];
+                    if (cur == 0xFFFFFFFFu) {
+                        const uint32_t prev = atomicCAS(&sm.ht[slot], 0xFFFFFFFFu, packed);
+                        if (prev == 0xFFFFFFFFu) return;
+                        if ((prev >> 2) == kj) { atomicOr(&sm.ht[slot], bit); return; }
+                    } else if ((cur >> 2) == kj) {
+                        atomicOr(&sm.ht[slot], bit);
+                        return;
+                    }
+                    slot = (slot + 1u) & 8191u;
+                }
+            };
+
+            if (q_pos_a < (uint32_t)NC_DSA_TOPK) {
+                for (uint32_t j = tid; j <= q_pos_a; j += 512u) insert_key(j, 1u);
+            } else {
+                const uint32_t* ids_a = topk_ids + (size_t)pa * NC_DSA_TOPK;
+                for (uint32_t j = tid; j < (uint32_t)NC_DSA_TOPK; j += 512u) insert_key(ids_a[j], 1u);
             }
+            {
+                const uint32_t* ids_b = topk_ids + (size_t)pb * NC_DSA_TOPK;
+                for (uint32_t j = tid; j < (uint32_t)NC_DSA_TOPK; j += 512u) insert_key(ids_b[j], 2u);
+            }
+            __syncthreads();
 
-            if (has_next) {
-                nc_cp_async_wait_group<0>();
-                __syncthreads();
+            for (uint32_t i = tid; i < 8192u; i += 512u) {
+                const uint32_t val = sm.ht[i];
+                if (val != 0xFFFFFFFFu) {
+                    const uint32_t dst_i = atomicAdd(&sm_union_cnt, 1u);
+                    if (dst_i < 4096u) union_list[dst_i] = val;
+                }
+            }
+            __syncthreads();
+            n_keys = (sm_union_cnt < 4096u) ? sm_union_cnt : 4096u;
+        }
+
+        const uint32_t keys_per_sp = (n_keys + n_splits - 1u) / n_splits;
+        const uint32_t idx_start = sp * keys_per_sp;
+        const uint32_t idx_end = (idx_start + keys_per_sp < n_keys) ? (idx_start + keys_per_sp) : n_keys;
+
+        const float* p_a = qkv + (size_t)pa * NC_DSA_QKV + (size_t)head * 256u;
+        const float4 q0_a = *reinterpret_cast<const float4*>(p_a + lane * 4u);
+        const float4 q1_a = *reinterpret_cast<const float4*>(p_a + 128u + lane * 4u);
+        float4 q0_b = make_float4(0.f, 0.f, 0.f, 0.f), q1_b = q0_b;
+        if (has_b) {
+            const float* p_b = qkv + (size_t)pb * NC_DSA_QKV + (size_t)head * 256u;
+            q0_b = *reinterpret_cast<const float4*>(p_b + lane * 4u);
+            q1_b = *reinterpret_cast<const float4*>(p_b + 128u + lane * 4u);
+        }
+
+        float m_a = -1.0e30f, l_a = 0.0f, m_b = -1.0e30f, l_b = 0.0f;
+        float4 o0_a = make_float4(0.f, 0.f, 0.f, 0.f), o1_a = o0_a;
+        float4 o0_b = o0_a, o1_b = o0_a;
+
+        auto issue_kv = [&](uint32_t stg, uint32_t base) {
+            const uint32_t idx = base + head;
+            const bool pred = (idx < idx_end);
+            uint32_t kj = 0u;
+            uint8_t mask = 0u;
+            if (pred) {
+                if (!sparse_any) {
+                    kj = idx;
+                    if (kj <= q_pos_a) mask |= 1u;
+                    if (has_b && kj <= q_pos_b) mask |= 2u;
+                } else if (!use_union) {
+                    kj = solo_ids[idx];
+                    mask = 1u;
+                } else {
+                    const uint32_t entry = union_list[idx];
+                    kj = entry >> 2;
+                    mask = (uint8_t)(entry & 3u);
+                }
+            }
+            if (lane == 0u) sm.s.mask[stg][head] = mask;
+            const uint8_t* row = kv_base + (size_t)kj * NC_DSA_KV_ROW_BYTES;
+            nc_cp_async_ca_16(nc_smem_u32addr(&sm.s.kv[stg][head][lane * 4u]), row + lane * 16u, pred);
+            if (lane == 0u) {
+                nc_cp_async_ca_16(nc_smem_u32addr(&sm.s.sc[stg][head][0]), row + 512u, pred);
+            }
+            nc_cp_async_commit();
+        };
+
+        if (idx_start < idx_end) {
+            issue_kv(0u, idx_start);
+            nc_cp_async_wait_group<0>();
+            __syncthreads();
+
+            uint32_t stg = 0u;
+            for (uint32_t base = idx_start; base < idx_end; base += 16u, stg ^= 1u) {
+                const uint32_t cnt = (idx_end - base < 16u) ? (idx_end - base) : 16u;
+                const bool has_next = (base + 16u) < idx_end;
+                if (has_next) issue_kv(stg ^ 1u, base + 16u);
+
+                if (!sparse_any && has_b && (base + cnt - 1u) <= q_pos_a) {
+                    // Branchless full-tile dense inner loop: 1 KV dequant shared by both queries!
+                    for (uint32_t t = 0u; t < cnt; ++t) {
+                        const float4 k0 = nc_e4m3x4_f32(sm.s.kv[stg][t][lane]);
+                        const float4 k1 = nc_e4m3x4_f32(sm.s.kv[stg][t][32u + lane]);
+                        const float4 v0 = nc_e4m3x4_f32(sm.s.kv[stg][t][64u + lane]);
+                        const float4 v1 = nc_e4m3x4_f32(sm.s.kv[stg][t][96u + lane]);
+                        const float sk0 = sm.s.sc[stg][t][0], sk1 = sm.s.sc[stg][t][1];
+                        const float sv0 = sm.s.sc[stg][t][2], sv1 = sm.s.sc[stg][t][3];
+                        accum_q(q0_a, q1_a, k0, k1, v0, v1, sk0, sk1, sv0, sv1, m_a, l_a, o0_a, o1_a);
+                        accum_q(q0_b, q1_b, k0, k1, v0, v1, sk0, sk1, sv0, sv1, m_b, l_b, o0_b, o1_b);
+                    }
+                } else {
+                    for (uint32_t t = 0u; t < cnt; ++t) {
+                        const uint8_t mask = sm.s.mask[stg][t];
+                        if (mask == 0u) continue;
+                        const float4 k0 = nc_e4m3x4_f32(sm.s.kv[stg][t][lane]);
+                        const float4 k1 = nc_e4m3x4_f32(sm.s.kv[stg][t][32u + lane]);
+                        const float4 v0 = nc_e4m3x4_f32(sm.s.kv[stg][t][64u + lane]);
+                        const float4 v1 = nc_e4m3x4_f32(sm.s.kv[stg][t][96u + lane]);
+                        const float sk0 = sm.s.sc[stg][t][0], sk1 = sm.s.sc[stg][t][1];
+                        const float sv0 = sm.s.sc[stg][t][2], sv1 = sm.s.sc[stg][t][3];
+                        if (mask & 1u) accum_q(q0_a, q1_a, k0, k1, v0, v1, sk0, sk1, sv0, sv1, m_a, l_a, o0_a, o1_a);
+                        if (mask & 2u) accum_q(q0_b, q1_b, k0, k1, v0, v1, sk0, sk1, sv0, sv1, m_b, l_b, o0_b, o1_b);
+                    }
+                }
+
+                if (has_next) {
+                    nc_cp_async_wait_group<0>();
+                    __syncthreads();
+                }
             }
         }
-    }
 
-    auto store_q = [&](uint32_t qi, float m_i, float l_i, const float4& o0, const float4& o1) {
-        if (qi >= r_cnt) return;
-        float* dst = split_out + (((size_t)(r0 + qi) * n_splits + sp) * 16u + head) * 260u;
-        if (lane == 0u) { dst[0] = m_i; dst[1] = l_i; }
-        *reinterpret_cast<float4*>(dst + 4u + lane * 4u) = o0;
-        *reinterpret_cast<float4*>(dst + 132u + lane * 4u) = o1;
-    };
-    store_q(0u, m0, l0, o0_0, o1_0);
-    store_q(1u, m1, l1, o0_1, o1_1);
-    store_q(2u, m2, l2, o0_2, o1_2);
-    store_q(3u, m3, l3, o0_3, o1_3);
+        {
+            float* dst_a = split_out + (((size_t)pa * n_splits + sp) * 16u + head) * 260u;
+            if (lane == 0u) { dst_a[0] = m_a; dst_a[1] = l_a; }
+            *reinterpret_cast<float4*>(dst_a + 4u + lane * 4u) = o0_a;
+            *reinterpret_cast<float4*>(dst_a + 132u + lane * 4u) = o1_a;
+        }
+        if (has_b) {
+            float* dst_b = split_out + (((size_t)pb * n_splits + sp) * 16u + head) * 260u;
+            if (lane == 0u) { dst_b[0] = m_b; dst_b[1] = l_b; }
+            *reinterpret_cast<float4*>(dst_b + 4u + lane * 4u) = o0_b;
+            *reinterpret_cast<float4*>(dst_b + 132u + lane * 4u) = o1_b;
+        }
+        if (pair == 0u && (r_base + 2u) < B) __syncthreads();
+    }
 }
 
 // ---------------------------------------------------------------------------
