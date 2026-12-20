@@ -22,8 +22,8 @@ pub const FLAG_NATIVE_MXFP8: u32 = 1 << 2;
 pub const FLAG_HAS_DFLASH2: u32 = 1 << 3;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
-pub const KERNEL_VERSION: u32 = 21;
-pub const NUM_KERNELS: usize = 94;
+pub const KERNEL_VERSION: u32 = 22;
+pub const NUM_KERNELS: usize = 97;
 
 pub const HIDDEN_SIZE: usize = 3072;
 pub const VOCAB_SIZE: usize = 262_144;
@@ -467,6 +467,9 @@ pub enum NcKernelId {
     DfSelectWalk = 91,
     DfCheckAccept = 92,
     WideWriteReadNorm = 93,
+    Nvfp4GemmN16 = 94,
+    MoeMxfp4UpTcM8 = 95,
+    MoeMxfp4DownTcM8 = 96,
 }
 
 impl NcKernelId {
@@ -484,8 +487,6 @@ impl NcKernelId {
                 | Self::QuantI8ToQ2
                 | Self::QuantBf16ToNvfp4
                 | Self::QuantMxfp8ToNvfp4
-                | Self::MoeMxfp4UpDecode
-                | Self::MoeMxfp4DownDecode
                 | Self::GdpStatePackFp8
                 | Self::GdpStateUnpackFp8
         )
