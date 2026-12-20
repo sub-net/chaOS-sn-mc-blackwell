@@ -953,13 +953,35 @@ impl GlimmerEngine {
                         true,
                     )?;
                 }
-                BodyKind::Verify16 | BodyKind::Verify32 => {
+                BodyKind::Verify16 => {
                     // ACT_NVFP4_* fused directly inside GqaReduceGate epilogue!
-                    // Nvfp4GemmN16: 416 CTAs (2.45 balanced waves on 170 SMs; supports M <= 32 with 0 extra weight reads!)
+                    // Nvfp4GemmN16: 416 CTAs (2.45 balanced waves on 170 SMs!)
                     self.push_k(
                         GlKernelId::Nvfp4GemmN16,
                         [(HIDDEN_SIZE as u32).div_ceil(16), 1, 1],
                         [128, 1, 1],
+                        &PGlNvfp4Gemm {
+                            out_f32: sb + scratch::DELTA,
+                            x_data: sb + scratch::ACT_NVFP4_DATA,
+                            x_scales: sb + scratch::ACT_NVFP4_SC,
+                            x_s2: sb + scratch::ACT_NVFP4_S2,
+                            w_data: wb + l.w_o_data,
+                            w_scales: wb + l.w_o_scale,
+                            batch_ptr,
+                            n_out: HIDDEN_SIZE as u32,
+                            k_in: Q_DIM as u32,
+                            w_s2: l.w_o_s2,
+                            out_stride: HIDDEN_SIZE as u32,
+                        },
+                        true,
+                    )?;
+                }
+                BodyKind::Verify32 => {
+                    // Nvfp4GemmN64 (BM=32, BN=64, BK=256, 3 CTAs/SM, 4x less sm_a traffic!) + Split-K=2 (208 CTAs)
+                    self.push_k(
+                        GlKernelId::Nvfp4GemmN64,
+                        [(HIDDEN_SIZE as u32).div_ceil(64), 2, 1],
+                        [256, 1, 1],
                         &PGlNvfp4Gemm {
                             out_f32: sb + scratch::DELTA,
                             x_data: sb + scratch::ACT_NVFP4_DATA,
@@ -1037,8 +1059,10 @@ impl GlimmerEngine {
             }
 
             // 4. Fused post_attention_layernorm (eps=1e-8) + residual add + pre_feedforward_layernorm (eps=1e-5)
-            //    (+ fused dynamic NVFP4 quantization for Verify16/MultiBatch/Prefill — saves 52 launches/step!)
+            //    (+ fused dynamic NVFP4 quantization for Verify16/Verify32/MultiBatch/Prefill — saves 52 launches/step!)
             let fuse_ffn_quant = kind != BodyKind::Decode1;
+            let o_sk_cnt = if kind == BodyKind::Verify32 { 2u32 } else { 1u32 };
+            let o_sk_stride = if kind == BodyKind::Verify32 { (32 * HIDDEN_SIZE) as u32 } else { 0u32 };
             self.push_k(
                 GlKernelId::PostNormAddPreNorm,
                 [max_b, 1, 1],
@@ -1057,8 +1081,8 @@ impl GlimmerEngine {
                     eps_post: POST_NORM_EPS,
                     eps_pre: RMS_NORM_EPS,
                     write_h_out: if fuse_ffn_quant { 2 } else { 1 },
-                    split_k_cnt: 1,
-                    split_k_stride: 0,
+                    split_k_cnt: o_sk_cnt,
+                    split_k_stride: o_sk_stride,
                     _pad: 0,
                 },
                 true,
@@ -1120,11 +1144,11 @@ impl GlimmerEngine {
                 }
                 BodyKind::Verify32 => {
                     // Exact QAT W4A4 NVFP4 Tensor Cores for M=32 tree verification (0 extra weight reads vs M=16!):
-                    // w_gu: Nvfp4GemmN32 (1248 CTAs), SwigluQuantNvfp4 (192 CTAs), w_down: Nvfp4GemmN16 (416 CTAs)
+                    // w_gu: Nvfp4GemmN64 (624 CTAs, 3 CTAs/SM), SwigluQuantNvfp4 (192 CTAs), w_down: Nvfp4GemmN64 Split-K=3 (312 CTAs)
                     self.push_k(
-                        GlKernelId::Nvfp4GemmN32,
-                        [(GATE_UP_DIM as u32).div_ceil(32), 1, 1],
-                        [128, 1, 1],
+                        GlKernelId::Nvfp4GemmN64,
+                        [(GATE_UP_DIM as u32).div_ceil(64), 1, 1],
+                        [256, 1, 1],
                         &PGlNvfp4Gemm {
                             out_f32: sb + scratch::GATE_UP_OUT,
                             x_data: sb + scratch::ACT_NVFP4_DATA,
@@ -1157,9 +1181,9 @@ impl GlimmerEngine {
                         true,
                     )?;
                     self.push_k(
-                        GlKernelId::Nvfp4GemmN16,
-                        [(HIDDEN_SIZE as u32).div_ceil(16), 1, 1],
-                        [128, 1, 1],
+                        GlKernelId::Nvfp4GemmN64,
+                        [(HIDDEN_SIZE as u32).div_ceil(64), 3, 1],
+                        [256, 1, 1],
                         &PGlNvfp4Gemm {
                             out_f32: sb + scratch::DELTA,
                             x_data: sb + scratch::ACT_NVFP4_DATA,
@@ -1301,6 +1325,8 @@ impl GlimmerEngine {
                 wb + hdr.final_norm_off
             };
             let fuse_next_qkv_quant = kind != BodyKind::Decode1 && (li + 1 < NUM_LAYERS);
+            let dn_sk_cnt = if kind == BodyKind::Verify32 { 3u32 } else { 1u32 };
+            let dn_sk_stride = if kind == BodyKind::Verify32 { (32 * HIDDEN_SIZE) as u32 } else { 0u32 };
             self.push_k(
                 GlKernelId::PostNormAddPreNorm,
                 [max_b, 1, 1],
@@ -1319,8 +1345,8 @@ impl GlimmerEngine {
                     eps_post: POST_NORM_EPS,
                     eps_pre: RMS_NORM_EPS,
                     write_h_out: if fuse_next_qkv_quant { 2 } else { 1 },
-                    split_k_cnt: 1,
-                    split_k_stride: 0,
+                    split_k_cnt: dn_sk_cnt,
+                    split_k_stride: dn_sk_stride,
                     _pad: 0,
                 },
                 true,
@@ -2638,6 +2664,51 @@ impl GlimmerEngine {
                 GraphSlice::default()
             };
 
+            let b32 = sb + scratch::SCALAR_DF_BATCH_32;
+            let p_qkv32 = {
+                let s = self.begin_pdl_slice();
+                self.push_k(GlKernelId::Nvfp4GemmN32, [(QKVG_DIM as u32).div_ceil(32), 1, 1], [128, 1, 1],
+                    &PGlNvfp4Gemm { out_f32: sb + scratch::QKVG_OUT, x_data: sb + scratch::ACT_NVFP4_DATA,
+                        x_scales: sb + scratch::ACT_NVFP4_SC, x_s2: sb + scratch::ACT_NVFP4_S2,
+                        w_data: wb + l0.w_qkvg_data, w_scales: wb + l0.w_qkvg_scale, batch_ptr: b32,
+                        n_out: QKVG_DIM as u32, k_in: HIDDEN_SIZE as u32, w_s2: l0.w_qkvg_s2, out_stride: QKVG_DIM as u32 }, true)?;
+                self.end_pdl_slice(s)?
+            };
+            let p_o32 = {
+                let s = self.begin_pdl_slice();
+                self.push_k(GlKernelId::Nvfp4GemmN64, [(HIDDEN_SIZE as u32).div_ceil(64), 2, 1], [256, 1, 1],
+                    &PGlNvfp4Gemm { out_f32: sb + scratch::DELTA, x_data: sb + scratch::ACT_NVFP4_DATA,
+                        x_scales: sb + scratch::ACT_NVFP4_SC, x_s2: sb + scratch::ACT_NVFP4_S2,
+                        w_data: wb + l0.w_o_data, w_scales: wb + l0.w_o_scale, batch_ptr: b32,
+                        n_out: HIDDEN_SIZE as u32, k_in: Q_DIM as u32, w_s2: l0.w_o_s2, out_stride: HIDDEN_SIZE as u32 }, true)?;
+                self.end_pdl_slice(s)?
+            };
+            let p_gu32 = {
+                let s = self.begin_pdl_slice();
+                self.push_k(GlKernelId::Nvfp4GemmN64, [(GATE_UP_DIM as u32).div_ceil(64), 1, 1], [256, 1, 1],
+                    &PGlNvfp4Gemm { out_f32: sb + scratch::GATE_UP_OUT, x_data: sb + scratch::ACT_NVFP4_DATA,
+                        x_scales: sb + scratch::ACT_NVFP4_SC, x_s2: sb + scratch::ACT_NVFP4_S2,
+                        w_data: wb + l0.w_gu_data, w_scales: wb + l0.w_gu_scale, batch_ptr: b32,
+                        n_out: GATE_UP_DIM as u32, k_in: HIDDEN_SIZE as u32, w_s2: l0.w_gu_s2, out_stride: GATE_UP_DIM as u32 }, true)?;
+                self.end_pdl_slice(s)?
+            };
+            let p_dn32 = {
+                let s = self.begin_pdl_slice();
+                self.push_k(GlKernelId::Nvfp4GemmN64, [(HIDDEN_SIZE as u32).div_ceil(64), 3, 1], [256, 1, 1],
+                    &PGlNvfp4Gemm { out_f32: sb + scratch::DELTA, x_data: sb + scratch::ACT_NVFP4_DATA,
+                        x_scales: sb + scratch::ACT_NVFP4_SC, x_s2: sb + scratch::ACT_NVFP4_S2,
+                        w_data: wb + l0.w_down_data, w_scales: wb + l0.w_down_scale, batch_ptr: b32,
+                        n_out: HIDDEN_SIZE as u32, k_in: INTERMEDIATE_SIZE as u32, w_s2: l0.w_down_s2, out_stride: HIDDEN_SIZE as u32 }, true)?;
+                self.end_pdl_slice(s)?
+            };
+            let p_lm32 = if self.lm_head_q2_va != 0 {
+                let s = self.begin_pdl_slice();
+                self.record_lm_head_sample_tree32(hdr)?;
+                self.end_pdl_slice(s)?
+            } else {
+                GraphSlice::default()
+            };
+
             self.rt.sync_graphs_to_vram(bar0, bar1)?;
             self.upload_single_scalars(bar0, bar1, 0, 128, 16, 16)?;
             // Warmup + measure
@@ -2656,10 +2727,21 @@ impl GlimmerEngine {
             let t_dfc2    = if self.df_enabled {
                 self.rt.submit_slices_and_wait(bar0, bar1, &[p_dfc2], 1_000_000_000)? / 1000
             } else { 0 };
+            let t_qkv32   = self.rt.submit_slices_and_wait(bar0, bar1, &[p_qkv32], 1_000_000_000)? / 1000;
+            let t_o32     = self.rt.submit_slices_and_wait(bar0, bar1, &[p_o32], 1_000_000_000)? / 1000;
+            let t_gu32    = self.rt.submit_slices_and_wait(bar0, bar1, &[p_gu32], 1_000_000_000)? / 1000;
+            let t_dn32    = self.rt.submit_slices_and_wait(bar0, bar1, &[p_dn32], 1_000_000_000)? / 1000;
+            let t_lm32    = if self.lm_head_q2_va != 0 {
+                self.rt.submit_slices_and_wait(bar0, bar1, &[p_lm32], 1_000_000_000)? / 1000
+            } else { 0 };
             self.upload_single_scalars(bar0, bar1, 0, 0, 1, 1)?;
             kprintln!(
                 "[gl]   stage-profile B=16 (1L): qkv={}us attn_q={}us o={}us postn={}us | gu={}us swiglu13={}us dn16={}us | lm_q2={}us dfc4={}us dfc2={}us",
                 t_qkv_n64, t_attn, t_o_sk1, t_postn, t_gu64, t_swiglu, t_dn_sk1, t_lm, t_dfc, t_dfc2
+            );
+            kprintln!(
+                "[gl]   stage-profile B=32 (1L): qkv32={}us o32_sk2={}us gu32_n64={}us dn32_sk3={}us | lm_q2_32={}us",
+                t_qkv32, t_o32, t_gu32, t_dn32, t_lm32
             );
             self.rt.begin_compute_batch();
             self.recorded_qmds = 0;
