@@ -1,6 +1,6 @@
 # chaOS-sn-mc-blackwell
 
-Bare-metal Ring-0 Rust LLM and vision inference engine for **Qwen4-35B-A3B NVFP4**, **Qwen3.8-Flash-Next NVFP4**, **Mistral 5 NemoChonk-Nano-95B-A7B MXFP4/MXFP8**, and **Meta Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 (`block_size=16`) + Ring-0 ViT**. It provides **PagedKV COW Prefix Caching**, **NVFP4 QSA, FP8 Sparse DSA, and Hybrid SWA/Global BF16 KV Cache (128K to 524K context)**, **Multi-Slot Continuous Batching (`bs=1..8`)**, **DFlash-2 (`block_size=8/16`)** and **Native 1-Layer MoE MTP-3** speculative decoding, **Looped-Qwen4 (`T=2`/`T=3`)**, **Tensor Core `r=16` LoRA**, **Ring-0 GB202 ViT Vision (Qwen4-VL, Pixtral-1540, and Muse-Glimmer 50L ViT)**, and **Ring-0 GSP-RM Thermal/VRAM Telemetry + Prometheus `/metrics`**. It runs directly on **NVIDIA Blackwell GB202 (RTX 5090 / RTX PRO 6000)** via [chaOS](https://github.com/sub-net/chaOS), built by [Sub-Net](https://sub-net.at).
+Bare-metal Ring-0 Rust LLM and vision inference engine for **Qwen4-35B-A3B NVFP4**, **Qwen3.8-Flash-Next NVFP4**, **Mistral 5 NemoChonk-Nano-95B-A7B MXFP4/MXFP8**, and **Meta Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 (`block_size=16`) + Ring-0 ViT**. It provides **PagedKV COW Prefix Caching**, **NVFP4 QSA, FP8 Sparse DSA, and Hybrid SWA/Global BF16 KV Cache (128K to 524K context)**, **Multi-Slot Continuous Batching (`bs=1..8`)**, **DFlash-2 (`block_size=8/16`)** and **Native 1-Layer MoE MTP-3** speculative decoding, **Looped-Qwen4 (`T=2`/`T=3`)**, **Tensor Core `r=16` LoRA**, **Ring-0 GB202 ViT Vision (Qwen4-VL, Pixtral-1540, and Muse-Glimmer 50L ViT)**, and **Ring-0 GSP-RM Thermal/VRAM Telemetry + Prometheus `/metrics`**. It runs directly on **NVIDIA Blackwell GB202 (RTX 5090 / RTX PRO 6000)** via [chaOS](https://git.exil.es/chaos/chaOS), built by [Sub-Net](https://sub-net.at).
 
 No Linux guest OS. No NVIDIA kernel module inside the VM. No CUDA runtime. No Python at serving time.
 
@@ -233,6 +233,6 @@ host-proxy shutdown
 ## Credits and Licensing
 
 - **Clean-room MIT source code only.** Do not commit NVIDIA firmware (`gsp_*.bin`, `fmc.bin`), compiled `.cubin`/`qwen4_kernels.bin` blobs, or model weights.
-- Built by [Sub-Net](https://sub-net.at) on [chaOS](https://github.com/sub-net/chaOS). Supports `Qwen4-35B-A3B-NVFP4`, `Qwen3.8-Flash-Next-NVFP4`, `Mistral 5 NemoChonk-Nano-95B-A7B-Preview`, `Meta Muse-Glimmer-1.5-30B-NVFP4`, `DFlash-2` block speculative drafting, and [Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) (MIT, Jason Titus / `loopedqwen-next`).
+- Built by [Sub-Net](https://sub-net.at) on [chaOS](https://git.exil.es/chaos/chaOS). Supports `Qwen4-35B-A3B-NVFP4`, `Qwen3.8-Flash-Next-NVFP4`, `Mistral 5 NemoChonk-Nano-95B-A7B-Preview`, `Meta Muse-Glimmer-1.5-30B-NVFP4`, `DFlash-2` block speculative drafting, and [Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) (MIT, Jason Titus / `loopedqwen-next`).
 
 > **Contributing:** Development happens on [git.exil.es](https://git.exil.es) (GitHub is a mirror). If you want to contribute to this project, email **florian.berthold@sub-net.at** to request a `git.exil.es` account.
