@@ -22,8 +22,8 @@ pub const FLAG_NATIVE_MXFP8: u32 = 1 << 2;
 pub const FLAG_HAS_DFLASH2: u32 = 1 << 3;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
-pub const KERNEL_VERSION: u32 = 20;
-pub const NUM_KERNELS: usize = 93;
+pub const KERNEL_VERSION: u32 = 21;
+pub const NUM_KERNELS: usize = 94;
 
 pub const HIDDEN_SIZE: usize = 3072;
 pub const VOCAB_SIZE: usize = 262_144;
@@ -101,6 +101,8 @@ pub const FFN_MOE: u32 = 2;
 pub const NC_MAX_BATCH: usize = 1024;
 /// Stage-1 LM head grid size (`4 * 188` SMs on RTX PRO 6000 = zero tail wave).
 pub const LM_HEAD_GRID: u32 = 752;
+/// Basalt 2-bit Q2 screen grid (`6 * 188` SMs on RTX PRO 6000 = full 6 CTAs/SM under 64 KiB SMEM).
+pub const LM_HEAD_Q2_GRID: u32 = 1128;
 /// Maximum simultaneous tokens sampled in one `LmHeadSample1/2` pass (multi-batch / MTP verify).
 pub const NC_MAX_SAMPLE_BATCH: usize = 16;
 /// Maximum concurrent continuous-batching active slots.
@@ -466,6 +468,7 @@ pub enum NcKernelId {
     DfLmHeadTop32I8 = 90,
     DfSelectWalk = 91,
     DfCheckAccept = 92,
+    WideWriteReadNorm = 93,
 }
 
 impl NcKernelId {
@@ -1611,6 +1614,25 @@ pub struct PNcDfSelectWalk {
 #[derive(Clone, Copy)]
 pub struct PNcDfCheckAccept {
     pub scalars_base: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcWideWriteReadNorm {
+    pub streams: u64,
+    pub write_logit: u64,
+    pub retention_logit: u64,
+    pub y: u64,
+    pub extra: u64,         // 0 if none (mixer/dense); ROUTED_BUF for MoE
+    pub out_x0: u64,        // X_BUF
+    pub read_logit0: u64,
+    pub norm_w0: u64,
+    pub out_x1_or_raw: u64, // SKIP_BUF (mode=1), H_RAW_BUF (mode=2), or 0 (mode=0)
+    pub read_logit1: u64,   // mode=1 only
+    pub norm_w1: u64,       // mode=1 only
+    pub batch_ptr: u64,
+    pub mode: u32,          // 0=single, 1=dual, 2=single+raw
+    pub _pad: u32,
 }
 
 #[cfg(test)]

@@ -18,9 +18,10 @@ use inference::nemochonk::{
     DSA_IK_SC_BYTES, DSA_KV_ROW_BYTES, DSA_QKV_DIM, DSA_TOKEN_ALL_LAYERS_BYTES, EXPERT_INTER,
     EXPERT_LATENT, FFN_DENSE, FFN_MOE, GDP_BETA_DECAY_DIM, GDP_LAYER_STATE_BYTES,
     GDP_PREFIX_TOTAL_BYTES, GDP_QKVGBD_DIM, GDP_QKV_GATE_DIM, GDP_STATE_S_OFF,
-    GDP_TOTAL_STATE_BYTES, HIDDEN_SIZE, KERNEL_VERSION, KernelMeta, LM_HEAD_GRID, MIXER_DSA,
-    MIXER_GDP, MOE_ROUTER_DOWN_DIM, NC_MAX_ACTIVE_SLOTS, NC_MAX_BATCH, NC_MAX_VERIFY_BATCH,
-    NUM_BLOCKS, NUM_DSA_LAYERS, NUM_EXPERTS, NUM_KERNELS, NcKernelId, NemoChonkHeader,
+    GDP_TOTAL_STATE_BYTES, HIDDEN_SIZE, KERNEL_VERSION, KernelMeta, LM_HEAD_GRID, LM_HEAD_Q2_GRID,
+    MIXER_DSA, MIXER_GDP, MOE_ROUTER_DOWN_DIM, NC_MAX_ACTIVE_SLOTS, NC_MAX_BATCH,
+    NC_MAX_VERIFY_BATCH, NUM_BLOCKS, NUM_DSA_LAYERS, NUM_EXPERTS, NUM_KERNELS, NcKernelId,
+    NemoChonkDfHeader, NemoChonkHeader,
     PNcAddResidualNorm, PNcBf16Linear, PNcBf16TailStrided, PNcBf16ToF32, PNcDfCheckAccept,
     PNcDfConv4PostAddNorm, PNcDfConv4Pre, PNcDfInitBlock, PNcDfLmHeadTop32I8, PNcDfQkNormRopeKv,
     PNcDfRmsNorm, PNcDfSelectWalk, PNcDfSwiglu, PNcDfTapCopy, PNcDfWindowGqa,
@@ -35,7 +36,7 @@ use inference::nemochonk::{
     PNcMtpStepCtrl, PNcMxfp4Gemm, PNcMxfp4Matvec, PNcMxfp8Gemm, PNcMxfp8Matvec,
     PNcQuantBf16ToMxfp8, PNcQuantI8ToQ2, PNcQuantMxfp4, PNcQuantMxfp8, PNcQuantMxfp8ToNvfp4,
     PNcRmsNormDual, PNcVisActOrCast, PNcVisMha, PNcVisPatchMerge, PNcVisRmsNorm, PNcVisRope2d,
-    PNcVisSwiglu, PNcWideReadNorm, PNcWideReadNormDual, PNcWideReadNormRaw, PNcWideWrite,
+    PNcVisSwiglu, PNcWideReadNorm, PNcWideReadNormDual, PNcWideWrite, PNcWideWriteReadNorm,
     VOCAB_SIZE, nc_vis, parse_kernel_bundle, scratch,
 };
 use inference::ipc::MAX_BATCH_SLOTS;
@@ -126,6 +127,16 @@ enum LinearMode {
     Decode1,
     Multi4,
     Gemm,
+}
+
+#[derive(Clone, Copy)]
+enum PostWriteRead {
+    /// Standalone `WideWrite` (no fused next read; used by single-block boot profiler).
+    None,
+    /// Fused `WideWrite` + next block's mixer (or dual mixer+shortcut) `WideReadNorm`.
+    NextBlock(usize),
+    /// Fused `WideWrite` + final model readout (`save_raw` writes `H_RAW_BUF` for MTP).
+    FinalReadout { save_raw: bool },
 }
 
 pub struct NemoChonkEngine {
@@ -932,12 +943,15 @@ impl NemoChonkEngine {
         _requested_loop_depth: u32,
         want_vision: bool,
     ) -> Result<(), ExecError> {
-        if hdr_bytes.len() < NemoChonkHeader::SIZE {
+        const V2_HEADER_SIZE: usize = NemoChonkHeader::SIZE - core::mem::size_of::<NemoChonkDfHeader>();
+        if hdr_bytes.len() < V2_HEADER_SIZE {
             return Err(ExecError::MissingStaticInfo);
         }
         let hdr: &'static NemoChonkHeader = unsafe {
             let dst = core::ptr::addr_of_mut!(NC_HEADER_BUF.0) as *mut u8;
-            core::ptr::copy_nonoverlapping(hdr_bytes.as_ptr(), dst, NemoChonkHeader::SIZE);
+            core::ptr::write_bytes(dst, 0, NemoChonkHeader::SIZE);
+            let copy_len = hdr_bytes.len().min(NemoChonkHeader::SIZE);
+            core::ptr::copy_nonoverlapping(hdr_bytes.as_ptr(), dst, copy_len);
             NemoChonkHeader::from_bytes(&*core::ptr::addr_of!(NC_HEADER_BUF.0))
                 .ok_or(ExecError::MissingStaticInfo)?
         };
@@ -1672,6 +1686,84 @@ impl NemoChonkEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn push_block_end_write(
+        &mut self,
+        hdr: &NemoChonkHeader,
+        write_logit: u64,
+        retention_logit: u64,
+        extra: u64,
+        post_write: PostWriteRead,
+        max_b: u32,
+    ) -> Result<(), ExecError> {
+        let w = self.weights_va;
+        let s = self.scratch_va;
+        match post_write {
+            PostWriteRead::None => self.push_k(
+                NcKernelId::WideWrite,
+                [3, max_b, 1],
+                [256, 1, 1],
+                &PNcWideWrite {
+                    streams: s + scratch::STREAMS,
+                    write_logit: w + write_logit,
+                    retention_logit: w + retention_logit,
+                    y: s + scratch::UPDATE_BUF,
+                    extra,
+                    batch_ptr: s + scratch::SCALAR_BATCH,
+                },
+                true,
+            ),
+            PostWriteRead::NextBlock(next_bi) => {
+                let nb = &hdr.blocks[next_bi];
+                let dual = nb.ffn_kind == FFN_MOE;
+                self.push_k(
+                    NcKernelId::WideWriteReadNorm,
+                    [max_b, 1, 1],
+                    [256, 1, 1],
+                    &PNcWideWriteReadNorm {
+                        streams: s + scratch::STREAMS,
+                        write_logit: w + write_logit,
+                        retention_logit: w + retention_logit,
+                        y: s + scratch::UPDATE_BUF,
+                        extra,
+                        out_x0: s + scratch::X_BUF,
+                        read_logit0: w + nb.mixer_read_logit,
+                        norm_w0: w + nb.mixer_norm,
+                        out_x1_or_raw: if dual { s + scratch::SKIP_BUF } else { 0 },
+                        read_logit1: if dual { w + nb.sc_read_logit } else { 0 },
+                        norm_w1: if dual { w + nb.sc_norm } else { 0 },
+                        batch_ptr: s + scratch::SCALAR_BATCH,
+                        mode: if dual { 1 } else { 0 },
+                        _pad: 0,
+                    },
+                    true,
+                )
+            }
+            PostWriteRead::FinalReadout { save_raw } => self.push_k(
+                NcKernelId::WideWriteReadNorm,
+                [max_b, 1, 1],
+                [256, 1, 1],
+                &PNcWideWriteReadNorm {
+                    streams: s + scratch::STREAMS,
+                    write_logit: w + write_logit,
+                    retention_logit: w + retention_logit,
+                    y: s + scratch::UPDATE_BUF,
+                    extra,
+                    out_x0: s + scratch::X_BUF,
+                    read_logit0: w + hdr.readout_logit_off,
+                    norm_w0: w + hdr.final_norm_off,
+                    out_x1_or_raw: if save_raw { s + scratch::H_RAW_BUF } else { 0 },
+                    read_logit1: 0,
+                    norm_w1: 0,
+                    batch_ptr: s + scratch::SCALAR_BATCH,
+                    mode: if save_raw { 2 } else { 0 },
+                    _pad: 0,
+                },
+                true,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn record_block(
         &mut self,
         hdr: &NemoChonkHeader,
@@ -1681,44 +1773,49 @@ impl NemoChonkEngine {
         snap_gdp: bool,
         capture_taps: bool,
         max_b: u32,
+        skip_entry_read: bool,
+        post_write: PostWriteRead,
     ) -> Result<(), ExecError> {
         let batched = lin_mode != LinearMode::Decode1;
         let b = &hdr.blocks[bi];
         let w = self.weights_va;
         let s = self.scratch_va;
 
-        // 1. Read wide residual for mixer (fused with shortcut MoE read when FFN_MOE)
-        if b.ffn_kind == FFN_MOE {
-            self.push_k(
-                NcKernelId::WideReadNormDual,
-                [max_b, 1, 1],
-                [256, 1, 1],
-                &PNcWideReadNormDual {
-                    out_x0: s + scratch::X_BUF,
-                    out_x1: s + scratch::SKIP_BUF,
-                    streams: s + scratch::STREAMS,
-                    read_logit0: w + b.mixer_read_logit,
-                    norm_w0: w + b.mixer_norm,
-                    read_logit1: w + b.sc_read_logit,
-                    norm_w1: w + b.sc_norm,
-                    batch_ptr: s + scratch::SCALAR_BATCH,
-                },
-                true,
-            )?;
-        } else {
-            self.push_k(
-                NcKernelId::WideReadNorm,
-                [max_b, 1, 1],
-                [256, 1, 1],
-                &PNcWideReadNorm {
-                    out_x: s + scratch::X_BUF,
-                    streams: s + scratch::STREAMS,
-                    read_logit: w + b.mixer_read_logit,
-                    norm_w: w + b.mixer_norm,
-                    batch_ptr: s + scratch::SCALAR_BATCH,
-                },
-                true,
-            )?;
+        // 1. Read wide residual for mixer (fused with shortcut MoE read when FFN_MOE).
+        //    For `bi > 0` in `record_body`, block `bi - 1`'s fused `WideWriteReadNorm` already produced `X_BUF` (+ `SKIP_BUF`).
+        if !skip_entry_read {
+            if b.ffn_kind == FFN_MOE {
+                self.push_k(
+                    NcKernelId::WideReadNormDual,
+                    [max_b, 1, 1],
+                    [256, 1, 1],
+                    &PNcWideReadNormDual {
+                        out_x0: s + scratch::X_BUF,
+                        out_x1: s + scratch::SKIP_BUF,
+                        streams: s + scratch::STREAMS,
+                        read_logit0: w + b.mixer_read_logit,
+                        norm_w0: w + b.mixer_norm,
+                        read_logit1: w + b.sc_read_logit,
+                        norm_w1: w + b.sc_norm,
+                        batch_ptr: s + scratch::SCALAR_BATCH,
+                    },
+                    true,
+                )?;
+            } else {
+                self.push_k(
+                    NcKernelId::WideReadNorm,
+                    [max_b, 1, 1],
+                    [256, 1, 1],
+                    &PNcWideReadNorm {
+                        out_x: s + scratch::X_BUF,
+                        streams: s + scratch::STREAMS,
+                        read_logit: w + b.mixer_read_logit,
+                        norm_w: w + b.mixer_norm,
+                        batch_ptr: s + scratch::SCALAR_BATCH,
+                    },
+                    true,
+                )?;
+            }
         }
 
         // Capture DFlash-2 `block_readout` tap for completed target block `bi - 1` (`[0, 10, 19, 29]` -> `bi in [1, 11, 20, 30]`)
@@ -1777,8 +1874,8 @@ impl NemoChonkEngine {
                     true,
                 )?;
             } else if lin_mode == LinearMode::Multi4 {
-                // Multi4 (B<=8): quantize X_BUF first (~1.5us), then overlap exact BF16 Beta/Decay tail
-                // (48 CTAs, disjoint cols 18432..18528) IN PARALLEL behind 20us Nvfp4Gemm (288 CTAs)!
+                // Multi4 (B<=8): quantize X_BUF first (~1.5us), then overlap 4-token weight-shared
+                // exact FP32 Bf16TailM4 (12/24 CTAs, 4x less weight traffic!) behind Nvfp4Gemm!
                 self.push_k(
                     NcKernelId::QuantNvfp4,
                     [(HIDDEN_SIZE as u32).div_ceil(128), max_b, 1],
@@ -1796,8 +1893,8 @@ impl NemoChonkEngine {
                     true,
                 )?;
                 self.push_k(
-                    NcKernelId::Bf16TailStrided,
-                    [(GDP_BETA_DECAY_DIM as u32).div_ceil(8), max_b, 1],
+                    NcKernelId::Bf16TailM4,
+                    [(GDP_BETA_DECAY_DIM as u32).div_ceil(8), max_b.div_ceil(4), 1],
                     [256, 1, 1],
                     &PNcBf16TailStrided {
                         out: s + scratch::MIX_QKVGBD,
@@ -2555,37 +2652,44 @@ impl NemoChonkEngine {
             )?;
         }
 
-        // Write mixer output into 3-stream wide residual
-        self.push_k(
-            NcKernelId::WideWrite,
-            [3, max_b, 1],
-            [256, 1, 1],
-            &PNcWideWrite {
-                streams: s + scratch::STREAMS,
-                write_logit: w + b.mixer_write_logit,
-                retention_logit: w + b.mixer_retention_logit,
-                y: s + scratch::UPDATE_BUF,
-                extra: 0,
-                batch_ptr: s + scratch::SCALAR_BATCH,
-            },
-            true,
-        )?;
-
-        // 3. FFN (Dense MXFP8 or Shared MXFP8 + Shortcut MXFP4 MoE)
-        if b.ffn_kind == FFN_DENSE {
+        // Write mixer output into 3-stream wide residual, fused with FFN read (when FFN follows)
+        // or next block's mixer(+shortcut) / final readout (when FFN_NONE).
+        if b.ffn_kind == FFN_DENSE || b.ffn_kind == FFN_MOE {
             self.push_k(
-                NcKernelId::WideReadNorm,
+                NcKernelId::WideWriteReadNorm,
                 [max_b, 1, 1],
                 [256, 1, 1],
-                &PNcWideReadNorm {
-                    out_x: s + scratch::X_BUF,
+                &PNcWideWriteReadNorm {
                     streams: s + scratch::STREAMS,
-                    read_logit: w + b.ffn_read_logit,
-                    norm_w: w + b.ffn_norm,
+                    write_logit: w + b.mixer_write_logit,
+                    retention_logit: w + b.mixer_retention_logit,
+                    y: s + scratch::UPDATE_BUF,
+                    extra: 0,
+                    out_x0: s + scratch::X_BUF,
+                    read_logit0: w + b.ffn_read_logit,
+                    norm_w0: w + b.ffn_norm,
+                    out_x1_or_raw: 0,
+                    read_logit1: 0,
+                    norm_w1: 0,
                     batch_ptr: s + scratch::SCALAR_BATCH,
+                    mode: 0,
+                    _pad: 0,
                 },
                 true,
             )?;
+        } else {
+            self.push_block_end_write(
+                hdr,
+                b.mixer_write_logit,
+                b.mixer_retention_logit,
+                0,
+                post_write,
+                max_b,
+            )?;
+        }
+
+        // 3. FFN (Dense MXFP8 or Shared MXFP8 + Shortcut MXFP4 MoE; X_BUF is already ready from fused mixer write!)
+        if b.ffn_kind == FFN_DENSE {
             self.push_nvfp4_linear_act(
                 lin_mode,
                 max_b,
@@ -2611,40 +2715,20 @@ impl NemoChonkEngine {
                 true,
                 true,
             )?;
-            self.push_k(
-                NcKernelId::WideWrite,
-                [3, max_b, 1],
-                [256, 1, 1],
-                &PNcWideWrite {
-                    streams: s + scratch::STREAMS,
-                    write_logit: w + b.ffn_write_logit,
-                    retention_logit: w + b.ffn_retention_logit,
-                    y: s + scratch::UPDATE_BUF,
-                    extra: 0,
-                    batch_ptr: s + scratch::SCALAR_BATCH,
-                },
-                true,
+            self.push_block_end_write(
+                hdr,
+                b.ffn_write_logit,
+                b.ffn_retention_logit,
+                0,
+                post_write,
+                max_b,
             )?;
         } else if b.ffn_kind == FFN_MOE {
             // Shortcut MoE (reads pre-mixer SKIP_BUF) is 100% data-independent from Shared FFN
-            // (reads post-mixer STREAMS -> X_BUF) until final WideWrite! Overlap complementary waves.
+            // (reads post-mixer X_BUF, already produced by fused mixer WideWriteReadNorm!) until final WideWrite.
             match lin_mode {
                 LinearMode::Decode1 => {
-                    // Wave 1: WideReadNorm(1 CTA) // router_down(188 CTAs)
-                    // Wave 1 (161 CTAs = 1 wave): WideReadNorm // exact BF16 router(512) // NVFP4 down_proj(768)
-                    self.push_k(
-                        NcKernelId::WideReadNorm,
-                        [max_b, 1, 1],
-                        [256, 1, 1],
-                        &PNcWideReadNorm {
-                            out_x: s + scratch::X_BUF,
-                            streams: s + scratch::STREAMS,
-                            read_logit: w + b.ffn_read_logit,
-                            norm_w: w + b.ffn_norm,
-                            batch_ptr: s + scratch::SCALAR_BATCH,
-                        },
-                        false,
-                    )?;
+                    // Wave 1 (160 CTAs = 1 wave): exact BF16 router(512) // NVFP4 down_proj(768)
                     self.push_k(
                         NcKernelId::Bf16TailStrided,
                         [(NUM_EXPERTS as u32).div_ceil(8), max_b, 1],
@@ -2778,21 +2862,8 @@ impl NemoChonkEngine {
                     )?;
                 }
                 LinearMode::Multi4 => {
-                    // Wave 1 (100 CTAs, ~1.5us): WideReadNorm(STREAMS->X_BUF) // QuantNvfp4(SKIP_BUF->MOE_X_MXFP4)
-                    // (For Multi4 max_b<=8, 8*3072/2 = 12 KiB fits 32x over inside 384 KiB MOE_X_MXFP4!)
-                    self.push_k(
-                        NcKernelId::WideReadNorm,
-                        [max_b, 1, 1],
-                        [256, 1, 1],
-                        &PNcWideReadNorm {
-                            out_x: s + scratch::X_BUF,
-                            streams: s + scratch::STREAMS,
-                            read_logit: w + b.ffn_read_logit,
-                            norm_w: w + b.ffn_norm,
-                            batch_ptr: s + scratch::SCALAR_BATCH,
-                        },
-                        false,
-                    )?;
+                    // Both SKIP_BUF and X_BUF are ready! Collapse Waves 1..4 into 3 waves + 4x lighter Bf16TailM4 router:
+                    // Wave 1 (3-way parallel): QuantNvfp4(SKIP_BUF->MOE_X_MXFP4) // QuantNvfp4(X_BUF->X_MXFP4) // Bf16TailM4(router)
                     self.push_k(
                         NcKernelId::QuantNvfp4,
                         [(HIDDEN_SIZE as u32).div_ceil(128), max_b, 1],
@@ -2807,12 +2878,27 @@ impl NemoChonkEngine {
                             x_col_off: 0,
                             _pad: 0,
                         },
-                        true,
+                        false,
                     )?;
-                    // Wave 2 (3-way parallel, 376 CTAs): exact BF16 router(256) // NVFP4 down_proj(24) // QuantNvfp4(X_BUF->X_MXFP4, 96)
                     self.push_k(
-                        NcKernelId::Bf16TailStrided,
-                        [(NUM_EXPERTS as u32).div_ceil(8), max_b, 1],
+                        NcKernelId::QuantNvfp4,
+                        [(HIDDEN_SIZE as u32).div_ceil(128), max_b, 1],
+                        [128, 1, 1],
+                        &PNcQuantMxfp4 {
+                            out_data: s + scratch::X_MXFP4_DATA,
+                            out_scales: s + scratch::X_MXFP4_SCALES,
+                            x: s + scratch::X_BUF,
+                            batch_ptr: s + scratch::SCALAR_BATCH,
+                            k_in: HIDDEN_SIZE as u32,
+                            x_stride: HIDDEN_SIZE as u32,
+                            x_col_off: 0,
+                            _pad: 0,
+                        },
+                        false,
+                    )?;
+                    self.push_k(
+                        NcKernelId::Bf16TailM4,
+                        [(NUM_EXPERTS as u32).div_ceil(8), max_b.div_ceil(4), 1],
                         [256, 1, 1],
                         &PNcBf16TailStrided {
                             out: s + scratch::ROUTER_DOWN,
@@ -2823,6 +2909,22 @@ impl NemoChonkEngine {
                             k_in: HIDDEN_SIZE as u32,
                             out_stride: MOE_ROUTER_DOWN_DIM as u32,
                             out_col_off: 0,
+                        },
+                        true,
+                    )?;
+                    // Wave 2 (3-way parallel): MoeRouterTopk10(cols 0..512) // NVFP4 down_proj(cols 512..1280) // shared ffn_w1!
+                    self.push_k(
+                        NcKernelId::MoeRouterTopk10,
+                        [max_b, 1, 1],
+                        [32, 1, 1],
+                        &PNcMoeRouter {
+                            router_down: s + scratch::ROUTER_DOWN,
+                            bias: w + b.router_bias,
+                            ids_out: s + scratch::TOP_IDS,
+                            weights_out: s + scratch::TOP_WEIGHTS,
+                            batch_ptr: s + scratch::SCALAR_BATCH,
+                            routed_scale: hdr.routed_scale,
+                            _pad: 0,
                         },
                         false,
                     )?;
@@ -2849,35 +2951,33 @@ impl NemoChonkEngine {
                             false,
                         )?;
                     }
-                    self.push_k(
-                        NcKernelId::QuantNvfp4,
-                        [(HIDDEN_SIZE as u32).div_ceil(128), max_b, 1],
-                        [128, 1, 1],
-                        &PNcQuantMxfp4 {
-                            out_data: s + scratch::X_MXFP4_DATA,
-                            out_scales: s + scratch::X_MXFP4_SCALES,
-                            x: s + scratch::X_BUF,
-                            batch_ptr: s + scratch::SCALAR_BATCH,
-                            k_in: HIDDEN_SIZE as u32,
-                            x_stride: HIDDEN_SIZE as u32,
-                            x_col_off: 0,
-                            _pad: 0,
-                        },
+                    self.push_nvfp4_linear_act(
+                        lin_mode,
+                        max_b,
+                        s + scratch::FFN_HIDDEN,
+                        s + scratch::X_BUF,
+                        self.block_ffn_w1_nvfp4[bi],
+                        EXPERT_INTER as u32,
+                        HIDDEN_SIZE as u32,
+                        EXPERT_INTER as u32,
+                        false,
+                        true,
                         true,
                     )?;
-                    // Wave 3 (3-way parallel, 156 CTAs): MoeRouterTopk10 // QuantMxfp4(ROUTER_DOWN->MOE_X_MXFP4) // shared ffn_w1!
+                    // Wave 3 (3-way parallel): MoeGroupTiles // QuantMxfp4(ROUTER_DOWN->MOE_X_MXFP4) // QuantNvfp4(FFN_HIDDEN->X_MXFP4)
                     self.push_k(
-                        NcKernelId::MoeRouterTopk10,
-                        [max_b, 1, 1],
-                        [32, 1, 1],
-                        &PNcMoeRouter {
-                            router_down: s + scratch::ROUTER_DOWN,
-                            bias: w + b.router_bias,
-                            ids_out: s + scratch::TOP_IDS,
-                            weights_out: s + scratch::TOP_WEIGHTS,
+                        NcKernelId::MoeGroupTiles,
+                        [1, 1, 1],
+                        [512, 1, 1],
+                        &PNcMoeGroupTiles {
+                            top_ids: s + scratch::TOP_IDS,
+                            csr_offsets: s + scratch::CSR_OFFSETS,
+                            csr_tok: s + scratch::CSR_TOK,
+                            csr_dst: s + scratch::CSR_DST,
+                            tile_meta: s + scratch::CSR_TILE_META,
+                            tile_off: s + scratch::CSR_TILE_OFF,
+                            num_tiles: s + scratch::CSR_NUM_TILES,
                             batch_ptr: s + scratch::SCALAR_BATCH,
-                            routed_scale: hdr.routed_scale,
-                            _pad: 0,
                         },
                         false,
                     )?;
@@ -2894,36 +2994,6 @@ impl NemoChonkEngine {
                             x_stride: MOE_ROUTER_DOWN_DIM as u32,
                             x_col_off: NUM_EXPERTS as u32,
                             _pad: 0,
-                        },
-                        false,
-                    )?;
-                    self.push_nvfp4_linear_act(
-                        lin_mode,
-                        max_b,
-                        s + scratch::FFN_HIDDEN,
-                        s + scratch::X_BUF,
-                        self.block_ffn_w1_nvfp4[bi],
-                        EXPERT_INTER as u32,
-                        HIDDEN_SIZE as u32,
-                        EXPERT_INTER as u32,
-                        false,
-                        true,
-                        true,
-                    )?;
-                    // Wave 4 (2-way parallel): MoeGroupTiles // QuantNvfp4(FFN_HIDDEN -> X_MXFP4)
-                    self.push_k(
-                        NcKernelId::MoeGroupTiles,
-                        [1, 1, 1],
-                        [512, 1, 1],
-                        &PNcMoeGroupTiles {
-                            top_ids: s + scratch::TOP_IDS,
-                            csr_offsets: s + scratch::CSR_OFFSETS,
-                            csr_tok: s + scratch::CSR_TOK,
-                            csr_dst: s + scratch::CSR_DST,
-                            tile_meta: s + scratch::CSR_TILE_META,
-                            tile_off: s + scratch::CSR_TILE_OFF,
-                            num_tiles: s + scratch::CSR_NUM_TILES,
-                            batch_ptr: s + scratch::SCALAR_BATCH,
                         },
                         false,
                     )?;
@@ -3022,20 +3092,7 @@ impl NemoChonkEngine {
                     )?;
                 }
                 LinearMode::Gemm => {
-                    // Wave 1: WideReadNorm // router_down(Bf16Gemm)
-                    self.push_k(
-                        NcKernelId::WideReadNorm,
-                        [max_b, 1, 1],
-                        [256, 1, 1],
-                        &PNcWideReadNorm {
-                            out_x: s + scratch::X_BUF,
-                            streams: s + scratch::STREAMS,
-                            read_logit: w + b.ffn_read_logit,
-                            norm_w: w + b.ffn_norm,
-                            batch_ptr: s + scratch::SCALAR_BATCH,
-                        },
-                        false,
-                    )?;
+                    // Wave 1: router_down(Bf16Gemm) (X_BUF already produced by fused mixer WideWriteReadNorm!)
                     self.push_bf16_linear(
                         lin_mode,
                         max_b,
@@ -3217,19 +3274,13 @@ impl NemoChonkEngine {
                     )?;
                 }
             }
-            self.push_k(
-                NcKernelId::WideWrite,
-                [3, max_b, 1],
-                [256, 1, 1],
-                &PNcWideWrite {
-                    streams: s + scratch::STREAMS,
-                    write_logit: w + b.ffn_write_logit,
-                    retention_logit: w + b.ffn_retention_logit,
-                    y: s + scratch::UPDATE_BUF,
-                    extra: s + scratch::ROUTED_BUF,
-                    batch_ptr: s + scratch::SCALAR_BATCH,
-                },
-                true,
+            self.push_block_end_write(
+                hdr,
+                b.ffn_write_logit,
+                b.ffn_retention_logit,
+                s + scratch::ROUTED_BUF,
+                post_write,
+                max_b,
             )?;
         }
         Ok(())
@@ -3245,8 +3296,8 @@ impl NemoChonkEngine {
         capture_taps: bool,
         max_b: u32,
     ) -> Result<GraphSlice, ExecError> {
-        let w = self.weights_va;
         let s = self.scratch_va;
+        let save_raw = (!multi_slot || snap_gdp) && self.mtp_enabled;
         let slice = self.begin_pdl_slice();
         self.push_k(
             NcKernelId::InitWide,
@@ -3260,39 +3311,24 @@ impl NemoChonkEngine {
             true,
         )?;
         for bi in 0..NUM_BLOCKS {
-            self.record_block(hdr, bi, lin_mode, multi_slot, snap_gdp, capture_taps, max_b)?;
-        }
-        if (!multi_slot || snap_gdp) && self.mtp_enabled {
-            self.push_k(
-                NcKernelId::WideReadNormRaw,
-                [max_b, 1, 1],
-                [256, 1, 1],
-                &PNcWideReadNormRaw {
-                    out_x: s + scratch::X_BUF,
-                    out_raw: s + scratch::H_RAW_BUF,
-                    streams: s + scratch::STREAMS,
-                    read_logit: w + hdr.readout_logit_off,
-                    norm_w: w + hdr.final_norm_off,
-                    batch_ptr: s + scratch::SCALAR_BATCH,
-                },
-                true,
-            )?;
-        } else {
-            self.push_k(
-                NcKernelId::WideReadNorm,
-                [max_b, 1, 1],
-                [256, 1, 1],
-                &PNcWideReadNorm {
-                    out_x: s + scratch::X_BUF,
-                    streams: s + scratch::STREAMS,
-                    read_logit: w + hdr.readout_logit_off,
-                    norm_w: w + hdr.final_norm_off,
-                    batch_ptr: s + scratch::SCALAR_BATCH,
-                },
-                true,
+            let post_write = if bi + 1 < NUM_BLOCKS {
+                PostWriteRead::NextBlock(bi + 1)
+            } else {
+                PostWriteRead::FinalReadout { save_raw }
+            };
+            self.record_block(
+                hdr,
+                bi,
+                lin_mode,
+                multi_slot,
+                snap_gdp,
+                capture_taps,
+                max_b,
+                bi > 0,
+                post_write,
             )?;
         }
-        // Final block_readout tap (`tl == 39` -> `h_final` in `X_BUF`)
+        // Final block_readout tap (`tl == 39` -> `h_final` in `X_BUF`, already written by block 39's fused FinalReadout!)
         if capture_taps && self.df_enabled {
             for (slot_idx, &tl) in hdr.dflash2.target_layers.iter().enumerate() {
                 if tl as usize == NUM_BLOCKS - 1 {
@@ -3829,7 +3865,7 @@ impl NemoChonkEngine {
         let x_draft_rows = s + scratch::DF_XN + (HIDDEN_SIZE * 4) as u64;
         self.push_k(
             NcKernelId::LmHeadScreen1Q2Multi,
-            [LM_HEAD_GRID, slots.div_ceil(8), 1],
+            [LM_HEAD_Q2_GRID, slots.div_ceil(8), 1],
             [128, 1, 1],
             &PNcLmHeadSample1I8 {
                 vals_out: s + scratch::SCREEN_CAND_VALS,
@@ -4736,25 +4772,25 @@ impl NemoChonkEngine {
             let pf_b = (self.pf_max_batch as u32).min(1024);
             self.rt.begin_compute_batch();
             let s0 = self.begin_pdl_slice();
-            self.record_block(&hdr, bi_gdp_dense, LinearMode::Decode1, false, false, false, 1)?;
+            self.record_block(&hdr, bi_gdp_dense, LinearMode::Decode1, false, false, false, 1, false, PostWriteRead::None)?;
             let p_d1_gd = self.end_pdl_slice(s0)?;
             let s1 = self.begin_pdl_slice();
-            self.record_block(&hdr, bi_gdp_moe, LinearMode::Decode1, false, false, false, 1)?;
+            self.record_block(&hdr, bi_gdp_moe, LinearMode::Decode1, false, false, false, 1, false, PostWriteRead::None)?;
             let p_d1_gm = self.end_pdl_slice(s1)?;
             let s2 = self.begin_pdl_slice();
-            self.record_block(&hdr, bi_dsa_moe, LinearMode::Decode1, false, false, false, 1)?;
+            self.record_block(&hdr, bi_dsa_moe, LinearMode::Decode1, false, false, false, 1, false, PostWriteRead::None)?;
             let p_d1_dm = self.end_pdl_slice(s2)?;
             let s3 = self.begin_pdl_slice();
-            self.record_block(&hdr, bi_gdp_moe, LinearMode::Multi4, false, self.mtp_enabled, false, 4)?;
+            self.record_block(&hdr, bi_gdp_moe, LinearMode::Multi4, false, self.mtp_enabled, false, 4, false, PostWriteRead::None)?;
             let p_v4_gm = self.end_pdl_slice(s3)?;
             let s4 = self.begin_pdl_slice();
-            self.record_block(&hdr, bi_dsa_moe, LinearMode::Multi4, false, self.mtp_enabled, false, 4)?;
+            self.record_block(&hdr, bi_dsa_moe, LinearMode::Multi4, false, self.mtp_enabled, false, 4, false, PostWriteRead::None)?;
             let p_v4_dm = self.end_pdl_slice(s4)?;
             let s5 = self.begin_pdl_slice();
-            self.record_block(&hdr, bi_gdp_moe, LinearMode::Gemm, false, false, false, pf_b)?;
+            self.record_block(&hdr, bi_gdp_moe, LinearMode::Gemm, false, false, false, pf_b, false, PostWriteRead::None)?;
             let p_pf_gm = self.end_pdl_slice(s5)?;
             let s6 = self.begin_pdl_slice();
-            self.record_block(&hdr, bi_dsa_moe, LinearMode::Gemm, false, false, false, pf_b)?;
+            self.record_block(&hdr, bi_dsa_moe, LinearMode::Gemm, false, false, false, pf_b, false, PostWriteRead::None)?;
             let p_pf_dm = self.end_pdl_slice(s6)?;
             let b_gm = &hdr.blocks[bi_gdp_moe];
             let st_gm = self.gdp_slots_va + (b_gm.mixer_idx as u64) * GDP_LAYER_STATE_BYTES;
@@ -5118,7 +5154,7 @@ impl NemoChonkEngine {
         let s_head = self.begin_pdl_slice();
         self.push_k(
             NcKernelId::LmHeadScreen1Q2,
-            [LM_HEAD_GRID, 1, 1],
+            [LM_HEAD_Q2_GRID, 1, 1],
             [128, 1, 1],
             &PNcLmHeadSample1I8 {
                 vals_out: s + scratch::SCREEN_CAND_VALS,
@@ -5158,7 +5194,7 @@ impl NemoChonkEngine {
         let s_head_mb = self.begin_pdl_slice();
         self.push_k(
             NcKernelId::LmHeadScreen1Q2Multi,
-            [LM_HEAD_GRID, mb_max.div_ceil(8), 1],
+            [LM_HEAD_Q2_GRID, mb_max.div_ceil(8), 1],
             [128, 1, 1],
             &PNcLmHeadSample1I8 {
                 vals_out: s + scratch::SCREEN_CAND_VALS,
@@ -5199,7 +5235,7 @@ impl NemoChonkEngine {
             let s_head_ver = self.begin_pdl_slice();
             self.push_k(
                 NcKernelId::LmHeadScreen1Q2Multi,
-                [LM_HEAD_GRID, (NC_MAX_VERIFY_BATCH as u32).div_ceil(8), 1],
+                [LM_HEAD_Q2_GRID, (NC_MAX_VERIFY_BATCH as u32).div_ceil(8), 1],
                 [128, 1, 1],
                 &PNcLmHeadSample1I8 {
                     vals_out: s + scratch::SCREEN_CAND_VALS,
@@ -5241,7 +5277,7 @@ impl NemoChonkEngine {
             let s_head_ver4 = self.begin_pdl_slice();
             self.push_k(
                 NcKernelId::LmHeadScreen1Q2Multi,
-                [LM_HEAD_GRID, 1, 1],
+                [LM_HEAD_Q2_GRID, 1, 1],
                 [128, 1, 1],
                 &PNcLmHeadSample1I8 {
                     vals_out: s + scratch::SCREEN_CAND_VALS,
@@ -5282,7 +5318,7 @@ impl NemoChonkEngine {
             let s_head_mtp = self.begin_pdl_slice();
             self.push_k(
                 NcKernelId::LmHeadScreen1Q2,
-                [LM_HEAD_GRID, 1, 1],
+                [LM_HEAD_Q2_GRID, 1, 1],
                 [128, 1, 1],
                 &PNcLmHeadSample1I8 {
                     vals_out: s + scratch::SCREEN_CAND_VALS,

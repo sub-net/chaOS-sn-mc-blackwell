@@ -248,6 +248,7 @@ NEMOCHONK_KERNEL_NAMES: list[str] = [
     "k_nc_df_lm_head_top32_i8",
     "k_nc_df_select_walk",
     "k_nc_df_check_accept",
+    "k_nc_wide_write_read_norm",
 ]
 
 # Canonical Muse Glimmer 1.5 30B kernel order — MUST match `GlKernelId` in `crates/inference/src/glimmer.rs`.
@@ -315,7 +316,7 @@ TARGETS = {
     },
     "nemochonk": {
         "magic": b"CHNCKERN",
-        "version": 20,
+        "version": 21,
         "kernels": NEMOCHONK_KERNEL_NAMES,
         "cubin": "nemochonk.cubin",
     },
