@@ -4,20 +4,20 @@ Bare-metal Ring-0 Rust LLM and vision inference engine for **Qwen4-35B-A3B NVFP4
 
 No Linux guest OS. No NVIDIA kernel module inside the VM. No CUDA runtime. No Python at serving time.
 
-## Measured Blackwell Performance (`v0.38.0`)
+## Measured Blackwell Performance (`v0.39.0`)
 
-### 1. NVIDIA RTX 5090 (`32 GiB`, `450 W` TGP cap): `Qwen4-35B-A3B` (`40L / 2048H / 256E / K=8` + `DFlash2 Turbo` + `Looped T=3`)
+### 1. NVIDIA RTX 5090 (`32 GiB`, `450 W` TGP cap): `Qwen4-35B-A3B` (`40L / 2048H / 256E / K=8` + Exact INT8/FP16 `DFlash-2` + Full-Vocab Basalt Q2 LM Head)
 
-Single RTX 5090 via PCIe VFIO passthrough (`10,880` SKED hardware-chained `sm_120a` QMDs with QMD v5.0 PDL latches, `CWD_MEMBAR_TASK_CHASING`, `PROGRAM_PREFETCH`, and `c[0x0]` `PREFETCH_PRE`; `124` zero-spill kernels with strict PDL SASS auditing; PagedKV `~783K` token full pool / `~1,410K` T1 across `8` batch slots and `16` COW prefix slots; `PfCap=2048`; Ring-0 ViT vision; live Ring-0 GSP-RM telemetry and Prometheus `/metrics`; exact math `347*829=287663`, `77.1K` cold/warm 5-needle recall `5/5`, concurrent `B=4` `4/4`, and `0` post-boot faults):
+Single stock air-cooled RTX 5090 (`2,850 MHz` GPC, `14,001 MHz` GDDR7, actual `T=1` draw `306 W` / `450 W` cap) via PCIe VFIO passthrough (`4,070` `T=1` / `10,880` `T=3` SKED hardware-chained `sm_120a` QMDs with QMD v5.0 PDL latches, `CWD_MEMBAR_TASK_CHASING`, `PROGRAM_PREFETCH`, and `c[0x0]` `PREFETCH_PRE`; `128` zero-spill kernels with strict PDL SASS auditing; `v0.39.0` keeps all `25` BF16-trained `dari-ai/Qwen4-35B-A3B-DFlash2-Agent` drafter projections in exact row-wise INT8, upgrades the `2,176`-slot DFlash-2 KV ring to exact IEEE FP16, replaces the `42,048`-vocab draft head and `409 us` target `verify_head` with a `930 us` boot-packed full `248,320`-vocab Basalt 2-bit Q2 LM head + exact INT8 top-48/top-128 `dp4a` rescore (`verify_head` `409 -> 176 us`, `0` OOV misses), and verifies full `batch=8` on `T=1`; PagedKV `~1,696K` `T=1` / `~783K` `T=3` token pool across `8` batch slots and `16` COW prefix slots; `PfCap=2048`; Ring-0 ViT vision; exact math `347*829=287663`, `77.1K` 5-needle recall `5/5`, and `0` post-boot faults):
 
-| Workload | `v0.9.0` | **`v0.9.43` (Live)** | Gain / Notes |
+| Workload | `v0.9.43` | **`v0.39.0` (Live, Stock `306 W`)** | Gain / Notes |
 | --- | ---: | ---: | --- |
-| TC Prefill `B=2048` Chunk | `9,925 tok/s` (`206.3 ms`) | **`13,758 tok/s` (`148.9 ms`)** | **`+38.6%` (`-57.4 ms`)**, sub-150 ms prefill |
-| GPU Profile `pf16` / `ver8` (`T=3`) | `24.92` / `14.17 ms` | **`18.60`** / **`11.14 ms`** | **`-25.4%` `pf16` / `-21.4%` `ver8`** (`dec1`: `6.14 ms`, `162 tok/s`) |
-| GPU Profile `T=1` Dual (`dec1` / `ver8`) | `3.84` / `7.87 ms` | **`3.60`** / **`6.32 ms`** | **`277 tok/s`** raw `T=1` decode (**`-19.7%` `ver8`**) |
-| DFlash2 Draft / Commit Tail | `920` / `197 us` | **`488`** / **`137 us`** | **`-47.0%` draft / `-30.5%` commit** |
-| Ring-0 ViT (`512x512`, `1024 -> 256 tok`) | N/A | **`18.8 ms`** | Bare-metal GB202 vision encoder (`vis=true`) |
-| `77.1K` Context 5-Needle Recall | N/A | **`5/5` (`13.22 s` cold / `0.34 s` warm)** | Exact math `287663`, concurrent `B=4` `4/4`, `0` faults |
+| LocalMaxxing Cold `code-v1` (Verified `1024` tok, `cached=0`) | `462.56 tok/s` | **`621.36 tok/s`** (`643.2` peak, **`4.90/8`** acc) | **`+34.3%`** (`pf=7,786`, `ttft=30.2 ms`, `0` OOV) |
+| LocalMaxxing Cold `reasoning-v1` (Verified `512` tok, `cached=0`) | `423.6 tok/s` | **`595.34 tok/s`** (`614.4` peak, **`4.78/8`** acc) | **`+40.5%`** (`pf=9,202`, `ttft=32.5 ms`) |
+| TC Prefill `B=2048` Chunk (`T=1` / `T=3`) | `25,176` / `13,758 tok/s` | **`25,212`** / **`13,758 tok/s`** | `81.2 ms` `T=1` (`2.2–2.3x` faster prefill & TTFT) |
+| GPU Profile `T=1` (`dec1` / `ver8` + `verify_head` + `commit`) | `3.40` / `6.28+0.41+0.07 ms` | **`3.40`** / **`6.27+0.18+0.06 ms`** | **`-57.0%` `verify_head` (`409 -> 176 us`)**, `df2_draft=686 us` |
+| GPU Profile `T=3` (`dec1` / `pf16` / `ver8`) | `6.14` / `18.60` / `11.14 ms` | **`6.14`** / **`18.60`** / **`11.14 ms`** | `Looped T=3` preserved, Ring-0 ViT `18.8 ms` |
+| `77.1K` Context 5-Needle Recall | `5/5` (`13.22 s` / `0.34 s`) | **`5/5` (`13.22 s` cold / `0.34 s` warm)** | Exact math `287663`, concurrent `B=4` `4/4`, `0` faults |
 
 ### 2. NVIDIA RTX PRO 6000 (`96 GiB`, `450 W` TGP cap): `Qwen3.8-Flash-Next` (`48L / 2560H / 512E / K=10` + `DFlash2 Turbo` + `Looped T=2` + `r=16` LoRA)
 

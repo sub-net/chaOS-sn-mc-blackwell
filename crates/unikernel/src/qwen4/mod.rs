@@ -910,9 +910,6 @@ impl Qwen4Engine {
         self.header = Some(hdr);
         self.df_enabled = hdr.dflash2.present != 0;
         self.df_nvfp4_converted = false;
-        self.lm_q2_built = false;
-        self.gdn_nvfp4_converted = false;
-        self.gdn_nvfp4_enabled = false;
         self.df_ctx_ring_head = 0;
         self.loop_depth = active_loop_depth;
         self.graph_ready = false;
@@ -930,6 +927,11 @@ impl Qwen4Engine {
         if self.weights_va == 0 || vram_off.saturating_add(bytes.len() as u64) > self.weights_bytes {
             return Err(ExecError::DmaOutOfMemory);
         }
+        if vram_off == 0 {
+            self.lm_q2_built = false;
+            self.gdn_nvfp4_converted = false;
+            self.gdn_nvfp4_enabled = false;
+        }
         self.rt.upload_vram_dma(bar0, bar1, self.weights_va + vram_off, bytes)
     }
 
@@ -943,6 +945,11 @@ impl Qwen4Engine {
     ) -> Result<(), ExecError> {
         if self.weights_va == 0 || vram_off.saturating_add(bytes.len() as u64) > self.weights_bytes {
             return Err(ExecError::DmaOutOfMemory);
+        }
+        if vram_off == 0 {
+            self.lm_q2_built = false;
+            self.gdn_nvfp4_converted = false;
+            self.gdn_nvfp4_enabled = false;
         }
         let _ = self
             .rt
