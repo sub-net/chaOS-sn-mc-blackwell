@@ -6975,36 +6975,34 @@ extern "C" __global__ void __launch_bounds__(128, 6) k_nc_lm_head_screen1_q2(
     const uint32_t row_tok = (B >= sample_cnt) ? (B - sample_cnt + s_idx) : 0u;
     const float* x_row = x_final + (size_t)row_tok * NC_WIDTH;
 
-    if (tid < NC_Q2_NB) {
-        const float* xg = x_row + tid * 32u;
-        float xv[32];
-        float amax = 0.0f;
-        uint32_t bad = 0u;
-#pragma unroll
-        for (int i = 0; i < 32; ++i) {
-            float v = nc_ld_f32_cg(xg + i);
-            if (!isfinite(v)) bad = 1u;
-            xv[i] = v;
-            amax = fmaxf(amax, fabsf(v));
-        }
-        if (bad) atomicOr(&sm_bad, 1u);
+    // Warp-coalesced INT8 quantization into sm_xi/sm_xdd/sm_xs (ZERO sm_x staging; 128 B coalesced L2 loads!)
+    uint32_t bad_any = 0u;
+    for (uint32_t g = warp; g < NC_Q2_NB; g += 4u) {
+        const float v = nc_ld_f32_cg(x_row + g * 32u + lane);
+        if (!isfinite(v)) bad_any = 1u;
+        const float amax = nc_warp_max(fabsf(v));
         const float d = amax * (1.0f / 127.0f);
         const float id = (d > 0.0f) ? (127.0f / amax) : 0.0f;
-        int sumi = 0;
+        const int q = __float2int_rn(v * id);
+        int sumi = q;
 #pragma unroll
-        for (int w = 0; w < 8; ++w) {
-            int q0 = __float2int_rn(xv[w * 4 + 0] * id);
-            int q1 = __float2int_rn(xv[w * 4 + 1] * id);
-            int q2 = __float2int_rn(xv[w * 4 + 2] * id);
-            int q3 = __float2int_rn(xv[w * 4 + 3] * id);
-            sumi += q0 + q1 + q2 + q3;
-            uint32_t pk = (uint32_t)(q0 & 0xFF) | ((uint32_t)(q1 & 0xFF) << 8)
-                        | ((uint32_t)(q2 & 0xFF) << 16) | ((uint32_t)(q3 & 0xFF) << 24);
-            sm_xi[tid * 8u + w] = (int)pk;
+        for (int o = 16; o > 0; o >>= 1) sumi += __shfl_xor_sync(0xffffffffu, sumi, o);
+        const int q1 = __shfl_down_sync(0xffffffffu, q, 1);
+        const int q2 = __shfl_down_sync(0xffffffffu, q, 2);
+        const int q3 = __shfl_down_sync(0xffffffffu, q, 3);
+        if ((lane & 3u) == 0u) {
+            const uint32_t pk = (uint32_t)(q & 0xFF)
+                              | ((uint32_t)(q1 & 0xFF) << 8)
+                              | ((uint32_t)(q2 & 0xFF) << 16)
+                              | ((uint32_t)(q3 & 0xFF) << 24);
+            sm_xi[g * 8u + (lane >> 2)] = (int)pk;
         }
-        sm_xdd[tid] = d;
-        sm_xs[tid] = d * (float)sumi;
+        if (lane == 0u) {
+            sm_xdd[g] = d;
+            sm_xs[g] = d * (float)sumi;
+        }
     }
+    if (__any_sync(0xffffffffu, bad_any != 0u) && lane == 0u) atomicOr(&sm_bad, 1u);
     __syncthreads();
 
     const float inv_temp = inv_temp_ptr[s_idx];
@@ -7127,45 +7125,48 @@ extern "C" __global__ void __launch_bounds__(128, 2) k_nc_lm_head_screen1_q2_mul
     __syncthreads();
 
     const uint32_t B = *batch_ptr;
-    if (tid < NC_Q2_NB) {
-        uint32_t bad_mask = 0u;
-        for (uint32_t col = 0u; col < nc; ++col) {
-            const uint32_t s_idx = s_base + col;
-            const uint32_t row_tok = (B >= sample_cnt) ? (B - sample_cnt + s_idx) : 0u;
-            const float* xg = x_final + (size_t)row_tok * NC_WIDTH + tid * 32u;
-            float xv[32];
-            float amax = 0.0f;
-            uint32_t bad = 0u;
-#pragma unroll
-            for (int i = 0; i < 32; ++i) {
-                float v = nc_ld_f32_cg(xg + i);
-                if (!isfinite(v)) bad = 1u;
-                xv[i] = v;
-                amax = fmaxf(amax, fabsf(v));
-            }
-            if (bad) bad_mask |= (1u << col);
+    // Warp-coalesced INT8 quantization across nc columns (100% coalesced 128 B L2 loads, zero sm_x!)
+    uint32_t bad_mask = 0u;
+    for (uint32_t col = 0u; col < nc; ++col) {
+        const uint32_t s_idx = s_base + col;
+        const uint32_t row_tok = (B >= sample_cnt) ? (B - sample_cnt + s_idx) : 0u;
+        const float* x_row = x_final + (size_t)row_tok * NC_WIDTH;
+        uint32_t bad_col = 0u;
+        for (uint32_t g = warp; g < NC_Q2_NB; g += 4u) {
+            const float v = nc_ld_f32_cg(x_row + g * 32u + lane);
+            if (!isfinite(v)) bad_col = 1u;
+            const float amax = nc_warp_max(fabsf(v));
             const float d = amax * (1.0f / 127.0f);
             const float id = (d > 0.0f) ? (127.0f / amax) : 0.0f;
-            int sumi = 0;
+            const int q = __float2int_rn(v * id);
+            int sumi = q;
 #pragma unroll
-            for (int w = 0; w < 8; ++w) {
-                int q0 = __float2int_rn(xv[w * 4 + 0] * id);
-                int q1 = __float2int_rn(xv[w * 4 + 1] * id);
-                int q2 = __float2int_rn(xv[w * 4 + 2] * id);
-                int q3 = __float2int_rn(xv[w * 4 + 3] * id);
-                sumi += q0 + q1 + q2 + q3;
-                uint32_t pk = (uint32_t)(q0 & 0xFF) | ((uint32_t)(q1 & 0xFF) << 8)
-                            | ((uint32_t)(q2 & 0xFF) << 16) | ((uint32_t)(q3 & 0xFF) << 24);
-                sm_xi[tid][col][w] = (int)pk;
+            for (int o = 16; o > 0; o >>= 1) sumi += __shfl_xor_sync(0xffffffffu, sumi, o);
+            const int q1 = __shfl_down_sync(0xffffffffu, q, 1);
+            const int q2 = __shfl_down_sync(0xffffffffu, q, 2);
+            const int q3 = __shfl_down_sync(0xffffffffu, q, 3);
+            if ((lane & 3u) == 0u) {
+                const uint32_t pk = (uint32_t)(q & 0xFF)
+                                  | ((uint32_t)(q1 & 0xFF) << 8)
+                                  | ((uint32_t)(q2 & 0xFF) << 16)
+                                  | ((uint32_t)(q3 & 0xFF) << 24);
+                sm_xi[g][col][lane >> 2] = (int)pk;
             }
-            sm_xdd[tid][col] = d;
-            sm_sumi[tid][col] = (int16_t)sumi;
+            if (lane == 0u) {
+                sm_xdd[g][col] = d;
+                sm_sumi[g][col] = (int16_t)sumi;
+            }
         }
-        if (bad_mask) atomicOr(&sm_bad, bad_mask);
-        for (uint32_t col = nc; col < 8u; ++col) {
-            for (int w = 0; w < 8; ++w) sm_xi[tid][col][w] = 0;
-            sm_xdd[tid][col] = 0.0f;
-            sm_sumi[tid][col] = 0;
+        if (__any_sync(0xffffffffu, bad_col != 0u)) bad_mask |= (1u << col);
+    }
+    if (bad_mask != 0u && lane == 0u) atomicOr(&sm_bad, bad_mask);
+    for (uint32_t col = nc; col < 8u; ++col) {
+        for (uint32_t g = warp; g < NC_Q2_NB; g += 4u) {
+            if (lane < 8u) sm_xi[g][col][lane] = 0;
+            if (lane == 0u) {
+                sm_xdd[g][col] = 0.0f;
+                sm_sumi[g][col] = 0;
+            }
         }
     }
     __syncthreads();

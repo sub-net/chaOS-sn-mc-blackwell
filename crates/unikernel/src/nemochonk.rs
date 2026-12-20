@@ -1874,8 +1874,8 @@ impl NemoChonkEngine {
                     true,
                 )?;
             } else if lin_mode == LinearMode::Multi4 {
-                // Multi4 (B<=8): quantize X_BUF first (~1.5us), then overlap 4-token weight-shared
-                // exact FP32 Bf16TailM4 (12/24 CTAs, 4x less weight traffic!) behind Nvfp4Gemm!
+                // Multi4 (B<=8): quantize X_BUF first (~1.5us), then overlap exact BF16 Beta/Decay tail
+                // (48/96 CTAs, 0.56 MiB weight fits 200x in 128 MiB L2) behind Nvfp4Gemm!
                 self.push_k(
                     NcKernelId::QuantNvfp4,
                     [(HIDDEN_SIZE as u32).div_ceil(128), max_b, 1],
@@ -1893,8 +1893,8 @@ impl NemoChonkEngine {
                     true,
                 )?;
                 self.push_k(
-                    NcKernelId::Bf16TailM4,
-                    [(GDP_BETA_DECAY_DIM as u32).div_ceil(8), max_b.div_ceil(4), 1],
+                    NcKernelId::Bf16TailStrided,
+                    [(GDP_BETA_DECAY_DIM as u32).div_ceil(8), max_b, 1],
                     [256, 1, 1],
                     &PNcBf16TailStrided {
                         out: s + scratch::MIX_QKVGBD,
@@ -2862,8 +2862,8 @@ impl NemoChonkEngine {
                     )?;
                 }
                 LinearMode::Multi4 => {
-                    // Both SKIP_BUF and X_BUF are ready! Collapse Waves 1..4 into 3 waves + 4x lighter Bf16TailM4 router:
-                    // Wave 1 (3-way parallel): QuantNvfp4(SKIP_BUF->MOE_X_MXFP4) // QuantNvfp4(X_BUF->X_MXFP4) // Bf16TailM4(router)
+                    // Both SKIP_BUF and X_BUF are ready! Collapse Waves 1..4 into 3 waves (router 3 MiB hits 128 MiB L2):
+                    // Wave 1 (3-way parallel): QuantNvfp4(SKIP_BUF->MOE_X_MXFP4) // QuantNvfp4(X_BUF->X_MXFP4) // Bf16TailStrided(router)
                     self.push_k(
                         NcKernelId::QuantNvfp4,
                         [(HIDDEN_SIZE as u32).div_ceil(128), max_b, 1],
@@ -2897,8 +2897,8 @@ impl NemoChonkEngine {
                         false,
                     )?;
                     self.push_k(
-                        NcKernelId::Bf16TailM4,
-                        [(NUM_EXPERTS as u32).div_ceil(8), max_b.div_ceil(4), 1],
+                        NcKernelId::Bf16TailStrided,
+                        [(NUM_EXPERTS as u32).div_ceil(8), max_b, 1],
                         [256, 1, 1],
                         &PNcBf16TailStrided {
                             out: s + scratch::ROUTER_DOWN,
