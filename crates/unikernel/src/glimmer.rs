@@ -22,7 +22,8 @@ use chaos::pci::MmioRegion;
 use inference::glimmer::{
     DF_BLOCK_SIZE, DF_CONV_GROUPS, DF_KV_DIM, DF_NUM_DRAFTS, DF_NUM_LAYERS, DF_Q_DIM, DF_Q_HEADS,
     DF_QKV_DIM, DF_RING_SLOT_BYTES, DF_SEL_RANK, DF_SWA_WINDOW, GATE_UP_DIM, GL_MAX_ACTIVE_SLOTS,
-    GL_MAX_BATCH, GL_Q2_DATA_BYTES, GL_Q2_SCALE_BYTES, GL_Q2_TILES, GLOBAL_TOK_KV_BYTES,
+    GL_MAX_BATCH, GL_Q2_DATA_BYTES, GL_Q2_SCALE_BYTES, GL_Q2_TILES, GLOBAL_KV_ROW_BYTES,
+    GLOBAL_TOK_KV_BYTES,
     GlKernelId, GlimmerHeader, HEAD_DIM, HIDDEN_SIZE, INTERMEDIATE_SIZE, KERNEL_VERSION, KV_HEADS,
     KV_ROW_BYTES, KernelMeta, LAYER_KIND_GLOBAL, LAYER_KIND_SWA, LM_HEAD_GRID, LOGIT_SOFTCAP,
     NUM_GLOBAL_LAYERS, NUM_KERNELS, NUM_LAYERS, OUTPUT_MULTIPLIER, PGlBf16ToF32Norm,
@@ -372,7 +373,8 @@ impl GlimmerEngine {
             self.rt.alloc_vram_mapped_deferred(bar0, hdr.vram_total_bytes, 2 * 1024 * 1024)?;
         self.weights_va = weights_va;
 
-        self.global_layer_bytes = (max_seq as u64) * (KV_ROW_BYTES as u64);
+        // MpFA QK4V8 + BitDecoding-FP4 WHT-16 Global-NoPE KV: 448 B/row (2.29x smaller than BF16).
+        self.global_layer_bytes = (max_seq as u64) * (GLOBAL_KV_ROW_BYTES as u64);
         self.global_slot_bytes = (NUM_GLOBAL_LAYERS as u64) * self.global_layer_bytes;
         let per_slot_kv_bytes = SWA_SLOT_KV_BYTES + self.global_slot_bytes;
 
@@ -1870,10 +1872,10 @@ impl GlimmerEngine {
                     wq: self.lm_head_q2_va,
                     sc: self.lm_head_q2_sc_va,
                     sample_cnt_ptr: 0,
-                    inv_temp_ptr: 0,
-                    seed_ptr: 0,
-                    out_mult: 1.0,
-                    softcap: 0.0,
+                    inv_temp_ptr: sb + scratch::SCALAR_INV_TEMP,
+                    seed_ptr: sb + scratch::SCALAR_SEED,
+                    out_mult: OUTPUT_MULTIPLIER,
+                    softcap: LOGIT_SOFTCAP,
                     fixed_cnt: DF_NUM_DRAFTS as u32,
                     mode: 2,
                     num_tiles: GL_Q2_TILES as u32,
@@ -1896,11 +1898,11 @@ impl GlimmerEngine {
                     q2_bad: sb + scratch::Q2_X_BAD,
                     batch_ptr: 0,
                     sample_cnt_ptr: 0,
-                    inv_temp_ptr: 0,
-                    seed_ptr: 0,
+                    inv_temp_ptr: sb + scratch::SCALAR_INV_TEMP,
+                    seed_ptr: sb + scratch::SCALAR_SEED,
                     w_s2: hdr.lm_head_s2,
-                    out_mult: 1.0,
-                    softcap: 0.0,
+                    out_mult: OUTPUT_MULTIPLIER,
+                    softcap: LOGIT_SOFTCAP,
                     flags_grid: pack_gl_rescore_flags(DF_NUM_DRAFTS as u32, 0, 2, LM_HEAD_GRID),
                     vocab_size: VOCAB_SIZE as u32,
                     hidden_size: HIDDEN_SIZE as u32,
@@ -1985,6 +1987,10 @@ impl GlimmerEngine {
                 scores_in: sb + scratch::DF_PAIR_SCORES,
                 cand_ids: sb + scratch::DF_CAND_ID,
                 anchor_ptr: sb + scratch::SCALAR_DF_ANCHOR,
+                inv_temp_ptr: sb + scratch::SCALAR_INV_TEMP,
+                seed_ptr: sb + scratch::SCALAR_SEED,
+                out_mult: OUTPUT_MULTIPLIER,
+                softcap: LOGIT_SOFTCAP,
                 num_slots: DF_NUM_DRAFTS as u32,
                 _pad: 0,
             },
@@ -3269,9 +3275,13 @@ impl GlimmerEngine {
         for li in 0..l_cnt {
             let sid = sids[li];
             let pos = positions[li];
+            let s = self.active_slots[sid];
             let mut buf = [0u8; 108];
             buf[0..4].copy_from_slice(&pos.to_le_bytes());
             buf[4..8].copy_from_slice(&(DF_BLOCK_SIZE as u32).to_le_bytes());
+            // Zero Entropy Spec: align per-lane draft Gumbel-Max noise with Phase 3 verify!
+            buf[8..12].copy_from_slice(&s.inv_temp.to_le_bytes());
+            buf[16..24].copy_from_slice(&s.rng_seed.to_le_bytes());
             buf[92..96].copy_from_slice(&(sid as u32).to_le_bytes());
             buf[96..100].copy_from_slice(&pos.to_le_bytes());
             buf[104..108].copy_from_slice(&anchors[li].to_le_bytes());
@@ -3554,7 +3564,8 @@ impl GlimmerEngine {
         let mut n_ops = 0usize;
         ops[n_ops] = (dst_swa, src_swa, SWA_SLOT_KV_BYTES);
         n_ops += 1;
-        let used_layer_bytes = ((pos as u64) * (KV_ROW_BYTES as u64)).min(self.global_layer_bytes);
+        let used_layer_bytes =
+            ((pos as u64) * (GLOBAL_KV_ROW_BYTES as u64)).min(self.global_layer_bytes);
         if used_layer_bytes > 0 {
             for g in 0..NUM_GLOBAL_LAYERS {
                 let loff = (g as u64) * self.global_layer_bytes;
@@ -3613,7 +3624,8 @@ impl GlimmerEngine {
         let mut n_ops = 0usize;
         ops[n_ops] = (dst_swa, src_swa, SWA_SLOT_KV_BYTES);
         n_ops += 1;
-        let used_layer_bytes = ((pos as u64) * (KV_ROW_BYTES as u64)).min(self.global_layer_bytes);
+        let used_layer_bytes =
+            ((pos as u64) * (GLOBAL_KV_ROW_BYTES as u64)).min(self.global_layer_bytes);
         if used_layer_bytes > 0 {
             for g in 0..NUM_GLOBAL_LAYERS {
                 let loff = (g as u64) * self.global_layer_bytes;
