@@ -832,7 +832,8 @@ impl NemoChonkEngine {
         match mode {
             LinearMode::Decode1 => self.push_k(
                 NcKernelId::Nvfp4Matvec,
-                [sm_aligned_matvec_grid(n_out), max_b, 1],
+                // 8 KiB smem -> 4 CTAs/SM = 752 concurrent CTAs: exact n_out/8 avoids 2x straggler rows on N=3072/4096/4608!
+                [n_out.div_ceil(8).min(LM_HEAD_GRID), max_b, 1],
                 [256, 1, 1],
                 &PNcMxfp4Matvec {
                     out,
@@ -867,10 +868,10 @@ impl NemoChonkEngine {
                     )?;
                 }
                 // Dispatch NVFP4 Tensor Core GEMM by batch/width regime:
-                // - `max_b <= 16 && n_out <= 4608`: `Nvfp4GemmN16` (BM=16, BN=16, 64T, 8 CTAs/SM -> 192..288 CTAs = 100% of 188 SMs!)
-                // - `max_b <= 16 && n_out < 12288`: `Nvfp4GemmN32` (BM=16, BN=32)
-                // - `max_b > 32 && n_out >= 128`: `Nvfp4GemmPf` (BM=64, BN=128, GROUP_M=8 L2-swizzled, 256T)
-                // - Otherwise (`ver4`/`mb8`/`spec` wide `n_out >= 12288`): `Nvfp4Gemm` (BM=32, BN=64, 1.68 TB/s)
+                // - `max_b <= 16 && n_out <= 4608`: `Nvfp4GemmN16` (BM=16, BN=16, 64T, 8 CTAs/SM -> 192..288 CTAs)
+                // - `max_b <= 16`: `Nvfp4GemmN32` (BM=16, BN=32, 6 CTAs/SM -> 576 CTAs on GDP wq, zero wasted M>=16 warps!)
+                // - `max_b > 32 && n_out >= 1536`: `Nvfp4GemmPf` (BM=64, BN=128, GROUP_M=8 L2-swizzled, 256T)
+                // - Otherwise (`pf512`/`pf1024` narrow `down_proj` `n_out=768`): `Nvfp4Gemm` (BM=32, BN=64 -> 192/384 CTAs)
                 if max_b <= 16 && n_out <= 4608 {
                     self.push_k(
                         NcKernelId::Nvfp4GemmN16,
@@ -890,7 +891,7 @@ impl NemoChonkEngine {
                         },
                         wait_after,
                     )
-                } else if max_b <= 16 && n_out < 12288 {
+                } else if max_b <= 16 {
                     self.push_k(
                         NcKernelId::Nvfp4GemmN32,
                         [n_out.div_ceil(32), 1, 1],
@@ -909,7 +910,7 @@ impl NemoChonkEngine {
                         },
                         wait_after,
                     )
-                } else if max_b > 32 && n_out >= 128 {
+                } else if max_b > 32 && n_out >= 1536 {
                     self.push_k(
                         NcKernelId::Nvfp4GemmPf,
                         [n_out.div_ceil(128), max_b.div_ceil(64), 1],
