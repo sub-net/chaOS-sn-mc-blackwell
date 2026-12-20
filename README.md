@@ -4,15 +4,15 @@ Bare-metal Ring-0 Rust LLM and vision inference engine for **Qwen4-35B-A3B NVFP4
 
 No Linux guest OS. No NVIDIA kernel module inside the VM. No CUDA runtime. No Python at serving time.
 
-## Measured Blackwell Performance (`v0.39.0`)
+## Measured Blackwell Performance (`v0.40.0`)
 
-### 1. NVIDIA RTX 5090 (`32 GiB`, `450 W` TGP cap): `Qwen4-35B-A3B` (`40L / 2048H / 256E / K=8` + Exact INT8/FP16 `DFlash-2` + Full-Vocab Basalt Q2 LM Head)
+### 1. NVIDIA RTX 5090 (`32 GiB`, `450 W` TGP cap): `Qwen4-35B-A3B` (`40L / 2048H / 256E / K=8` + Exact INT8/FP16 `DFlash-2` + `B<=16` Tree-PLE/Tree-GDN/Tree-QSA Bilinear Draft Tree + Full-Vocab Basalt Q2 LM Head)
 
-Single stock air-cooled RTX 5090 (`2,850 MHz` GPC, `14,001 MHz` GDDR7, actual `T=1` draw `306 W` / `450 W` cap) via PCIe VFIO passthrough (`4,070` `T=1` / `10,880` `T=3` SKED hardware-chained `sm_120a` QMDs with QMD v5.0 PDL latches, `CWD_MEMBAR_TASK_CHASING`, `PROGRAM_PREFETCH`, and `c[0x0]` `PREFETCH_PRE`; `128` zero-spill kernels with strict PDL SASS auditing; `v0.39.0` keeps all `25` BF16-trained `dari-ai/Qwen4-35B-A3B-DFlash2-Agent` drafter projections in exact row-wise INT8, upgrades the `2,176`-slot DFlash-2 KV ring to exact IEEE FP16, replaces the `42,048`-vocab draft head and `409 us` target `verify_head` with a `930 us` boot-packed full `248,320`-vocab Basalt 2-bit Q2 LM head + exact INT8 top-48/top-128 `dp4a` rescore (`verify_head` `409 -> 176 us`, `0` OOV misses), and verifies full `batch=8` on `T=1`; PagedKV `~1,696K` `T=1` / `~783K` `T=3` token pool across `8` batch slots and `16` COW prefix slots; `PfCap=2048`; Ring-0 ViT vision; exact math `347*829=287663`, `77.1K` 5-needle recall `5/5`, and `0` post-boot faults):
+Single stock air-cooled RTX 5090 (`2,850 MHz` GPC, `14,001 MHz` GDDR7, actual `T=1` draw `306 W` / `450 W` cap) via PCIe VFIO passthrough (`4,072` `T=1` / `10,880` `T=3` SKED hardware-chained `sm_120a` QMDs with QMD v5.0 PDL latches, `CWD_MEMBAR_TASK_CHASING`, `PROGRAM_PREFETCH`, and `c[0x0]` `PREFETCH_PRE`; `130` zero-spill kernels with strict PDL SASS auditing; `v0.40.0` adds an exact `B<=16` **Tree-PLE + Tree-GDN (Sherman-Morrison rank-1 off-spine evaluator, zero state copies) + Tree-QSA** verification engine with on-GPU `16`-node Bilinear Lattice Draft Tree (`CandidateSelector`, dynamic pruning `B=8..10`, `min_prob=0.15`), single-pass `B<=16` dense/NVFP4 kernels + L2-resident `cnt>8` MoE expert reuse, and opt-in runtime TGP power-limit IPC (`CHAOS_POWER_LIMIT_W`); PagedKV `~1,696K` `T=1` / `~783K` `T=3` token pool across `8` batch slots and `16` COW prefix slots; `PfCap=2048`; Ring-0 ViT vision; exact math `347*829=287663`, `77.1K` 5-needle recall `5/5`, and `0` post-boot faults):
 
-| Workload | `v0.9.43` | **`v0.39.0` (Live, Stock `306 W`)** | Gain / Notes |
+| Workload | `v0.9.43` | **`v0.40.0` (Live, Stock `306 W`)** | Gain / Notes |
 | --- | ---: | ---: | --- |
-| LocalMaxxing Cold `code-v1` (Verified `1024` tok, `cached=0`) | `462.56 tok/s` | **`621.36 tok/s`** (`643.2` peak, **`4.90/8`** acc) | **`+34.3%`** (`pf=7,786`, `ttft=30.2 ms`, `0` OOV) |
+| LocalMaxxing Cold `code-v1` (Verified `1024` tok, `cached=0`) | `462.56 tok/s` | **`633.17 tok/s`** (**`5.72/8`** acc, `B=10/p=0.15`) | **`+36.9%`** (`pf=7,744`, `ttft=30.2 ms`, `0` OOV) |
 | LocalMaxxing Cold `reasoning-v1` (Verified `512` tok, `cached=0`) | `423.6 tok/s` | **`595.34 tok/s`** (`614.4` peak, **`4.78/8`** acc) | **`+40.5%`** (`pf=9,202`, `ttft=32.5 ms`) |
 | TC Prefill `B=2048` Chunk (`T=1` / `T=3`) | `25,176` / `13,758 tok/s` | **`25,212`** / **`13,758 tok/s`** | `81.2 ms` `T=1` (`2.2–2.3x` faster prefill & TTFT) |
 | GPU Profile `T=1` (`dec1` / `ver8` + `verify_head` + `commit`) | `3.40` / `6.28+0.41+0.07 ms` | **`3.40`** / **`6.27+0.18+0.06 ms`** | **`-57.0%` `verify_head` (`409 -> 176 us`)**, `df2_draft=686 us` |

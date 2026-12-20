@@ -560,14 +560,14 @@ impl Scheduler {
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
                 .map(|v| if v <= 8 { 0 } else { v.min(16) })
-                .unwrap_or(12)
+                .unwrap_or(10)
         } else {
             0
         };
         let q4_tree_min_prob: f32 = std::env::var("CHAOS_Q4_TREE_MIN_PROB")
             .ok()
             .and_then(|v| v.parse::<f32>().ok())
-            .unwrap_or(0.0);
+            .unwrap_or(0.15);
         let q4_tree_stage2: bool = std::env::var("CHAOS_Q4_TREE_STAGE2")
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
             .unwrap_or(false);
