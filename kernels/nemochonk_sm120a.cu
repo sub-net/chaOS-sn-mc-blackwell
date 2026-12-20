@@ -2390,20 +2390,28 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_moe_mxfp4_up_tc(
         nc_cp_async_commit();
     };
 
-    auto load_scales = [&](uint32_t stg, uint32_t k0) {
+    auto fetch_scales = [&](uint32_t k0) -> uint32_t {
         if (tid < 128u) {
-            smem.mma.sa[stg][tid] = nc_ld_u32_evict(
+            return nc_ld_u32_evict(
                 w1_s + (size_t)(n0 + tid) * (NC_LATENT / 32) + (k0 >> 5), evict_pol);
         } else if (tid < 160u) {
             const uint32_t sr = tid - 128u;
-            smem.mma.sb[stg][sr] = (sr < sub)
+            return (sr < sub)
                 ? nc_ld_u32_coh(x_scales + (size_t)s_tok[sr] * (NC_LATENT / 32) + (k0 >> 5))
                 : 0x7F7F7F7Fu;
+        }
+        return 0x7F7F7F7Fu;
+    };
+    auto store_scales = [&](uint32_t stg, uint32_t val) {
+        if (tid < 128u) {
+            smem.mma.sa[stg][tid] = val;
+        } else if (tid < 160u) {
+            smem.mma.sb[stg][tid - 128u] = val;
         }
     };
 
     issue_stage(0u, 0u);
-    load_scales(0u, 0u);
+    store_scales(0u, fetch_scales(0u));
     nc_cp_async_wait_group<0>();
     __syncthreads();
 
@@ -2413,8 +2421,10 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_moe_mxfp4_up_tc(
         const uint32_t cur = it & 1u;
         const uint32_t nxt = cur ^ 1u;
         const bool has_next = (it + 1u) < (uint32_t)(NC_LATENT / 128);
+        uint32_t sc_nxt = 0x7F7F7F7Fu;
         if (has_next) {
             issue_stage(nxt, (it + 1u) << 7);
+            sc_nxt = fetch_scales((it + 1u) << 7);
         }
 
         const uint32_t sfa = (t4 == 0u) ? smem.mma.sa[cur][ar0] : ((t4 == 1u) ? smem.mma.sa[cur][ar1] : 0x7F7F7F7Fu);
@@ -2445,7 +2455,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_moe_mxfp4_up_tc(
 #undef NC_MXF4_UP_KSTEP
 
         if (has_next) {
-            load_scales(nxt, (it + 1u) << 7);
+            store_scales(nxt, sc_nxt);
             nc_cp_async_wait_group<0>();
             __syncthreads();
         }
@@ -2584,20 +2594,28 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_moe_mxfp4_down_tc(
         nc_cp_async_commit();
     };
 
-    auto load_scales = [&](uint32_t stg, uint32_t k0) {
+    auto fetch_scales = [&](uint32_t k0) -> uint32_t {
         if (tid < 128u) {
-            sm_sa[stg][tid] = nc_ld_u32_evict(
+            return nc_ld_u32_evict(
                 w2_s + (size_t)(n0 + tid) * (NC_INTER / 32) + (k0 >> 5), evict_pol);
         } else if (tid < 160u) {
             const uint32_t sr = tid - 128u;
-            sm_sb[stg][sr] = (sr < sub)
+            return (sr < sub)
                 ? nc_ld_u32_coh(mid_scales + (size_t)s_dst[sr] * (NC_INTER / 32) + (k0 >> 5))
                 : 0x7F7F7F7Fu;
+        }
+        return 0x7F7F7F7Fu;
+    };
+    auto store_scales = [&](uint32_t stg, uint32_t val) {
+        if (tid < 128u) {
+            sm_sa[stg][tid] = val;
+        } else if (tid < 160u) {
+            sm_sb[stg][tid - 128u] = val;
         }
     };
 
     issue_stage(0u, 0u);
-    load_scales(0u, 0u);
+    store_scales(0u, fetch_scales(0u));
     nc_cp_async_wait_group<0>();
     __syncthreads();
 
@@ -2607,8 +2625,10 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_moe_mxfp4_down_tc(
         const uint32_t cur = it & 1u;
         const uint32_t nxt = cur ^ 1u;
         const bool has_next = (it + 1u) < (uint32_t)(NC_INTER / 128);
+        uint32_t sc_nxt = 0x7F7F7F7Fu;
         if (has_next) {
             issue_stage(nxt, (it + 1u) << 7);
+            sc_nxt = fetch_scales((it + 1u) << 7);
         }
 
         const uint32_t sfa = (t4 == 0u) ? sm_sa[cur][ar0] : ((t4 == 1u) ? sm_sa[cur][ar1] : 0x7F7F7F7Fu);
@@ -2639,7 +2659,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_moe_mxfp4_down_tc(
 #undef NC_MXF4_DN_KSTEP
 
         if (has_next) {
-            load_scales(nxt, (it + 1u) << 7);
+            store_scales(nxt, sc_nxt);
             nc_cp_async_wait_group<0>();
             __syncthreads();
         }
@@ -5418,12 +5438,23 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_nc_nvfp4_gemm(
     uint32_t k_in_flags,
     uint32_t out_stride
 ) {
-    const uint64_t evict_pol = nc_l2_evict_first_policy();
     nc_pdl_wait();
     const uint32_t B = *batch_ptr;
-    const uint32_t m0 = blockIdx.y * 32u;
-    const uint32_t n0 = blockIdx.x * 64u;
-    if (m0 >= B || n0 >= n_out) return;
+    const uint32_t num_m = (B + 31u) >> 5;
+    const uint32_t num_n = (n_out + 63u) >> 6;
+    const uint32_t flat = blockIdx.y * gridDim.x + blockIdx.x;
+    if (flat >= num_m * num_n) return;
+
+    const uint32_t grp_m = 8u;
+    const uint32_t tiles_per_grp = grp_m * num_n;
+    const uint32_t grp_id = flat / tiles_per_grp;
+    const uint32_t m_start = grp_id * grp_m;
+    const uint32_t m_in_grp = (num_m - m_start < grp_m) ? (num_m - m_start) : grp_m;
+    const uint32_t rem = flat - grp_id * tiles_per_grp;
+    const uint32_t tile_n = rem / m_in_grp;
+    const uint32_t tile_m = m_start + (rem - tile_n * m_in_grp);
+    const uint32_t m0 = tile_m * 32u;
+    const uint32_t n0 = tile_n * 64u;
     const bool apply_relu2 = (k_in_flags & 0x80000000u) != 0u;
     const uint32_t k_in = k_in_flags & 0x7FFFFFFFu;
 
@@ -5479,32 +5510,32 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_nc_nvfp4_gemm(
             const uint32_t gn = n0 + r;
             const bool pred = (gn < n_out);
             const uint8_t* gptr = w_data + (size_t)(pred ? gn : 0u) * k_half + (k0 >> 1) + (c16 << 4);
-            nc_cp_async_cg_16(nc_smem_u32addr(&sm_b[stg][r][(c16 ^ ((r >> 1) & 3u)) << 4]), gptr, pred);
+            nc_cp_async_ca_16(nc_smem_u32addr(&sm_b[stg][r][(c16 ^ ((r >> 1) & 3u)) << 4]), gptr, pred);
         }
         nc_cp_async_commit();
     };
 
-    auto load_scales = [&](uint32_t stg, uint32_t k0) {
-        {
-            const uint32_t r = tid >> 1; // 0..63
-            const uint32_t h = tid & 1u; // 0..1
-            const uint32_t gn = n0 + r;
-            sm_sb[stg][r][h] = (gn < n_out)
-                ? nc_clean_ue4m3(nc_ld_u32_evict(w_scales + (size_t)gn * k_sc + (k0 >> 4) + h * 4u, evict_pol))
-                : 0u;
-        }
-        if (tid < 64u) {
-            const uint32_t r = tid >> 1; // 0..31
-            const uint32_t h = tid & 1u; // 0..1
-            const uint32_t gm = m0 + r;
-            sm_sa[stg][r][h] = (gm < B)
-                ? nc_clean_ue4m3(nc_ld_u32_coh(x_scales + (size_t)gm * k_sc + (k0 >> 4) + h * 4u))
-                : 0u;
-        }
+    const uint32_t sb_r = tid >> 1;
+    const uint32_t sb_h = tid & 1u;
+    const uint32_t sb_gn = n0 + sb_r;
+    const uint32_t sa_r = tid >> 1;
+    const uint32_t sa_h = tid & 1u;
+    const uint32_t sa_gm = m0 + sa_r;
+
+    auto fetch_sb = [&](uint32_t k0) -> uint32_t {
+        return (sb_gn < n_out)
+            ? nc_ld_u32_coh(w_scales + (size_t)sb_gn * k_sc + (k0 >> 4) + sb_h * 4u)
+            : 0u;
+    };
+    auto fetch_sa = [&](uint32_t k0) -> uint32_t {
+        return (tid < 64u && sa_gm < B)
+            ? nc_ld_u32_coh(x_scales + (size_t)sa_gm * k_sc + (k0 >> 4) + sa_h * 4u)
+            : 0u;
     };
 
     issue_stage(0u, 0u);
-    load_scales(0u, 0u);
+    sm_sb[0][sb_r][sb_h] = nc_clean_ue4m3(fetch_sb(0u));
+    if (tid < 64u) sm_sa[0][sa_r][sa_h] = nc_clean_ue4m3(fetch_sa(0u));
     nc_cp_async_wait_group<0>();
     __syncthreads();
 
@@ -5513,8 +5544,13 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_nc_nvfp4_gemm(
         const uint32_t cur = it & 1u;
         const uint32_t nxt = cur ^ 1u;
         const bool has_next = (it + 1u) < n_iters;
+        uint32_t sb_nxt = 0u;
+        uint32_t sa_nxt = 0u;
         if (has_next) {
-            issue_stage(nxt, (it + 1u) << 7);
+            const uint32_t k_nxt = (it + 1u) << 7;
+            issue_stage(nxt, k_nxt);
+            sb_nxt = fetch_sb(k_nxt);
+            sa_nxt = fetch_sa(k_nxt);
         }
 
 #define NC_NVF4_GEMM_KSTEP(H_IDX, C16_LO) do {                                                                \
@@ -5534,7 +5570,8 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_nc_nvfp4_gemm(
 #undef NC_NVF4_GEMM_KSTEP
 
         if (has_next) {
-            load_scales(nxt, (it + 1u) << 7);
+            sm_sb[nxt][sb_r][sb_h] = nc_clean_ue4m3(sb_nxt);
+            if (tid < 64u) sm_sa[nxt][sa_r][sa_h] = nc_clean_ue4m3(sa_nxt);
             nc_cp_async_wait_group<0>();
             __syncthreads();
         }
@@ -6743,11 +6780,11 @@ extern "C" __global__ void __launch_bounds__(128, 2) k_nc_gdp_wy_recur(
 
     auto issue_phase1 = [&](const uint8_t* cb) {
         for (uint32_t idx = tid; idx < 768u; idx += 128u) {
-            nc_cp_async_ca_16(nc_smem_u32addr(reinterpret_cast<uint4*>(sm_W) + idx),
+            nc_cp_async_cg_16(nc_smem_u32addr(reinterpret_cast<uint4*>(sm_W) + idx),
                               cb + NC_WY_OFF_W_B + idx * 16u, true);
         }
         for (uint32_t idx = tid; idx < 256u; idx += 128u) {
-            nc_cp_async_ca_16(nc_smem_u32addr(reinterpret_cast<uint4*>(sm_Qdec) + idx),
+            nc_cp_async_cg_16(nc_smem_u32addr(reinterpret_cast<uint4*>(sm_Qdec) + idx),
                               cb + NC_WY_OFF_QDEC_B + idx * 16u, true);
         }
         const uint8_t* u_src = cb + NC_WY_OFF_U_B + vc_tile * 3072u;
@@ -6760,11 +6797,11 @@ extern "C" __global__ void __launch_bounds__(128, 2) k_nc_gdp_wy_recur(
 
     auto issue_phase2 = [&](const uint8_t* cb) {
         for (uint32_t idx = tid; idx < 768u; idx += 128u) {
-            nc_cp_async_ca_16(nc_smem_u32addr(reinterpret_cast<uint4*>(sm_Kdec) + idx),
+            nc_cp_async_cg_16(nc_smem_u32addr(reinterpret_cast<uint4*>(sm_Kdec) + idx),
                               cb + NC_WY_OFF_KDEC_B + idx * 16u, true);
         }
         if (tid < 96u) {
-            nc_cp_async_ca_16(nc_smem_u32addr(reinterpret_cast<uint4*>(sm_A) + tid),
+            nc_cp_async_cg_16(nc_smem_u32addr(reinterpret_cast<uint4*>(sm_A) + tid),
                               cb + NC_WY_OFF_A_B + tid * 16u, true);
         }
         if (tid < 64u) {
@@ -7862,27 +7899,27 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_nvfp4_gemm_pf(
         nc_cp_async_commit();
     };
 
-    auto load_scales = [&](uint32_t stg, uint32_t k0) {
-        {
-            const uint32_t r = tid >> 1; // 0..127
-            const uint32_t h = tid & 1u; // 0..1
-            const uint32_t gn = n0 + r;
-            sm_sb[stg][r][h] = (gn < n_out)
-                ? nc_clean_ue4m3(nc_ld_u32_coh(w_scales + (size_t)gn * k_sc + (k0 >> 4) + h * 4u))
-                : 0u;
-        }
-        if (tid < 128u) {
-            const uint32_t r = tid >> 1; // 0..63
-            const uint32_t h = tid & 1u; // 0..1
-            const uint32_t gm = m0 + r;
-            sm_sa[stg][r][h] = (gm < B)
-                ? nc_clean_ue4m3(nc_ld_u32_coh(x_scales + (size_t)gm * k_sc + (k0 >> 4) + h * 4u))
-                : 0u;
-        }
+    const uint32_t sb_r = tid >> 1; // 0..127
+    const uint32_t sb_h = tid & 1u; // 0..1
+    const uint32_t sb_gn = n0 + sb_r;
+    const uint32_t sa_r = tid >> 1; // 0..63
+    const uint32_t sa_h = tid & 1u; // 0..1
+    const uint32_t sa_gm = m0 + sa_r;
+
+    auto fetch_sb = [&](uint32_t k0) -> uint32_t {
+        return (sb_gn < n_out)
+            ? nc_ld_u32_coh(w_scales + (size_t)sb_gn * k_sc + (k0 >> 4) + sb_h * 4u)
+            : 0u;
+    };
+    auto fetch_sa = [&](uint32_t k0) -> uint32_t {
+        return (tid < 128u && sa_gm < B)
+            ? nc_ld_u32_coh(x_scales + (size_t)sa_gm * k_sc + (k0 >> 4) + sa_h * 4u)
+            : 0u;
     };
 
     issue_stage(0u, 0u);
-    load_scales(0u, 0u);
+    sm_sb[0][sb_r][sb_h] = nc_clean_ue4m3(fetch_sb(0u));
+    if (tid < 128u) sm_sa[0][sa_r][sa_h] = nc_clean_ue4m3(fetch_sa(0u));
     nc_cp_async_wait_group<0>();
     __syncthreads();
 
@@ -7891,8 +7928,13 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_nvfp4_gemm_pf(
         const uint32_t cur = it & 1u;
         const uint32_t nxt = cur ^ 1u;
         const bool has_next = (it + 1u) < n_iters;
+        uint32_t sb_nxt = 0u;
+        uint32_t sa_nxt = 0u;
         if (has_next) {
-            issue_stage(nxt, (it + 1u) << 7);
+            const uint32_t k_nxt = (it + 1u) << 7;
+            issue_stage(nxt, k_nxt);
+            sb_nxt = fetch_sb(k_nxt);
+            sa_nxt = fetch_sa(k_nxt);
         }
 
 #define NC_NVF4_PF_KSTEP(H_IDX, C16_LO) do {                                                                     \
@@ -7921,7 +7963,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_nvfp4_gemm_pf(
 #undef NC_NVF4_PF_KSTEP
 
         if (has_next) {
-            load_scales(nxt, (it + 1u) << 7);
+            sm_sb[nxt][sb_r][sb_h] = nc_clean_ue4m3(sb_nxt);
+            if (tid < 128u) sm_sa[nxt][sa_r][sa_h] = nc_clean_ue4m3(sa_nxt);
             nc_cp_async_wait_group<0>();
             __syncthreads();
         }
