@@ -170,6 +170,7 @@ struct PrefixEntry {
     last_used: u64,
     hits: u64,
     last_touch: Instant,
+    is_system_prefix: bool,
     hidraft_pages: Vec<Arc<[u8]>>,
 }
 
@@ -742,6 +743,7 @@ struct ParkedPrefixEntry {
     use_t1: bool,
     last_used: u64,
     hits: u64,
+    is_system_prefix: bool,
     data: Vec<u8>,
     hidraft_pages: Vec<Arc<[u8]>>,
 }
@@ -1612,8 +1614,9 @@ impl ShmClient {
         loop_depth: u32,
         prev2: u32,
         prev1: u32,
+        is_system_prefix: bool,
     ) -> Result<u64, String> {
-        self.save_prefix_checkpoint_from_slot(0, tokens, loop_depth, prev2, prev1)
+        self.save_prefix_checkpoint_from_slot(0, tokens, loop_depth, prev2, prev1, is_system_prefix)
     }
 
     /// Save any active slot `active_slot_id` session state into an LRU GDDR7 prefix-cache slot.
@@ -1624,6 +1627,7 @@ impl ShmClient {
         loop_depth: u32,
         prev2: u32,
         prev1: u32,
+        is_system_prefix: bool,
     ) -> Result<u64, String> {
         if self.prefix_slots.is_empty()
             || tokens.len() < 32
@@ -1636,6 +1640,11 @@ impl ShmClient {
             slot.as_ref()
                 .is_some_and(|ent| ent.loop_depth == loop_depth && ent.tokens.as_slice() == tokens)
         }) {
+            if is_system_prefix
+                && let Some(Some(ent)) = self.prefix_slots.get_mut(idx)
+            {
+                ent.is_system_prefix = true;
+            }
             self.touch_prefix_slot(idx, false);
             return Ok(0);
         }
@@ -1695,6 +1704,7 @@ impl ShmClient {
                 last_used: self.prefix_clock,
                 hits: 0,
                 last_touch: Instant::now(),
+                is_system_prefix,
                 hidraft_pages,
             });
         }
@@ -1897,7 +1907,8 @@ impl ShmClient {
                 prev2 = p2;
                 prev1 = p1;
                 cur_pos = cp;
-                let _ = self.save_prefix_checkpoint(&tokens[..cp], loop_depth, prev2, prev1);
+                let is_sys = split_points.first().copied() == Some(cp);
+                let _ = self.save_prefix_checkpoint(&tokens[..cp], loop_depth, prev2, prev1, is_sys);
             }
         }
 
@@ -2449,6 +2460,7 @@ impl ShmClient {
         let prev1 = ent.prev1;
         let last_used = ent.last_used;
         let hits = ent.hits;
+        let is_system_prefix = ent.is_system_prefix;
         let hidraft_pages = ent.hidraft_pages.clone();
 
         // Avoid duplicate serialization if an identical entry is already parked in DDR5.
@@ -2522,6 +2534,7 @@ impl ShmClient {
             use_t1,
             last_used,
             hits,
+            is_system_prefix,
             data,
             hidraft_pages,
         };
@@ -2571,7 +2584,12 @@ impl ShmClient {
             if ent.tokens.len() < HOST_PREFIX_MIN_TOKENS {
                 continue;
             }
-            if now.saturating_duration_since(ent.last_touch).as_secs() < self.park_idle_secs {
+            let idle_secs = now.saturating_duration_since(ent.last_touch).as_secs();
+            if idle_secs < self.park_idle_secs {
+                continue;
+            }
+            // Keep reused shared system/tool prefixes hot in VRAM (arxiv:2612.00909).
+            if is_pinned_system_prefix(ent.is_system_prefix, ent.hits, idle_secs as f64) {
                 continue;
             }
             let key = (u8::from(ent.hits > 0), ent.last_used);
@@ -2704,6 +2722,7 @@ impl ShmClient {
             last_used: self.prefix_clock,
             hits: entry.hits,
             last_touch: Instant::now(),
+            is_system_prefix: entry.is_system_prefix,
             hidraft_pages: entry.hidraft_pages,
         });
         self.host_reloads_total = self.host_reloads_total.saturating_add(1);
@@ -3219,11 +3238,25 @@ impl ShmClient {
 /// so dead sessions cannot pin GDDR7 slots indefinitely.
 const PREFIX_PROTECTED_STALE_SECS: f64 = 1800.0;
 
-/// Select which prefix-cache slot to fill or evict (arxiv:2609.28870).
+/// Reused shared system/tool prefixes stay pinned above single-session tails for up to 4 hours
+/// (arxiv:2612.00909: keeping the shared prefix out of eviction costs zero extra memory per
+/// session and prevents tool-documentation loss / cold prefill across sessions).
+const PREFIX_SYSTEM_PIN_STALE_SECS: f64 = 14_400.0;
+
+#[inline]
+fn is_pinned_system_prefix(is_system_prefix: bool, hits: u64, idle_secs: f64) -> bool {
+    is_system_prefix && hits >= 1 && idle_secs < PREFIX_SYSTEM_PIN_STALE_SECS
+}
+
+/// Select which prefix-cache slot to fill or evict (arxiv:2609.28870 + arxiv:2612.00909).
 ///
 /// 1. Any empty slot (`None`) is returned immediately.
-/// 2. Two-tier quick demotion: probation slots (`hits == 0`) and stale protected slots
-///    (`idle >= 30 min`) are always evicted before active reused sessions (`hits > 0`).
+/// 2. Three-tier quick demotion + shared-prefix pinning:
+///    - Tier 0 (probation): one-hit (`hits == 0`) or stale slots (`idle >= 30 min`, or `>= 4 h`
+///      for shared system prefixes).
+///    - Tier 1 (active session): reused single-session prefixes (`hits > 0 && idle < 30 min`).
+///    - Tier 2 (pinned shared system prefix): reused system+tools boundary checkpoints
+///      (`is_system_prefix && hits >= 1 && idle < 4 h`), never evicted ahead of Tier 0/1.
 /// 3. Within a tier, eviction minimizes compute-aware reuse value:
 ///    `score = (1 + hits) * tokens * (1 + tokens / 16384.0) / idle_secs`,
 ///    weighting deeper prefixes super-linearly to reflect attention prefill cost.
@@ -3237,7 +3270,13 @@ fn pick_prefix_eviction_slot(slots: &[Option<PrefixEntry>], now: Instant) -> usi
             return idx;
         };
         let idle_secs = now.saturating_duration_since(ent.last_touch).as_secs_f64().max(1.0);
-        let tier = u8::from(ent.hits > 0 && idle_secs < PREFIX_PROTECTED_STALE_SECS);
+        let tier = if is_pinned_system_prefix(ent.is_system_prefix, ent.hits, idle_secs) {
+            2u8
+        } else if ent.hits > 0 && idle_secs < PREFIX_PROTECTED_STALE_SECS {
+            1u8
+        } else {
+            0u8
+        };
         let tok = ent.tokens.len() as f64;
         let depth_cost = tok * (1.0 + tok / 16384.0);
         let score = ((1u64.saturating_add(ent.hits)) as f64) * depth_cost / idle_secs;
@@ -3278,8 +3317,9 @@ fn find_best_host_prefix_match(
     best
 }
 
-/// Insert `entry` into the host DDR5 pool, LRU-evicting (probation first, then oldest
-/// `last_used`) until `used_bytes + entry.data.len() <= max_bytes`.
+/// Insert `entry` into the host DDR5 pool, evicting probation (`tier 0`) then single-session
+/// (`tier 1`) LRU before reused shared system prefixes (`tier 2`, arxiv:2612.00909), until
+/// `used_bytes + entry.data.len() <= max_bytes`.
 fn insert_host_cache_entry(
     cache: &mut Vec<ParkedPrefixEntry>,
     used_bytes: &mut usize,
@@ -3291,11 +3331,16 @@ fn insert_host_cache_entry(
         return false;
     }
     while used_bytes.saturating_add(need) > max_bytes {
-        let Some((victim, _)) = cache
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, e)| (u8::from(e.hits > 0), e.last_used))
-        else {
+        let Some((victim, _)) = cache.iter().enumerate().min_by_key(|(_, e)| {
+            let tier = if e.is_system_prefix && e.hits >= 1 {
+                2u8
+            } else if e.hits > 0 {
+                1u8
+            } else {
+                0u8
+            };
+            (tier, e.last_used)
+        }) else {
             break;
         };
         let removed = cache.swap_remove(victim);
@@ -3319,8 +3364,26 @@ mod prefix_eviction_tests {
             last_used,
             hits,
             last_touch: now - Duration::from_secs(idle_secs),
+            is_system_prefix: false,
             hidraft_pages: Vec::new(),
         })
+    }
+
+    #[test]
+    fn pinned_shared_system_prefix_survives_deep_session_in_vram() {
+        let now = Instant::now();
+        let mut sys = mk_entry(2_007, 1, 5, 60, now);
+        sys.as_mut().unwrap().is_system_prefix = true;
+        let deep_session = mk_entry(34_490, 2, 20, 10, now);
+        let slots = vec![sys, deep_session];
+        // Reused shared system prompt (Tier 2) must survive a much longer single-session tail (Tier 1).
+        assert_eq!(pick_prefix_eviction_slot(&slots, now), 1);
+
+        // One-off un-reused system prompt (hits=0) stays in Tier 0 probation and evicts first.
+        let mut one_off_sys = mk_entry(2_007, 0, 25, 1, now);
+        one_off_sys.as_mut().unwrap().is_system_prefix = true;
+        let slots2 = vec![one_off_sys, mk_entry(8_000, 1, 10, 30, now)];
+        assert_eq!(pick_prefix_eviction_slot(&slots2, now), 0);
     }
 
     #[test]
@@ -3425,6 +3488,7 @@ mod prefix_eviction_tests {
                     last_used: clock,
                     hits: 0,
                     last_touch: now,
+                    is_system_prefix: false,
                     hidraft_pages: Vec::new(),
                 });
             }
@@ -3458,6 +3522,7 @@ mod prefix_eviction_tests {
             use_t1: false,
             last_used,
             hits,
+            is_system_prefix: false,
             data: vec![0u8; bytes],
             hidraft_pages: Vec::new(),
         };
@@ -3482,6 +3547,16 @@ mod prefix_eviction_tests {
         assert_eq!(m.map(|(_, len)| len), Some(4));
         // If VRAM already matches len=4, host cache does not trigger a redundant reload.
         assert_eq!(find_best_host_prefix_match(&cache, &prompt, 2, prompt.len(), 4), None);
+
+        // Tier-2 pinned shared system prefix survives DDR5 eviction ahead of Tier-1 active sessions.
+        let mut cache2 = Vec::new();
+        let mut used2 = 0usize;
+        let mut sys = mk(vec![10, 20], 1, 1, 100);
+        sys.is_system_prefix = true;
+        assert!(insert_host_cache_entry(&mut cache2, &mut used2, 200, sys));
+        assert!(insert_host_cache_entry(&mut cache2, &mut used2, 200, mk(vec![30, 40], 5, 50, 100)));
+        assert!(insert_host_cache_entry(&mut cache2, &mut used2, 200, mk(vec![50, 60], 0, 60, 100)));
+        assert!(cache2.iter().any(|e| e.is_system_prefix && e.tokens == vec![10, 20]));
     }
 
     #[test]
