@@ -157,6 +157,7 @@ QWEN4_KERNEL_NAMES = [
     "k_q4_lm_head_rescore_i8",
     "k_qsa_commit_kv_all",
     "k_q4_df_compact_ctx",
+    "k_q4_pen_update",
 ]
 
 # Canonical NemoChonk kernel order — MUST match `NcKernelId` in `crates/inference/src/nemochonk.rs`.
@@ -326,6 +327,7 @@ GLIMMER_KERNEL_NAMES = [
     "k_gl_df_tree_build",
     "k_gl_df_tree_accept",
     "k_gl_tree_kv_compact",
+    "k_gl_pen_update",
 ]
 
 KERNEL_NAMES = QWEN4_KERNEL_NAMES
@@ -333,7 +335,7 @@ KERNEL_NAMES = QWEN4_KERNEL_NAMES
 TARGETS = {
     "qwen4": {
         "magic": b"CHQ4KERN",
-        "version": 1,
+        "version": 2,
         "kernels": QWEN4_KERNEL_NAMES,
         "cubin": "qwen4.cubin",
     },
@@ -345,7 +347,7 @@ TARGETS = {
     },
     "glimmer": {
         "magic": b"CHGLKERN",
-        "version": 5,
+        "version": 6,
         "kernels": GLIMMER_KERNEL_NAMES,
         "cubin": "glimmer.cubin",
     },

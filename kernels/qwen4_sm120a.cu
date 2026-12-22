@@ -2028,13 +2028,136 @@ __device__ __forceinline__ float gumbel_noise(uint64_t seed, uint32_t idx) {
     return -logf(-logf(u));
 }
 
+__device__ __forceinline__ void q4_load_samp_cfg(
+    const uint32_t *cfg,
+    float &top_p,
+    float &min_p,
+    uint32_t &top_k,
+    float &pres_pen,
+    float &freq_pen,
+    const uint8_t *&pen_ptr
+) {
+    if (cfg == nullptr) {
+        top_p = 1.0f;
+        min_p = 0.0f;
+        top_k = 0u;
+        pres_pen = 0.0f;
+        freq_pen = 0.0f;
+        pen_ptr = nullptr;
+        return;
+    }
+    top_p = *reinterpret_cast<const float *>(cfg + 0);
+    min_p = *reinterpret_cast<const float *>(cfg + 1);
+    top_k = cfg[2];
+    pres_pen = *reinterpret_cast<const float *>(cfg + 3);
+    freq_pen = *reinterpret_cast<const float *>(cfg + 4);
+    const uint64_t pva = *reinterpret_cast<const uint64_t *>(cfg + 6);
+    pen_ptr = reinterpret_cast<const uint8_t *>(pva);
+}
+
+__device__ __forceinline__ float q4_apply_penalty(
+    float logit,
+    uint32_t row,
+    const uint8_t *pen_ptr,
+    float pres_pen,
+    float freq_pen
+) {
+    if (pen_ptr != nullptr) {
+        const uint32_t c = static_cast<uint32_t>(__ldg(pen_ptr + row));
+        if (c > 0u) {
+            logit -= pres_pen + freq_pen * static_cast<float>(c);
+        }
+    }
+    return logit;
+}
+
+// Warp-0 exact top_k -> softmax(1/T) -> min_p -> top_p -> deterministic ZE Gumbel-max
+// over `total_top <= 64` exact candidates in `s_raw_val[0..total_top]` / `s_sel_id[0..total_top]`.
+// Uses `s_top_val[0..64]` and `s_top_id[0..64]` as scratch; returns picked token ID on lane 0.
+__device__ __forceinline__ uint32_t q4_warp_trunc_sample(
+    uint32_t lane,
+    uint32_t total_top,
+    float *s_raw_val,
+    const uint32_t *s_sel_id,
+    float *s_top_val,
+    uint32_t *s_top_id,
+    float inv_temp,
+    uint64_t seed,
+    uint32_t cfg_top_k,
+    float cfg_top_p,
+    float cfg_min_p
+) {
+    const uint32_t k_eff = (cfg_top_k > 0u && cfg_top_k < total_top) ? cfg_top_k : total_top;
+    for (uint32_t k = 0u; k < k_eff; ++k) {
+        float bv = -1.0e30f;
+        uint32_t bpos = 0u;
+        for (uint32_t idx = lane; idx < total_top; idx += 32u) {
+            const float v = s_raw_val[idx];
+            if (v > bv) { bv = v; bpos = idx; }
+        }
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, o);
+            const uint32_t op = __shfl_xor_sync(0xFFFFFFFFu, bpos, o);
+            if (ov > bv || (ov == bv && op < bpos)) { bv = ov; bpos = op; }
+        }
+        if (lane == 0u) {
+            s_top_val[k] = bv;
+            s_top_id[k] = s_sel_id[bpos];
+            s_raw_val[bpos] = -1.0e30f;
+        }
+    }
+    const float z_max = s_top_val[0];
+    float wsum = 0.0f;
+    for (uint32_t idx = lane; idx < k_eff; idx += 32u) {
+        float w = __expf((s_top_val[idx] - z_max) * inv_temp);
+        if (idx > 0u && cfg_min_p > 0.0f && w < cfg_min_p) w = 0.0f;
+        s_raw_val[idx] = w;
+        wsum += w;
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        wsum += __shfl_xor_sync(0xFFFFFFFFu, wsum, o);
+    }
+    uint32_t keep = 1u;
+    if (lane == 0u) {
+        const float thresh = cfg_top_p * wsum;
+        float cum = 0.0f;
+        keep = 0u;
+        for (uint32_t i = 0u; i < k_eff; ++i) {
+            const float wi = s_raw_val[i];
+            if (i > 0u && wi <= 0.0f) break;
+            keep = i + 1u;
+            cum += wi;
+            if (cfg_top_p < 0.999999f && cum >= thresh) break;
+        }
+        if (keep == 0u) keep = 1u;
+    }
+    keep = __shfl_sync(0xFFFFFFFFu, keep, 0);
+    float bv = -1.0e30f;
+    uint32_t bi = s_top_id[0];
+    for (uint32_t idx = lane; idx < keep; idx += 32u) {
+        const uint32_t id = s_top_id[idx];
+        const float score = s_top_val[idx] * inv_temp + gumbel_noise(seed, id);
+        if (score > bv || (score == bv && id < bi)) { bv = score; bi = id; }
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, o);
+        const uint32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    return bi;
+}
+
 extern "C" __global__ void k_sample_stage1(
     float *__restrict__ block_vals,
     uint32_t *__restrict__ block_ids,
     const float *__restrict__ logits,
     uint32_t vocab,
     const float *__restrict__ inv_temp_ptr,
-    const uint64_t *__restrict__ seed_ptr
+    const uint64_t *__restrict__ seed_ptr,
+    const uint32_t *__restrict__ samp_cfg_ptr
 ) {
     __shared__ float s_val[8];
     __shared__ uint32_t s_id[8];
@@ -2044,6 +2167,11 @@ extern "C" __global__ void k_sample_stage1(
     uint32_t stride = gridDim.x * blockDim.x;
     float inv_temp = *inv_temp_ptr;
     uint64_t seed = *seed_ptr;
+    float cfg_top_p, cfg_min_p, cfg_pres, cfg_freq;
+    uint32_t cfg_top_k;
+    const uint8_t *cfg_pen_ptr;
+    q4_load_samp_cfg(samp_cfg_ptr, cfg_top_p, cfg_min_p, cfg_top_k, cfg_pres, cfg_freq, cfg_pen_ptr);
+    const bool use_trunc = (inv_temp > 0.0f) && (cfg_top_k > 0u || cfg_top_p < 0.999999f || cfg_min_p > 0.0f);
 
     float best_v = -1e30f;
     uint32_t best_i = 0u;
@@ -2051,7 +2179,8 @@ extern "C" __global__ void k_sample_stage1(
     for (uint32_t i = blockIdx.x * blockDim.x + tid; i < vocab; i += stride) {
         float v = logits[i];
         bad |= ((__float_as_uint(v) & 0x7F800000u) == 0x7F800000u);
-        if (inv_temp > 0.0f) {
+        v = q4_apply_penalty(v, i, cfg_pen_ptr, cfg_pres, cfg_freq);
+        if (inv_temp > 0.0f && !use_trunc) {
             v = v * inv_temp + gumbel_noise(seed, i);
         }
         if (v > best_v || (v == best_v && i < best_i)) {
@@ -2096,45 +2225,100 @@ extern "C" __global__ void k_sample_stage1(
 extern "C" __global__ void k_sample_stage2(
     uint32_t *__restrict__ out_token,
     const float *__restrict__ block_vals,
-    const uint32_t *__restrict__ block_ids
+    const uint32_t *__restrict__ block_ids,
+    const float *__restrict__ inv_temp_ptr,
+    const uint64_t *__restrict__ seed_ptr,
+    const uint32_t *__restrict__ samp_cfg_ptr
 ) {
     __shared__ float s_val[8];
     __shared__ uint32_t s_id[8];
     __shared__ uint32_t s_bad[8];
+    __shared__ float s_cv[256];
+    __shared__ uint32_t s_ci[256];
+    __shared__ float s_raw[64];
+    __shared__ uint32_t s_sel[64];
+    __shared__ float s_tv[64];
+    __shared__ uint32_t s_ti[64];
 
     uint32_t tid = threadIdx.x;
+    uint32_t warp = tid >> 5;
+    uint32_t lane = tid & 31u;
     float best_v = block_vals[tid];
     uint32_t best_i = block_ids[tid];
+    s_cv[tid] = best_v;
+    s_ci[tid] = best_i;
     uint32_t warp_bad = (__any_sync(0xFFFFFFFFu, !isfinite(best_v)) != 0) ? 1u : 0u;
 
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        float ov = __shfl_down_sync(0xFFFFFFFFu, best_v, off);
-        uint32_t oi = __shfl_down_sync(0xFFFFFFFFu, best_i, off);
-        if (ov > best_v || (ov == best_v && oi < best_i)) {
-            best_v = ov;
-            best_i = oi;
-        }
-    }
-    if ((tid & 31u) == 0u) {
-        s_val[tid >> 5] = best_v;
-        s_id[tid >> 5] = best_i;
-        s_bad[tid >> 5] = warp_bad;
-    }
-    __syncthreads();
+    const float inv_temp = (inv_temp_ptr != nullptr) ? *inv_temp_ptr : 0.0f;
+    float cfg_top_p, cfg_min_p, cfg_pres, cfg_freq;
+    uint32_t cfg_top_k;
+    const uint8_t *cfg_pen_ptr;
+    q4_load_samp_cfg(samp_cfg_ptr, cfg_top_p, cfg_min_p, cfg_top_k, cfg_pres, cfg_freq, cfg_pen_ptr);
+    const bool use_trunc = (inv_temp > 0.0f) && (cfg_top_k > 0u || cfg_top_p < 0.999999f || cfg_min_p > 0.0f);
 
-    if (tid == 0u) {
-        float bv = -1e30f;
-        uint32_t bi = 0u;
-        uint32_t any_bad = 0u;
-        for (int w = 0; w < 8; ++w) {
-            any_bad |= s_bad[w];
-            if (s_val[w] > bv || (s_val[w] == bv && s_id[w] < bi)) {
-                bv = s_val[w];
-                bi = s_id[w];
+    if (!use_trunc) {
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_down_sync(0xFFFFFFFFu, best_v, off);
+            uint32_t oi = __shfl_down_sync(0xFFFFFFFFu, best_i, off);
+            if (ov > best_v || (ov == best_v && oi < best_i)) {
+                best_v = ov;
+                best_i = oi;
             }
         }
-        out_token[0] = (any_bad != 0u || !isfinite(bv)) ? (bi | 0x80000000u) : bi;
+        if (lane == 0u) {
+            s_val[warp] = best_v;
+            s_id[warp] = best_i;
+            s_bad[warp] = warp_bad;
+        }
+        __syncthreads();
+
+        if (tid == 0u) {
+            float bv = -1e30f;
+            uint32_t bi = 0u;
+            uint32_t any_bad = 0u;
+            for (int w = 0; w < 8; ++w) {
+                any_bad |= s_bad[w];
+                if (s_val[w] > bv || (s_val[w] == bv && s_id[w] < bi)) {
+                    bv = s_val[w];
+                    bi = s_id[w];
+                }
+            }
+            out_token[0] = (any_bad != 0u || !isfinite(bv)) ? (bi | 0x80000000u) : bi;
+        }
+    } else {
+        if (lane == 0u) s_bad[warp] = warp_bad;
+        __syncthreads();
+        // 8 warps each extract top-8 from their 32-element shard -> 64 candidates (guaranteed global top-64 superset!)
+        const uint32_t sh_lo = warp * 32u;
+        for (uint32_t k = 0u; k < 8u; ++k) {
+            float bv = s_cv[sh_lo + lane];
+            uint32_t bp = sh_lo + lane;
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, o);
+                uint32_t op = __shfl_xor_sync(0xFFFFFFFFu, bp, o);
+                if (ov > bv || (ov == bv && op < bp)) { bv = ov; bp = op; }
+            }
+            if (lane == 0u) {
+                s_raw[warp * 8u + k] = bv;
+                s_sel[warp * 8u + k] = s_ci[bp];
+                s_cv[bp] = -1.0e30f;
+            }
+        }
+        __syncthreads();
+        if (warp == 0u) {
+            uint32_t any_bad = 0u;
+            for (int w = 0; w < 8; ++w) any_bad |= s_bad[w];
+            const uint64_t seed = (seed_ptr != nullptr) ? *seed_ptr : 0ULL;
+            const uint32_t pick = q4_warp_trunc_sample(
+                lane, 64u, s_raw, s_sel, s_tv, s_ti,
+                inv_temp, seed, cfg_top_k, cfg_top_p, cfg_min_p
+            );
+            if (lane == 0u) {
+                out_token[0] = (any_bad != 0u) ? (pick | 0x80000000u) : pick;
+            }
+        }
     }
 }
 
@@ -6810,7 +6994,8 @@ __device__ __forceinline__ void argmax_s1_chunk(
     const float *__restrict__ logits,
     uint32_t b,
     float inv_temp,
-    uint64_t step_seed
+    uint64_t step_seed,
+    const uint32_t *__restrict__ samp_cfg
 ) {
     __shared__ float s_bv[8];
     __shared__ uint32_t s_bi[8];
@@ -6822,6 +7007,11 @@ __device__ __forceinline__ void argmax_s1_chunk(
     uint32_t warp_id = tid >> 5;
     uint32_t col0 = chunk * 3880u;
     const float *row = logits + static_cast<uint64_t>(b) * 248320u + col0;
+    float cfg_top_p, cfg_min_p, cfg_pres, cfg_freq;
+    uint32_t cfg_top_k;
+    const uint8_t *cfg_pen_ptr;
+    q4_load_samp_cfg(samp_cfg, cfg_top_p, cfg_min_p, cfg_top_k, cfg_pres, cfg_freq, cfg_pen_ptr);
+    const bool use_trunc = (inv_temp > 0.0f) && (cfg_top_k > 0u || cfg_top_p < 0.999999f || cfg_min_p > 0.0f);
 
     float bv = -1e38f;
     uint32_t bi = 0xFFFFFFFFu;
@@ -6829,7 +7019,8 @@ __device__ __forceinline__ void argmax_s1_chunk(
     for (uint32_t i = tid; i < 3880u; i += 256u) {
         float v = __ldg(row + i);
         bad |= ((__float_as_uint(v) & 0x7F800000u) == 0x7F800000u);
-        if (inv_temp > 0.0f) {
+        v = q4_apply_penalty(v, col0 + i, cfg_pen_ptr, cfg_pres, cfg_freq);
+        if (inv_temp > 0.0f && !use_trunc) {
             v = v * inv_temp + gumbel_noise(step_seed, col0 + i);
         }
         if (v > bv || (v == bv && i < bi)) {
@@ -6877,21 +7068,27 @@ extern "C" __global__ void k_b_argmax_s1(
     const uint32_t *__restrict__ batch_ptr,
     const float *__restrict__ inv_temp_ptr,
     const uint64_t *__restrict__ seed_ptr,
-    const uint32_t *__restrict__ pos_ptr
+    const uint32_t *__restrict__ pos_ptr,
+    const uint32_t *__restrict__ samp_cfg_ptr
 ) {
     pdl_wait();
     uint32_t b = blockIdx.y;
     if (b >= *batch_ptr) return;
     float inv_temp = *inv_temp_ptr;
     uint64_t step_seed = (*seed_ptr) + static_cast<uint64_t>((*pos_ptr) + b) * 0x9E3779B97F4A7C15ULL;
-    argmax_s1_chunk(part_vals, part_ids, logits, b, inv_temp, step_seed);
+    argmax_s1_chunk(part_vals, part_ids, logits, b, inv_temp, step_seed, samp_cfg_ptr);
 }
 
 extern "C" __global__ void k_b_argmax_s2(
     uint32_t *__restrict__ out_argmax, // [8]
     const float *__restrict__ part_vals,
     const uint32_t *__restrict__ part_ids,
-    const uint32_t *__restrict__ batch_ptr
+    const uint32_t *__restrict__ batch_ptr,
+    const float *__restrict__ inv_temp_ptr,
+    const uint64_t *__restrict__ seed_ptr,
+    const uint32_t *__restrict__ pos_ptr,
+    const MbBatchDesc *__restrict__ desc,
+    const uint32_t *__restrict__ samp_cfg_ptr
 ) {
     pdl_wait();
     uint32_t b = blockIdx.x;
@@ -6899,33 +7096,77 @@ extern "C" __global__ void k_b_argmax_s2(
     __shared__ float s_bv[2];
     __shared__ uint32_t s_bi[2];
     __shared__ uint32_t s_bad[2];
+    __shared__ float s_raw[64];
+    __shared__ uint32_t s_sel[64];
+    __shared__ float s_tv[64];
+    __shared__ uint32_t s_ti[64];
 
     uint32_t tid = threadIdx.x;
     uint32_t lane = tid & 31u;
     uint32_t warp_id = tid >> 5;
     float bv = part_vals[b * 64u + tid];
     uint32_t bi = part_ids[b * 64u + tid];
+    s_raw[tid] = bv;
+    s_sel[tid] = bi;
     uint32_t warp_bad = (__any_sync(0xFFFFFFFFu, !isfinite(bv)) != 0) ? 1u : 0u;
 
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
-        uint32_t oi = __shfl_down_sync(0xFFFFFFFFu, bi, off);
-        if (ov > bv || (ov == bv && oi < bi)) {
-            bv = ov;
-            bi = oi;
+    float inv_temp = 0.0f;
+    uint64_t step_seed = 0ULL;
+    const uint32_t *cfg = nullptr;
+    if (desc != nullptr) {
+        const uint32_t k_blk = desc->tokens_per_lane;
+        const uint32_t l = (k_blk > 0u) ? (b / k_blk) : b;
+        const uint32_t t = (k_blk > 0u) ? (b % k_blk) : 0u;
+        inv_temp = desc->inv_temp[l];
+        step_seed = desc->seed[l] + static_cast<uint64_t>(desc->pos[l] + t) * 0x9E3779B97F4A7C15ULL;
+        if (samp_cfg_ptr != nullptr) cfg = samp_cfg_ptr + l * 8u;
+    } else {
+        if (inv_temp_ptr != nullptr) inv_temp = *inv_temp_ptr;
+        if (seed_ptr != nullptr && pos_ptr != nullptr) {
+            step_seed = (*seed_ptr) + static_cast<uint64_t>((*pos_ptr) + b) * 0x9E3779B97F4A7C15ULL;
         }
+        cfg = samp_cfg_ptr;
     }
-    if (lane == 0u) {
-        s_bv[warp_id] = bv;
-        s_bi[warp_id] = bi;
-        s_bad[warp_id] = warp_bad;
-    }
-    __syncthreads();
-    if (tid == 0u) {
-        uint32_t pick = (s_bv[1] > s_bv[0] || (s_bv[1] == s_bv[0] && s_bi[1] < s_bi[0])) ? s_bi[1] : s_bi[0];
-        uint32_t any_bad = s_bad[0] | s_bad[1];
-        out_argmax[b] = (any_bad != 0u) ? (pick | 0x80000000u) : pick;
+    float cfg_top_p, cfg_min_p, cfg_pres, cfg_freq;
+    uint32_t cfg_top_k;
+    const uint8_t *cfg_pen_ptr;
+    q4_load_samp_cfg(cfg, cfg_top_p, cfg_min_p, cfg_top_k, cfg_pres, cfg_freq, cfg_pen_ptr);
+    const bool use_trunc = (inv_temp > 0.0f) && (cfg_top_k > 0u || cfg_top_p < 0.999999f || cfg_min_p > 0.0f);
+
+    if (!use_trunc) {
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
+            uint32_t oi = __shfl_down_sync(0xFFFFFFFFu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0u) {
+            s_bv[warp_id] = bv;
+            s_bi[warp_id] = bi;
+            s_bad[warp_id] = warp_bad;
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            uint32_t pick = (s_bv[1] > s_bv[0] || (s_bv[1] == s_bv[0] && s_bi[1] < s_bi[0])) ? s_bi[1] : s_bi[0];
+            uint32_t any_bad = s_bad[0] | s_bad[1];
+            out_argmax[b] = (any_bad != 0u) ? (pick | 0x80000000u) : pick;
+        }
+    } else {
+        if (lane == 0u) s_bad[warp_id] = warp_bad;
+        __syncthreads();
+        if (warp_id == 0u) {
+            const uint32_t any_bad = s_bad[0] | s_bad[1];
+            const uint32_t pick = q4_warp_trunc_sample(
+                lane, 64u, s_raw, s_sel, s_tv, s_ti,
+                inv_temp, step_seed, cfg_top_k, cfg_top_p, cfg_min_p
+            );
+            if (lane == 0u) {
+                out_argmax[b] = (any_bad != 0u) ? (pick | 0x80000000u) : pick;
+            }
+        }
     }
 }
 
@@ -8229,7 +8470,8 @@ extern "C" __global__ void k_mb_argmax_s1(
     float *__restrict__ part_vals,
     uint32_t *__restrict__ part_ids,
     const float *__restrict__ logits,
-    const MbBatchDesc *__restrict__ desc
+    const MbBatchDesc *__restrict__ desc,
+    const uint32_t *__restrict__ samp_cfg_ptr
 ) {
     pdl_wait();
     uint32_t b = blockIdx.y;
@@ -8239,7 +8481,8 @@ extern "C" __global__ void k_mb_argmax_s1(
     uint32_t t = b % k_blk;
     float inv_temp = desc->inv_temp[l];
     uint64_t step_seed = desc->seed[l] + static_cast<uint64_t>(desc->pos[l] + t) * 0x9E3779B97F4A7C15ULL;
-    argmax_s1_chunk(part_vals, part_ids, logits, b, inv_temp, step_seed);
+    const uint32_t *cfg = (samp_cfg_ptr != nullptr) ? (samp_cfg_ptr + l * 8u) : nullptr;
+    argmax_s1_chunk(part_vals, part_ids, logits, b, inv_temp, step_seed, cfg);
 }
 
 // ---------------------------------------------------------------------------
@@ -16380,7 +16623,8 @@ extern "C" __global__ void __launch_bounds__(128, 6) k_q4_lm_head_screen1_q2(
     uint32_t vocab_size,
     uint32_t hidden_size,
     uint32_t num_tiles,
-    uint32_t grid_x
+    uint32_t grid_x,
+    const uint32_t *__restrict__ samp_cfg_ptr
 ) {
     const uint64_t pol = l2_evict_first_policy();
     pdl_wait();
@@ -16402,6 +16646,13 @@ extern "C" __global__ void __launch_bounds__(128, 6) k_q4_lm_head_screen1_q2(
 
     const float base_it = (mode == 0u && inv_temp_ptr != nullptr) ? *inv_temp_ptr : 0.0f;
     const uint64_t base_sd = (mode == 0u && seed_ptr != nullptr) ? *seed_ptr : 0ULL;
+    float cfg_top_p = 1.0f, cfg_min_p = 0.0f, cfg_pres = 0.0f, cfg_freq = 0.0f;
+    uint32_t cfg_top_k = 0u;
+    const uint8_t *cfg_pen_ptr = nullptr;
+    if (mode == 0u && samp_cfg_ptr != nullptr) {
+        q4_load_samp_cfg(samp_cfg_ptr, cfg_top_p, cfg_min_p, cfg_top_k, cfg_pres, cfg_freq, cfg_pen_ptr);
+    }
+    const bool use_trunc = (base_it > 0.0f) && (cfg_top_k > 0u || cfg_top_p < 0.999999f || cfg_min_p > 0.0f);
     if (tid < 32u) {
         sm_tv[tid >> 1][tid & 1u] = -1.0e30f;
         sm_ti[tid >> 1][tid & 1u] = 0u;
@@ -16568,9 +16819,12 @@ extern "C" __global__ void __launch_bounds__(128, 6) k_q4_lm_head_screen1_q2(
                 ? ((sm_red[0][col][lane] + sm_red[1][col][lane])
                  + (sm_red[2][col][lane] + sm_red[3][col][lane]))
                 : -1.0e30f;
-            if (base_it > 0.0f && row < vocab_size) {
-                uint64_t step_seed = base_sd + static_cast<uint64_t>(sm_pos[col]) * 0x9E3779B97F4A7C15ULL;
-                v = v * base_it + gumbel_noise(step_seed, row);
+            if (row < vocab_size) {
+                v = q4_apply_penalty(v, row, cfg_pen_ptr, cfg_pres, cfg_freq);
+                if (base_it > 0.0f && !use_trunc) {
+                    uint64_t step_seed = base_sd + static_cast<uint64_t>(sm_pos[col]) * 0x9E3779B97F4A7C15ULL;
+                    v = v * base_it + gumbel_noise(step_seed, row);
+                }
             }
             #pragma unroll
             for (int kk = 0; kk < 2; ++kk) {
@@ -16628,6 +16882,7 @@ extern "C" __global__ void __launch_bounds__(512, 1) k_q4_lm_head_rescore_i8(
     const float *__restrict__ inv_temp_ptr,
     const uint64_t *__restrict__ seed_ptr,
     const uint32_t *__restrict__ pos_ptr,
+    const uint32_t *__restrict__ samp_cfg_ptr,
     uint32_t flags_grid,
     uint32_t vocab_size,
     uint32_t hidden_size,
@@ -16701,7 +16956,7 @@ extern "C" __global__ void __launch_bounds__(512, 1) k_q4_lm_head_rescore_i8(
     }
     __syncthreads();
 
-    const uint32_t rescore_per_warp = (mode == 2u) ? 8u : 3u;
+    const uint32_t rescore_per_warp = (mode == 2u) ? 8u : 4u;
     const uint32_t total_top = 16u * rescore_per_warp;
     if (mode == 2u) {
         if (tid < 128u) s_sel_id[tid] = s_top_id[tid];
@@ -16737,6 +16992,14 @@ extern "C" __global__ void __launch_bounds__(512, 1) k_q4_lm_head_rescore_i8(
     const uint64_t step_seed = (mode == 0u && seed_ptr != nullptr && pos_ptr != nullptr)
         ? ((*seed_ptr) + static_cast<uint64_t>((*pos_ptr) + res_pos_off) * 0x9E3779B97F4A7C15ULL)
         : 0ULL;
+    float cfg_top_p = 1.0f, cfg_min_p = 0.0f, cfg_pres = 0.0f, cfg_freq = 0.0f;
+    uint32_t cfg_top_k = 0u;
+    const uint8_t *cfg_pen_ptr = nullptr;
+    if (mode == 0u && samp_cfg_ptr != nullptr) {
+        q4_load_samp_cfg(samp_cfg_ptr, cfg_top_p, cfg_min_p, cfg_top_k, cfg_pres, cfg_freq, cfg_pen_ptr);
+    }
+    const bool use_trunc = (mode == 0u) && (inv_temp > 0.0f)
+                        && (cfg_top_k > 0u || cfg_top_p < 0.999999f || cfg_min_p > 0.0f);
     const uint4 *xp = reinterpret_cast<const uint4 *>(s_xi8);
 
     for (uint32_t k = 0u; k < rescore_per_warp; ++k) {
@@ -16761,10 +17024,14 @@ extern "C" __global__ void __launch_bounds__(512, 1) k_q4_lm_head_rescore_i8(
         const float acc = static_cast<float>(warp_sum_i32(idot)) * xsc * __ldg(w_scales + row);
         if (lane == 0u) {
             const float raw_acc = isfinite(acc) ? acc : -1.0e30f;
-            s_raw_val[warp * rescore_per_warp + k] = raw_acc;
-            float score = raw_acc;
-            if (mode == 0u && inv_temp > 0.0f) {
-                score = score * inv_temp + gumbel_noise(step_seed, row);
+            float logit = raw_acc;
+            if (mode == 0u && isfinite(acc)) {
+                logit = q4_apply_penalty(logit, row, cfg_pen_ptr, cfg_pres, cfg_freq);
+            }
+            s_raw_val[warp * rescore_per_warp + k] = logit;
+            float score = logit;
+            if (mode == 0u && inv_temp > 0.0f && !use_trunc && isfinite(acc)) {
+                score = logit * inv_temp + gumbel_noise(step_seed, row);
             }
             s_top_val[warp * rescore_per_warp + k] = isfinite(score) ? score : -1.0e30f;
         }
@@ -16773,20 +17040,28 @@ extern "C" __global__ void __launch_bounds__(512, 1) k_q4_lm_head_rescore_i8(
 
     if (mode != 2u) {
         if (warp == 0u) {
-            float bv = -1.0e30f;
-            uint32_t bi = 0u;
-            for (uint32_t idx = lane; idx < total_top; idx += 32u) {
-                const float v = s_top_val[idx];
-                const uint32_t id = s_sel_id[idx];
-                if (v > bv || (v == bv && id < bi)) { bv = v; bi = id; }
+            if (!use_trunc) {
+                float bv = -1.0e30f;
+                uint32_t bi = 0u;
+                for (uint32_t idx = lane; idx < total_top; idx += 32u) {
+                    const float v = s_top_val[idx];
+                    const uint32_t id = s_sel_id[idx];
+                    if (v > bv || (v == bv && id < bi)) { bv = v; bi = id; }
+                }
+                #pragma unroll
+                for (int o = 16; o > 0; o >>= 1) {
+                    const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, o);
+                    const uint32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, o);
+                    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+                }
+                if (lane == 0u) out_tok[s] = bi;
+            } else {
+                const uint32_t pick = q4_warp_trunc_sample(
+                    lane, total_top, s_raw_val, s_sel_id, s_top_val, s_top_id,
+                    inv_temp, step_seed, cfg_top_k, cfg_top_p, cfg_min_p
+                );
+                if (lane == 0u) out_tok[s] = pick;
             }
-            #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) {
-                const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, o);
-                const uint32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, o);
-                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-            }
-            if (lane == 0u) out_tok[s] = bi;
         }
     } else {
         if (warp == 0u) {
@@ -16894,6 +17169,46 @@ extern "C" __global__ void k_q4_df_compact_ctx(
             }
             if (tid == 0u) ctx_sc[k] = ctx_sc[sb];
             __syncthreads();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 130: k_q4_pen_update — Per-slot generated-token u8 frequency table maintenance.
+//      mode=0 -> zero slot's u8[slot_stride] buffer (64 CTAs x 256 threads).
+//      mode=1 -> saturating-increment pen_counts[slot][toks[0..cnt]] (thread 0).
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(256, 2) k_q4_pen_update(
+    uint8_t *__restrict__ pen_counts,
+    const uint32_t *__restrict__ mode_ptr,
+    const uint32_t *__restrict__ slot_ptr,
+    const uint32_t *__restrict__ cnt_ptr,
+    const uint32_t *__restrict__ toks_ptr,
+    uint32_t vocab_size,
+    uint32_t slot_stride
+) {
+    pdl_wait();
+    const uint32_t mode = *mode_ptr;
+    const uint32_t slot = *slot_ptr;
+    uint8_t *dst = pen_counts + static_cast<size_t>(slot) * slot_stride;
+    if (mode == 0u) {
+        const uint32_t n_v4 = slot_stride >> 4;
+        uint4 *dst4 = reinterpret_cast<uint4 *>(dst);
+        const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+        const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+        const uint32_t stride = gridDim.x * blockDim.x;
+        for (uint32_t i = tid; i < n_v4; i += stride) {
+            dst4[i] = z4;
+        }
+    } else if (blockIdx.x == 0u && threadIdx.x == 0u) {
+        const uint32_t cnt = *cnt_ptr;
+        const uint32_t n = (cnt < 16u) ? cnt : 16u;
+        for (uint32_t i = 0u; i < n; ++i) {
+            const uint32_t tok = toks_ptr[i];
+            if (tok < vocab_size) {
+                const uint32_t cur = static_cast<uint32_t>(dst[tok]);
+                if (cur < 255u) dst[tok] = static_cast<uint8_t>(cur + 1u);
+            }
         }
     }
 }

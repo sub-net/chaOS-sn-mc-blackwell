@@ -4,7 +4,7 @@ use chaos::dma::DmaAllocator;
 use chaos::gb202::exec::ExecError;
 use chaos::gb202::runtime::BlackwellRuntime;
 use chaos::pci::MmioRegion;
-use inference::ipc::{EngineKind, MAX_BATCH_SLOTS};
+use inference::ipc::{EngineKind, MAX_BATCH_SLOTS, SamplingParams};
 use inference::qwen4::kernels::HiDraftXferEntry;
 
 use crate::glimmer::GlimmerEngine;
@@ -207,14 +207,14 @@ impl ActiveEngine {
         &mut self,
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
-        temp: f32,
+        sampling: SamplingParams,
         seed: u64,
         req_loop_depth: u32,
     ) -> Result<(), ExecError> {
         match self {
-            Self::Qwen4(e) => e.reset_session(bar0, bar1, temp, seed, req_loop_depth),
-            Self::NemoChonk(e) => e.reset_session(bar0, bar1, temp, seed, req_loop_depth),
-            Self::Glimmer(e) => e.reset_session(bar0, bar1, temp, seed, req_loop_depth),
+            Self::Qwen4(e) => e.reset_session(bar0, bar1, sampling, seed, req_loop_depth),
+            Self::NemoChonk(e) => e.reset_session(bar0, bar1, sampling.temperature, seed, req_loop_depth),
+            Self::Glimmer(e) => e.reset_session(bar0, bar1, sampling, seed, req_loop_depth),
         }
     }
 
@@ -310,17 +310,17 @@ impl ActiveEngine {
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
         slot_id: u32,
-        temp: f32,
+        sampling: SamplingParams,
         seed: u64,
         req_loop_depth: u32,
     ) -> Result<(u32, u64), ExecError> {
         match self {
-            Self::Qwen4(e) => e.restore_prefix_slot(bar0, bar1, slot_id, temp, seed, req_loop_depth),
+            Self::Qwen4(e) => e.restore_prefix_slot(bar0, bar1, slot_id, sampling, seed, req_loop_depth),
             Self::NemoChonk(e) => {
-                e.restore_prefix_slot(bar0, bar1, slot_id, temp, seed, req_loop_depth)
+                e.restore_prefix_slot(bar0, bar1, slot_id, sampling.temperature, seed, req_loop_depth)
             }
             Self::Glimmer(e) => {
-                e.restore_prefix_slot(bar0, bar1, slot_id, temp, seed, req_loop_depth)
+                e.restore_prefix_slot(bar0, bar1, slot_id, sampling, seed, req_loop_depth)
             }
         }
     }
@@ -431,17 +431,17 @@ impl ActiveEngine {
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
         slot_id: u32,
-        temp: f32,
+        sampling: SamplingParams,
         seed: u64,
         req_loop_depth: u32,
     ) -> Result<(), ExecError> {
         match self {
-            Self::Qwen4(e) => e.reset_active_slot(bar0, bar1, slot_id, temp, seed, req_loop_depth),
+            Self::Qwen4(e) => e.reset_active_slot(bar0, bar1, slot_id, sampling, seed, req_loop_depth),
             Self::NemoChonk(e) => {
-                e.reset_active_slot(bar0, bar1, slot_id, temp, seed, req_loop_depth)
+                e.reset_active_slot(bar0, bar1, slot_id, sampling.temperature, seed, req_loop_depth)
             }
             Self::Glimmer(e) => {
-                e.reset_active_slot(bar0, bar1, slot_id, temp, seed, req_loop_depth)
+                e.reset_active_slot(bar0, bar1, slot_id, sampling, seed, req_loop_depth)
             }
         }
     }
@@ -453,7 +453,7 @@ impl ActiveEngine {
         bar1: Option<&MmioRegion>,
         active_slot_id: u32,
         cache_slot_id: u32,
-        temp: f32,
+        sampling: SamplingParams,
         seed: u64,
         req_loop_depth: u32,
     ) -> Result<(u32, u64), ExecError> {
@@ -463,7 +463,7 @@ impl ActiveEngine {
                 bar1,
                 active_slot_id,
                 cache_slot_id,
-                temp,
+                sampling,
                 seed,
                 req_loop_depth,
             ),
@@ -472,7 +472,7 @@ impl ActiveEngine {
                 bar1,
                 active_slot_id,
                 cache_slot_id,
-                temp,
+                sampling.temperature,
                 seed,
                 req_loop_depth,
             ),
@@ -481,7 +481,7 @@ impl ActiveEngine {
                 bar1,
                 active_slot_id,
                 cache_slot_id,
-                temp,
+                sampling,
                 seed,
                 req_loop_depth,
             ),

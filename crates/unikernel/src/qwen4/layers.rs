@@ -2024,6 +2024,7 @@ impl Qwen4Engine {
                 _pad: 0,
                 inv_temp_ptr: sb + scratch::SCALAR_INV_TEMP,
                 seed_ptr: sb + scratch::SCALAR_SEED,
+                samp_cfg_ptr: sb + scratch::SCALAR_SAMP_CFG,
             },
             true,
         )?;
@@ -2035,6 +2036,9 @@ impl Qwen4Engine {
                 out_token: sb + scratch::SCALAR_OUT_TOK,
                 block_vals: sb + scratch::SAMPLE_VALS,
                 block_ids: sb + scratch::SAMPLE_IDS,
+                inv_temp_ptr: sb + scratch::SCALAR_INV_TEMP,
+                seed_ptr: sb + scratch::SCALAR_SEED,
+                samp_cfg_ptr: sb + scratch::SCALAR_SAMP_CFG,
             },
             true,
         )?;
@@ -2092,6 +2096,7 @@ impl Qwen4Engine {
                 part_ids: db + df::PART_IDS,
                 logits: db + df::LOGITS_B8,
                 desc: sb + scratch::MB_DESC,
+                samp_cfg_ptr: sb + scratch::SCALAR_SLOT_SAMP_CFG,
             },
             true,
         )?;
@@ -2104,6 +2109,11 @@ impl Qwen4Engine {
                 part_vals: db + df::PART_VALS,
                 part_ids: db + df::PART_IDS,
                 batch_ptr: bp,
+                inv_temp_ptr: 0,
+                seed_ptr: 0,
+                pos_ptr: 0,
+                desc_ptr: sb + scratch::MB_DESC,
+                samp_cfg_ptr: sb + scratch::SCALAR_SLOT_SAMP_CFG,
             },
             true,
         )?;

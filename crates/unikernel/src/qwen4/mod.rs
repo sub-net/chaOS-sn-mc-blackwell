@@ -17,12 +17,12 @@ use chaos::gb202::exec::ExecError;
 use chaos::gb202::runtime::{BlackwellRuntime, GraphSlice, MAX_BATCH_QMDS};
 use chaos::kprintln;
 use chaos::pci::MmioRegion;
-use inference::ipc::{MAX_BATCH_SLOTS, PREFILL_MAX_BATCH};
+use inference::ipc::{MAX_BATCH_SLOTS, PREFILL_MAX_BATCH, SamplingParams};
 use inference::qwen4::format::{DF2_NUM_LAYERS, LOOP_MAX_PASSES, ModelHeader};
 use inference::qwen4::kernels::{
     DF2_DRAFT_VOCAB_N, KernelId, KernelMeta, MbBatchDesc, NUM_KERNELS, PBBf16Gemm, PBI8Gemm,
     PBInitResHc, PBNvfp4Gemm1W, PBNvfp4Swiglu1W, PBQuantI8, PBf16Matvec, PDfHiDraftXfer,
-    PGdnSSnapFp8, PHcNorm, PI8Matvec, PInitResHc, PQuantI8ToNvfp4, df, param_bytes,
+    PGdnSSnapFp8, PHcNorm, PI8Matvec, PInitResHc, PQ4PenUpdate, PQuantI8ToNvfp4, df, param_bytes,
     parse_kernel_bundle, scratch, vis,
 };
 use inference::qwen4::kv_pool::{
@@ -103,11 +103,29 @@ struct ActiveSlot {
     rope_delta: i32,
     inv_temp: f32,
     rng_seed: u64,
+    sampling: SamplingParams,
     use_t1: bool,
     allocated: bool,
 }
 
 impl ActiveSlot {
+    #[inline]
+    fn encode_samp_cfg(&self, pen_counts_va: u64, pen_slot_stride: u64, sid: usize) -> [u8; 32] {
+        let mut b = [0u8; 32];
+        b[0..4].copy_from_slice(&self.sampling.top_p.to_le_bytes());
+        b[4..8].copy_from_slice(&self.sampling.min_p.to_le_bytes());
+        b[8..12].copy_from_slice(&self.sampling.top_k.to_le_bytes());
+        b[12..16].copy_from_slice(&self.sampling.presence_penalty.to_le_bytes());
+        b[16..20].copy_from_slice(&self.sampling.frequency_penalty.to_le_bytes());
+        let pen_va = if pen_counts_va != 0 && self.sampling.has_penalty() {
+            pen_counts_va + (sid as u64) * pen_slot_stride
+        } else {
+            0u64
+        };
+        b[24..32].copy_from_slice(&pen_va.to_le_bytes());
+        b
+    }
+
     /// Populate one lane of `MbBatchDesc` from this active slot's VRAM addresses and scalar state.
     #[inline]
     fn fill_mb_lane(&self, desc: &mut MbBatchDesc, lane: usize, accept_len: u32, kv_pool_va: u64) {
@@ -325,12 +343,18 @@ pub struct Qwen4Engine {
     pdl_prev_slot: Option<usize>,
     pdl_next_latch: u32,
 
+    // Per-slot generated-token u8 frequency table (`num_active_slots * pen_slot_stride` ~1.9 MiB)
+    pen_counts_va: u64,
+    pen_slot_stride: u64,
+    pen_update_slice: GraphSlice,
+
     // Active session sampling parameters
     pos: u32,
     rope_delta: i32,
     mrope_active: bool,
     inv_temp: f32,
     rng_seed: u64,
+    sampling: SamplingParams,
 }
 
 impl Qwen4Engine {
@@ -465,11 +489,15 @@ impl Qwen4Engine {
             pdl_active: false,
             pdl_prev_slot: None,
             pdl_next_latch: 1,
+            pen_counts_va: 0,
+            pen_slot_stride: 0,
+            pen_update_slice: GraphSlice::default(),
             pos: 0,
             rope_delta: 0,
             mrope_active: false,
             inv_temp: 0.0,
             rng_seed: 1,
+            sampling: SamplingParams::default(),
         };
 
         // Quick 1-ms boot sanity check (k_init_res_hc + k_hc_norm).
@@ -644,6 +672,7 @@ impl Qwen4Engine {
                 rng_seed: 1,
                 use_t1: false,
                 allocated: true,
+                sampling: SamplingParams::default(),
             };
 
             let align2m = |x: u64| (x + (2 * 1024 * 1024 - 1)) & !(2 * 1024 * 1024 - 1);
@@ -757,6 +786,7 @@ impl Qwen4Engine {
                     rng_seed: 1,
                     use_t1: false,
                     allocated: true,
+                    sampling: SamplingParams::default(),
                 };
                 n_active += 1;
             }
@@ -830,7 +860,21 @@ impl Qwen4Engine {
                     .ok_or(ExecError::MissingStaticInfo)?
             };
 
+            let pen_slot_stride = ((hdr.vocab_size as u64) + 255) & !255;
+            let pen_bytes = ((n_active as u64) * pen_slot_stride + 0xFFFF) & !0xFFFF;
+            let pen_counts_va = if self.rt.free_vram_bytes() >= pen_bytes + 4 * 1024 * 1024 {
+                let (_, va) = self.rt.alloc_vram_mapped_deferred(bar0, pen_bytes, 64 * 1024)?;
+                va
+            } else {
+                0
+            };
+
             self.rt.flush_mmu(bar0)?;
+            if pen_counts_va != 0 {
+                self.rt.memset_vram_dma(bar0, bar1, pen_counts_va, pen_bytes, 0)?;
+            }
+            self.pen_counts_va = pen_counts_va;
+            self.pen_slot_stride = pen_slot_stride;
 
             self.weights_va = weights_va;
             self.weights_bytes = w_bytes;
@@ -2013,6 +2057,26 @@ impl Qwen4Engine {
                 true,
             )?;
             self.hidraft_xfer_slice = self.rt.end_graph_slice(hd_start);
+        }
+
+        if self.pen_counts_va != 0 {
+            let pen_start = self.rt.begin_graph_slice();
+            self.push_k(
+                KernelId::Q4PenUpdate,
+                [64, 1, 1],
+                [256, 1, 1],
+                &PQ4PenUpdate {
+                    pen_counts: self.pen_counts_va,
+                    mode_ptr: sb + scratch::SCALAR_PEN_UPD_MODE,
+                    slot_ptr: sb + scratch::SCALAR_PEN_UPD_SLOT,
+                    cnt_ptr: sb + scratch::SCALAR_PEN_UPD_CNT,
+                    toks_ptr: sb + scratch::SCALAR_PEN_UPD_TOKS,
+                    vocab_size: hdr.vocab_size,
+                    slot_stride: self.pen_slot_stride as u32,
+                },
+                true,
+            )?;
+            self.pen_update_slice = self.rt.end_graph_slice(pen_start);
         }
 
         // --- High-Throughput Tensor Core Large-Batch Prefill Graphs (B <= pf.cap, T=loop_depth + optional dual T=1) ---

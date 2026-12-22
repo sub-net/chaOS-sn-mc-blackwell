@@ -26,22 +26,22 @@ use inference::glimmer::{
     GLOBAL_TOK_KV_BYTES,
     GlKernelId, GlimmerHeader, HEAD_DIM, HIDDEN_SIZE, INTERMEDIATE_SIZE, KERNEL_VERSION, KV_HEADS,
     KV_ROW_BYTES, KernelMeta, LAYER_KIND_GLOBAL, LAYER_KIND_SWA, LM_HEAD_GRID, LOGIT_SOFTCAP,
-    NUM_GLOBAL_LAYERS, NUM_KERNELS, NUM_LAYERS, OUTPUT_MULTIPLIER, PGlBf16ToF32Norm,
-    PGlDfCheckAccept, PGlDfConv2Apply, PGlDfConv2PostAddNorm, PGlDfConv2ProjPre, PGlDfHiddenProjBf16,
-    PGlDfInitBlock, PGlDfPairScores, PGlDfQkRopeRing, PGlDfSelectWalk, PGlDfTop16Stage1,
-    PGlDfTop16Stage2, PGlDfTreeAccept, PGlDfTreeBuild, PGlDfWindowGqa, PGlEmbedLookupNvfp4,
-    PGlGqaDecodeSplitk, PGlGqaPrefill, PGlGqaReduceGate, PGlGqaVerSplitk, PGlKvCopy,
-    PGlLmHeadRescoreNvfp4, PGlLmHeadSample1, PGlLmHeadSample2, PGlLmHeadScreen1Q2,
+    NUM_GLOBAL_LAYERS, NUM_KERNELS, NUM_LAYERS, OUTPUT_MULTIPLIER, PEN_SLOT_STRIDE,
+    PGlBf16ToF32Norm, PGlDfCheckAccept, PGlDfConv2Apply, PGlDfConv2PostAddNorm, PGlDfConv2ProjPre,
+    PGlDfHiddenProjBf16, PGlDfInitBlock, PGlDfPairScores, PGlDfQkRopeRing, PGlDfSelectWalk,
+    PGlDfTop16Stage1, PGlDfTop16Stage2, PGlDfTreeAccept, PGlDfTreeBuild, PGlDfWindowGqa,
+    PGlEmbedLookupNvfp4, PGlGqaDecodeSplitk, PGlGqaPrefill, PGlGqaReduceGate, PGlGqaVerSplitk,
+    PGlKvCopy, PGlLmHeadRescoreNvfp4, PGlLmHeadSample1, PGlLmHeadSample2, PGlLmHeadScreen1Q2,
     PGlMbGqaDecode, PGlMbLmHeadSample1, PGlMbQkNormRopeCache, PGlMbVerGqa, PGlNvfp4Gemm,
-    PGlNvfp4Matvec, PGlNvfp4W4a16GemmB16, PGlPostNormAddPreNorm, PGlQ2QuantX, PGlQkNormRopeCache,
-    PGlQuantNvfp4, PGlQuantNvfp4ToQ2, PGlRmsNorm, PGlSwigluQuantNvfp4, PGlTapCopy,
-    PGlTreeKvCompact, PGlVisBf16Gemm,
-    PGlVisInitMeta, PGlVisLayerNormQuant, PGlVisMha, PGlVisMxfp8Gemm, PGlVisPosLnPrePerm,
-    PGlVisPostOps, PGlVisQuantMxfp8, PGlVisRope2d, PGlVisW4a16Gemm, POST_NORM_EPS, Q_DIM, Q_HEADS,
-    QK_ATTN_SCALE, QKVG_DIM, RMS_NORM_EPS, ROPE_THETA, SWA_SLOT_KV_BYTES, SWA_WINDOW, VOCAB_SIZE,
-    gl_vis, pack_gl_rescore_flags, parse_kernel_bundle, scratch,
+    PGlNvfp4Matvec, PGlNvfp4W4a16GemmB16, PGlPenUpdate, PGlPostNormAddPreNorm, PGlQ2QuantX,
+    PGlQkNormRopeCache, PGlQuantNvfp4, PGlQuantNvfp4ToQ2, PGlRmsNorm, PGlSwigluQuantNvfp4,
+    PGlTapCopy, PGlTreeKvCompact, PGlVisBf16Gemm, PGlVisInitMeta, PGlVisLayerNormQuant,
+    PGlVisMha, PGlVisMxfp8Gemm, PGlVisPosLnPrePerm, PGlVisPostOps, PGlVisQuantMxfp8, PGlVisRope2d,
+    PGlVisW4a16Gemm, POST_NORM_EPS, Q_DIM, Q_HEADS, QK_ATTN_SCALE, QKVG_DIM, RMS_NORM_EPS,
+    ROPE_THETA, SWA_SLOT_KV_BYTES, SWA_WINDOW, VOCAB_SIZE, gl_vis, pack_gl_rescore_flags,
+    parse_kernel_bundle, scratch,
 };
-use inference::ipc::MAX_BATCH_SLOTS;
+use inference::ipc::{MAX_BATCH_SLOTS, SamplingParams};
 
 const DEFAULT_GL_MAX_SEQ_32G: u32 = 131_072;
 const DEFAULT_GL_MAX_SEQ_96G: u32 = 262_144;
@@ -95,6 +95,7 @@ struct GlActiveSlot {
     inv_temp: f32,
     rng_seed: u64,
     df_synced: bool,
+    sampling: SamplingParams,
 }
 
 impl Default for GlActiveSlot {
@@ -104,7 +105,27 @@ impl Default for GlActiveSlot {
             inv_temp: 0.0,
             rng_seed: 1,
             df_synced: false,
+            sampling: SamplingParams::default(),
         }
+    }
+}
+
+impl GlActiveSlot {
+    #[inline]
+    fn encode_samp_cfg(&self, pen_counts_va: u64, sid: usize) -> [u8; 32] {
+        let mut b = [0u8; 32];
+        b[0..4].copy_from_slice(&self.sampling.top_p.to_le_bytes());
+        b[4..8].copy_from_slice(&self.sampling.min_p.to_le_bytes());
+        b[8..12].copy_from_slice(&self.sampling.top_k.to_le_bytes());
+        b[12..16].copy_from_slice(&self.sampling.presence_penalty.to_le_bytes());
+        b[16..20].copy_from_slice(&self.sampling.frequency_penalty.to_le_bytes());
+        let pen_va = if pen_counts_va != 0 && self.sampling.has_penalty() {
+            pen_counts_va + (sid as u64) * (PEN_SLOT_STRIDE as u64)
+        } else {
+            0u64
+        };
+        b[24..32].copy_from_slice(&pen_va.to_le_bytes());
+        b
     }
 }
 
@@ -149,6 +170,8 @@ pub struct GlimmerEngine {
     // Ring-0 Muse-Glimmer 50-layer ViT weights (~1.62 GiB, allocated only when want_vision == true;
     // reuses `scratch_va` above 0x0001_0000 for 0 B extra scratch VRAM!)
     vis_weights_va: u64,
+    // Per-slot generated-token u8 frequency table (`num_active_slots * PEN_SLOT_STRIDE` ~0.8-1.5 MiB)
+    pen_counts_va: u64,
     num_active_slots: usize,
     active_slots: [GlActiveSlot; GL_MAX_ACTIVE_SLOTS],
     prefix_slots: [GlPrefixSlot; MAX_GL_PREFIX_SLOTS],
@@ -168,6 +191,7 @@ pub struct GlimmerEngine {
     g_df16_tail_commit: GraphSlice,
     g_mb_lane_copy: [GraphSlice; 3],
     g_vis_encode: GraphSlice,
+    g_pen_update: GraphSlice,
     // PDL recording state
     pdl_active: bool,
     pdl_prev_slot: Option<usize>,
@@ -260,6 +284,7 @@ impl GlimmerEngine {
             lm_head_q2_va: 0,
             lm_head_q2_sc_va: 0,
             vis_weights_va: 0,
+            pen_counts_va: 0,
             num_active_slots: 1,
             active_slots: [GlActiveSlot::default(); GL_MAX_ACTIVE_SLOTS],
             prefix_slots: [GlPrefixSlot::default(); MAX_GL_PREFIX_SLOTS],
@@ -278,6 +303,7 @@ impl GlimmerEngine {
             g_df16_tail_commit: GraphSlice::default(),
             g_mb_lane_copy: [GraphSlice::default(); 3],
             g_vis_encode: GraphSlice::default(),
+            g_pen_update: GraphSlice::default(),
             pdl_active: false,
             pdl_prev_slot: None,
             pdl_next_latch: 1,
@@ -489,7 +515,22 @@ impl GlimmerEngine {
             );
         }
 
+        // Allocate compact per-slot u8[VOCAB_SIZE] penalty count buffers (~0.8-1.5 MiB)
+        // from the remaining headroom without reducing active or prefix slot counts.
+        let pen_bytes = ((num_active as u64) * (PEN_SLOT_STRIDE as u64) + 0xFFFF) & !0xFFFF;
+        if self.rt.free_vram_bytes() >= pen_bytes + 4 * 1024 * 1024 {
+            let (_pen_pa, pen_va) =
+                self.rt.alloc_vram_mapped_deferred(bar0, pen_bytes, 64 * 1024)?;
+            self.pen_counts_va = pen_va;
+        } else {
+            self.pen_counts_va = 0;
+        }
+
         self.rt.flush_mmu(bar0)?;
+        if self.pen_counts_va != 0 {
+            self.rt
+                .memset_vram_dma(bar0, bar1, self.pen_counts_va, pen_bytes, 0)?;
+        }
         // Initialize constant batch scalars (16, 15, and 32) in scratch
         self.rt.upload_vram_dma(
             bar0,
@@ -1425,6 +1466,12 @@ impl GlimmerEngine {
                 },
                 true,
             )?;
+            let samp_cfg_ptr = sb
+                + if is_mb {
+                    scratch::SCALAR_SLOT_SAMP_CFG
+                } else {
+                    scratch::SCALAR_SAMP_CFG
+                };
             self.push_k(
                 GlKernelId::LmHeadScreen1Q2,
                 [LM_HEAD_GRID, 1, 1],
@@ -1446,6 +1493,7 @@ impl GlimmerEngine {
                     mode,
                     num_tiles: GL_Q2_TILES as u32,
                     grid_x: LM_HEAD_GRID,
+                    samp_cfg_ptr,
                 },
                 true,
             )?;
@@ -1472,6 +1520,7 @@ impl GlimmerEngine {
                     flags_grid: pack_gl_rescore_flags(0, is_tail, mode, LM_HEAD_GRID),
                     vocab_size: VOCAB_SIZE as u32,
                     hidden_size: HIDDEN_SIZE as u32,
+                    samp_cfg_ptr,
                 },
                 true,
             );
@@ -1496,6 +1545,7 @@ impl GlimmerEngine {
                     vocab_size: VOCAB_SIZE as u32,
                     hidden_size: HIDDEN_SIZE as u32,
                     grid_x: LM_HEAD_GRID,
+                    samp_cfg_ptr: sb + scratch::SCALAR_SLOT_SAMP_CFG,
                 },
                 true,
             )?;
@@ -1520,6 +1570,7 @@ impl GlimmerEngine {
                     vocab_size: VOCAB_SIZE as u32,
                     hidden_size: HIDDEN_SIZE as u32,
                     grid_x: LM_HEAD_GRID,
+                    samp_cfg_ptr: sb + scratch::SCALAR_SAMP_CFG,
                 },
                 true,
             )?;
@@ -1584,9 +1635,10 @@ impl GlimmerEngine {
                 out_mult: OUTPUT_MULTIPLIER,
                 softcap: LOGIT_SOFTCAP,
                 fixed_cnt: 32,
-                mode: 1,
+                mode: 3,
                 num_tiles: GL_Q2_TILES as u32,
                 grid_x: LM_HEAD_GRID,
+                samp_cfg_ptr: sb + scratch::SCALAR_SAMP_CFG,
             },
             true,
         )?;
@@ -1610,9 +1662,10 @@ impl GlimmerEngine {
                 w_s2: hdr.lm_head_s2,
                 out_mult: OUTPUT_MULTIPLIER,
                 softcap: LOGIT_SOFTCAP,
-                flags_grid: pack_gl_rescore_flags(32, 0, 1, LM_HEAD_GRID),
+                flags_grid: pack_gl_rescore_flags(32, 0, 3, LM_HEAD_GRID),
                 vocab_size: VOCAB_SIZE as u32,
                 hidden_size: HIDDEN_SIZE as u32,
+                samp_cfg_ptr: sb + scratch::SCALAR_SAMP_CFG,
             },
             true,
         )
@@ -2140,6 +2193,7 @@ impl GlimmerEngine {
                     mode: 2,
                     num_tiles: GL_Q2_TILES as u32,
                     grid_x: LM_HEAD_GRID,
+                    samp_cfg_ptr: 0,
                 },
                 true,
             )?;
@@ -2166,6 +2220,7 @@ impl GlimmerEngine {
                     flags_grid: pack_gl_rescore_flags(DF_NUM_DRAFTS as u32, 0, 2, LM_HEAD_GRID),
                     vocab_size: VOCAB_SIZE as u32,
                     hidden_size: HIDDEN_SIZE as u32,
+                    samp_cfg_ptr: 0,
                 },
                 true,
             )?;
@@ -2926,6 +2981,27 @@ impl GlimmerEngine {
             self.g_vis_encode = self.record_vis_encode()?;
         }
 
+        // 8. Per-slot generated-token u8 penalty table maintenance graph (invoked only when penalty != 0)
+        if self.pen_counts_va != 0 {
+            let start = self.begin_pdl_slice();
+            self.push_k(
+                GlKernelId::PenUpdate,
+                [64, 1, 1],
+                [256, 1, 1],
+                &PGlPenUpdate {
+                    pen_counts: self.pen_counts_va,
+                    mode_ptr: sb + scratch::SCALAR_PEN_UPD_MODE,
+                    slot_ptr: sb + scratch::SCALAR_PEN_UPD_SLOT,
+                    cnt_ptr: sb + scratch::SCALAR_PEN_UPD_CNT,
+                    toks_ptr: sb + scratch::SCALAR_PEN_UPD_TOKS,
+                    vocab_size: VOCAB_SIZE as u32,
+                    slot_stride: PEN_SLOT_STRIDE as u32,
+                },
+                true,
+            )?;
+            self.g_pen_update = self.end_pdl_slice(start)?;
+        }
+
         self.rt.sync_graphs_to_vram(bar0, bar1)?;
         kprintln!(
             "[gl]   finalize_graph OK: {} QMDs compiled (dflash2={}, vision={})",
@@ -3386,7 +3462,73 @@ impl GlimmerEngine {
         buf[88..92].copy_from_slice(&sample_cnt.to_le_bytes());
         buf[92..96].copy_from_slice(&(slot_id as u32).to_le_bytes());
         buf[96..100].copy_from_slice(&pos.to_le_bytes()); // SCALAR_DF_CTX_LEN
-        self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &buf)
+        let cfg = s.encode_samp_cfg(self.pen_counts_va, slot_id);
+        self.rt.upload_vram_dma_batch(
+            bar0,
+            bar1,
+            &[
+                (self.scratch_va + scratch::SCALARS, &buf),
+                (self.scratch_va + scratch::SCALAR_SAMP_CFG, &cfg),
+            ],
+        )
+    }
+
+    fn zero_pen_slot(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        sid: usize,
+    ) -> Result<(), ExecError> {
+        if self.pen_counts_va == 0
+            || self.g_pen_update.pb_bytes == 0
+            || !self.active_slots[sid].sampling.has_penalty()
+        {
+            return Ok(());
+        }
+        let mut hdr = [0u8; 8];
+        hdr[0..4].copy_from_slice(&0u32.to_le_bytes());
+        hdr[4..8].copy_from_slice(&(sid as u32).to_le_bytes());
+        self.rt
+            .upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_PEN_UPD_MODE, &hdr)?;
+        let _ = self
+            .rt
+            .submit_slices_and_wait(bar0, bar1, &[self.g_pen_update], 500_000_000)?;
+        Ok(())
+    }
+
+    fn inc_pen_tokens(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        sid: usize,
+        toks: &[u32],
+    ) -> Result<(), ExecError> {
+        if self.pen_counts_va == 0
+            || self.g_pen_update.pb_bytes == 0
+            || toks.is_empty()
+            || !self.active_slots[sid].sampling.has_penalty()
+        {
+            return Ok(());
+        }
+        for chunk in toks.chunks(16) {
+            let mut pkt = [0u8; 80];
+            pkt[0..4].copy_from_slice(&1u32.to_le_bytes());
+            pkt[4..8].copy_from_slice(&(sid as u32).to_le_bytes());
+            pkt[8..12].copy_from_slice(&(chunk.len() as u32).to_le_bytes());
+            for (i, &tk) in chunk.iter().enumerate() {
+                pkt[16 + i * 4..20 + i * 4].copy_from_slice(&tk.to_le_bytes());
+            }
+            self.rt.upload_vram_dma(
+                bar0,
+                bar1,
+                self.scratch_va + scratch::SCALAR_PEN_UPD_MODE,
+                &pkt[..16 + chunk.len() * 4],
+            )?;
+            let _ = self
+                .rt
+                .submit_slices_and_wait(bar0, bar1, &[self.g_pen_update], 500_000_000)?;
+        }
+        Ok(())
     }
 
     fn run_df_commit(
@@ -3437,11 +3579,11 @@ impl GlimmerEngine {
         &mut self,
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
-        temp: f32,
+        sampling: SamplingParams,
         seed: u64,
         req_loop_depth: u32,
     ) -> Result<(), ExecError> {
-        self.reset_active_slot(bar0, bar1, 0, temp, seed, req_loop_depth)
+        self.reset_active_slot(bar0, bar1, 0, sampling, seed, req_loop_depth)
     }
 
     pub fn reset_active_slot(
@@ -3449,17 +3591,23 @@ impl GlimmerEngine {
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
         slot_id: u32,
-        temp: f32,
+        sampling: SamplingParams,
         seed: u64,
         _req_loop_depth: u32,
     ) -> Result<(), ExecError> {
         let sid = (slot_id as usize).min(self.num_active_slots.saturating_sub(1));
         self.active_slots[sid] = GlActiveSlot {
             pos: 0,
-            inv_temp: if temp > 1e-6 { 1.0 / temp } else { 0.0 },
+            inv_temp: if sampling.temperature > 1e-6 {
+                1.0 / sampling.temperature
+            } else {
+                0.0
+            },
             rng_seed: if seed == 0 { 1 } else { seed },
             df_synced: true,
+            sampling,
         };
+        self.zero_pen_slot(bar0, bar1, sid)?;
         if sid == 0 {
             self.rt.upload_vram_dma(
                 bar0,
@@ -3537,7 +3685,9 @@ impl GlimmerEngine {
                 self.scratch_va + scratch::SCALAR_OUT_TOK,
                 &mut out,
             )?;
-            u32::from_le_bytes(out)
+            let tk = u32::from_le_bytes(out);
+            self.inc_pen_tokens(bar0, bar1, sid, &[tk])?;
+            tk
         } else {
             0
         };
@@ -3621,7 +3771,15 @@ impl GlimmerEngine {
         buf[92..96].copy_from_slice(&(sid as u32).to_le_bytes()); // SCALAR_ACTIVE_SLOT
         buf[96..100].copy_from_slice(&pos.to_le_bytes()); // SCALAR_DF_CTX_LEN
         buf[104..108].copy_from_slice(&anchor_tok.to_le_bytes()); // SCALAR_DF_ANCHOR
-        self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &buf)?;
+        let cfg = s.encode_samp_cfg(self.pen_counts_va, sid);
+        self.rt.upload_vram_dma_batch(
+            bar0,
+            bar1,
+            &[
+                (self.scratch_va + scratch::SCALARS, &buf),
+                (self.scratch_va + scratch::SCALAR_SAMP_CFG, &cfg),
+            ],
+        )?;
 
         let dt = self.rt.submit_slices_and_wait(bar0, bar1, &[self.g_df16_spec], 3_000_000_000)?;
 
@@ -3639,6 +3797,7 @@ impl GlimmerEngine {
         let accept = u32::from_le_bytes(res[76..80].try_into().unwrap()).clamp(1, 16);
         self.active_slots[sid].pos = pos + accept;
         self.active_slots[sid].rng_seed = self.active_slots[sid].rng_seed.wrapping_add(16);
+        self.inc_pen_tokens(bar0, bar1, sid, &out_toks[..accept as usize])?;
         Ok((accept, out_toks, dt))
     }
 
@@ -3783,17 +3942,20 @@ impl GlimmerEngine {
             buf[92..96].copy_from_slice(&(sid as u32).to_le_bytes());
             buf[96..100].copy_from_slice(&pos.to_le_bytes());
             buf[104..108].copy_from_slice(&anchors[li].to_le_bytes());
-            self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &buf)?;
 
             let mut d_raw = [0u8; DF_BLOCK_SIZE * 4];
             for k in 0..DF_BLOCK_SIZE {
                 d_raw[k * 4..k * 4 + 4].copy_from_slice(&lane_drafts[li][k].to_le_bytes());
             }
-            self.rt.upload_vram_dma(
+            let cfg = s.encode_samp_cfg(self.pen_counts_va, sid);
+            self.rt.upload_vram_dma_batch(
                 bar0,
                 bar1,
-                self.scratch_va + scratch::SCALAR_DRAFT_IDS,
-                &d_raw,
+                &[
+                    (self.scratch_va + scratch::SCALARS, &buf),
+                    (self.scratch_va + scratch::SCALAR_DRAFT_IDS, &d_raw),
+                    (self.scratch_va + scratch::SCALAR_SAMP_CFG, &cfg),
+                ],
             )?;
 
             if li == 0 {
@@ -3827,6 +3989,12 @@ impl GlimmerEngine {
             accepts[li] = acc as u8;
             self.active_slots[sid].pos = pos + acc;
             self.active_slots[sid].rng_seed = self.active_slots[sid].rng_seed.wrapping_add(16);
+            self.inc_pen_tokens(
+                bar0,
+                bar1,
+                sid,
+                &out_all[li * DF_BLOCK_SIZE..li * DF_BLOCK_SIZE + (acc as usize)],
+            )?;
         }
 
         Ok((accepts, out_all, total_dt))
@@ -3875,6 +4043,7 @@ impl GlimmerEngine {
         }
         self.active_slots[0].pos = pos + (accept as u32);
         self.active_slots[0].rng_seed = self.active_slots[0].rng_seed.wrapping_add(b as u64);
+        self.inc_pen_tokens(bar0, bar1, 0, &target_toks[..accept])?;
         if self.df_enabled {
             dt += self.run_df_commit(bar0, bar1, 0, pos, accept as u32)?;
         }
@@ -3920,13 +4089,26 @@ impl GlimmerEngine {
             &(l as u32).to_le_bytes(),
         )?;
         let mut meta = [0u8; 320]; // 128..448
+        let mut samp_cfgs = [0u8; 16 * 32];
         for i in 0..16 {
             meta[i * 4..i * 4 + 4].copy_from_slice(&s_ids[i].to_le_bytes());
             meta[64 + i * 4..64 + i * 4 + 4].copy_from_slice(&s_pos[i].to_le_bytes());
             meta[128 + i * 4..128 + i * 4 + 4].copy_from_slice(&s_invt[i].to_le_bytes());
             meta[192 + i * 8..192 + i * 8 + 8].copy_from_slice(&s_seed[i].to_le_bytes());
         }
-        self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_SLOT_IDS, &meta)?;
+        for (i, &sid_u) in lane_slots.iter().enumerate() {
+            let sid = (sid_u as usize).min(self.num_active_slots.saturating_sub(1));
+            let c = self.active_slots[sid].encode_samp_cfg(self.pen_counts_va, sid);
+            samp_cfgs[i * 32..i * 32 + 32].copy_from_slice(&c);
+        }
+        self.rt.upload_vram_dma_batch(
+            bar0,
+            bar1,
+            &[
+                (self.scratch_va + scratch::SCALAR_SLOT_IDS, &meta),
+                (self.scratch_va + scratch::SCALAR_SLOT_SAMP_CFG, &samp_cfgs[..l * 32]),
+            ],
+        )?;
 
         let dt = self.rt.submit_slices_and_wait(bar0, bar1, &[self.g_mb_decode], 3_000_000_000)?;
         let mut raw = [0u8; MAX_BATCH_SLOTS * 4];
@@ -3943,6 +4125,7 @@ impl GlimmerEngine {
             self.active_slots[sid].pos += 1;
             self.active_slots[sid].rng_seed = self.active_slots[sid].rng_seed.wrapping_add(1);
             self.active_slots[sid].df_synced = false;
+            self.inc_pen_tokens(bar0, bar1, sid, &[out[i]])?;
         }
         Ok((out, dt))
     }
@@ -4014,11 +4197,11 @@ impl GlimmerEngine {
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
         slot_id: u32,
-        temp: f32,
+        sampling: SamplingParams,
         seed: u64,
         req_loop_depth: u32,
     ) -> Result<(u32, u64), ExecError> {
-        self.restore_prefix_to_slot(bar0, bar1, 0, slot_id, temp, seed, req_loop_depth)
+        self.restore_prefix_to_slot(bar0, bar1, 0, slot_id, sampling, seed, req_loop_depth)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4028,7 +4211,7 @@ impl GlimmerEngine {
         bar1: Option<&MmioRegion>,
         active_slot_id: u32,
         cache_slot_id: u32,
-        temp: f32,
+        sampling: SamplingParams,
         seed: u64,
         _req_loop_depth: u32,
     ) -> Result<(u32, u64), ExecError> {
@@ -4075,10 +4258,16 @@ impl GlimmerEngine {
         }
         self.active_slots[asid] = GlActiveSlot {
             pos,
-            inv_temp: if temp > 1e-6 { 1.0 / temp } else { 0.0 },
+            inv_temp: if sampling.temperature > 1e-6 {
+                1.0 / sampling.temperature
+            } else {
+                0.0
+            },
             rng_seed: if seed == 0 { 1 } else { seed },
             df_synced: !self.df_enabled || restore_df,
+            sampling,
         };
+        self.zero_pen_slot(bar0, bar1, asid)?;
         Ok((pos, chaos::time::now_ns().saturating_sub(t0)))
     }
 

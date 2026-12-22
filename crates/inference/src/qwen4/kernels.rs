@@ -7,8 +7,8 @@ pub use crate::bundle::KernelMeta;
 use crate::ipc::MAX_BATCH_SLOTS;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHQ4KERN";
-pub const KERNEL_VERSION: u32 = 1;
-pub const NUM_KERNELS: usize = 130;
+pub const KERNEL_VERSION: u32 = 2;
+pub const NUM_KERNELS: usize = 131;
 
 /// Basalt 2-bit Q2 LM-head screening grid (`6 * 170` SMs on RTX 5090 -> 6 CTAs/SM).
 pub const Q4_LM_HEAD_GRID: u32 = 1020;
@@ -155,6 +155,7 @@ pub enum KernelId {
     Q4LmHeadRescoreI8 = 127,
     Q4QsaCommitKvAll = 128,
     Q4DfCompactCtx = 129,
+    Q4PenUpdate = 130,
 }
 
 impl KernelId {
@@ -293,6 +294,12 @@ pub mod scratch {
     pub const GDN_SNAP_DESC: u64 = 0x0000_4100;       // 32 B GdnSnapDesc for FP8 GDN S prefix snapshots
     pub const TREE_DESC: u64 = 0x0000_4200;           // 320 B Q4TreeDesc (tok[16], parent[16], depth[16], anc_mask[16], accept_path/prob[16])
     pub const MB_DESC: u64 = 0x0000_4400;             // 720 B MbBatchDesc for multi-slot batching
+    pub const SCALAR_SAMP_CFG: u64 = 0x0000_4800;     // 32 B per-slot sampling config (active slot 0)
+    pub const SCALAR_SLOT_SAMP_CFG: u64 = 0x0000_4820;// 16 * 32 B (per-lane MB)
+    pub const SCALAR_PEN_UPD_MODE: u64 = 0x0000_4A20; // u32 (0=zero slot, 1=increment tokens)
+    pub const SCALAR_PEN_UPD_SLOT: u64 = 0x0000_4A24; // u32 (active slot id)
+    pub const SCALAR_PEN_UPD_CNT: u64 = 0x0000_4A28;  // u32 (0..=16 token count)
+    pub const SCALAR_PEN_UPD_TOKS: u64 = 0x0000_4A30; // u32[16] (64 B)
 
     pub const RES_HC: u64 = 0x0001_0000;          // 64 KiB [4, <=2560] F32
     pub const X_NORM: u64 = 0x0002_0000;          // 64 KiB [4, <=2560] F32
@@ -715,6 +722,7 @@ pub struct PSampleStage1 {
     pub _pad: u32,
     pub inv_temp_ptr: u64,
     pub seed_ptr: u64,
+    pub samp_cfg_ptr: u64,
 }
 
 #[repr(C)]
@@ -723,6 +731,9 @@ pub struct PSampleStage2 {
     pub out_token: u64,
     pub block_vals: u64,
     pub block_ids: u64,
+    pub inv_temp_ptr: u64,
+    pub seed_ptr: u64,
+    pub samp_cfg_ptr: u64,
 }
 
 // --- Batched prefill (B <= 16) parameter structs ---
@@ -1240,6 +1251,7 @@ pub struct PBArgmaxS1 {
     pub inv_temp_ptr: u64,
     pub seed_ptr: u64,
     pub pos_ptr: u64,
+    pub samp_cfg_ptr: u64,
 }
 
 #[repr(C)]
@@ -1249,6 +1261,11 @@ pub struct PBArgmaxS2 {
     pub part_vals: u64,
     pub part_ids: u64,
     pub batch_ptr: u64,
+    pub inv_temp_ptr: u64,
+    pub seed_ptr: u64,
+    pub pos_ptr: u64,
+    pub desc_ptr: u64,
+    pub samp_cfg_ptr: u64,
 }
 
 #[repr(C)]
@@ -1473,6 +1490,7 @@ pub struct PMbArgmaxS1 {
     pub part_ids: u64,
     pub logits: u64,
     pub desc: u64,
+    pub samp_cfg_ptr: u64,
 }
 
 #[repr(C)]
@@ -2138,6 +2156,7 @@ pub struct PQ4LmHeadScreen1Q2 {
     pub hidden_size: u32,
     pub num_tiles: u32,
     pub grid_x: u32,
+    pub samp_cfg_ptr: u64,
 }
 
 #[repr(C)]
@@ -2156,10 +2175,23 @@ pub struct PQ4LmHeadRescoreI8 {
     pub inv_temp_ptr: u64,
     pub seed_ptr: u64,
     pub pos_ptr: u64,
+    pub samp_cfg_ptr: u64,
     pub flags_grid: u32,
     pub vocab_size: u32,
     pub hidden_size: u32,
     pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PQ4PenUpdate {
+    pub pen_counts: u64,
+    pub mode_ptr: u64,
+    pub slot_ptr: u64,
+    pub cnt_ptr: u64,
+    pub toks_ptr: u64,
+    pub vocab_size: u32,
+    pub slot_stride: u32,
 }
 
 #[repr(C)]

@@ -244,11 +244,12 @@ impl Qwen4Engine {
                     hidden_size: h,
                     num_tiles: hdr.vocab_size.div_ceil(32),
                     grid_x: Q4_LM_HEAD_GRID,
+                    samp_cfg_ptr: sb + scratch::SCALAR_SAMP_CFG,
                 },
                 false,
             )?;
             self.push_b_i8_gemm_bp(db + df::CTX_F32, wb + dfh.fc, db + df::TAPS_I8, db + df::TAPS_SC, df.h, df.taps_dim, 1.0, 0, bp, true)?;
-            // Launch exact INT8 top-48 rescore alongside `DfRmsNormQuant`.
+            // Launch exact INT8 top-64 rescore alongside `DfRmsNormQuant`.
             self.push_k(
                 KernelId::Q4LmHeadRescoreI8,
                 [16, 1, 1],
@@ -267,6 +268,7 @@ impl Qwen4Engine {
                     inv_temp_ptr: sb + scratch::SCALAR_INV_TEMP,
                     seed_ptr: sb + scratch::SCALAR_SEED,
                     pos_ptr: sb + scratch::SCALAR_POS,
+                    samp_cfg_ptr: sb + scratch::SCALAR_SAMP_CFG,
                     flags_grid: Q4_LM_HEAD_GRID << 20, // fixed_cnt=0, mode=0
                     vocab_size: hdr.vocab_size,
                     hidden_size: h,
@@ -324,6 +326,7 @@ impl Qwen4Engine {
                     inv_temp_ptr: sb + scratch::SCALAR_INV_TEMP,
                     seed_ptr: sb + scratch::SCALAR_SEED,
                     pos_ptr: sb + scratch::SCALAR_POS,
+                    samp_cfg_ptr: sb + scratch::SCALAR_SAMP_CFG,
                 },
                 false,
             )?;
@@ -352,6 +355,11 @@ impl Qwen4Engine {
                     part_vals: db + df::PART_VALS,
                     part_ids: db + df::PART_IDS,
                     batch_ptr: bp,
+                    inv_temp_ptr: sb + scratch::SCALAR_INV_TEMP,
+                    seed_ptr: sb + scratch::SCALAR_SEED,
+                    pos_ptr: sb + scratch::SCALAR_POS,
+                    desc_ptr: 0,
+                    samp_cfg_ptr: sb + scratch::SCALAR_SAMP_CFG,
                 },
                 true,
             )?;
@@ -1035,6 +1043,7 @@ impl Qwen4Engine {
                     hidden_size: df.h,
                     num_tiles: hdr.vocab_size.div_ceil(32),
                     grid_x: Q4_LM_HEAD_GRID,
+                    samp_cfg_ptr: 0,
                 },
                 true,
             )?;
@@ -1056,6 +1065,7 @@ impl Qwen4Engine {
                     inv_temp_ptr: 0,
                     seed_ptr: 0,
                     pos_ptr: 0,
+                    samp_cfg_ptr: 0,
                     flags_grid: 7u32 | (2u32 << 16) | (Q4_LM_HEAD_GRID << 20),
                     vocab_size: hdr.vocab_size,
                     hidden_size: df.h,
@@ -1269,7 +1279,8 @@ impl Qwen4Engine {
             self.rope_delta,
             0,
         );
-        let mut ops: [(u64, &[u8]); 35] = [(0, &[]); 35];
+        let samp_cfg = self.active_slots[0].encode_samp_cfg(self.pen_counts_va, self.pen_slot_stride, 0);
+        let mut ops: [(u64, &[u8]); 36] = [(0, &[]); 36];
         let mut n_ops = 0usize;
         for i in 0..self.df_ctx_pending_len {
             ops[n_ops] = (self.df_ctx_pending[i].0, &self.df_ctx_pending[i].1);
@@ -1280,6 +1291,8 @@ impl Qwen4Engine {
         ops[n_ops] = (self.df_va + df::DRAFT_IDS, &draft_bytes);
         n_ops += 1;
         ops[n_ops] = (self.scratch_va + scratch::SCALARS, &pkt);
+        n_ops += 1;
+        ops[n_ops] = (self.scratch_va + scratch::SCALAR_SAMP_CFG, &samp_cfg);
         n_ops += 1;
         self.rt.upload_vram_dma_batch(bar0, bar1, &ops[..n_ops])?;
         self.df_ctx_pending_len = 0;
@@ -1319,9 +1332,11 @@ impl Qwen4Engine {
         }
         self.pos += accept_len;
         self.active_slots[0].pos = self.pos;
-        for &tok in &target_toks[..(accept_len as usize).min(16)] {
+        let acc_slice = &target_toks[..(accept_len as usize).min(16)];
+        for &tok in acc_slice {
             self.queue_df_ctx_token(tok);
         }
+        self.inc_pen_tokens(bar0, bar1, 0, acc_slice)?;
         Ok((accept_len, target_toks, hidraft_sel, dt_total))
     }
 
@@ -1402,7 +1417,8 @@ impl Qwen4Engine {
             self.rope_delta,
             0,
         );
-        let mut ops: [(u64, &[u8]); 35] = [(0, &[]); 35];
+        let samp_cfg = self.active_slots[0].encode_samp_cfg(self.pen_counts_va, self.pen_slot_stride, 0);
+        let mut ops: [(u64, &[u8]); 36] = [(0, &[]); 36];
         let mut n_ops = 0usize;
         for i in 0..self.df_ctx_pending_len {
             ops[n_ops] = (self.df_ctx_pending[i].0, &self.df_ctx_pending[i].1);
@@ -1413,6 +1429,8 @@ impl Qwen4Engine {
         ops[n_ops] = (self.scratch_va + scratch::TREE_DESC, tree_desc_256);
         n_ops += 1;
         ops[n_ops] = (self.scratch_va + scratch::SCALARS, &pkt);
+        n_ops += 1;
+        ops[n_ops] = (self.scratch_va + scratch::SCALAR_SAMP_CFG, &samp_cfg);
         n_ops += 1;
         self.rt.upload_vram_dma_batch(bar0, bar1, &ops[..n_ops])?;
         self.df_ctx_pending_len = 0;
@@ -1448,9 +1466,11 @@ impl Qwen4Engine {
 
         self.pos += accept_len;
         self.active_slots[0].pos = self.pos;
-        for &tok in &target_toks[..(accept_len as usize).min(16)] {
+        let acc_slice = &target_toks[..(accept_len as usize).min(16)];
+        for &tok in acc_slice {
             self.queue_df_ctx_token(tok);
         }
+        self.inc_pen_tokens(bar0, bar1, 0, acc_slice)?;
         Ok((accept_len, target_toks, hidraft_sel, dt_total))
     }
 }

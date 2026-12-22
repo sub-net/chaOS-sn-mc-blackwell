@@ -4,7 +4,7 @@ use chaos::gb202::exec::ExecError;
 use chaos::gb202::runtime::GraphSlice;
 use chaos::kprintln;
 use chaos::pci::MmioRegion;
-use inference::ipc::{MAX_BATCH_SLOTS, PREFILL_MAX_BATCH};
+use inference::ipc::{MAX_BATCH_SLOTS, PREFILL_MAX_BATCH, SamplingParams};
 use inference::qwen4::format::{DF2_NUM_LAYERS, DF2_RING_CAP};
 use inference::qwen4::kernels::{
     GdnSnapDesc, HiDraftXferDesc, HiDraftXferEntry, MbBatchDesc, df, param_bytes, scratch,
@@ -220,16 +220,74 @@ impl Qwen4Engine {
         Ok(())
     }
 
+    pub(super) fn zero_pen_slot(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        sid: usize,
+    ) -> Result<(), ExecError> {
+        if self.pen_counts_va == 0
+            || self.pen_update_slice.pb_bytes == 0
+            || !self.active_slots[sid].sampling.has_penalty()
+        {
+            return Ok(());
+        }
+        let mut hdr = [0u8; 8];
+        hdr[0..4].copy_from_slice(&0u32.to_le_bytes());
+        hdr[4..8].copy_from_slice(&(sid as u32).to_le_bytes());
+        self.rt
+            .upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_PEN_UPD_MODE, &hdr)?;
+        let _ = self
+            .rt
+            .submit_slices_and_wait(bar0, bar1, &[self.pen_update_slice], 500_000_000)?;
+        Ok(())
+    }
+
+    pub(super) fn inc_pen_tokens(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        sid: usize,
+        toks: &[u32],
+    ) -> Result<(), ExecError> {
+        if self.pen_counts_va == 0
+            || self.pen_update_slice.pb_bytes == 0
+            || toks.is_empty()
+            || !self.active_slots[sid].sampling.has_penalty()
+        {
+            return Ok(());
+        }
+        for chunk in toks.chunks(16) {
+            let mut pkt = [0u8; 80];
+            pkt[0..4].copy_from_slice(&1u32.to_le_bytes());
+            pkt[4..8].copy_from_slice(&(sid as u32).to_le_bytes());
+            pkt[8..12].copy_from_slice(&(chunk.len() as u32).to_le_bytes());
+            for (i, &tk) in chunk.iter().enumerate() {
+                pkt[16 + i * 4..20 + i * 4].copy_from_slice(&tk.to_le_bytes());
+            }
+            self.rt.upload_vram_dma(
+                bar0,
+                bar1,
+                self.scratch_va + scratch::SCALAR_PEN_UPD_MODE,
+                &pkt[..16 + chunk.len() * 4],
+            )?;
+            let _ = self
+                .rt
+                .submit_slices_and_wait(bar0, bar1, &[self.pen_update_slice], 500_000_000)?;
+        }
+        Ok(())
+    }
+
     /// Handle `MsgType::SessionReset`: zero GDN + PLE recurrent states, select per-request T=1/T=3, and set sampling params.
     pub fn reset_session(
         &mut self,
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
-        temp: f32,
+        sampling: SamplingParams,
         seed: u64,
         req_loop_depth: u32,
     ) -> Result<(), ExecError> {
-        self.reset_active_slot(bar0, bar1, 0, temp, seed, req_loop_depth)
+        self.reset_active_slot(bar0, bar1, 0, sampling, seed, req_loop_depth)
     }
 
     /// Return `(num_prefix_slots, max_seq_len, kv_token_bytes, prefix_max_seq, num_active_slots, pf_cap, aux_slot_max_seq)`.
@@ -284,7 +342,7 @@ impl Qwen4Engine {
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
         slot_id: u32,
-        temp: f32,
+        sampling: SamplingParams,
         seed: u64,
         req_loop_depth: u32,
     ) -> Result<(), ExecError> {
@@ -292,7 +350,11 @@ impl Qwen4Engine {
         if !self.graph_ready || sid >= self.num_active_slots || !self.active_slots[sid].allocated {
             return Err(ExecError::MissingStaticInfo);
         }
-        let inv_temp = if temp > 1e-5 { 1.0 / temp } else { 0.0 };
+        let inv_temp = if sampling.temperature > 1e-5 {
+            1.0 / sampling.temperature
+        } else {
+            0.0
+        };
         let eff_seed = seed.max(1);
         let use_t1 = self.has_dual_t1 && req_loop_depth == 1;
         let gdn_s_va = self.active_slots[sid].gdn_s_va;
@@ -314,6 +376,7 @@ impl Qwen4Engine {
         sl.rope_delta = 0;
         sl.inv_temp = inv_temp;
         sl.rng_seed = eff_seed;
+        sl.sampling = sampling;
         sl.use_t1 = use_t1;
         if sid == 0 {
             self.pos = 0;
@@ -321,8 +384,10 @@ impl Qwen4Engine {
             self.mrope_active = false;
             self.inv_temp = inv_temp;
             self.rng_seed = eff_seed;
+            self.sampling = sampling;
             self.active_use_t1 = use_t1;
         }
+        self.zero_pen_slot(bar0, bar1, sid)?;
         Ok(())
     }
 
@@ -334,7 +399,7 @@ impl Qwen4Engine {
         bar1: Option<&MmioRegion>,
         active_slot_id: u32,
         cache_slot_id: u32,
-        temp: f32,
+        sampling: SamplingParams,
         seed: u64,
         req_loop_depth: u32,
     ) -> Result<(u32, u64), ExecError> {
@@ -361,13 +426,18 @@ impl Qwen4Engine {
         self.sync_active_block_table_range(bar0, bar1, aid, streams, 0, n_blks - 1)?;
         let _ = self.copy_slot_vram_state(bar0, bar1, aslot, cslot, want_t1, false)?;
         let dt_ns = chaos::time::now_ns().saturating_sub(t0);
-        let inv_temp = if temp > 1e-5 { 1.0 / temp } else { 0.0 };
+        let inv_temp = if sampling.temperature > 1e-5 {
+            1.0 / sampling.temperature
+        } else {
+            0.0
+        };
         let eff_seed = seed.max(1);
         let sl = &mut self.active_slots[aid];
         sl.pos = cslot.saved_pos;
         sl.rope_delta = 0;
         sl.inv_temp = inv_temp;
         sl.rng_seed = eff_seed;
+        sl.sampling = sampling;
         sl.use_t1 = want_t1;
         if aid == 0 {
             self.pos = cslot.saved_pos;
@@ -375,8 +445,10 @@ impl Qwen4Engine {
             self.mrope_active = false;
             self.inv_temp = inv_temp;
             self.rng_seed = eff_seed;
+            self.sampling = sampling;
             self.active_use_t1 = want_t1;
         }
+        self.zero_pen_slot(bar0, bar1, aid)?;
         Ok((cslot.saved_pos, dt_ns))
     }
 
@@ -409,6 +481,16 @@ impl Qwen4Engine {
         }
 
         let pkt = Self::make_scalar_pkt(0, 0.0, 1, b as u32, 0, 0, b as u32, 0);
+        let mut samp_cfgs = [0u8; MAX_BATCH_SLOTS * 32];
+        for (bi, &sid_u32) in lane_slots.iter().enumerate() {
+            let sid = sid_u32 as usize;
+            let c = self.active_slots[sid].encode_samp_cfg(
+                self.pen_counts_va,
+                self.pen_slot_stride,
+                sid,
+            );
+            samp_cfgs[bi * 32..bi * 32 + 32].copy_from_slice(&c);
+        }
         self.rt.upload_vram_dma_batch(
             bar0,
             bar1,
@@ -416,6 +498,7 @@ impl Qwen4Engine {
                 (self.scratch_va + scratch::B_PAIRS_BF16, &pairs_bytes[..b * pair_sz]),
                 (self.scratch_va + scratch::SCALARS, &pkt),
                 (self.scratch_va + scratch::MB_DESC, param_bytes(&desc)),
+                (self.scratch_va + scratch::SCALAR_SLOT_SAMP_CFG, &samp_cfgs[..b * 32]),
             ],
         )?;
 
@@ -437,6 +520,7 @@ impl Qwen4Engine {
             if sid == 0 {
                 self.pos = self.active_slots[0].pos;
             }
+            self.inc_pen_tokens(bar0, bar1, sid, &[out_toks[bi]])?;
         }
         Ok((out_toks, dt_ns))
     }
@@ -489,10 +573,18 @@ impl Qwen4Engine {
             sl.fill_mb_lane(&mut desc, 0, batch as u32, self.kv_pool_va);
 
             let chunk = &pairs_bytes[idx * pair_sz..(idx + batch) * pair_sz];
-            self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::B_PAIRS_BF16, chunk)?;
             let pkt = Self::make_scalar_pkt(0, 0.0, 1, batch as u32, 0, 0, batch as u32, 0);
-            self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
-            self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::MB_DESC, param_bytes(&desc))?;
+            let samp_cfg = sl.encode_samp_cfg(self.pen_counts_va, self.pen_slot_stride, sid);
+            self.rt.upload_vram_dma_batch(
+                bar0,
+                bar1,
+                &[
+                    (self.scratch_va + scratch::B_PAIRS_BF16, chunk),
+                    (self.scratch_va + scratch::SCALARS, &pkt),
+                    (self.scratch_va + scratch::MB_DESC, param_bytes(&desc)),
+                    (self.scratch_va + scratch::SCALAR_SLOT_SAMP_CFG, &samp_cfg),
+                ],
+            )?;
 
             let dt = match (is_last && want_sample, self.df_enabled) {
                 (true, true) => self.rt.submit_slices_and_wait(bar0, bar1, &[body, self.mb_head, self.mb_df_commit], 2_000_000_000)?,
@@ -511,6 +603,7 @@ impl Qwen4Engine {
                 )?;
                 let raw_tok = u32::from_le_bytes(raw);
                 out_tok = self.sanitize_gpu_tok(raw_tok, "slot_prefill");
+                self.inc_pen_tokens(bar0, bar1, sid, &[out_tok])?;
             }
             self.active_slots[sid].pos += batch as u32;
             if sid == 0 {
@@ -648,6 +741,16 @@ impl Qwen4Engine {
 
         // Fused single-submit Verify + On-GPU CheckAccept + Commit + DF2 Ring Update!
         let pkt = Self::make_scalar_pkt(0, 0.0, 1, total_b, 1, 0, total_b, 0);
+        let mut mb_samp_cfgs = [0u8; MAX_BATCH_SLOTS * 32];
+        for (li, &sid_u32) in lane_slots.iter().enumerate() {
+            let sid = sid_u32 as usize;
+            let c = self.active_slots[sid].encode_samp_cfg(
+                self.pen_counts_va,
+                self.pen_slot_stride,
+                sid,
+            );
+            mb_samp_cfgs[li * 32..li * 32 + 32].copy_from_slice(&c);
+        }
         self.rt.upload_vram_dma_batch(
             bar0,
             bar1,
@@ -659,6 +762,10 @@ impl Qwen4Engine {
                 (self.df_va + df::DRAFT_IDS, param_bytes(&dids_gpu)),
                 (self.scratch_va + scratch::SCALARS, &pkt),
                 (self.scratch_va + scratch::MB_DESC, param_bytes(&desc)),
+                (
+                    self.scratch_va + scratch::SCALAR_SLOT_SAMP_CFG,
+                    &mb_samp_cfgs[..l_cnt * 32],
+                ),
             ],
         )?;
         let body = self.active_mb_decode(use_t1);
@@ -715,6 +822,7 @@ impl Qwen4Engine {
             if sid == 0 {
                 self.pos = self.active_slots[0].pos;
             }
+            self.inc_pen_tokens(bar0, bar1, sid, &out_toks[li][..(acc as usize).min(8)])?;
         }
         Ok((acc_lens, out_toks, hidraft_sels, dt_total))
     }
@@ -948,11 +1056,11 @@ impl Qwen4Engine {
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
         slot_id: u32,
-        temp: f32,
+        sampling: SamplingParams,
         seed: u64,
         req_loop_depth: u32,
     ) -> Result<(u32, u64), ExecError> {
-        self.restore_prefix_to_slot(bar0, bar1, 0, slot_id, temp, seed, req_loop_depth)
+        self.restore_prefix_to_slot(bar0, bar1, 0, slot_id, sampling, seed, req_loop_depth)
     }
 
     /// Compute the 6 fixed non-KV VRAM state regions for a prefix slot (`gdn_s` FP8, `gdn_s` FP32
@@ -1484,7 +1592,19 @@ impl Qwen4Engine {
                 self.rope_delta,
                 0,
             );
-            self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
+            let samp_cfg = self.active_slots[0].encode_samp_cfg(
+                self.pen_counts_va,
+                self.pen_slot_stride,
+                0,
+            );
+            self.rt.upload_vram_dma_batch(
+                bar0,
+                bar1,
+                &[
+                    (self.scratch_va + scratch::SCALARS, &pkt),
+                    (self.scratch_va + scratch::SCALAR_SAMP_CFG, &samp_cfg),
+                ],
+            )?;
 
             let dt = if self.df_enabled {
                 self.rt.submit_slices_and_wait(
@@ -1513,6 +1633,7 @@ impl Qwen4Engine {
             )?;
             let raw_tok = u32::from_le_bytes(tok_bytes);
             out_tok = self.sanitize_gpu_tok(raw_tok, "decode");
+            self.inc_pen_tokens(bar0, bar1, 0, &[out_tok])?;
         }
         self.active_slots[0].pos = self.pos;
         Ok((out_tok, total_gpu_ns))
