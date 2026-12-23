@@ -1696,16 +1696,17 @@ impl ShmClient {
         let saved_pos = rp.u32_or(0, 0) as usize;
         let dma_ns = rp.u64_or(4, 0);
         if saved_pos == tokens.len() {
-            // Keep L1 (GDDR7) / L2 (DDR5) exclusive by removing any matching DDR5 duplicate.
-            if let Some(hidx) = self
-                .host_prefix_cache
-                .iter()
-                .position(|e| e.loop_depth == loop_depth && e.tokens.as_slice() == tokens)
-            {
-                let old = self.host_prefix_cache.swap_remove(hidx);
-                self.host_prefix_bytes = self.host_prefix_bytes.saturating_sub(old.data.len());
-            }
             self.prefix_clock = self.prefix_clock.wrapping_add(1);
+            // Retain any clean DDR5 mirror of this exact prefix so future VRAM evictions
+            // skip re-exporting it (zero-copy eviction).
+            if let Some(mirror) = self
+                .host_prefix_cache
+                .iter_mut()
+                .find(|e| e.loop_depth == loop_depth && e.tokens.as_slice() == tokens)
+            {
+                mirror.last_used = self.prefix_clock;
+                mirror.is_system_prefix |= is_system_prefix;
+            }
             let sid = (active_slot_id as usize).min(MAX_BATCH_SLOTS - 1);
             let n_pages = saved_pos / 64;
             let hidraft_pages = if self.hidraft_slots[sid].pages.len() >= n_pages {
@@ -2480,12 +2481,15 @@ impl ShmClient {
         let is_system_prefix = ent.is_system_prefix;
         let hidraft_pages = ent.hidraft_pages.clone();
 
-        // Avoid duplicate serialization if an identical entry is already parked in DDR5.
-        if self
-            .host_prefix_cache
-            .iter()
-            .any(|e| e.loop_depth == loop_depth && e.tokens == tokens)
-        {
+        // Avoid duplicate serialization if a clean DDR5 mirror is already parked.
+        if refresh_ddr5_mirror(
+            &mut self.host_prefix_cache,
+            &tokens,
+            loop_depth,
+            last_used,
+            hits,
+            is_system_prefix,
+        ) {
             if evict_vram {
                 let _ = self.evict_vram_slot_rpc(slot_idx);
                 self.prefix_slots[slot_idx] = None;
@@ -2517,7 +2521,8 @@ impl ShmClient {
             return false;
         }
 
-        let mut data = vec![0u8; total_bytes];
+        let mut data = Vec::with_capacity(total_bytes);
+        hint_hugepage_buf(&mut data);
         let mut off = 0usize;
         let mut total_dma_ns = 0u64;
         while off < total_bytes {
@@ -2539,7 +2544,7 @@ impl ShmClient {
                 return false;
             }
             total_dma_ns = total_dma_ns.saturating_add(rp.u64_or(4, 0));
-            data[off..off + chunk].copy_from_slice(self.bulk_slice(chunk));
+            data.extend_from_slice(self.bulk_slice(chunk));
             off += chunk;
         }
 
@@ -2732,7 +2737,7 @@ impl ShmClient {
         let size_bytes = entry.data.len();
         self.prefix_clock = self.prefix_clock.wrapping_add(1);
         self.prefix_slots[target_idx] = Some(PrefixEntry {
-            tokens: entry.tokens,
+            tokens: entry.tokens.clone(),
             loop_depth: entry.loop_depth,
             prev2: p2,
             prev1: p1,
@@ -2740,8 +2745,19 @@ impl ShmClient {
             hits: entry.hits,
             last_touch: Instant::now(),
             is_system_prefix: entry.is_system_prefix,
-            hidraft_pages: entry.hidraft_pages,
+            hidraft_pages: entry.hidraft_pages.clone(),
         });
+        // Keep a clean read-only mirror in DDR5 so future VRAM evictions of this prefix
+        // skip the VRAM->DDR5 export (zero-copy eviction).
+        let mut mirror = entry;
+        mirror.last_used = self.prefix_clock;
+        mirror.hits = mirror.hits.saturating_add(1);
+        let _ = insert_host_cache_entry(
+            &mut self.host_prefix_cache,
+            &mut self.host_prefix_bytes,
+            self.host_prefix_max_bytes,
+            mirror,
+        );
         self.host_reloads_total = self.host_reloads_total.saturating_add(1);
         let wall_ns = t0.elapsed().as_nanos() as u64;
         eprintln!(
@@ -3336,6 +3352,52 @@ fn find_best_host_prefix_match(
     best
 }
 
+/// Refresh recency/hits/pin metadata on an identical clean DDR5 mirror so VRAM eviction
+/// can skip re-exporting it.
+fn refresh_ddr5_mirror(
+    cache: &mut [ParkedPrefixEntry],
+    tokens: &[u32],
+    loop_depth: u32,
+    last_used: u64,
+    hits: u64,
+    is_system_prefix: bool,
+) -> bool {
+    if let Some(mirror) = cache
+        .iter_mut()
+        .find(|e| e.loop_depth == loop_depth && e.tokens.as_slice() == tokens)
+    {
+        mirror.last_used = mirror.last_used.max(last_used);
+        mirror.hits = mirror.hits.max(hits);
+        mirror.is_system_prefix |= is_system_prefix;
+        return true;
+    }
+    false
+}
+
+/// Hint Linux Transparent Huge Pages (`MADV_HUGEPAGE`, 2 MiB faults instead of 4 KiB) on fresh
+/// multi-megabyte park buffers so first-touch page faults do not stall VRAM->DDR5 export.
+#[cfg(target_os = "linux")]
+fn hint_hugepage_buf(buf: &mut Vec<u8>) {
+    const THP_MIN_BYTES: usize = 2 * 1024 * 1024;
+    let cap = buf.capacity();
+    if cap < THP_MIN_BYTES {
+        return;
+    }
+    let base = buf.as_mut_ptr() as usize;
+    let start = (base + 4095) & !4095;
+    let end = (base + cap) & !4095;
+    if end > start {
+        // SAFETY: `start..end` is page-aligned and lies strictly within `buf`'s live allocation.
+        // `MADV_HUGEPAGE` is an advisory hint only.
+        unsafe {
+            let _ = libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_HUGEPAGE);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn hint_hugepage_buf(_buf: &mut Vec<u8>) {}
+
 /// Insert `entry` into the host DDR5 pool, evicting probation (`tier 0`) then single-session
 /// (`tier 1`) LRU before reused shared system prefixes (`tier 2`, arxiv:2612.00909), until
 /// `used_bytes + entry.data.len() <= max_bytes`.
@@ -3576,6 +3638,14 @@ mod prefix_eviction_tests {
         assert!(insert_host_cache_entry(&mut cache2, &mut used2, 200, mk(vec![30, 40], 5, 50, 100)));
         assert!(insert_host_cache_entry(&mut cache2, &mut used2, 200, mk(vec![50, 60], 0, 60, 100)));
         assert!(cache2.iter().any(|e| e.is_system_prefix && e.tokens == vec![10, 20]));
+
+        // Clean DDR5 mirror refreshes recency/hits/pin metadata and short-circuits re-export.
+        assert!(refresh_ddr5_mirror(&mut cache2, &[10, 20], 2, 99, 4, true));
+        let mirrored = cache2.iter().find(|e| e.tokens == vec![10, 20]).unwrap();
+        assert_eq!(mirrored.last_used, 99);
+        assert_eq!(mirrored.hits, 4);
+        assert!(mirrored.is_system_prefix);
+        assert!(!refresh_ddr5_mirror(&mut cache2, &[70, 80], 2, 100, 1, false));
     }
 
     #[test]
