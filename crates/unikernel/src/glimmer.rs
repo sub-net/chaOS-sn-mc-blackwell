@@ -2314,6 +2314,7 @@ impl GlimmerEngine {
                     softcap: 0.0,
                     num_slots: DF_NUM_DRAFTS as u32,
                     _pad: 0,
+                    samp_cfg_ptr: sb + scratch::SCALAR_SAMP_CFG,
                 },
                 true,
             )?;
@@ -2333,6 +2334,7 @@ impl GlimmerEngine {
                     softcap: 0.0,
                     num_slots: DF_NUM_DRAFTS as u32,
                     _pad: 0,
+                    samp_cfg_ptr: sb + scratch::SCALAR_SAMP_CFG,
                 },
                 true,
             )?;
@@ -3867,7 +3869,15 @@ impl GlimmerEngine {
             buf[92..96].copy_from_slice(&(sid as u32).to_le_bytes());
             buf[96..100].copy_from_slice(&pos.to_le_bytes());
             buf[104..108].copy_from_slice(&anchors[li].to_le_bytes());
-            self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &buf)?;
+            let cfg = s.encode_samp_cfg(self.pen_counts_va, sid);
+            self.rt.upload_vram_dma_batch(
+                bar0,
+                bar1,
+                &[
+                    (self.scratch_va + scratch::SCALARS, &buf),
+                    (self.scratch_va + scratch::SCALAR_SAMP_CFG, &cfg),
+                ],
+            )?;
             total_dt += self.rt.submit_slices_and_wait(
                 bar0,
                 bar1,

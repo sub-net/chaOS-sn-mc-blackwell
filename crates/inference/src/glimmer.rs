@@ -809,6 +809,7 @@ pub struct PGlDfTreeBuild {
     pub softcap: f32,
     pub num_slots: u32,
     pub _pad: u32,
+    pub samp_cfg_ptr: u64,
 }
 
 #[repr(C)]
@@ -1111,6 +1112,7 @@ pub struct PGlDfSelectWalk {
     pub softcap: f32,
     pub num_slots: u32,
     pub _pad: u32,
+    pub samp_cfg_ptr: u64,
 }
 
 #[repr(C)]
