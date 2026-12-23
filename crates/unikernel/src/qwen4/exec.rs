@@ -292,6 +292,9 @@ impl Qwen4Engine {
 
     /// Return `(num_prefix_slots, max_seq_len, kv_token_bytes, prefix_max_seq, num_active_slots, pf_cap, aux_slot_max_seq)`.
     pub fn cache_info(&self) -> (u32, u32, u32, u32, u32, u32, u32) {
+        if !self.graph_ready {
+            return (0, 0, 0, 0, 0, 0, 0);
+        }
         (
             self.num_prefix_slots as u32,
             self.max_seq_len,
