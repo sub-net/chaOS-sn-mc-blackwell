@@ -347,7 +347,7 @@ TARGETS = {
     },
     "glimmer": {
         "magic": b"CHGLKERN",
-        "version": 6,
+        "version": 7,
         "kernels": GLIMMER_KERNEL_NAMES,
         "cubin": "glimmer.cubin",
     },

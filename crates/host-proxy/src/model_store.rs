@@ -741,6 +741,12 @@ impl Drop for MappedModel {
 
 /// Minimum prefix token length worth parking in host DDR5 RAM.
 const HOST_PREFIX_MIN_TOKENS: usize = 256;
+/// Minimum ancestor length eligible for in-place VRAM overwrite (keeps short <2K repeat prompts intact).
+const PREFIX_INPLACE_MIN_TOKENS: usize = 2048;
+/// Maximum linear token extension for superseding a single-use session ancestor in VRAM or DDR5.
+const PREFIX_SUPERSEDE_MAX_DELTA: usize = 8192;
+/// Maximum pre-faulted park buffers kept warm in DDR5 to avoid per-park `mmap`/page-fault stalls.
+const PARK_BUF_POOL_MAX: usize = 2;
 
 /// One serialized GDDR7 prefix-cache checkpoint parked in host DDR5 RAM.
 struct ParkedPrefixEntry {
@@ -869,6 +875,7 @@ pub struct ShmClient {
     host_prefix_cache: Vec<ParkedPrefixEntry>,
     host_prefix_bytes: usize,
     host_prefix_max_bytes: usize,
+    park_buf_pool: Vec<Vec<u8>>,
     park_idle_secs: u64,
     park_keep_vram: usize,
     host_parks_total: u64,
@@ -922,6 +929,7 @@ impl ShmClient {
             host_prefix_cache: Vec::new(),
             host_prefix_bytes: 0,
             host_prefix_max_bytes: host_cache_mib.saturating_mul(1024 * 1024),
+            park_buf_pool: Vec::new(),
             park_idle_secs,
             park_keep_vram,
             host_parks_total: 0,
@@ -1665,23 +1673,32 @@ impl ShmClient {
             self.touch_prefix_slot(idx, false);
             return Ok(0);
         }
-        // Pick first empty slot, or evict via two-tier quick demotion + depth-weighted score
-        // (arxiv:2609.28870): probation entries (hits == 0) evict before active reused sessions.
-        let target_idx = pick_prefix_eviction_slot(&self.prefix_slots, Instant::now());
-        // Never self-evict a reusable ancestor checkpoint (e.g. a shared system-prompt split
-        // boundary just saved in this same request) just to extend it by a tiny trailing user
-        // turn (< 256 tokens) that follow-up turns cannot reuse.
-        if let Some(ent) = &self.prefix_slots[target_idx]
-            && ent.loop_depth == loop_depth
-            && tokens.starts_with(&ent.tokens)
-            && tokens.len().saturating_sub(ent.tokens.len()) < 256
-        {
-            self.touch_prefix_slot(target_idx, false);
-            return Ok(0);
-        }
+        // If a VRAM slot already holds a single-use non-system linear ancestor from this same long
+        // session, update it in-place without spilling the obsolete earlier turn to DDR5.
+        let (target_idx, skip_park) =
+            if let Some(anc_idx) = find_vram_linear_ancestor(&self.prefix_slots, tokens, loop_depth)
+            {
+                (anc_idx, true)
+            } else {
+                // Pick first empty slot, or evict via three-tier quick demotion + depth-weighted score
+                // (arxiv:2609.28870 + arxiv:2612.00909).
+                let idx = pick_prefix_eviction_slot(&self.prefix_slots, Instant::now());
+                // Never self-evict a reusable ancestor checkpoint (e.g. a shared system-prompt split
+                // boundary just saved in this same request) just to extend it by a tiny trailing user
+                // turn (< 256 tokens) that follow-up turns cannot reuse.
+                if let Some(ent) = &self.prefix_slots[idx]
+                    && ent.loop_depth == loop_depth
+                    && tokens.starts_with(&ent.tokens)
+                    && tokens.len().saturating_sub(ent.tokens.len()) < 256
+                {
+                    self.touch_prefix_slot(idx, false);
+                    return Ok(0);
+                }
+                (idx, false)
+            };
         // Before overwriting an occupied GDDR7 slot, spill its checkpoint to host DDR5 RAM so
         // evicted long-context sessions reload in ~50-100ms instead of multi-second cold prefill.
-        if self.prefix_slots[target_idx].is_some() {
+        if !skip_park && self.prefix_slots[target_idx].is_some() {
             let _ = self.park_vram_prefix_slot(target_idx, false);
         }
         // Invalidate host metadata BEFORE overwriting VRAM slot `target_idx` so a length
@@ -2481,8 +2498,9 @@ impl ShmClient {
         let is_system_prefix = ent.is_system_prefix;
         let hidraft_pages = ent.hidraft_pages.clone();
 
-        // Avoid duplicate serialization if a clean DDR5 mirror is already parked.
-        if refresh_ddr5_mirror(
+        // Avoid duplicate serialization if a clean DDR5 mirror (or strictly fresher linear
+        // descendant of a single-use non-system turn) is already parked in DDR5.
+        if refresh_ddr5_mirror_or_covered(
             &mut self.host_prefix_cache,
             &tokens,
             loop_depth,
@@ -2521,31 +2539,105 @@ impl ShmClient {
             return false;
         }
 
-        let mut data = Vec::with_capacity(total_bytes);
-        hint_hugepage_buf(&mut data);
-        let mut off = 0usize;
+        const PARK_PING_PONG_CHUNK: usize = 7 * 1024 * 1024;
+        let use_ping_pong = self.len >= BULK_OFFSET + 2 * PARK_PING_PONG_CHUNK;
+        let chunk_cap = if use_ping_pong {
+            PARK_PING_PONG_CHUNK
+        } else {
+            BULK_CHUNK_MAX
+        };
+        let mut data = take_park_buf(&mut self.park_buf_pool, total_bytes);
         let mut total_dma_ns = 0u64;
-        while off < total_bytes {
-            let chunk = (total_bytes - off).min(BULK_CHUNK_MAX);
-            let mut cp = PayloadWriter::new();
-            cp.u32(slot_idx as u32)
+        if use_ping_pong {
+            // Overlap host `ivshmem -> DDR5` copy of chunk `k-1` with guest GPU CE DMA of chunk `k`.
+            let mut off = 0usize;
+            let mut idx = 0usize;
+            let first_len = total_bytes.min(chunk_cap);
+            let mut cp0 = PayloadWriter::new();
+            cp0.u32(slot_idx as u32)
                 .u32(STEP_MODE_CACHE_EXPORT_CHUNK)
-                .u64(off as u64)
-                .u32(chunk as u32);
-            let resp = match self.rpc(MsgType::TokenStep, cp.as_slice(), Duration::from_secs(30)) {
-                Ok(r) => r,
+                .u64(0)
+                .u32(first_len as u32)
+                .u32(0);
+            let mut in_flight = match self.push_req(
+                MsgType::TokenStep,
+                cp0.as_slice(),
+                Duration::from_secs(30),
+            ) {
+                Ok(seq) => Some((seq, 0usize, first_len)),
                 Err(e) => {
-                    eprintln!("[park] VRAM->DDR5 export chunk failed slot={slot_idx}: {e}");
+                    eprintln!("[park] VRAM->DDR5 export push failed slot={slot_idx}: {e}");
+                    recycle_park_buf(&mut self.park_buf_pool, data);
                     return false;
                 }
             };
-            let rp = ReplySlice(resp.payload_slice());
-            if rp.u32_or(0, 0) as usize != chunk {
-                return false;
+            off += first_len;
+            idx += 1;
+            while let Some((seq, prev_bulk_off, prev_len)) = in_flight.take() {
+                let resp = match self.wait_reply(MsgType::TokenStep, seq, Duration::from_secs(30)) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("[park] VRAM->DDR5 export chunk failed slot={slot_idx}: {e}");
+                        recycle_park_buf(&mut self.park_buf_pool, data);
+                        return false;
+                    }
+                };
+                let rp = ReplySlice(resp.payload_slice());
+                if rp.u32_or(0, 0) as usize != prev_len {
+                    recycle_park_buf(&mut self.park_buf_pool, data);
+                    return false;
+                }
+                total_dma_ns = total_dma_ns.saturating_add(rp.u64_or(4, 0));
+                if off < total_bytes {
+                    let next_len = (total_bytes - off).min(chunk_cap);
+                    let next_bulk_off = (idx & 1) * PARK_PING_PONG_CHUNK;
+                    let mut cp = PayloadWriter::new();
+                    cp.u32(slot_idx as u32)
+                        .u32(STEP_MODE_CACHE_EXPORT_CHUNK)
+                        .u64(off as u64)
+                        .u32(next_len as u32)
+                        .u32(next_bulk_off as u32);
+                    match self.push_req(MsgType::TokenStep, cp.as_slice(), Duration::from_secs(30)) {
+                        Ok(next_seq) => {
+                            in_flight = Some((next_seq, next_bulk_off, next_len));
+                            off += next_len;
+                            idx += 1;
+                        }
+                        Err(e) => {
+                            eprintln!("[park] VRAM->DDR5 export push failed slot={slot_idx}: {e}");
+                            recycle_park_buf(&mut self.park_buf_pool, data);
+                            return false;
+                        }
+                    }
+                }
+                data.extend_from_slice(self.bulk_slice_at(prev_bulk_off, prev_len));
             }
-            total_dma_ns = total_dma_ns.saturating_add(rp.u64_or(4, 0));
-            data.extend_from_slice(self.bulk_slice(chunk));
-            off += chunk;
+        } else {
+            let mut off = 0usize;
+            while off < total_bytes {
+                let chunk = (total_bytes - off).min(chunk_cap);
+                let mut cp = PayloadWriter::new();
+                cp.u32(slot_idx as u32)
+                    .u32(STEP_MODE_CACHE_EXPORT_CHUNK)
+                    .u64(off as u64)
+                    .u32(chunk as u32);
+                let resp = match self.rpc(MsgType::TokenStep, cp.as_slice(), Duration::from_secs(30)) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("[park] VRAM->DDR5 export chunk failed slot={slot_idx}: {e}");
+                        recycle_park_buf(&mut self.park_buf_pool, data);
+                        return false;
+                    }
+                };
+                let rp = ReplySlice(resp.payload_slice());
+                if rp.u32_or(0, 0) as usize != chunk {
+                    recycle_park_buf(&mut self.park_buf_pool, data);
+                    return false;
+                }
+                total_dma_ns = total_dma_ns.saturating_add(rp.u64_or(4, 0));
+                data.extend_from_slice(self.bulk_slice(chunk));
+                off += chunk;
+            }
         }
 
         let entry = ParkedPrefixEntry {
@@ -2564,6 +2656,7 @@ impl ShmClient {
             &mut self.host_prefix_cache,
             &mut self.host_prefix_bytes,
             self.host_prefix_max_bytes,
+            &mut self.park_buf_pool,
             entry,
         ) {
             return false;
@@ -2657,6 +2750,7 @@ impl ShmClient {
                     &mut self.host_prefix_cache,
                     &mut self.host_prefix_bytes,
                     self.host_prefix_max_bytes,
+                    &mut self.park_buf_pool,
                     entry,
                 );
                 return None;
@@ -2669,6 +2763,7 @@ impl ShmClient {
                 &mut self.host_prefix_cache,
                 &mut self.host_prefix_bytes,
                 self.host_prefix_max_bytes,
+                &mut self.park_buf_pool,
                 entry,
             );
             return None;
@@ -2686,50 +2781,124 @@ impl ShmClient {
                 &mut self.host_prefix_cache,
                 &mut self.host_prefix_bytes,
                 self.host_prefix_max_bytes,
+                &mut self.park_buf_pool,
                 entry,
             );
             return None;
         }
 
-        let mut off = 0usize;
+        const IMPORT_PING_PONG_CHUNK: usize = 7 * 1024 * 1024;
+        let use_ping_pong = self.len >= BULK_OFFSET + 2 * IMPORT_PING_PONG_CHUNK;
+        let chunk_cap = if use_ping_pong {
+            IMPORT_PING_PONG_CHUNK
+        } else {
+            BULK_CHUNK_MAX
+        };
         let mut total_dma_ns = 0u64;
-        while off < expected_total {
-            let chunk = (expected_total - off).min(BULK_CHUNK_MAX);
-            let is_final = off + chunk == expected_total;
-            self.bulk_mut(chunk).copy_from_slice(&entry.data[off..off + chunk]);
-            let mut cp = PayloadWriter::new();
-            cp.u32(target_idx as u32)
-                .u32(STEP_MODE_CACHE_IMPORT_CHUNK)
-                .u64(off as u64)
-                .u32(chunk as u32)
-                .u32(u32::from(is_final));
-            let resp = match self.rpc(MsgType::TokenStep, cp.as_slice(), Duration::from_secs(30)) {
-                Ok(r) => r,
-                Err(e) => {
-                    eprintln!("[park] DDR5->VRAM import chunk failed slot={target_idx}: {e}");
-                    let _ = self.evict_vram_slot_rpc(target_idx);
-                    let _ = insert_host_cache_entry(
-                        &mut self.host_prefix_cache,
-                        &mut self.host_prefix_bytes,
-                        self.host_prefix_max_bytes,
-                        entry,
-                    );
-                    return None;
+        let mut import_ok = true;
+        if use_ping_pong {
+            // Overlap host `DDR5 -> ivshmem` staging of chunk `k+1` with guest GPU CE DMA of chunk `k`.
+            let mut off = 0usize;
+            let mut idx = 0usize;
+            let mut in_flight: Option<(u64, usize)> = None;
+            while off < expected_total {
+                let chunk = (expected_total - off).min(chunk_cap);
+                let is_final = off + chunk == expected_total;
+                let bulk_off = (idx & 1) * IMPORT_PING_PONG_CHUNK;
+                self.bulk_mut_at(bulk_off, chunk)
+                    .copy_from_slice(&entry.data[off..off + chunk]);
+                if let Some((prev_seq, prev_len)) = in_flight.take() {
+                    match self.wait_reply(MsgType::TokenStep, prev_seq, Duration::from_secs(30)) {
+                        Ok(r) => {
+                            let rp = ReplySlice(r.payload_slice());
+                            if rp.u32_or(0, 0) as usize != prev_len {
+                                import_ok = false;
+                                break;
+                            }
+                            total_dma_ns = total_dma_ns.saturating_add(rp.u64_or(4, 0));
+                        }
+                        Err(e) => {
+                            eprintln!("[park] DDR5->VRAM import chunk failed slot={target_idx}: {e}");
+                            import_ok = false;
+                            break;
+                        }
+                    }
                 }
-            };
-            let rp = ReplySlice(resp.payload_slice());
-            if rp.u32_or(0, 0) as usize != chunk {
-                let _ = self.evict_vram_slot_rpc(target_idx);
-                let _ = insert_host_cache_entry(
-                    &mut self.host_prefix_cache,
-                    &mut self.host_prefix_bytes,
-                    self.host_prefix_max_bytes,
-                    entry,
-                );
-                return None;
+                let mut cp = PayloadWriter::new();
+                cp.u32(target_idx as u32)
+                    .u32(STEP_MODE_CACHE_IMPORT_CHUNK)
+                    .u64(off as u64)
+                    .u32(chunk as u32)
+                    .u32(u32::from(is_final))
+                    .u32(bulk_off as u32);
+                match self.push_req(MsgType::TokenStep, cp.as_slice(), Duration::from_secs(30)) {
+                    Ok(seq) => {
+                        in_flight = Some((seq, chunk));
+                        off += chunk;
+                        idx += 1;
+                    }
+                    Err(e) => {
+                        eprintln!("[park] DDR5->VRAM import push failed slot={target_idx}: {e}");
+                        import_ok = false;
+                        break;
+                    }
+                }
             }
-            total_dma_ns = total_dma_ns.saturating_add(rp.u64_or(4, 0));
-            off += chunk;
+            if let Some((last_seq, last_len)) = in_flight.take() {
+                match self.wait_reply(MsgType::TokenStep, last_seq, Duration::from_secs(30)) {
+                    Ok(r) => {
+                        let rp = ReplySlice(r.payload_slice());
+                        if rp.u32_or(0, 0) as usize != last_len {
+                            import_ok = false;
+                        } else {
+                            total_dma_ns = total_dma_ns.saturating_add(rp.u64_or(4, 0));
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[park] DDR5->VRAM import chunk failed slot={target_idx}: {e}");
+                        import_ok = false;
+                    }
+                }
+            }
+        } else {
+            let mut off = 0usize;
+            while off < expected_total {
+                let chunk = (expected_total - off).min(chunk_cap);
+                let is_final = off + chunk == expected_total;
+                self.bulk_mut(chunk).copy_from_slice(&entry.data[off..off + chunk]);
+                let mut cp = PayloadWriter::new();
+                cp.u32(target_idx as u32)
+                    .u32(STEP_MODE_CACHE_IMPORT_CHUNK)
+                    .u64(off as u64)
+                    .u32(chunk as u32)
+                    .u32(u32::from(is_final));
+                let resp = match self.rpc(MsgType::TokenStep, cp.as_slice(), Duration::from_secs(30)) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("[park] DDR5->VRAM import chunk failed slot={target_idx}: {e}");
+                        import_ok = false;
+                        break;
+                    }
+                };
+                let rp = ReplySlice(resp.payload_slice());
+                if rp.u32_or(0, 0) as usize != chunk {
+                    import_ok = false;
+                    break;
+                }
+                total_dma_ns = total_dma_ns.saturating_add(rp.u64_or(4, 0));
+                off += chunk;
+            }
+        }
+        if !import_ok {
+            let _ = self.evict_vram_slot_rpc(target_idx);
+            let _ = insert_host_cache_entry(
+                &mut self.host_prefix_cache,
+                &mut self.host_prefix_bytes,
+                self.host_prefix_max_bytes,
+                &mut self.park_buf_pool,
+                entry,
+            );
+            return None;
         }
 
         let p2 = entry.prev2;
@@ -2756,6 +2925,7 @@ impl ShmClient {
             &mut self.host_prefix_cache,
             &mut self.host_prefix_bytes,
             self.host_prefix_max_bytes,
+            &mut self.park_buf_pool,
             mirror,
         );
         self.host_reloads_total = self.host_reloads_total.saturating_add(1);
@@ -2910,9 +3080,14 @@ impl ShmClient {
     }
 
     #[inline]
+    fn bulk_slice_at(&self, off: usize, len: usize) -> &[u8] {
+        assert!(BULK_OFFSET + off + len <= self.len);
+        unsafe { std::slice::from_raw_parts(self.base_ptr.add(BULK_OFFSET + off), len) }
+    }
+
+    #[inline]
     fn bulk_slice(&self, len: usize) -> &[u8] {
-        assert!(BULK_OFFSET + len <= self.len);
-        unsafe { std::slice::from_raw_parts(self.base_ptr.add(BULK_OFFSET), len) }
+        self.bulk_slice_at(0, len)
     }
 
     #[inline]
@@ -3352,9 +3527,39 @@ fn find_best_host_prefix_match(
     best
 }
 
-/// Refresh recency/hits/pin metadata on an identical clean DDR5 mirror so VRAM eviction
-/// can skip re-exporting it.
-fn refresh_ddr5_mirror(
+/// Find the longest single-use non-system linear ancestor in VRAM that belongs to the same long
+/// session (`len >= PREFIX_INPLACE_MIN_TOKENS`, `hits <= 1`, delta `<= PREFIX_SUPERSEDE_MAX_DELTA`).
+/// Updating this slot in-place avoids spilling obsolete earlier turns to DDR5.
+fn find_vram_linear_ancestor(
+    slots: &[Option<PrefixEntry>],
+    tokens: &[u32],
+    loop_depth: u32,
+) -> Option<usize> {
+    let mut best: Option<(usize, usize)> = None;
+    for (idx, slot) in slots.iter().enumerate() {
+        let Some(ent) = slot else {
+            continue;
+        };
+        let clen = ent.tokens.len();
+        if ent.loop_depth == loop_depth
+            && !ent.is_system_prefix
+            && clen >= PREFIX_INPLACE_MIN_TOKENS
+            && ent.hits <= 1
+            && tokens.len() > clen
+            && tokens.len() - clen <= PREFIX_SUPERSEDE_MAX_DELTA
+            && tokens.starts_with(&ent.tokens)
+            && best.is_none_or(|(_, blen)| clen > blen)
+        {
+            best = Some((idx, clen));
+        }
+    }
+    best.map(|(idx, _)| idx)
+}
+
+/// Check whether a VRAM prefix is already backed by a clean DDR5 mirror (refreshing its
+/// recency/hits/pin metadata in place) or superseded by a strictly fresher linear descendant
+/// of a single-use non-system turn.
+fn refresh_ddr5_mirror_or_covered(
     cache: &mut [ParkedPrefixEntry],
     tokens: &[u32],
     loop_depth: u32,
@@ -3371,7 +3576,14 @@ fn refresh_ddr5_mirror(
         mirror.is_system_prefix |= is_system_prefix;
         return true;
     }
-    false
+    hits == 0
+        && !is_system_prefix
+        && cache.iter().any(|e| {
+            e.loop_depth == loop_depth
+                && e.tokens.len() > tokens.len()
+                && e.tokens.len() - tokens.len() <= PREFIX_SUPERSEDE_MAX_DELTA
+                && e.tokens.starts_with(tokens)
+        })
 }
 
 /// Hint Linux Transparent Huge Pages (`MADV_HUGEPAGE`, 2 MiB faults instead of 4 KiB) on fresh
@@ -3398,18 +3610,79 @@ fn hint_hugepage_buf(buf: &mut Vec<u8>) {
 #[cfg(not(target_os = "linux"))]
 fn hint_hugepage_buf(_buf: &mut Vec<u8>) {}
 
-/// Insert `entry` into the host DDR5 pool, evicting probation (`tier 0`) then single-session
-/// (`tier 1`) LRU before reused shared system prefixes (`tier 2`, arxiv:2612.00909), until
+/// Recycle a large parked DDR5 buffer into the warm pool (keeping the largest pre-faulted
+/// buffers up to `PARK_BUF_POOL_MAX`) so subsequent parks skip Linux `mmap`/page-fault overhead.
+fn recycle_park_buf(pool: &mut Vec<Vec<u8>>, mut buf: Vec<u8>) {
+    if buf.capacity() < 4 * 1024 * 1024 {
+        return;
+    }
+    buf.clear();
+    pool.push(buf);
+    while pool.len() > PARK_BUF_POOL_MAX {
+        if let Some((min_idx, _)) = pool.iter().enumerate().min_by_key(|(_, b)| b.capacity()) {
+            pool.swap_remove(min_idx);
+        } else {
+            break;
+        }
+    }
+}
+
+/// Borrow a pre-faulted buffer from `pool` (preferring the tightest fit `>= need`, else largest).
+fn take_park_buf(pool: &mut Vec<Vec<u8>>, need: usize) -> Vec<u8> {
+    let picked = pool
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.capacity() >= need)
+        .min_by_key(|(_, b)| b.capacity())
+        .or_else(|| pool.iter().enumerate().max_by_key(|(_, b)| b.capacity()))
+        .map(|(i, _)| i);
+    if let Some(i) = picked {
+        let mut buf = pool.swap_remove(i);
+        buf.clear();
+        if buf.capacity() < need {
+            buf.reserve(need - buf.capacity());
+            hint_hugepage_buf(&mut buf);
+        }
+        buf
+    } else {
+        let mut buf = Vec::with_capacity(need);
+        hint_hugepage_buf(&mut buf);
+        buf
+    }
+}
+
+/// Insert `entry` into the host DDR5 pool, superseding any single-use non-system linear ancestor
+/// from the same session and evicting probation (`tier 0`) then single-session (`tier 1`) LRU
+/// before reused shared system prefixes (`tier 2`, arxiv:2612.00909), until
 /// `used_bytes + entry.data.len() <= max_bytes`.
 fn insert_host_cache_entry(
     cache: &mut Vec<ParkedPrefixEntry>,
     used_bytes: &mut usize,
     max_bytes: usize,
+    pool: &mut Vec<Vec<u8>>,
     entry: ParkedPrefixEntry,
 ) -> bool {
     let need = entry.data.len();
     if need == 0 || need > max_bytes {
+        recycle_park_buf(pool, entry.data);
         return false;
+    }
+    let mut i = 0usize;
+    while i < cache.len() {
+        let e = &cache[i];
+        let is_linear_ancestor = e.loop_depth == entry.loop_depth
+            && !e.is_system_prefix
+            && e.hits <= 1
+            && entry.tokens.len() > e.tokens.len()
+            && entry.tokens.len() - e.tokens.len() <= PREFIX_SUPERSEDE_MAX_DELTA
+            && entry.tokens.starts_with(&e.tokens);
+        if is_linear_ancestor {
+            let removed = cache.swap_remove(i);
+            *used_bytes = used_bytes.saturating_sub(removed.data.len());
+            recycle_park_buf(pool, removed.data);
+        } else {
+            i += 1;
+        }
     }
     while used_bytes.saturating_add(need) > max_bytes {
         let Some((victim, _)) = cache.iter().enumerate().min_by_key(|(_, e)| {
@@ -3426,6 +3699,7 @@ fn insert_host_cache_entry(
         };
         let removed = cache.swap_remove(victim);
         *used_bytes = used_bytes.saturating_sub(removed.data.len());
+        recycle_park_buf(pool, removed.data);
     }
     *used_bytes = used_bytes.saturating_add(need);
     cache.push(entry);
@@ -3592,6 +3866,7 @@ mod prefix_eviction_tests {
     #[test]
     fn host_ddr5_cache_evicts_probation_lru_and_picks_strictly_longer_match() {
         let mut cache = Vec::new();
+        let mut pool = Vec::new();
         let mut used = 0usize;
         let max_bytes = 250usize;
 
@@ -3609,16 +3884,16 @@ mod prefix_eviction_tests {
         };
 
         // Reused deep prefix (hits=3, 100B) and one-hit probation prefix (hits=0, 100B).
-        assert!(insert_host_cache_entry(&mut cache, &mut used, max_bytes, mk(vec![1, 2, 3, 4], 3, 1, 100)));
-        assert!(insert_host_cache_entry(&mut cache, &mut used, max_bytes, mk(vec![9, 9, 9], 0, 10, 100)));
+        assert!(insert_host_cache_entry(&mut cache, &mut used, max_bytes, &mut pool, mk(vec![1, 2, 3, 4], 3, 1, 100)));
+        assert!(insert_host_cache_entry(&mut cache, &mut used, max_bytes, &mut pool, mk(vec![9, 9, 9], 0, 10, 100)));
         assert_eq!(used, 200);
 
         // Oversized entry (> max_bytes) is rejected without evicting existing entries.
-        assert!(!insert_host_cache_entry(&mut cache, &mut used, max_bytes, mk(vec![7, 7], 0, 20, 300)));
+        assert!(!insert_host_cache_entry(&mut cache, &mut used, max_bytes, &mut pool, mk(vec![7, 7], 0, 20, 300)));
         assert_eq!(cache.len(), 2);
 
         // Inserting 100B must evict the newer probation entry (hits=0) and keep the reused entry (hits=3).
-        assert!(insert_host_cache_entry(&mut cache, &mut used, max_bytes, mk(vec![1, 2], 0, 30, 100)));
+        assert!(insert_host_cache_entry(&mut cache, &mut used, max_bytes, &mut pool, mk(vec![1, 2], 0, 30, 100)));
         assert_eq!(used, 200);
         assert_eq!(cache.len(), 2);
 
@@ -3631,21 +3906,70 @@ mod prefix_eviction_tests {
 
         // Tier-2 pinned shared system prefix survives DDR5 eviction ahead of Tier-1 active sessions.
         let mut cache2 = Vec::new();
+        let mut pool2 = Vec::new();
         let mut used2 = 0usize;
         let mut sys = mk(vec![10, 20], 1, 1, 100);
         sys.is_system_prefix = true;
-        assert!(insert_host_cache_entry(&mut cache2, &mut used2, 200, sys));
-        assert!(insert_host_cache_entry(&mut cache2, &mut used2, 200, mk(vec![30, 40], 5, 50, 100)));
-        assert!(insert_host_cache_entry(&mut cache2, &mut used2, 200, mk(vec![50, 60], 0, 60, 100)));
+        assert!(insert_host_cache_entry(&mut cache2, &mut used2, 200, &mut pool2, sys));
+        assert!(insert_host_cache_entry(&mut cache2, &mut used2, 200, &mut pool2, mk(vec![30, 40], 5, 50, 100)));
+        assert!(insert_host_cache_entry(&mut cache2, &mut used2, 200, &mut pool2, mk(vec![50, 60], 0, 60, 100)));
         assert!(cache2.iter().any(|e| e.is_system_prefix && e.tokens == vec![10, 20]));
 
         // Clean DDR5 mirror refreshes recency/hits/pin metadata and short-circuits re-export.
-        assert!(refresh_ddr5_mirror(&mut cache2, &[10, 20], 2, 99, 4, true));
+        assert!(refresh_ddr5_mirror_or_covered(&mut cache2, &[10, 20], 2, 99, 4, true));
         let mirrored = cache2.iter().find(|e| e.tokens == vec![10, 20]).unwrap();
         assert_eq!(mirrored.last_used, 99);
         assert_eq!(mirrored.hits, 4);
         assert!(mirrored.is_system_prefix);
-        assert!(!refresh_ddr5_mirror(&mut cache2, &[70, 80], 2, 100, 1, false));
+        assert!(!refresh_ddr5_mirror_or_covered(&mut cache2, &[70, 80], 2, 100, 1, false));
+    }
+
+    #[test]
+    fn host_ddr5_supersedes_linear_session_ancestors_without_evicting_peers() {
+        let mut cache = Vec::new();
+        let mut pool = Vec::new();
+        let mut used = 0usize;
+        let max_bytes = 300usize;
+        let mk = |toks: Vec<u32>, hits: u64, last_used: u64, is_sys: bool| ParkedPrefixEntry {
+            tokens: toks,
+            loop_depth: 1,
+            prev2: 0,
+            prev1: 0,
+            use_t1: true,
+            last_used,
+            hits,
+            is_system_prefix: is_sys,
+            data: vec![0u8; 100],
+            hidraft_pages: Vec::new(),
+        };
+
+        assert!(insert_host_cache_entry(&mut cache, &mut used, max_bytes, &mut pool, mk(vec![1, 2], 1, 1, true)));
+        assert!(insert_host_cache_entry(&mut cache, &mut used, max_bytes, &mut pool, mk(vec![1, 2, 10, 11], 1, 2, false)));
+        assert!(insert_host_cache_entry(&mut cache, &mut used, max_bytes, &mut pool, mk(vec![1, 2, 20, 21], 1, 3, false)));
+        assert_eq!(cache.len(), 3);
+
+        for turn in 0u32..3 {
+            let mut toks = vec![1, 2, 10, 11];
+            for step in 0..=turn {
+                toks.push(100 + step);
+            }
+            assert!(insert_host_cache_entry(&mut cache, &mut used, max_bytes, &mut pool, mk(toks, 0, 10 + turn as u64, false)));
+            assert_eq!(cache.len(), 3);
+            assert_eq!(used, 300);
+        }
+        assert!(cache.iter().any(|e| e.is_system_prefix && e.tokens == vec![1, 2]));
+        assert!(cache.iter().any(|e| e.tokens == vec![1, 2, 20, 21]));
+        assert!(cache.iter().any(|e| e.tokens == vec![1, 2, 10, 11, 100, 101, 102]));
+
+        // VRAM linear ancestor updates single-use non-system session in-place, never system prefix.
+        let now = Instant::now();
+        let mut sys = mk_entry(4096, 0, 1, 1, now);
+        sys.as_mut().unwrap().is_system_prefix = true;
+        let sess = mk_entry(4096, 1, 2, 1, now);
+        let slots = vec![sys, sess];
+        let mut ext = vec![1u32; 4200];
+        ext[4096] = 9;
+        assert_eq!(find_vram_linear_ancestor(&slots, &ext, 2), Some(1));
     }
 
     #[test]
