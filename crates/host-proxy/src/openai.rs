@@ -959,7 +959,7 @@ fn run_completion_stream(
                                 }
                             }
                             for mut tc in parsed {
-                                tc["id"] = json!(format!("call_chaos_{streamed_tool_calls}"));
+                                tc["id"] = json!(make_tool_call_id(&prep.req_id, streamed_tool_calls));
                                 tc["index"] = json!(streamed_tool_calls);
                                 streamed_tool_calls += 1;
                                 if prep.is_stream
@@ -1045,7 +1045,7 @@ fn run_completion_stream(
                                     return None;
                                 }
                                 for mut tc in parsed {
-                                    tc["id"] = json!(format!("call_chaos_{streamed_tool_calls}"));
+                                    tc["id"] = json!(make_tool_call_id(&prep.req_id, streamed_tool_calls));
                                     tc["index"] = json!(streamed_tool_calls);
                                     streamed_tool_calls += 1;
                                     if sse.send_delta(json!({"tool_calls": [tc]})).is_err() {
@@ -1066,7 +1066,7 @@ fn run_completion_stream(
                                     return None;
                                 }
                                 for mut tc in parsed {
-                                    tc["id"] = json!(format!("call_chaos_{streamed_tool_calls}"));
+                                    tc["id"] = json!(make_tool_call_id(&prep.req_id, streamed_tool_calls));
                                     tc["index"] = json!(streamed_tool_calls);
                                     streamed_tool_calls += 1;
                                     if sse.send_delta(json!({"tool_calls": [tc]})).is_err() {
@@ -1161,7 +1161,7 @@ fn run_completion_stream(
                     flush_content.push_str(&clean);
                 }
                 for mut tc in parsed {
-                    tc["id"] = json!(format!("call_chaos_{streamed_tool_calls}"));
+                    tc["id"] = json!(make_tool_call_id(&prep.req_id, streamed_tool_calls));
                     tc["index"] = json!(streamed_tool_calls);
                     streamed_tool_calls += 1;
                     let _ = sse.send_delta(json!({"tool_calls": [tc]}));
@@ -1195,6 +1195,14 @@ fn run_completion_stream(
         spec_accepted,
         finish_reason,
     })
+}
+
+fn make_tool_call_id(req_id: &str, idx: usize) -> String {
+    let suffix = req_id
+        .strip_prefix("chatcmpl-chaos-")
+        .unwrap_or(req_id)
+        .replace('-', "_");
+    format!("call_chaos_{suffix}_{idx}")
 }
 
 fn finalize_completion_response(
@@ -1262,11 +1270,14 @@ fn finalize_completion_response(
         let mut sse = SseChunkWriter::new(stream, &prep.req_id, prep.created, &prep.model_id);
         sse.send_final(final_finish, prep.include_usage.then_some(usage_json));
     } else {
-        let (clean_content, tool_calls) = match state.tokenizer.dialect() {
+        let (clean_content, mut tool_calls) = match state.tokenizer.dialect() {
             ChatDialect::Qwen4 => parse_qwen4_tool_calls(&out.full_content),
             ChatDialect::MistralV7 => parse_mistral_tool_calls(&out.full_content),
             ChatDialect::MuseGlimmer => parse_glimmer_tool_calls(&out.full_content),
         };
+        for (idx, tc) in tool_calls.iter_mut().enumerate() {
+            tc["id"] = json!(make_tool_call_id(&prep.req_id, idx));
+        }
         let final_finish = if !tool_calls.is_empty() && out.finish_reason == "stop" {
             "tool_calls"
         } else {
@@ -1859,5 +1870,16 @@ mod tests {
             extract_content_parts(ChatDialect::MuseGlimmer, &tool_msg, GLIMMER_EOT, &id_map)
                 .unwrap();
         assert!(matches!(&tparts[0], RawPart::ToolName(n) if n == "read_file"));
+    }
+
+    #[test]
+    fn tool_call_ids_are_unique_across_requests() {
+        let a0 = make_tool_call_id("chatcmpl-chaos-1798119434-41", 0);
+        let a1 = make_tool_call_id("chatcmpl-chaos-1798119434-41", 1);
+        let b0 = make_tool_call_id("chatcmpl-chaos-1798119434-42", 0);
+        assert_eq!(a0, "call_chaos_1798119434_41_0");
+        assert_ne!(a0, a1);
+        assert_ne!(a0, b0);
+        assert!(a0.len() <= 40);
     }
 }
