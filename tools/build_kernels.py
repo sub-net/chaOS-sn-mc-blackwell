@@ -271,7 +271,7 @@ NEMOCHONK_KERNEL_NAMES: list[str] = [
     "k_nc_tree_commit_aux",
     "k_nc_pen_update",
     "k_nc_dsa_topk2048_ties",
-    "k_nc_nvfp4_gemm_n64",
+    "k_nc_mb_gdp_commit_factors",
     "k_nc_mb_mtp_ctrl",
 ]
 
@@ -345,7 +345,7 @@ TARGETS = {
     },
     "nemochonk": {
         "magic": b"CHNCKERN",
-        "version": 28,
+        "version": 29,
         "kernels": NEMOCHONK_KERNEL_NAMES,
         "cubin": "nemochonk.cubin",
     },

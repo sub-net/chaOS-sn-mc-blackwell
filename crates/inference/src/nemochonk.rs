@@ -22,7 +22,7 @@ pub const FLAG_NATIVE_MXFP8: u32 = 1 << 2;
 pub const FLAG_HAS_DFLASH2: u32 = 1 << 3;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
-pub const KERNEL_VERSION: u32 = 28;
+pub const KERNEL_VERSION: u32 = 29;
 pub const NUM_KERNELS: usize = 111;
 
 pub const HIDDEN_SIZE: usize = 3072;
@@ -494,7 +494,7 @@ pub enum NcKernelId {
     TreeCommitAux = 106,
     PenUpdate = 107,
     DsaTopk2048Ties = 108,
-    Nvfp4GemmN64 = 109,
+    MbGdpCommitFactors = 109,
     MbMtpCtrl = 110,
 }
 
@@ -1850,6 +1850,17 @@ pub struct PNcPenUpdate {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct PNcMbGdpCommitFactors {
+    pub state_base: u64,
+    pub snap_base: u64,
+    pub mb_ctl_base: u64,
+    pub slot_stride: u64,
+    pub layer_stride: u64,
+    pub snap_stride: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct PNcMbMtpCtrl {
     pub scalars_base: u64,
     pub mb_ctl_base: u64,
@@ -1860,6 +1871,7 @@ pub struct PNcMbMtpCtrl {
     pub mtp_h_cur: u64,
     pub mtp_h_last: u64,
     pub x_buf: u64,
+    pub h_raw_buf: u64,
     pub mode: u32,
     pub step_d: u32,
     pub lane_idx: u32,
@@ -1898,6 +1910,7 @@ mod tests {
         assert!(size_of::<PNcBootDampMask>() <= 128);
         assert!(size_of::<PNcTreeCommitAux>() <= 128);
         assert!(size_of::<PNcPenUpdate>() <= 128);
+        assert!(size_of::<PNcMbGdpCommitFactors>() <= 128);
         assert!(size_of::<PNcMbMtpCtrl>() <= 128);
         assert!(size_of::<PNcLmHeadSample1I8>() <= 128);
         assert!(size_of::<PNcLmHeadScreen2I8>() <= 128);
