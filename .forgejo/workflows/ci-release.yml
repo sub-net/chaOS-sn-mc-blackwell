@@ -1,0 +1,128 @@
+name: CI and Release Artifacts
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_HOME: /var/lib/act_runner/.cargo
+  RUSTUP_HOME: /var/lib/act_runner/.rustup
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+
+jobs:
+  build-test-package:
+    runs-on: linux-amd64
+    timeout-minutes: 25
+    steps:
+      - name: Checkout (SHA-256 git object format)
+        env:
+          GIT_AUTH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git init --object-format=sha256 .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          AUTH_B64="$(printf 'x-access-token:%s' "$GIT_AUTH_TOKEN" | base64 -w0)"
+          git -c "http.extraHeader=Authorization: basic ${AUTH_B64}" fetch --depth=1 origin "${GITHUB_SHA}"
+          git checkout --detach FETCH_HEAD
+
+      - name: Ensure Rust UEFI, PVH bare-metal, and static musl targets
+        run: |
+          set -euo pipefail
+          export PATH="$CARGO_HOME/bin:$PATH"
+          installed="$(rustup target list --installed)"
+          for t in x86_64-unknown-uefi x86_64-unknown-none x86_64-unknown-linux-musl; do
+            if ! printf '%s\n' "$installed" | grep -x "$t" >/dev/null; then
+              rustup target add "$t"
+            fi
+          done
+
+      - name: Run host crate tests and PDL SASS auditor self-test
+        run: |
+          set -euo pipefail
+          export PATH="$CARGO_HOME/bin:$PATH"
+          cargo test --locked
+          PYTHONDONTWRITEBYTECODE=1 python3 tools/check_pdl_order.py --self-test
+
+      - name: Run live QEMU + OVMF ivshmem smoke test
+        run: |
+          set -euo pipefail
+          export PATH="$CARGO_HOME/bin:$PATH"
+          for attempt in 1 2; do
+            echo "=== QEMU + OVMF smoke test attempt $attempt/2 ==="
+            if timeout --kill-after=10s 180s ./scripts/run-qemu.sh; then
+              exit 0
+            fi
+            echo "Attempt $attempt failed or timed out; retrying..."
+          done
+          exit 1
+
+      - name: Run live QEMU PVH direct-boot ivshmem smoke test (~50 ms cold boot)
+        run: |
+          set -euo pipefail
+          export PATH="$CARGO_HOME/bin:$PATH"
+          for attempt in 1 2; do
+            echo "=== QEMU PVH smoke test attempt $attempt/2 ==="
+            if timeout --kill-after=10s 180s ./scripts/run-qemu-pvh.sh; then
+              exit 0
+            fi
+            echo "Attempt $attempt failed or timed out; retrying..."
+          done
+          exit 1
+
+      - name: Build release BOOTX64.EFI, PVH ELF, 68 MiB GPT ESP image, and static host-proxy
+        run: |
+          set -euo pipefail
+          export PATH="$CARGO_HOME/bin:$PATH"
+          mkdir -p dist
+          ./scripts/make-esp-image.sh --out dist/chaos-sn-mc-blackwell-esp.img
+          PVH_LD="$(cargo metadata --locked --format-version 1 | python3 -c 'import sys,json,os; pkgs=json.load(sys.stdin)["packages"]; p=[x["manifest_path"] for x in pkgs if x["name"]=="chaos"][0]; print(os.path.join(os.path.dirname(p),"pvh.ld"))')"
+          RUSTC_WRAPPER="" RUSTFLAGS="-C link-arg=-T${PVH_LD} -C relocation-model=static -C llvm-args=-align-all-functions=5" \
+            cargo build --release --locked -p chaos-sn-mc-blackwell \
+              --target x86_64-unknown-none --no-default-features --features pvh
+          cargo build --release --locked -p host-proxy --target x86_64-unknown-linux-musl
+          TARGET_DIR="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import sys,json; print(json.load(sys.stdin)["target_directory"])')"
+          cp "$TARGET_DIR/x86_64-unknown-uefi/release/BOOTX64.efi" dist/BOOTX64.EFI
+          cp "$TARGET_DIR/x86_64-unknown-none/release/BOOTX64" dist/chaos-sn-mc-blackwell-pvh.elf
+          cp "$TARGET_DIR/x86_64-unknown-linux-musl/release/host-proxy" dist/host-proxy-linux-x86_64
+          (cd dist && sha256sum BOOTX64.EFI chaos-sn-mc-blackwell-pvh.elf chaos-sn-mc-blackwell-esp.img host-proxy-linux-x86_64 > SHA256SUMS)
+          ls -lh dist/
+          cat dist/SHA256SUMS
+
+      - name: Upload Forgejo CI build artifacts
+        uses: https://code.forgejo.org/forgejo/upload-artifact@cb8afe72b42edc798abfb8fcb556cf660d894245 # v5 (forgejo fork)
+        with:
+          name: chaOS-sn-mc-blackwell-${{ github.sha }}
+          path: dist/
+
+      - name: Publish Forgejo Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          FORGEJO_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          API="${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases"
+          REL_ID="$(curl -fsS -H "Authorization: token ${FORGEJO_TOKEN}" "${API}/tags/${GITHUB_REF_NAME}" 2>/dev/null | jq -r '.id // empty' || true)"
+          if [ -z "$REL_ID" ]; then
+            REL_ID="$(curl -fsSL -X POST \
+              -H "Authorization: token ${FORGEJO_TOKEN}" \
+              -H "Content-Type: application/json" \
+              -d "$(jq -nc --arg tag "$GITHUB_REF_NAME" --arg name "chaOS-sn-mc-blackwell $GITHUB_REF_NAME" --arg target "$GITHUB_SHA" '{tag_name:$tag, name:$name, target_commitish:$target}')" \
+              "$API" | jq -er '.id')"
+          fi
+          for f in dist/*; do
+            bn="$(basename "$f")"
+            curl -fsSL -X POST \
+              -H "Authorization: token ${FORGEJO_TOKEN}" \
+              -F "attachment=@${f}" \
+              "${API}/${REL_ID}/assets?name=${bn}" >/dev/null
+            echo "Uploaded release asset: ${bn}"
+          done
