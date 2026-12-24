@@ -35,7 +35,8 @@ use inference::nemochonk::{
     PNcLmHeadScreen2I8, PNcMbDsaIndexScore, PNcMbDsaMqaSplitk, PNcMbDsaStoreFp8,
     PNcMbDsaTopk2048, PNcMbGdpConvSilu, PNcMbGdpConvSiluSnap, PNcMbGdpRecur, PNcMbGdpRecurSnap,
     PNcMoeGroupTiles, PNcMoeMixNormBatch, PNcMoeMxfp4Decode, PNcMoeMxfp4DownMulti,
-    PNcMoeMxfp4DownTc, PNcMoeMxfp4UpMulti, PNcMoeMxfp4UpTc, PNcMoeRouter, PNcMtpCheckAccept,
+    PNcMoeMxfp4DownTc, PNcMoeMxfp4UpMulti, PNcMoeMxfp4UpTc, PNcMoeRouteAndGroup, PNcMoeRouter,
+    PNcMtpCheckAccept,
     PNcMtpCombine, PNcMtpDsaMqaWin, PNcMtpDsaStoreWin,
     PNcMtpStepCtrl, PNcMxfp4Gemm, PNcMxfp4Matvec, PNcMxfp8Gemm, PNcMxfp8Matvec, PNcPenUpdate,
     PNcQuantBf16ToMxfp8, PNcQuantI8ToQ2, PNcQuantMxfp4, PNcQuantMxfp8, PNcQuantMxfp8ToNvfp4,
@@ -226,6 +227,7 @@ pub struct NemoChonkEngine {
     decode_body: GraphSlice,
     prefill_body: GraphSlice,
     verify4_body: GraphSlice,
+    verify8_body: GraphSlice,
     verify_body: GraphSlice,
     mb_verify_body: GraphSlice,
     mb_decode_body: GraphSlice,
@@ -379,6 +381,7 @@ impl NemoChonkEngine {
             decode_body: GraphSlice::default(),
             prefill_body: GraphSlice::default(),
             verify4_body: GraphSlice::default(),
+            verify8_body: GraphSlice::default(),
             verify_body: GraphSlice::default(),
             mb_verify_body: GraphSlice::default(),
             mb_decode_body: GraphSlice::default(),
@@ -914,6 +917,27 @@ impl NemoChonkEngine {
                         NcKernelId::Nvfp4GemmN16,
                         [n_out.div_ceil(16), 1, 1],
                         [64, 1, 1],
+                        &PNcMxfp4Gemm {
+                            out,
+                            x_data: s + scratch::X_MXFP4_DATA,
+                            x_scales: s + scratch::X_MXFP4_SCALES,
+                            w_data: w_base,
+                            w_scales,
+                            batch_ptr: s + scratch::SCALAR_BATCH,
+                            n_out,
+                            k_in: k_in_flags,
+                            out_stride,
+                            _pad: 0,
+                        },
+                        wait_after,
+                    )
+                } else if max_b <= 16 && n_out >= 12288 {
+                    // Wide low-batch projections (32 GDP wq=18432 + 12 Dense ffn_w1=12288):
+                    // BN=64 (`288`/`192` CTAs) hits 21us vs 28us for BN=32 (`576`/`384` CTAs)!
+                    self.push_k(
+                        NcKernelId::Nvfp4Gemm,
+                        [n_out.div_ceil(64), 1, 1],
+                        [128, 1, 1],
                         &PNcMxfp4Gemm {
                             out,
                             x_data: s + scratch::X_MXFP4_DATA,
@@ -2975,7 +2999,7 @@ impl NemoChonkEngine {
                 }
                 LinearMode::Multi4 => {
                     // Both SKIP_BUF (+ SKIP_MXFP4) and X_BUF (+ X_MXFP4) are ALREADY ready from fused WideWriteReadNorm!
-                    // Wave 1: Bf16TailStrided(router, 3 MiB L2-resident!) — zero QuantNvfp4 overhead!
+                    // Wave 1 (3-way parallel): Bf16TailStrided(router) // down_proj(N16) // shared_w1(N16 + relu2) (-28 barriers!)
                     self.push_k(
                         NcKernelId::Bf16TailStrided,
                         [(NUM_EXPERTS as u32).div_ceil(8), max_b, 1],
@@ -2989,24 +3013,6 @@ impl NemoChonkEngine {
                             k_in: HIDDEN_SIZE as u32,
                             out_stride: MOE_ROUTER_DOWN_DIM as u32,
                             out_col_off: 0,
-                        },
-                        true,
-                    )?;
-                    // Wave 2 (3-way parallel): MoeRouterTopk10 (100% hidden behind shared_w1!) // down_proj(N16) // shared_w1(N16 + relu2)
-                    self.push_k(
-                        NcKernelId::MoeRouterTopk10,
-                        [max_b, 1, 1],
-                        [32, 1, 1],
-                        &PNcMoeRouter {
-                            router_down: s + scratch::ROUTER_DOWN,
-                            bias: w + b.router_bias,
-                            ids_out: s + scratch::TOP_IDS,
-                            weights_out: s + scratch::TOP_WEIGHTS,
-                            batch_ptr: s + scratch::SCALAR_BATCH,
-                            routed_scale: hdr.routed_scale,
-                            _pad: 0,
-                            gsp_layer: self.block_ace_gsp[bi],
-                            ace_thresh_ptr: s + scratch::SCALAR_ACE_THRESH,
                         },
                         false,
                     )?;
@@ -3046,13 +3052,16 @@ impl NemoChonkEngine {
                         true,
                         true,
                     )?;
-                    // Wave 3 (3-way parallel): MoeGroupTiles // QuantMxfp4(down_proj) // QuantNvfp4(FFN_HIDDEN)
+                    // Wave 2 (3-way parallel): fused MoeRouteAndGroup // QuantMxfp4(down_proj) // QuantNvfp4(FFN_HIDDEN) (-28 barriers!)
                     self.push_k(
-                        NcKernelId::MoeGroupTiles,
+                        NcKernelId::MoeRouteAndGroup,
                         [1, 1, 1],
                         [512, 1, 1],
-                        &PNcMoeGroupTiles {
-                            top_ids: s + scratch::TOP_IDS,
+                        &PNcMoeRouteAndGroup {
+                            router_down: s + scratch::ROUTER_DOWN,
+                            bias: w + b.router_bias,
+                            ids_out: s + scratch::TOP_IDS,
+                            weights_out: s + scratch::TOP_WEIGHTS,
                             csr_offsets: s + scratch::CSR_OFFSETS,
                             csr_tok: s + scratch::CSR_TOK,
                             csr_dst: s + scratch::CSR_DST,
@@ -3060,6 +3069,8 @@ impl NemoChonkEngine {
                             tile_off: s + scratch::CSR_TILE_OFF,
                             num_tiles: s + scratch::CSR_NUM_TILES,
                             batch_ptr: s + scratch::SCALAR_BATCH,
+                            routed_scale: hdr.routed_scale,
+                            rd_stride: MOE_ROUTER_DOWN_DIM as u32,
                         },
                         false,
                     )?;
@@ -5045,14 +5056,9 @@ impl NemoChonkEngine {
         }
         if self.mtp_enabled {
             self.verify4_body = self.record_body(hdr, LinearMode::Multi4, false, true, false, 4)?;
-            self.mb_verify_body = self.record_body(
-                hdr,
-                LinearMode::Gemm,
-                true,
-                true,
-                false,
-                NC_MAX_VERIFY_BATCH as u32,
-            )?;
+            self.verify8_body = self.record_body(hdr, LinearMode::Multi4, false, true, false, 8)?;
+            self.mb_verify_body =
+                self.record_body(hdr, LinearMode::Multi4, true, true, false, 8)?;
             self.mtp_draft_body = self.record_mtp_draft(hdr)?;
             self.mtp_sync_body = self.record_mtp_sync(hdr, self.pf_max_batch as u32)?;
 
@@ -5563,17 +5569,22 @@ impl NemoChonkEngine {
                 &[self.verify_body, self.lm_head_sample_ver4],
                 2_000_000_000,
             )?;
+            let head_ver8 = if self.num_active_slots >= 8 {
+                self.lm_head_sample_mb
+            } else {
+                self.lm_head_sample_ver
+            };
             self.write_ver_scalars(bar0, bar1, 0, 8)?;
-            let v8_gemm = self.rt.submit_slices_and_wait(
+            let v8_m4 = self.rt.submit_slices_and_wait(
                 bar0,
                 bar1,
-                &[self.verify_body, self.lm_head_sample_ver],
+                &[self.verify8_body, head_ver8],
                 2_000_000_000,
             )?;
             let v8_head = self.rt.submit_slices_and_wait(
                 bar0,
                 bar1,
-                &[self.lm_head_sample_ver],
+                &[head_ver8],
                 2_000_000_000,
             )?;
             self.write_mtp_scalars(bar0, bar1, 0, 0, 1, 1)?;
@@ -5588,12 +5599,12 @@ impl NemoChonkEngine {
             let mbv8 = self.rt.submit_slices_and_wait(
                 bar0,
                 bar1,
-                &[self.mb_verify_body, self.lm_head_sample_ver],
+                &[self.mb_verify_body, head_ver8],
                 2_000_000_000,
             )?;
             kprintln!(
-                "[nc]   head+ver-profile: mtp_head={}us | ver4_head={}us ver4_gemm={}us | ver8_head={}us ver8_gemm={}us | mbver8={}us",
-                mtp_head / 1000, v4_head / 1000, v4_gemm / 1000, v8_head / 1000, v8_gemm / 1000, mbv8 / 1000
+                "[nc]   head+ver-profile: mtp_head={}us | ver4_head={}us ver4_gemm={}us | ver8_head={}us ver8_m4={}us | mbver8={}us",
+                mtp_head / 1000, v4_head / 1000, v4_gemm / 1000, v8_head / 1000, v8_m4 / 1000, mbv8 / 1000
             );
             let (sp3, sp4, sp6, sp8) = if self.embed_va != 0 && self.embed_uploaded {
                 let mut chain = [GraphSlice::default(); 28];
@@ -5616,8 +5627,7 @@ impl NemoChonkEngine {
             // Calibrate HybridSpec/EVICT Dinkelbach cost curve C_tgt[0..=8] (us) & arm rho for live serving!
             let d1_f = (dec_ns / 1000) as f32;
             let v4_f = (v4 / 1000) as f32;
-            let v4g_f = (v4_gemm / 1000) as f32;
-            let v8g_f = (v8_gemm / 1000) as f32;
+            let v8_f = (v8_m4 / 1000) as f32;
             let mut cost_bytes = [0u8; 40]; // rho (4B) + cost_curve[9] (36B)
             // Conservative Dinkelbach rho: 1 token worth ~3,100 us (only truncates genuinely low-prob tails!)
             let rho = 1.0f32 / (d1_f.max(3000.0) * 0.90f32);
@@ -5627,10 +5637,10 @@ impl NemoChonkEngine {
             c[2] = d1_f + (v4_f - d1_f) * 0.35f32;
             c[3] = d1_f + (v4_f - d1_f) * 0.70f32;
             c[4] = v4_f;
-            c[5] = v4g_f + (v8g_f - v4g_f) * 0.25f32;
-            c[6] = v4g_f + (v8g_f - v4g_f) * 0.50f32;
-            c[7] = v4g_f + (v8g_f - v4g_f) * 0.75f32;
-            c[8] = v8g_f;
+            c[5] = v4_f + (v8_f - v4_f) * 0.25f32;
+            c[6] = v4_f + (v8_f - v4_f) * 0.50f32;
+            c[7] = v4_f + (v8_f - v4_f) * 0.75f32;
+            c[8] = v8_f;
             for i in 0..9 {
                 cost_bytes[4 + i * 4..8 + i * 4].copy_from_slice(&c[i].to_le_bytes());
             }
@@ -6321,8 +6331,12 @@ impl NemoChonkEngine {
             out[n] = self.verify4_body;
             out[n + 1] = self.lm_head_sample_ver4;
         } else {
-            out[n] = self.verify_body;
-            out[n + 1] = self.lm_head_sample_ver;
+            out[n] = self.verify8_body;
+            out[n + 1] = if self.num_active_slots >= 8 {
+                self.lm_head_sample_mb
+            } else {
+                self.lm_head_sample_ver
+            };
         }
         out[n + 2] = self.mtp_post_check[di];
         out[n + 3] = self.mtp_sync_body;
@@ -6725,10 +6739,15 @@ impl NemoChonkEngine {
         }
         self.rt.copy_vram_dma_batch(bar0, bar1, &emb_ops[..n_tok])?;
         self.write_mb_ver_scalars(bar0, bar1, lane_slots, depth)?;
+        let head_ver8 = if self.num_active_slots >= 8 {
+            self.lm_head_sample_mb
+        } else {
+            self.lm_head_sample_ver
+        };
         total_ns = total_ns.saturating_add(self.rt.submit_slices_and_wait(
             bar0,
             bar1,
-            &[self.mb_verify_body, self.lm_head_sample_ver],
+            &[self.mb_verify_body, head_ver8],
             4_000_000_000,
         )?);
 
@@ -6834,6 +6853,13 @@ impl NemoChonkEngine {
         self.write_ver_scalars(bar0, bar1, start_pos, batch)?;
         let (vbody, vhead) = if batch <= 4 {
             (self.verify4_body, self.lm_head_sample_ver4)
+        } else if batch <= 8 {
+            let head8 = if self.num_active_slots >= 8 {
+                self.lm_head_sample_mb
+            } else {
+                self.lm_head_sample_ver
+            };
+            (self.verify8_body, head8)
         } else {
             (self.verify_body, self.lm_head_sample_ver)
         };
