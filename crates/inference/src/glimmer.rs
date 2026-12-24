@@ -25,8 +25,8 @@ pub const FLAG_HAS_DFLASH2: u32 = 1 << 0;
 pub const FLAG_HAS_VISION: u32 = 1 << 1;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHGLKERN";
-pub const KERNEL_VERSION: u32 = 10;
-pub const NUM_KERNELS: usize = 57;
+pub const KERNEL_VERSION: u32 = 11;
+pub const NUM_KERNELS: usize = 58;
 
 pub const HIDDEN_SIZE: usize = 6656;
 pub const INTERMEDIATE_SIZE: usize = 19_968;
@@ -350,6 +350,7 @@ pub enum GlKernelId {
     PenUpdate = 54,
     Nvfp4GemmM64N64 = 55,
     Nvfp4GemmM64N32 = 56,
+    MbDfAcceptPack = 57,
 }
 
 impl GlKernelId {
@@ -432,7 +433,11 @@ pub mod scratch {
     pub const SCALAR_MB_DF_Q2_CNT_HI: u64 = SCALARS + 5908; // u32     (15 for L=3, 30 for L=4)
     pub const SCALAR_MB_LANE_B: u64 = SCALARS + 5912;       // u32[4]  (5912..5928: per-lane verify token count: 16 or 0)
     pub const SCALAR_MB_DF_Q2_CNT: u64 = SCALARS + 5928;    // u32     (15*L: 30, 45, or 60 draft tokens in 1 Q2 sweep)
-    const _MB_DF_SCALAR_BOUNDS: () = assert!(SCALAR_MB_DF_Q2_CNT + 4 <= EMBED_BF16);
+    pub const SCALAR_MB_COMMIT_TOTAL: u64 = SCALARS + 5932; // u32     (sum(acc[0..L]) in L..=64 for single-pass commit)
+    pub const SCALAR_MB_COMMIT_SRC_ROW: u64 = SCALARS + 5936;  // u32[64] (5936..6192: packed DF_TAPS source row indices)
+    pub const SCALAR_MB_COMMIT_SLOT_ROW: u64 = SCALARS + 6192; // u32[64] (6192..6448: per-packed-row active slot ID)
+    pub const SCALAR_MB_COMMIT_POS_ROW: u64 = SCALARS + 6448;  // u32[64] (6448..6704: per-packed-row KV position)
+    const _MB_DF_SCALAR_BOUNDS: () = assert!(SCALAR_MB_COMMIT_POS_ROW + 256 <= EMBED_BF16);
 
     // Target activation buffers (all sized for B <= 512, 64 KiB aligned)
     pub const EMBED_BF16: u64 = 0x0001_0000;           // 6.50 MiB  [512, 6656] BF16 (host upload)
@@ -698,6 +703,7 @@ pub struct PGlQuantNvfp4 {
     pub batch_ptr: u64,
     pub k_in: u32,
     pub x_stride: u32,
+    pub src_idx_ptr: u64,
 }
 
 #[repr(C)]
@@ -1159,6 +1165,22 @@ pub struct PGlDfCheckAccept {
     pub ctx_len_inout: u64,
     pub block_size: u32,
     pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PGlMbDfAcceptPack {
+    pub mb_draft_ids: u64,
+    pub mb_out_tok: u64,
+    pub mb_df_slot: u64,
+    pub mb_df_pos: u64,
+    pub batch_ptr: u64,
+    pub mb_accept_out: u64,
+    pub total_commit_b_out: u64,
+    pub commit_src_row_out: u64,
+    pub commit_slot_out: u64,
+    pub commit_pos_out: u64,
+    pub slot0_ctx_len_inout: u64,
 }
 
 #[repr(C)]

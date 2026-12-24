@@ -952,7 +952,8 @@ extern "C" __global__ void __launch_bounds__(256, 4) k_gl_quant_nvfp4(
     const float* __restrict__ x_f32,
     const uint32_t* __restrict__ batch_ptr,
     uint32_t k_in,
-    uint32_t x_stride
+    uint32_t x_stride,
+    const uint32_t* __restrict__ src_idx_ptr
 ) {
     gl_pdl_wait();
     const uint32_t r = blockIdx.x;
@@ -963,7 +964,8 @@ extern "C" __global__ void __launch_bounds__(256, 4) k_gl_quant_nvfp4(
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
     const uint32_t stride = (x_stride != 0u) ? x_stride : k_in;
-    const float* xr = x_f32 + (size_t)r * stride;
+    const uint32_t src_r = (src_idx_ptr != nullptr) ? gl_ld_u32_coh(src_idx_ptr + r) : r;
+    const float* xr = x_f32 + (size_t)src_r * stride;
 
     __shared__ float s_wmax[8];
     float lmax = 0.0f;
@@ -1507,10 +1509,11 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_gl_nvfp4_gemm_pf(
 //      reads each weight matrix ONCE across all 64 rows while keeping x_data
 //      hot in the 96 MiB L2 cache across all 170 SMs.
 //      18 KiB smem (2-stage double buffer), 256 threads (8 warps = 2M x 4N),
-//      16 FP32 accumulators/thread -> 3 CTAs/SM = 24 warps/SM.
+//      BK=256 (128B full GDDR7 cache-line coalesced, 2x uint4/thread ILP, 2x fewer barriers),
+//      36 KiB smem -> 2 CTAs/SM = 16 warps/SM on sm_120a.
 //      grid=(ceil(n_out/64), split_k, 1), block=256.
 // ===========================================================================
-extern "C" __global__ void __launch_bounds__(256, 3) k_gl_nvfp4_gemm_m64n64(
+extern "C" __global__ void __launch_bounds__(256, 2) k_gl_nvfp4_gemm_m64n64(
     float* __restrict__ out_f32,
     const uint8_t* __restrict__ x_data,
     const uint8_t* __restrict__ x_scales,
@@ -1532,18 +1535,19 @@ extern "C" __global__ void __launch_bounds__(256, 3) k_gl_nvfp4_gemm_m64n64(
     const uint32_t m_cnt = (B < 64u) ? B : 64u;
     const uint32_t k_half = k_in >> 1;
     const uint32_t k_sc = k_in >> 4;
-    const uint32_t n_iters = k_in >> 7;
+    const uint32_t n_iters = k_in >> 8; // BK=256 (128B/row exact!)
+    if (n_iters == 0u) return;
     const uint32_t sk_cnt = gridDim.y;
     const uint32_t sk_id = blockIdx.y;
     const uint32_t it_start = (sk_id * n_iters) / sk_cnt;
     const uint32_t it_end = ((sk_id + 1u) * n_iters) / sk_cnt;
     if (it_start >= it_end) return;
 
-    // 18,432 B smem -> 3 CTAs/SM on sm_120a (100 KiB SMEM/SM)
-    __shared__ __align__(16) uint8_t sm_a[2][64][64];  // 8,192 B
-    __shared__ __align__(16) uint8_t sm_b[2][64][64];  // 8,192 B
-    __shared__ uint32_t sm_sa[2][64][2];               // 1,024 B
-    __shared__ uint32_t sm_sb[2][64][2];               // 1,024 B
+    // 36,864 B smem -> 2 CTAs/SM on sm_120a (100 KiB SMEM/SM)
+    __shared__ __align__(16) uint8_t sm_a[2][64][128]; // 16,384 B
+    __shared__ __align__(16) uint8_t sm_b[2][64][128]; // 16,384 B
+    __shared__ uint32_t sm_sa[2][64][4];               //  2,048 B
+    __shared__ uint32_t sm_sb[2][64][4];               //  2,048 B
 
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
@@ -1555,27 +1559,35 @@ extern "C" __global__ void __launch_bounds__(256, 3) k_gl_nvfp4_gemm_m64n64(
 
     const uint32_t a_row0 = wm + ((lane & 8u) ? 8u : 0u) + (lane & 7u);
     const uint32_t a_c16_hi = (lane & 16u) ? 1u : 0u;
-    const uint32_t a_sw = (a_row0 >> 1) & 3u;
+    const uint32_t a_sw = a_row0 & 7u;
     const uint32_t b_row_base = wn + ((lane & 16u) ? 8u : 0u) + (lane & 7u);
     const uint32_t b_c16_hi = (lane & 8u) ? 1u : 0u;
-    const uint32_t b_sw = (b_row_base >> 1) & 3u;
+    const uint32_t b_sw = b_row_base & 7u;
     const uint32_t ar00 = wm + group;
     const uint32_t ar01 = ar00 + 8u;
     const uint32_t ar10 = ar00 + 16u;
     const uint32_t ar11 = ar00 + 24u;
 
-    const uint32_t ld_r = tid >> 2;  // 0..63
-    const uint32_t ld_c = tid & 3u;  // 0..3 (16B chunks = 64B/row)
-    const uint32_t ld_sw = (ld_c ^ ((ld_r >> 1) & 3u)) << 4;
-    const bool pred_a = (ld_r < m_cnt);
-    const uint32_t gn_b = n0 + ld_r;
-    const bool pred_b = (gn_b < n_out);
-    const uint4* w_v4 = reinterpret_cast<const uint4*>(w_data + (size_t)(pred_b ? gn_b : 0u) * k_half);
+    // 256 threads = 32 groups of 8 lanes (8 x 16B = 128B full cache-line coalesced!)
+    const uint32_t g8 = tid >> 3;  // 0..31
+    const uint32_t c8 = tid & 7u;  // 0..7
+    const uint32_t sw_b = (c8 ^ (g8 & 7u)) << 4;
+    const uint32_t br0 = g8;
+    const uint32_t br1 = g8 + 32u;
+    const bool pred_a0 = (br0 < m_cnt);
+    const bool pred_a1 = (br1 < m_cnt);
+    const uint32_t gn0 = n0 + br0;
+    const uint32_t gn1 = n0 + br1;
+    const bool vn0 = (gn0 < n_out);
+    const bool vn1 = (gn1 < n_out);
+    const uint4* w_v4_0 = reinterpret_cast<const uint4*>(w_data + (size_t)(vn0 ? gn0 : 0u) * k_half);
+    const uint4* w_v4_1 = reinterpret_cast<const uint4*>(w_data + (size_t)(vn1 ? gn1 : 0u) * k_half);
 
-    const uint32_t sr = tid >> 1;    // 0..63 (for tid < 128)
-    const uint32_t sh = tid & 1u;    // 0..1
-    const bool pred_sb = (tid < 128u) && ((n0 + sr) < n_out);
-    const uint8_t* ws_p = w_scales + (size_t)(pred_sb ? (n0 + sr) : 0u) * k_sc;
+    // 256 threads = 64 rows x 4 scale words (16B/row, 0 warp divergence!)
+    const uint32_t sr = tid >> 2;  // 0..63
+    const uint32_t sc = tid & 3u;  // 0..3
+    const bool vs = (n0 + sr) < n_out;
+    const uint8_t* ws_p = w_scales + (size_t)(vs ? (n0 + sr) : 0u) * k_sc;
 
     float acc[2][2][4];
 #pragma unroll
@@ -1588,28 +1600,35 @@ extern "C" __global__ void __launch_bounds__(256, 3) k_gl_nvfp4_gemm_m64n64(
     }
 
     auto issue_a = [&](uint32_t stg, uint32_t it) {
-        const uint32_t k_byte = (it << 6) + (ld_c << 4);
+        const uint32_t k_byte = (it << 7) + (c8 << 4);
         gl_cp_async_ca_16(
-            gl_smem_u32addr(&sm_a[stg][ld_r][ld_sw]),
-            x_data + (size_t)(pred_a ? ld_r : 0u) * k_half + k_byte,
-            pred_a
+            gl_smem_u32addr(&sm_a[stg][br0][sw_b]),
+            x_data + (size_t)(pred_a0 ? br0 : 0u) * k_half + k_byte,
+            pred_a0
+        );
+        gl_cp_async_ca_16(
+            gl_smem_u32addr(&sm_a[stg][br1][sw_b]),
+            x_data + (size_t)(pred_a1 ? br1 : 0u) * k_half + k_byte,
+            pred_a1
         );
         gl_cp_async_commit();
-        if (tid < 128u) {
-            const uint32_t k_s = (it << 3) + (sh << 2);
-            sm_sa[stg][sr][sh] = (sr < m_cnt)
-                ? gl_clean_ue4m3(gl_ld_u32_coh(x_scales + (size_t)sr * k_sc + k_s))
-                : 0u;
-        }
+        const uint32_t k_s = (it << 4) + (sc << 2);
+        sm_sa[stg][sr][sc] = (sr < m_cnt)
+            ? gl_clean_ue4m3(gl_ld_u32_coh(x_scales + (size_t)sr * k_sc + k_s))
+            : 0u;
     };
 
     {
         const uint4 z = make_uint4(0u, 0u, 0u, 0u);
-        const uint4 w0 = pred_b ? gl_ld_v4_evict(w_v4 + (it_start << 2) + ld_c, evict_pol) : z;
-        const uint32_t s0 = pred_sb ? gl_clean_ue4m3(gl_ld_u32_evict(ws_p + (it_start << 3) + (sh << 2), evict_pol)) : 0u;
+        const uint32_t v4_off = (it_start << 3) + c8;
+        const uint32_t sc_off = (it_start << 4) + (sc << 2);
+        const uint4 w0 = vn0 ? gl_ld_v4_evict(w_v4_0 + v4_off, evict_pol) : z;
+        const uint4 w1 = vn1 ? gl_ld_v4_evict(w_v4_1 + v4_off, evict_pol) : z;
+        const uint32_t s0 = vs ? gl_clean_ue4m3(gl_ld_u32_evict(ws_p + sc_off, evict_pol)) : 0u;
         issue_a(0u, it_start);
-        *reinterpret_cast<uint4*>(&sm_b[0][ld_r][ld_sw]) = w0;
-        if (tid < 128u) sm_sb[0][sr][sh] = s0;
+        *reinterpret_cast<uint4*>(&sm_b[0][br0][sw_b]) = w0;
+        *reinterpret_cast<uint4*>(&sm_b[0][br1][sw_b]) = w1;
+        sm_sb[0][sr][sc] = s0;
         gl_cp_async_wait_group<0>();
         __syncthreads();
     }
@@ -1619,25 +1638,28 @@ extern "C" __global__ void __launch_bounds__(256, 3) k_gl_nvfp4_gemm_m64n64(
         const uint32_t cur = step & 1u;
         const uint32_t nxt = cur ^ 1u;
         const bool has_next = (step + 1u) < n_steps;
-        uint4 w0 = make_uint4(0u, 0u, 0u, 0u);
+        uint4 w0 = make_uint4(0u, 0u, 0u, 0u), w1 = w0;
         uint32_t s0 = 0u;
         if (has_next) {
             const uint32_t it_n = it_start + step + 1u;
+            const uint32_t v4_off = (it_n << 3) + c8;
+            const uint32_t sc_off = (it_n << 4) + (sc << 2);
             issue_a(nxt, it_n);
-            if (pred_b) w0 = gl_ld_v4_evict(w_v4 + (it_n << 2) + ld_c, evict_pol);
-            if (pred_sb) s0 = gl_clean_ue4m3(gl_ld_u32_evict(ws_p + (it_n << 3) + (sh << 2), evict_pol));
+            if (vn0) w0 = gl_ld_v4_evict(w_v4_0 + v4_off, evict_pol);
+            if (vn1) w1 = gl_ld_v4_evict(w_v4_1 + v4_off, evict_pol);
+            if (vs) s0 = gl_clean_ue4m3(gl_ld_u32_evict(ws_p + sc_off, evict_pol));
         }
 
 #pragma unroll
-        for (uint32_t kh = 0u; kh < 2u; ++kh) {
-            const uint32_t sfa_m0 = ((t4 & 1u) == 0u) ? sm_sa[cur][ar00][kh] : sm_sa[cur][ar01][kh];
-            const uint32_t sfa_m1 = ((t4 & 1u) == 0u) ? sm_sa[cur][ar10][kh] : sm_sa[cur][ar11][kh];
-            const uint32_t ac = ((kh * 2u + a_c16_hi) ^ a_sw) << 4;
-            const uint32_t bc = ((kh * 2u + b_c16_hi) ^ b_sw) << 4;
+        for (uint32_t kk = 0u; kk < 4u; ++kk) {
+            const uint32_t sfa_m0 = ((t4 & 1u) == 0u) ? sm_sa[cur][ar00][kk] : sm_sa[cur][ar01][kk];
+            const uint32_t sfa_m1 = ((t4 & 1u) == 0u) ? sm_sa[cur][ar10][kk] : sm_sa[cur][ar11][kk];
+            const uint32_t ac = ((kk * 2u + a_c16_hi) ^ a_sw) << 4;
+            const uint32_t bc = ((kk * 2u + b_c16_hi) ^ b_sw) << 4;
             uint32_t b0, b1, b2, b3;
             gl_ldmatrix_x4(b0, b1, b2, b3, gl_smem_u32addr(&sm_b[cur][b_row_base][bc]));
-            const uint32_t sfb0 = sm_sb[cur][wn + group][kh];
-            const uint32_t sfb1 = sm_sb[cur][wn + 8u + group][kh];
+            const uint32_t sfb0 = sm_sb[cur][wn + group][kk];
+            const uint32_t sfb1 = sm_sb[cur][wn + 8u + group][kk];
 
             uint32_t a00, a01, a02, a03;
             gl_ldmatrix_x4(a00, a01, a02, a03, gl_smem_u32addr(&sm_a[cur][a_row0][ac]));
@@ -1650,8 +1672,9 @@ extern "C" __global__ void __launch_bounds__(256, 3) k_gl_nvfp4_gemm_m64n64(
         }
 
         if (has_next) {
-            *reinterpret_cast<uint4*>(&sm_b[nxt][ld_r][ld_sw]) = w0;
-            if (tid < 128u) sm_sb[nxt][sr][sh] = s0;
+            *reinterpret_cast<uint4*>(&sm_b[nxt][br0][sw_b]) = w0;
+            *reinterpret_cast<uint4*>(&sm_b[nxt][br1][sw_b]) = w1;
+            sm_sb[nxt][sr][sc] = s0;
             gl_cp_async_wait_group<0>();
             __syncthreads();
         }
@@ -1681,13 +1704,13 @@ extern "C" __global__ void __launch_bounds__(256, 3) k_gl_nvfp4_gemm_m64n64(
 }
 
 // ===========================================================================
-// [56] k_gl_nvfp4_gemm_m64n32: Single-pass BM=64 x BN=32 x BK=128 NVFP4 GEMM
+// [56] k_gl_nvfp4_gemm_m64n32: Single-pass BM=64 x BN=32 x BK=256 NVFP4 GEMM
 //      with L2 streaming evict_first weights for w_qkvg (272 CTAs on 170 SMs,
-//      1.60 waves, 0 idle SMs, 1x GDDR7 weight read across all 64 rows!).
-//      13.5 KiB smem, 128 threads (4 warps = 2M x 2N) -> 4 CTAs/SM.
+//      128B full cache-line coalesced, 2x uint4/thread, 2x fewer barriers).
+//      27 KiB smem, 128 threads (4 warps = 2M x 2N) -> 3 CTAs/SM.
 //      grid=(ceil(n_out/32), split_k, 1), block=128.
 // ===========================================================================
-extern "C" __global__ void __launch_bounds__(128, 4) k_gl_nvfp4_gemm_m64n32(
+extern "C" __global__ void __launch_bounds__(128, 3) k_gl_nvfp4_gemm_m64n32(
     float* __restrict__ out_f32,
     const uint8_t* __restrict__ x_data,
     const uint8_t* __restrict__ x_scales,
@@ -1709,18 +1732,19 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_gl_nvfp4_gemm_m64n32(
     const uint32_t m_cnt = (B < 64u) ? B : 64u;
     const uint32_t k_half = k_in >> 1;
     const uint32_t k_sc = k_in >> 4;
-    const uint32_t n_iters = k_in >> 7;
+    const uint32_t n_iters = k_in >> 8; // BK=256 (128B/row exact!)
+    if (n_iters == 0u) return;
     const uint32_t sk_cnt = gridDim.y;
     const uint32_t sk_id = blockIdx.y;
     const uint32_t it_start = (sk_id * n_iters) / sk_cnt;
     const uint32_t it_end = ((sk_id + 1u) * n_iters) / sk_cnt;
     if (it_start >= it_end) return;
 
-    // 13,824 B smem -> 4 CTAs/SM on sm_120a
-    __shared__ __align__(16) uint8_t sm_a[2][64][64];  // 8,192 B
-    __shared__ __align__(16) uint8_t sm_b[2][32][64];  // 4,096 B
-    __shared__ uint32_t sm_sa[2][64][2];               // 1,024 B
-    __shared__ uint32_t sm_sb[2][32][2];               //   512 B
+    // 27,648 B smem -> 3 CTAs/SM on sm_120a (100 KiB SMEM/SM)
+    __shared__ __align__(16) uint8_t sm_a[2][64][128]; // 16,384 B
+    __shared__ __align__(16) uint8_t sm_b[2][32][128]; //  8,192 B
+    __shared__ uint32_t sm_sa[2][64][4];               //  2,048 B
+    __shared__ uint32_t sm_sb[2][32][4];               //  1,024 B
 
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
@@ -1732,28 +1756,39 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_gl_nvfp4_gemm_m64n32(
 
     const uint32_t a_row0 = wm + ((lane & 8u) ? 8u : 0u) + (lane & 7u);
     const uint32_t a_c16_hi = (lane & 16u) ? 1u : 0u;
-    const uint32_t a_sw = (a_row0 >> 1) & 3u;
+    const uint32_t a_sw = a_row0 & 7u;
     const uint32_t b_row_base = wn + ((lane & 16u) ? 8u : 0u) + (lane & 7u);
     const uint32_t b_c16_hi = (lane & 8u) ? 1u : 0u;
-    const uint32_t b_sw = (b_row_base >> 1) & 3u;
+    const uint32_t b_sw = b_row_base & 7u;
     const uint32_t ar00 = wm + group;
     const uint32_t ar01 = ar00 + 8u;
     const uint32_t ar10 = ar00 + 16u;
     const uint32_t ar11 = ar00 + 24u;
 
-    const uint32_t ld_r = tid >> 2;  // 0..31
-    const uint32_t ld_c = tid & 3u;  // 0..3
-    const uint32_t ld_sw = (ld_c ^ ((ld_r >> 1) & 3u)) << 4;
-    const bool pred_a0 = (ld_r < m_cnt);
-    const bool pred_a1 = ((ld_r + 32u) < m_cnt);
-    const uint32_t gn_b = n0 + ld_r;
-    const bool pred_b = (gn_b < n_out);
-    const uint4* w_v4 = reinterpret_cast<const uint4*>(w_data + (size_t)(pred_b ? gn_b : 0u) * k_half);
+    // 128 threads = 16 groups of 8 lanes (8 x 16B = 128B full cache-line coalesced!)
+    const uint32_t g8 = tid >> 3;  // 0..15
+    const uint32_t c8 = tid & 7u;  // 0..7
+    const uint32_t sw_b = (c8 ^ (g8 & 7u)) << 4;
+    const uint32_t br0 = g8;
+    const uint32_t br1 = g8 + 16u;
+    const uint32_t br2 = g8 + 32u;
+    const uint32_t br3 = g8 + 48u;
+    const bool pred_a0 = (br0 < m_cnt);
+    const bool pred_a1 = (br1 < m_cnt);
+    const bool pred_a2 = (br2 < m_cnt);
+    const bool pred_a3 = (br3 < m_cnt);
+    const uint32_t gn0 = n0 + br0;
+    const uint32_t gn1 = n0 + br1;
+    const bool vn0 = (gn0 < n_out);
+    const bool vn1 = (gn1 < n_out);
+    const uint4* w_v4_0 = reinterpret_cast<const uint4*>(w_data + (size_t)(vn0 ? gn0 : 0u) * k_half);
+    const uint4* w_v4_1 = reinterpret_cast<const uint4*>(w_data + (size_t)(vn1 ? gn1 : 0u) * k_half);
 
-    const uint32_t sr = tid >> 1;    // 0..63
-    const uint32_t sh = tid & 1u;    // 0..1
-    const bool pred_sb = (tid < 64u) && ((n0 + sr) < n_out);
-    const uint8_t* ws_p = w_scales + (size_t)(pred_sb ? (n0 + sr) : 0u) * k_sc;
+    // 128 threads = 32 rows x 4 scale words (16B/row, 0 warp divergence!)
+    const uint32_t sr = tid >> 2;  // 0..31
+    const uint32_t sc = tid & 3u;  // 0..3
+    const bool vs = (n0 + sr) < n_out;
+    const uint8_t* ws_p = w_scales + (size_t)(vs ? (n0 + sr) : 0u) * k_sc;
 
     float acc[2][2][4];
 #pragma unroll
@@ -1766,31 +1801,32 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_gl_nvfp4_gemm_m64n32(
     }
 
     auto issue_a = [&](uint32_t stg, uint32_t it) {
-        const uint32_t k_byte = (it << 6) + (ld_c << 4);
-        gl_cp_async_ca_16(
-            gl_smem_u32addr(&sm_a[stg][ld_r][ld_sw]),
-            x_data + (size_t)(pred_a0 ? ld_r : 0u) * k_half + k_byte,
-            pred_a0
-        );
-        gl_cp_async_ca_16(
-            gl_smem_u32addr(&sm_a[stg][ld_r + 32u][ld_sw]),
-            x_data + (size_t)(pred_a1 ? (ld_r + 32u) : 0u) * k_half + k_byte,
-            pred_a1
-        );
+        const uint32_t k_byte = (it << 7) + (c8 << 4);
+        gl_cp_async_ca_16(gl_smem_u32addr(&sm_a[stg][br0][sw_b]), x_data + (size_t)(pred_a0 ? br0 : 0u) * k_half + k_byte, pred_a0);
+        gl_cp_async_ca_16(gl_smem_u32addr(&sm_a[stg][br1][sw_b]), x_data + (size_t)(pred_a1 ? br1 : 0u) * k_half + k_byte, pred_a1);
+        gl_cp_async_ca_16(gl_smem_u32addr(&sm_a[stg][br2][sw_b]), x_data + (size_t)(pred_a2 ? br2 : 0u) * k_half + k_byte, pred_a2);
+        gl_cp_async_ca_16(gl_smem_u32addr(&sm_a[stg][br3][sw_b]), x_data + (size_t)(pred_a3 ? br3 : 0u) * k_half + k_byte, pred_a3);
         gl_cp_async_commit();
-        const uint32_t k_s = (it << 3) + (sh << 2);
-        sm_sa[stg][sr][sh] = (sr < m_cnt)
+        const uint32_t k_s = (it << 4) + (sc << 2);
+        sm_sa[stg][sr][sc] = (sr < m_cnt)
             ? gl_clean_ue4m3(gl_ld_u32_coh(x_scales + (size_t)sr * k_sc + k_s))
+            : 0u;
+        sm_sa[stg][sr + 32u][sc] = ((sr + 32u) < m_cnt)
+            ? gl_clean_ue4m3(gl_ld_u32_coh(x_scales + (size_t)(sr + 32u) * k_sc + k_s))
             : 0u;
     };
 
     {
         const uint4 z = make_uint4(0u, 0u, 0u, 0u);
-        const uint4 w0 = pred_b ? gl_ld_v4_evict(w_v4 + (it_start << 2) + ld_c, evict_pol) : z;
-        const uint32_t s0 = pred_sb ? gl_clean_ue4m3(gl_ld_u32_evict(ws_p + (it_start << 3) + (sh << 2), evict_pol)) : 0u;
+        const uint32_t v4_off = (it_start << 3) + c8;
+        const uint32_t sc_off = (it_start << 4) + (sc << 2);
+        const uint4 w0 = vn0 ? gl_ld_v4_evict(w_v4_0 + v4_off, evict_pol) : z;
+        const uint4 w1 = vn1 ? gl_ld_v4_evict(w_v4_1 + v4_off, evict_pol) : z;
+        const uint32_t s0 = vs ? gl_clean_ue4m3(gl_ld_u32_evict(ws_p + sc_off, evict_pol)) : 0u;
         issue_a(0u, it_start);
-        *reinterpret_cast<uint4*>(&sm_b[0][ld_r][ld_sw]) = w0;
-        if (tid < 64u) sm_sb[0][sr][sh] = s0;
+        *reinterpret_cast<uint4*>(&sm_b[0][br0][sw_b]) = w0;
+        *reinterpret_cast<uint4*>(&sm_b[0][br1][sw_b]) = w1;
+        sm_sb[0][sr][sc] = s0;
         gl_cp_async_wait_group<0>();
         __syncthreads();
     }
@@ -1800,25 +1836,28 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_gl_nvfp4_gemm_m64n32(
         const uint32_t cur = step & 1u;
         const uint32_t nxt = cur ^ 1u;
         const bool has_next = (step + 1u) < n_steps;
-        uint4 w0 = make_uint4(0u, 0u, 0u, 0u);
+        uint4 w0 = make_uint4(0u, 0u, 0u, 0u), w1 = w0;
         uint32_t s0 = 0u;
         if (has_next) {
             const uint32_t it_n = it_start + step + 1u;
+            const uint32_t v4_off = (it_n << 3) + c8;
+            const uint32_t sc_off = (it_n << 4) + (sc << 2);
             issue_a(nxt, it_n);
-            if (pred_b) w0 = gl_ld_v4_evict(w_v4 + (it_n << 2) + ld_c, evict_pol);
-            if (pred_sb) s0 = gl_clean_ue4m3(gl_ld_u32_evict(ws_p + (it_n << 3) + (sh << 2), evict_pol));
+            if (vn0) w0 = gl_ld_v4_evict(w_v4_0 + v4_off, evict_pol);
+            if (vn1) w1 = gl_ld_v4_evict(w_v4_1 + v4_off, evict_pol);
+            if (vs) s0 = gl_clean_ue4m3(gl_ld_u32_evict(ws_p + sc_off, evict_pol));
         }
 
 #pragma unroll
-        for (uint32_t kh = 0u; kh < 2u; ++kh) {
-            const uint32_t sfa_m0 = ((t4 & 1u) == 0u) ? sm_sa[cur][ar00][kh] : sm_sa[cur][ar01][kh];
-            const uint32_t sfa_m1 = ((t4 & 1u) == 0u) ? sm_sa[cur][ar10][kh] : sm_sa[cur][ar11][kh];
-            const uint32_t ac = ((kh * 2u + a_c16_hi) ^ a_sw) << 4;
-            const uint32_t bc = ((kh * 2u + b_c16_hi) ^ b_sw) << 4;
+        for (uint32_t kk = 0u; kk < 4u; ++kk) {
+            const uint32_t sfa_m0 = ((t4 & 1u) == 0u) ? sm_sa[cur][ar00][kk] : sm_sa[cur][ar01][kk];
+            const uint32_t sfa_m1 = ((t4 & 1u) == 0u) ? sm_sa[cur][ar10][kk] : sm_sa[cur][ar11][kk];
+            const uint32_t ac = ((kk * 2u + a_c16_hi) ^ a_sw) << 4;
+            const uint32_t bc = ((kk * 2u + b_c16_hi) ^ b_sw) << 4;
             uint32_t b0, b1, b2, b3;
             gl_ldmatrix_x4(b0, b1, b2, b3, gl_smem_u32addr(&sm_b[cur][b_row_base][bc]));
-            const uint32_t sfb0 = sm_sb[cur][wn + group][kh];
-            const uint32_t sfb1 = sm_sb[cur][wn + 8u + group][kh];
+            const uint32_t sfb0 = sm_sb[cur][wn + group][kk];
+            const uint32_t sfb1 = sm_sb[cur][wn + 8u + group][kk];
 
             uint32_t a00, a01, a02, a03;
             gl_ldmatrix_x4(a00, a01, a02, a03, gl_smem_u32addr(&sm_a[cur][a_row0][ac]));
@@ -1831,8 +1870,9 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_gl_nvfp4_gemm_m64n32(
         }
 
         if (has_next) {
-            *reinterpret_cast<uint4*>(&sm_b[nxt][ld_r][ld_sw]) = w0;
-            if (tid < 64u) sm_sb[nxt][sr][sh] = s0;
+            *reinterpret_cast<uint4*>(&sm_b[nxt][br0][sw_b]) = w0;
+            *reinterpret_cast<uint4*>(&sm_b[nxt][br1][sw_b]) = w1;
+            sm_sb[nxt][sr][sc] = s0;
             gl_cp_async_wait_group<0>();
             __syncthreads();
         }
@@ -1960,11 +2000,19 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_gl_nvfp4_w4a16_gemm_b16(
     gl_pdl_wait();
     const uint32_t B = gl_ld_u32_coh(batch_ptr);
     const uint32_t m0 = blockIdx.x * 64u;
-    const uint32_t m_off = blockIdx.z * 16u;
-    if (B == 0u || m0 >= n_out || m_off >= B) return;
-    const uint32_t m_cnt = ((B - m_off) < 16u) ? (B - m_off) : 16u;
+    const uint32_t m_off_z = blockIdx.z * 16u;
+    if (B == 0u || m0 >= n_out || m_off_z >= B) return;
+    const uint32_t total_m = (gridDim.z > 1u)
+        ? (((B - m_off_z) < 16u) ? (B - m_off_z) : 16u)
+        : ((B < 64u) ? B : 64u);
+    const uint32_t n_mb = (total_m + 15u) >> 4; // 1..4 blocks of 16 rows (reads w_data ONCE!)
     const uint32_t n_blk512 = k_in >> 9;
     if (n_blk512 == 0u) return;
+    const uint32_t sk = gridDim.y;
+    const uint32_t sk_id = blockIdx.y;
+    const uint32_t b_lo = (n_blk512 * sk_id) / sk;
+    const uint32_t b_hi = (n_blk512 * (sk_id + 1u)) / sk;
+    if (b_lo >= b_hi) return;
 
     __shared__ __align__(16) union {
         __half2 x[16][260];       // 16,640 B (stride 260 half2 = 0 bank conflicts)
@@ -2009,24 +2057,27 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_gl_nvfp4_w4a16_gemm_b16(
     const uint8_t* ws_p0 = w_scales + (size_t)(vs0 ? (m0 + sr) : 0u) * k_sc;
     const uint8_t* ws_p1 = w_scales + (size_t)(vs1 ? (m0 + sr + 32u) : 0u) * k_sc;
 
-    float c00 = 0.0f, c01 = 0.0f, c02 = 0.0f, c03 = 0.0f;
-    float c10 = 0.0f, c11 = 0.0f, c12 = 0.0f, c13 = 0.0f;
+    float c_acc[4][8];
+#pragma unroll
+    for (int mb = 0; mb < 4; ++mb) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) c_acc[mb][e] = 0.0f;
+    }
 
     constexpr float kInvX = 0.25f;
-    const uint32_t x_rows = (m_cnt > 8u) ? 16u : 8u;
     const uint32_t w_r0 = wg * 16u + group;
     const uint32_t w_r1 = w_r0 + 8u;
 
     const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
-    uint4 w0_cur = vg0 ? gl_ld_v4_evict(w_v4_0 + c16, pol) : z4;
-    uint4 w1_cur = vg1 ? gl_ld_v4_evict(w_v4_1 + c16, pol) : z4;
-    uint4 w2_cur = vg2 ? gl_ld_v4_evict(w_v4_2 + c16, pol) : z4;
-    uint4 w3_cur = vg3 ? gl_ld_v4_evict(w_v4_3 + c16, pol) : z4;
-    uint32_t s0_cur = vs0 ? gl_ld_u32_evict(ws_p0 + (sc << 2), pol) : 0u;
-    uint32_t s1_cur = vs1 ? gl_ld_u32_evict(ws_p1 + (sc << 2), pol) : 0u;
+    uint4 w0_cur = vg0 ? gl_ld_v4_evict(w_v4_0 + (b_lo << 4) + c16, pol) : z4;
+    uint4 w1_cur = vg1 ? gl_ld_v4_evict(w_v4_1 + (b_lo << 4) + c16, pol) : z4;
+    uint4 w2_cur = vg2 ? gl_ld_v4_evict(w_v4_2 + (b_lo << 4) + c16, pol) : z4;
+    uint4 w3_cur = vg3 ? gl_ld_v4_evict(w_v4_3 + (b_lo << 4) + c16, pol) : z4;
+    uint32_t s0_cur = vs0 ? gl_ld_u32_evict(ws_p0 + (b_lo << 5) + (sc << 2), pol) : 0u;
+    uint32_t s1_cur = vs1 ? gl_ld_u32_evict(ws_p1 + (b_lo << 5) + (sc << 2), pol) : 0u;
 
-    for (uint32_t b512 = 0u; b512 < n_blk512; ++b512) {
-        const bool has_next = (b512 + 1u) < n_blk512;
+    for (uint32_t b512 = b_lo; b512 < b_hi; ++b512) {
+        const bool has_next = (b512 + 1u) < b_hi;
         const uint32_t k0 = b512 << 9;
 
         *reinterpret_cast<uint4*>(&s_W[g16][c16 << 4]) = w0_cur;
@@ -2036,125 +2087,146 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_gl_nvfp4_w4a16_gemm_b16(
         *reinterpret_cast<uint32_t*>(&s_WS[sr][sc << 2]) = s0_cur;
         *reinterpret_cast<uint32_t*>(&s_WS[sr + 32u][sc << 2]) = s1_cur;
 
-        // 256 threads = 16 rows x 16 lanes -> each lane loads 32 floats (8 float4s) for row g16!
-        if (g16 < x_rows) {
-            __half2* dst = &u_x.x[g16][c16 * 16u];
-            if (g16 < m_cnt) {
-                const float* xp = x_f32 + (size_t)(m_off + g16) * k_in + k0 + c16 * 32u;
-#pragma unroll
-                for (uint32_t q = 0u; q < 8u; ++q) {
-                    const float4 f = *reinterpret_cast<const float4*>(xp + q * 4u);
-                    dst[q * 2u + 0u] = __floats2half2_rn(f.x * kInvX, f.y * kInvX);
-                    dst[q * 2u + 1u] = __floats2half2_rn(f.z * kInvX, f.w * kInvX);
-                }
-            } else {
-                const __half2 z = __float2half2_rn(0.0f);
-#pragma unroll
-                for (uint32_t q = 0u; q < 16u; ++q) dst[q] = z;
-            }
-        }
-        __syncthreads();
-
         uint4 w0_nxt = z4, w1_nxt = z4, w2_nxt = z4, w3_nxt = z4;
         uint32_t s0_nxt = 0u, s1_nxt = 0u;
-        if (has_next) {
-            const uint32_t it_n = b512 + 1u;
-            const uint32_t v4_off = (it_n << 4) + c16;
-            const uint32_t sc_off = (it_n << 5) + (sc << 2);
-            if (vg0) w0_nxt = gl_ld_v4_evict(w_v4_0 + v4_off, pol);
-            if (vg1) w1_nxt = gl_ld_v4_evict(w_v4_1 + v4_off, pol);
-            if (vg2) w2_nxt = gl_ld_v4_evict(w_v4_2 + v4_off, pol);
-            if (vg3) w3_nxt = gl_ld_v4_evict(w_v4_3 + v4_off, pol);
-            if (vs0) s0_nxt = gl_ld_u32_evict(ws_p0 + sc_off, pol);
-            if (vs1) s1_nxt = gl_ld_u32_evict(ws_p1 + sc_off, pol);
-        }
 
+        for (uint32_t mb = 0u; mb < n_mb; ++mb) {
+            const uint32_t m_off = m_off_z + mb * 16u;
+            const uint32_t rem = total_m - mb * 16u;
+            const uint32_t m_cnt = (rem < 16u) ? rem : 16u;
+            const uint32_t x_rows = (m_cnt > 8u) ? 16u : 8u;
+            if (g16 < x_rows) {
+                __half2* dst = &u_x.x[g16][c16 * 16u];
+                if (g16 < m_cnt) {
+                    const float* xp = x_f32 + (size_t)(m_off + g16) * k_in + k0 + c16 * 32u;
 #pragma unroll
-        for (uint32_t jj = 0u; jj < 8u; ++jj) {
-            const uint32_t b_off = ws * 128u + jj * 16u;
-            const uint32_t sc_off = ws * 16u + jj * 2u;
-            const uint4 w0 = *reinterpret_cast<const uint4*>(&s_W[w_r0][b_off]);
-            const uint4 w1 = *reinterpret_cast<const uint4*>(&s_W[w_r1][b_off]);
-            const uint16_t s0 = *reinterpret_cast<const uint16_t*>(&s_WS[w_r0][sc_off]);
-            const uint16_t s1 = *reinterpret_cast<const uint16_t*>(&s_WS[w_r1][sc_off]);
-
-            const __half2 sh0 = gl_ue4m3x2_h2(s0);
-            const __half2 sh0_lo = __half2half2(__low2half(sh0));
-            const __half2 sh0_hi = __half2half2(__high2half(sh0));
-            const uint32_t u00 = gl_e2m1x2_f16x2(w0.x >> sh_bits);
-            const uint32_t u01 = gl_e2m1x2_f16x2(w0.y >> sh_bits);
-            const uint32_t u02 = gl_e2m1x2_f16x2(w0.z >> sh_bits);
-            const uint32_t u03 = gl_e2m1x2_f16x2(w0.w >> sh_bits);
-            const __half2 h00 = __hmul2(*reinterpret_cast<const __half2*>(&u00), sh0_lo);
-            const __half2 h01 = __hmul2(*reinterpret_cast<const __half2*>(&u01), sh0_lo);
-            const __half2 h02 = __hmul2(*reinterpret_cast<const __half2*>(&u02), sh0_hi);
-            const __half2 h03 = __hmul2(*reinterpret_cast<const __half2*>(&u03), sh0_hi);
-
-            const __half2 sh1 = gl_ue4m3x2_h2(s1);
-            const __half2 sh1_lo = __half2half2(__low2half(sh1));
-            const __half2 sh1_hi = __half2half2(__high2half(sh1));
-            const uint32_t u10 = gl_e2m1x2_f16x2(w1.x >> sh_bits);
-            const uint32_t u11 = gl_e2m1x2_f16x2(w1.y >> sh_bits);
-            const uint32_t u12 = gl_e2m1x2_f16x2(w1.z >> sh_bits);
-            const uint32_t u13 = gl_e2m1x2_f16x2(w1.w >> sh_bits);
-            const __half2 h10 = __hmul2(*reinterpret_cast<const __half2*>(&u10), sh1_lo);
-            const __half2 h11 = __hmul2(*reinterpret_cast<const __half2*>(&u11), sh1_lo);
-            const __half2 h12 = __hmul2(*reinterpret_cast<const __half2*>(&u12), sh1_hi);
-            const __half2 h13 = __hmul2(*reinterpret_cast<const __half2*>(&u13), sh1_hi);
-
-            const uint32_t a0_lo = *reinterpret_cast<const uint32_t*>(&h00);
-            const uint32_t a2_lo = *reinterpret_cast<const uint32_t*>(&h01);
-            const uint32_t a0_hi = *reinterpret_cast<const uint32_t*>(&h02);
-            const uint32_t a2_hi = *reinterpret_cast<const uint32_t*>(&h03);
-            const uint32_t a1_lo = *reinterpret_cast<const uint32_t*>(&h10);
-            const uint32_t a3_lo = *reinterpret_cast<const uint32_t*>(&h11);
-            const uint32_t a1_hi = *reinterpret_cast<const uint32_t*>(&h12);
-            const uint32_t a3_hi = *reinterpret_cast<const uint32_t*>(&h13);
-
-            const uint32_t xo = ws * 128u + jj * 16u + t4;
-            const uint32_t b00 = *reinterpret_cast<const uint32_t*>(&u_x.x[group][xo]);
-            const uint32_t b01 = *reinterpret_cast<const uint32_t*>(&u_x.x[group][xo + 4u]);
-            gl_hmma_m16n8k16_f16(c00, c01, c02, c03, a0_lo, a1_lo, a2_lo, a3_lo, b00, b01);
-            const uint32_t b02 = *reinterpret_cast<const uint32_t*>(&u_x.x[group][xo + 8u]);
-            const uint32_t b03 = *reinterpret_cast<const uint32_t*>(&u_x.x[group][xo + 12u]);
-            gl_hmma_m16n8k16_f16(c00, c01, c02, c03, a0_hi, a1_hi, a2_hi, a3_hi, b02, b03);
-            if (m_cnt > 8u) {
-                const uint32_t b10 = *reinterpret_cast<const uint32_t*>(&u_x.x[group + 8u][xo]);
-                const uint32_t b11 = *reinterpret_cast<const uint32_t*>(&u_x.x[group + 8u][xo + 4u]);
-                gl_hmma_m16n8k16_f16(c10, c11, c12, c13, a0_lo, a1_lo, a2_lo, a3_lo, b10, b11);
-                const uint32_t b12 = *reinterpret_cast<const uint32_t*>(&u_x.x[group + 8u][xo + 8u]);
-                const uint32_t b13 = *reinterpret_cast<const uint32_t*>(&u_x.x[group + 8u][xo + 12u]);
-                gl_hmma_m16n8k16_f16(c10, c11, c12, c13, a0_hi, a1_hi, a2_hi, a3_hi, b12, b13);
+                    for (uint32_t q = 0u; q < 8u; ++q) {
+                        const float4 f = *reinterpret_cast<const float4*>(xp + q * 4u);
+                        dst[q * 2u + 0u] = __floats2half2_rn(f.x * kInvX, f.y * kInvX);
+                        dst[q * 2u + 1u] = __floats2half2_rn(f.z * kInvX, f.w * kInvX);
+                    }
+                } else {
+                    const __half2 z = __float2half2_rn(0.0f);
+#pragma unroll
+                    for (uint32_t q = 0u; q < 16u; ++q) dst[q] = z;
+                }
             }
+            __syncthreads();
+
+            if (mb == 0u && has_next) {
+                const uint32_t it_n = b512 + 1u;
+                const uint32_t v4_off = (it_n << 4) + c16;
+                const uint32_t sc_off = (it_n << 5) + (sc << 2);
+                if (vg0) w0_nxt = gl_ld_v4_evict(w_v4_0 + v4_off, pol);
+                if (vg1) w1_nxt = gl_ld_v4_evict(w_v4_1 + v4_off, pol);
+                if (vg2) w2_nxt = gl_ld_v4_evict(w_v4_2 + v4_off, pol);
+                if (vg3) w3_nxt = gl_ld_v4_evict(w_v4_3 + v4_off, pol);
+                if (vs0) s0_nxt = gl_ld_u32_evict(ws_p0 + sc_off, pol);
+                if (vs1) s1_nxt = gl_ld_u32_evict(ws_p1 + sc_off, pol);
+            }
+
+            float c00 = c_acc[mb][0], c01 = c_acc[mb][1], c02 = c_acc[mb][2], c03 = c_acc[mb][3];
+            float c10 = c_acc[mb][4], c11 = c_acc[mb][5], c12 = c_acc[mb][6], c13 = c_acc[mb][7];
+#pragma unroll
+            for (uint32_t jj = 0u; jj < 8u; ++jj) {
+                const uint32_t b_off = ws * 128u + jj * 16u;
+                const uint32_t sc_off = ws * 16u + jj * 2u;
+                const uint4 w0 = *reinterpret_cast<const uint4*>(&s_W[w_r0][b_off]);
+                const uint4 w1 = *reinterpret_cast<const uint4*>(&s_W[w_r1][b_off]);
+                const uint16_t s0 = *reinterpret_cast<const uint16_t*>(&s_WS[w_r0][sc_off]);
+                const uint16_t s1 = *reinterpret_cast<const uint16_t*>(&s_WS[w_r1][sc_off]);
+
+                const __half2 sh0 = gl_ue4m3x2_h2(s0);
+                const __half2 sh0_lo = __half2half2(__low2half(sh0));
+                const __half2 sh0_hi = __half2half2(__high2half(sh0));
+                const uint32_t u00 = gl_e2m1x2_f16x2(w0.x >> sh_bits);
+                const uint32_t u01 = gl_e2m1x2_f16x2(w0.y >> sh_bits);
+                const uint32_t u02 = gl_e2m1x2_f16x2(w0.z >> sh_bits);
+                const uint32_t u03 = gl_e2m1x2_f16x2(w0.w >> sh_bits);
+                const __half2 h00 = __hmul2(*reinterpret_cast<const __half2*>(&u00), sh0_lo);
+                const __half2 h01 = __hmul2(*reinterpret_cast<const __half2*>(&u01), sh0_lo);
+                const __half2 h02 = __hmul2(*reinterpret_cast<const __half2*>(&u02), sh0_hi);
+                const __half2 h03 = __hmul2(*reinterpret_cast<const __half2*>(&u03), sh0_hi);
+
+                const __half2 sh1 = gl_ue4m3x2_h2(s1);
+                const __half2 sh1_lo = __half2half2(__low2half(sh1));
+                const __half2 sh1_hi = __half2half2(__high2half(sh1));
+                const uint32_t u10 = gl_e2m1x2_f16x2(w1.x >> sh_bits);
+                const uint32_t u11 = gl_e2m1x2_f16x2(w1.y >> sh_bits);
+                const uint32_t u12 = gl_e2m1x2_f16x2(w1.z >> sh_bits);
+                const uint32_t u13 = gl_e2m1x2_f16x2(w1.w >> sh_bits);
+                const __half2 h10 = __hmul2(*reinterpret_cast<const __half2*>(&u10), sh1_lo);
+                const __half2 h11 = __hmul2(*reinterpret_cast<const __half2*>(&u11), sh1_lo);
+                const __half2 h12 = __hmul2(*reinterpret_cast<const __half2*>(&u12), sh1_hi);
+                const __half2 h13 = __hmul2(*reinterpret_cast<const __half2*>(&u13), sh1_hi);
+
+                const uint32_t a0_lo = *reinterpret_cast<const uint32_t*>(&h00);
+                const uint32_t a2_lo = *reinterpret_cast<const uint32_t*>(&h01);
+                const uint32_t a0_hi = *reinterpret_cast<const uint32_t*>(&h02);
+                const uint32_t a2_hi = *reinterpret_cast<const uint32_t*>(&h03);
+                const uint32_t a1_lo = *reinterpret_cast<const uint32_t*>(&h10);
+                const uint32_t a3_lo = *reinterpret_cast<const uint32_t*>(&h11);
+                const uint32_t a1_hi = *reinterpret_cast<const uint32_t*>(&h12);
+                const uint32_t a3_hi = *reinterpret_cast<const uint32_t*>(&h13);
+
+                const uint32_t xo = ws * 128u + jj * 16u + t4;
+                const uint32_t b00 = *reinterpret_cast<const uint32_t*>(&u_x.x[group][xo]);
+                const uint32_t b01 = *reinterpret_cast<const uint32_t*>(&u_x.x[group][xo + 4u]);
+                gl_hmma_m16n8k16_f16(c00, c01, c02, c03, a0_lo, a1_lo, a2_lo, a3_lo, b00, b01);
+                const uint32_t b02 = *reinterpret_cast<const uint32_t*>(&u_x.x[group][xo + 8u]);
+                const uint32_t b03 = *reinterpret_cast<const uint32_t*>(&u_x.x[group][xo + 12u]);
+                gl_hmma_m16n8k16_f16(c00, c01, c02, c03, a0_hi, a1_hi, a2_hi, a3_hi, b02, b03);
+                if (m_cnt > 8u) {
+                    const uint32_t b10 = *reinterpret_cast<const uint32_t*>(&u_x.x[group + 8u][xo]);
+                    const uint32_t b11 = *reinterpret_cast<const uint32_t*>(&u_x.x[group + 8u][xo + 4u]);
+                    gl_hmma_m16n8k16_f16(c10, c11, c12, c13, a0_lo, a1_lo, a2_lo, a3_lo, b10, b11);
+                    const uint32_t b12 = *reinterpret_cast<const uint32_t*>(&u_x.x[group + 8u][xo + 8u]);
+                    const uint32_t b13 = *reinterpret_cast<const uint32_t*>(&u_x.x[group + 8u][xo + 12u]);
+                    gl_hmma_m16n8k16_f16(c10, c11, c12, c13, a0_hi, a1_hi, a2_hi, a3_hi, b12, b13);
+                }
+            }
+            c_acc[mb][0] = c00; c_acc[mb][1] = c01; c_acc[mb][2] = c02; c_acc[mb][3] = c03;
+            c_acc[mb][4] = c10; c_acc[mb][5] = c11; c_acc[mb][6] = c12; c_acc[mb][7] = c13;
+            __syncthreads();
         }
 
         w0_cur = w0_nxt; w1_cur = w1_nxt; w2_cur = w2_nxt; w3_cur = w3_nxt;
         s0_cur = s0_nxt; s1_cur = s1_nxt;
-        __syncthreads();
     }
 
-    u_x.red[wg][ws][group][t4 * 2u + 0u] = c00;
-    u_x.red[wg][ws][group][t4 * 2u + 1u] = c01;
-    u_x.red[wg][ws][group + 8u][t4 * 2u + 0u] = c02;
-    u_x.red[wg][ws][group + 8u][t4 * 2u + 1u] = c03;
-    u_x.red[wg][ws][group][8u + t4 * 2u + 0u] = c10;
-    u_x.red[wg][ws][group][8u + t4 * 2u + 1u] = c11;
-    u_x.red[wg][ws][group + 8u][8u + t4 * 2u + 0u] = c12;
-    u_x.red[wg][ws][group + 8u][8u + t4 * 2u + 1u] = c13;
-    __syncthreads();
-
     const uint32_t stride = (out_stride != 0u) ? out_stride : n_out;
+    const uint32_t b_stride = (gridDim.z > 1u)
+        ? (gridDim.z * 16u)
+        : ((B > 32u) ? 64u : ((B > 16u) ? 32u : 16u));
+    float* out_shard = (sk > 1u) ? (out_f32 + (size_t)sk_id * (size_t)b_stride * stride) : out_f32;
     const float out_sc = 4.0f * w_s2;
-    for (uint32_t idx = tid; idx < 1024u; idx += 256u) {
-        const uint32_t row_all = idx >> 4;
-        const uint32_t col_b = idx & 15u;
-        const uint32_t gr = m0 + row_all;
-        if (gr < n_out && col_b < m_cnt) {
-            const uint32_t rg = row_all >> 4;
-            const uint32_t rl = row_all & 15u;
-            const float sum = u_x.red[rg][0][rl][col_b] + u_x.red[rg][1][rl][col_b];
-            out_f32[(size_t)(m_off + col_b) * stride + gr] = sum * out_sc;
+
+    for (uint32_t mb = 0u; mb < n_mb; ++mb) {
+        const uint32_t m_off = m_off_z + mb * 16u;
+        const uint32_t rem = total_m - mb * 16u;
+        const uint32_t m_cnt = (rem < 16u) ? rem : 16u;
+        u_x.red[wg][ws][group][t4 * 2u + 0u] = c_acc[mb][0];
+        u_x.red[wg][ws][group][t4 * 2u + 1u] = c_acc[mb][1];
+        u_x.red[wg][ws][group + 8u][t4 * 2u + 0u] = c_acc[mb][2];
+        u_x.red[wg][ws][group + 8u][t4 * 2u + 1u] = c_acc[mb][3];
+        u_x.red[wg][ws][group][8u + t4 * 2u + 0u] = c_acc[mb][4];
+        u_x.red[wg][ws][group][8u + t4 * 2u + 1u] = c_acc[mb][5];
+        u_x.red[wg][ws][group + 8u][8u + t4 * 2u + 0u] = c_acc[mb][6];
+        u_x.red[wg][ws][group + 8u][8u + t4 * 2u + 1u] = c_acc[mb][7];
+        __syncthreads();
+
+        for (uint32_t idx = tid; idx < 1024u; idx += 256u) {
+            const uint32_t row_all = idx >> 4;
+            const uint32_t col_b = idx & 15u;
+            const uint32_t gr = m0 + row_all;
+            if (gr < n_out && col_b < m_cnt) {
+                const uint32_t rg = row_all >> 4;
+                const uint32_t rl = row_all & 15u;
+                const float sum = u_x.red[rg][0][rl][col_b] + u_x.red[rg][1][rl][col_b];
+                out_shard[(size_t)(m_off + col_b) * stride + gr] = sum * out_sc;
+            }
         }
+        if (mb + 1u < n_mb) __syncthreads();
     }
 }
 
@@ -3852,7 +3924,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) k_gl_df_init_block(
 //                     + (r > 0 ? (base[0,1,c] + coeff[r,0,1,g]) * x[r-1,c] : 0).
 //      grid=(416, 1, 1), block=256 (1 CTA per channel group of 16 channels; 4 warps compute 4 coeffs x 16 rows).
 // ===========================================================================
-extern "C" __global__ void __launch_bounds__(256, 4) k_gl_df_conv2_proj_pre(
+extern "C" __global__ void __launch_bounds__(256, 3) k_gl_df_conv2_proj_pre(
     float* __restrict__ coeff_part,
     const float* __restrict__ x_in,
     const uint16_t* __restrict__ proj_bf16,
@@ -3867,9 +3939,10 @@ extern "C" __global__ void __launch_bounds__(256, 4) k_gl_df_conv2_proj_pre(
     if (n_blk128 == 0u) return;
     const uint32_t sk = gridDim.y;
     const uint32_t sk_id = blockIdx.y;
-    const uint32_t m0 = blockIdx.z * 16u;
-    const uint32_t total_rows = gridDim.z * 16u;
-    if (m0 >= block_size) return;
+    const uint32_t m0_z = blockIdx.z * 16u;
+    const uint32_t total_rows = (gridDim.z > 1u) ? (gridDim.z * 16u) : block_size;
+    if (m0_z >= block_size) return;
+    const uint32_t n_lb = (gridDim.z > 1u) ? 1u : (((block_size < 64u ? block_size : 64u) + 15u) >> 4);
     const uint32_t it_lo = (n_blk128 * sk_id) / sk;
     const uint32_t it_hi = (n_blk128 * (sk_id + 1u)) / sk;
     if (it_lo >= it_hi) return;
@@ -3897,8 +3970,12 @@ extern "C" __global__ void __launch_bounds__(256, 4) k_gl_df_conv2_proj_pre(
     );
     const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
 
-    float c00 = 0.0f, c01 = 0.0f, c02 = 0.0f, c03 = 0.0f;
-    float c10 = 0.0f, c11 = 0.0f, c12 = 0.0f, c13 = 0.0f;
+    float cc[4][8];
+#pragma unroll
+    for (int lb = 0; lb < 4; ++lb) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) cc[lb][e] = 0.0f;
+    }
 
     uint4 w_cur = vn ? gl_ld_v4_evict(w_v4 + (it_lo << 4) + c16, pol) : z4;
     const uint32_t k_off = warp * 8u + t4;
@@ -3907,60 +3984,71 @@ extern "C" __global__ void __launch_bounds__(256, 4) k_gl_df_conv2_proj_pre(
         const bool has_next = (it + 1u) < it_hi;
         *reinterpret_cast<uint4*>(&sm.buf.w[g16][c16 * 4u]) = w_cur;
 
-        if (m0 + g16 < block_size) {
-            const float* xp = x_in + (size_t)(m0 + g16) * hidden_size + (it << 7) + c16 * 8u;
-            const float4 f0 = *reinterpret_cast<const float4*>(xp);
-            const float4 f1 = *reinterpret_cast<const float4*>(xp + 4u);
-            const uint4 xb = make_uint4(
-                gl_f32x2_to_bf16x2_rn(f0.x, f0.y),
-                gl_f32x2_to_bf16x2_rn(f0.z, f0.w),
-                gl_f32x2_to_bf16x2_rn(f1.x, f1.y),
-                gl_f32x2_to_bf16x2_rn(f1.z, f1.w)
-            );
-            *reinterpret_cast<uint4*>(&sm.buf.x[g16][c16 * 4u]) = xb;
-        } else {
-            *reinterpret_cast<uint4*>(&sm.buf.x[g16][c16 * 4u]) = z4;
-        }
-        __syncthreads();
-
         uint4 w_nxt = z4;
-        if (has_next && vn) {
-            w_nxt = gl_ld_v4_evict(w_v4 + ((it + 1u) << 4) + c16, pol);
+#pragma unroll
+        for (int lb = 0; lb < 4; ++lb) {
+            if ((uint32_t)lb >= n_lb) break;
+            const uint32_t m0 = m0_z + (uint32_t)lb * 16u;
+            if (m0 + g16 < block_size) {
+                const float* xp = x_in + (size_t)(m0 + g16) * hidden_size + (it << 7) + c16 * 8u;
+                const float4 f0 = *reinterpret_cast<const float4*>(xp);
+                const float4 f1 = *reinterpret_cast<const float4*>(xp + 4u);
+                const uint4 xb = make_uint4(
+                    gl_f32x2_to_bf16x2_rn(f0.x, f0.y),
+                    gl_f32x2_to_bf16x2_rn(f0.z, f0.w),
+                    gl_f32x2_to_bf16x2_rn(f1.x, f1.y),
+                    gl_f32x2_to_bf16x2_rn(f1.z, f1.w)
+                );
+                *reinterpret_cast<uint4*>(&sm.buf.x[g16][c16 * 4u]) = xb;
+            } else {
+                *reinterpret_cast<uint4*>(&sm.buf.x[g16][c16 * 4u]) = z4;
+            }
+            __syncthreads();
+
+            if (lb == 0 && has_next && vn) {
+                w_nxt = gl_ld_v4_evict(w_v4 + ((it + 1u) << 4) + c16, pol);
+            }
+
+            const uint32_t a0 = sm.buf.x[group][k_off];
+            const uint32_t a1 = sm.buf.x[group + 8u][k_off];
+            const uint32_t a2 = sm.buf.x[group][k_off + 4u];
+            const uint32_t a3 = sm.buf.x[group + 8u][k_off + 4u];
+
+            const uint32_t b00 = sm.buf.w[group][k_off];
+            const uint32_t b01 = sm.buf.w[group][k_off + 4u];
+            gl_hmma_m16n8k16_bf16(cc[lb][0], cc[lb][1], cc[lb][2], cc[lb][3], a0, a1, a2, a3, b00, b01);
+
+            const uint32_t b10 = sm.buf.w[group + 8u][k_off];
+            const uint32_t b11 = sm.buf.w[group + 8u][k_off + 4u];
+            gl_hmma_m16n8k16_bf16(cc[lb][4], cc[lb][5], cc[lb][6], cc[lb][7], a0, a1, a2, a3, b10, b11);
+
+            __syncthreads();
         }
-
-        const uint32_t a0 = sm.buf.x[group][k_off];
-        const uint32_t a1 = sm.buf.x[group + 8u][k_off];
-        const uint32_t a2 = sm.buf.x[group][k_off + 4u];
-        const uint32_t a3 = sm.buf.x[group + 8u][k_off + 4u];
-
-        const uint32_t b00 = sm.buf.w[group][k_off];
-        const uint32_t b01 = sm.buf.w[group][k_off + 4u];
-        gl_hmma_m16n8k16_bf16(c00, c01, c02, c03, a0, a1, a2, a3, b00, b01);
-
-        const uint32_t b10 = sm.buf.w[group + 8u][k_off];
-        const uint32_t b11 = sm.buf.w[group + 8u][k_off + 4u];
-        gl_hmma_m16n8k16_bf16(c10, c11, c12, c13, a0, a1, a2, a3, b10, b11);
-
         w_cur = w_nxt;
-        __syncthreads();
     }
-
-    sm.red[warp][group][t4 * 2u + 0u] = c00;
-    sm.red[warp][group][t4 * 2u + 1u] = c01;
-    sm.red[warp][group + 8u][t4 * 2u + 0u] = c02;
-    sm.red[warp][group + 8u][t4 * 2u + 1u] = c03;
-    sm.red[warp][group][8u + t4 * 2u + 0u] = c10;
-    sm.red[warp][group][8u + t4 * 2u + 1u] = c11;
-    sm.red[warp][group + 8u][8u + t4 * 2u + 0u] = c12;
-    sm.red[warp][group + 8u][8u + t4 * 2u + 1u] = c13;
-    __syncthreads();
 
     const uint32_t r = tid >> 4;
     const uint32_t nl = tid & 15u;
-    if ((m0 + r) < block_size && (n0 + nl) < (uint32_t)DF_CONV_PROJ_DIM) {
-        const float sum = sm.red[0][r][nl] + sm.red[1][r][nl] + sm.red[2][r][nl] + sm.red[3][r][nl]
-                        + sm.red[4][r][nl] + sm.red[5][r][nl] + sm.red[6][r][nl] + sm.red[7][r][nl];
-        coeff_part[((size_t)sk_id * total_rows + m0 + r) * (uint32_t)DF_CONV_PROJ_DIM + n0 + nl] = sum;
+#pragma unroll
+    for (int lb = 0; lb < 4; ++lb) {
+        if ((uint32_t)lb >= n_lb) break;
+        const uint32_t m0 = m0_z + (uint32_t)lb * 16u;
+        sm.red[warp][group][t4 * 2u + 0u] = cc[lb][0];
+        sm.red[warp][group][t4 * 2u + 1u] = cc[lb][1];
+        sm.red[warp][group + 8u][t4 * 2u + 0u] = cc[lb][2];
+        sm.red[warp][group + 8u][t4 * 2u + 1u] = cc[lb][3];
+        sm.red[warp][group][8u + t4 * 2u + 0u] = cc[lb][4];
+        sm.red[warp][group][8u + t4 * 2u + 1u] = cc[lb][5];
+        sm.red[warp][group + 8u][8u + t4 * 2u + 0u] = cc[lb][6];
+        sm.red[warp][group + 8u][8u + t4 * 2u + 1u] = cc[lb][7];
+        __syncthreads();
+
+        if ((m0 + r) < block_size && (n0 + nl) < (uint32_t)DF_CONV_PROJ_DIM) {
+            const float sum = sm.red[0][r][nl] + sm.red[1][r][nl] + sm.red[2][r][nl] + sm.red[3][r][nl]
+                            + sm.red[4][r][nl] + sm.red[5][r][nl] + sm.red[6][r][nl] + sm.red[7][r][nl];
+            coeff_part[((size_t)sk_id * total_rows + m0 + r) * (uint32_t)DF_CONV_PROJ_DIM + n0 + nl] = sum;
+        }
+        if ((uint32_t)lb + 1u < n_lb) __syncthreads();
     }
 }
 
@@ -4078,14 +4166,19 @@ extern "C" __global__ void __launch_bounds__(128, 8) k_gl_df_qk_rope_ring(
     if (r >= gl_ld_u32_coh(batch_ptr)) return;
 
     const uint32_t h = blockIdx.x;
-    if (commit_only && h < (uint32_t)DF_Q_HEADS) return;
-    if (commit_only && active_slot_ptr != nullptr && ring_slot_stride != 0ull) {
-        ring_layer += (uint64_t)gl_ld_u32_coh(active_slot_ptr) * ring_slot_stride;
+    if (commit_only != 0u && h < (uint32_t)DF_Q_HEADS) return;
+    if (commit_only != 0u && active_slot_ptr != nullptr && ring_slot_stride != 0ull) {
+        const uint32_t sid = (commit_only == 3u)
+            ? gl_ld_u32_coh(active_slot_ptr + r)
+            : gl_ld_u32_coh(active_slot_ptr);
+        ring_layer += (uint64_t)sid * ring_slot_stride;
     }
 
-    const uint32_t pos = commit_only
-        ? (gl_ld_u32_coh(pos_ptr) + r)
-        : (gl_ld_u32_coh(pos_ptr + (r >> 4)) + (r & 15u));
+    const uint32_t pos = (commit_only == 3u)
+        ? gl_ld_u32_coh(pos_ptr + r)
+        : (commit_only != 0u
+            ? (gl_ld_u32_coh(pos_ptr) + r)
+            : (gl_ld_u32_coh(pos_ptr + (r >> 4)) + (r & 15u)));
     const uint32_t d = threadIdx.x;
     const uint32_t warp = d >> 5;
     const uint32_t lane = d & 31u;
@@ -8550,5 +8643,55 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_gl_pen_update(
             }
         }
     }
+}
+
+// ===========================================================================
+// [57] k_gl_mb_df_accept_pack: On-GPU multi-lane DFlash-2 acceptance check +
+//      packed commit-row table builder for single-submit MB-DF16 (L=2..4).
+//      grid=(1, 1, 1), block=32.
+// ===========================================================================
+extern "C" __global__ void __launch_bounds__(32, 1) k_gl_mb_df_accept_pack(
+    const uint32_t* __restrict__ mb_draft_ids,
+    const uint32_t* __restrict__ mb_out_tok,
+    const uint32_t* __restrict__ mb_df_slot,
+    const uint32_t* __restrict__ mb_df_pos,
+    const uint32_t* __restrict__ batch_ptr,
+    uint32_t* __restrict__ mb_accept_out,
+    uint32_t* __restrict__ total_commit_b_out,
+    uint32_t* __restrict__ commit_src_row_out,
+    uint32_t* __restrict__ commit_slot_out,
+    uint32_t* __restrict__ commit_pos_out,
+    uint32_t* __restrict__ slot0_ctx_len_inout
+) {
+    gl_pdl_wait();
+    if (threadIdx.x != 0u) return;
+    const uint32_t B = gl_ld_u32_coh(batch_ptr);
+    uint32_t l_cnt = B >> 4;
+    if (l_cnt > 4u) l_cnt = 4u;
+    uint32_t total = 0u;
+    for (uint32_t li = 0u; li < l_cnt; ++li) {
+        const uint32_t base = li * 16u;
+        uint32_t acc = 1u;
+        for (uint32_t k = 0u; k < 15u; ++k) {
+            if (gl_ld_u32_coh(mb_out_tok + base + k) == gl_ld_u32_coh(mb_draft_ids + base + k + 1u)) {
+                acc += 1u;
+            } else {
+                break;
+            }
+        }
+        mb_accept_out[li] = acc;
+        const uint32_t sid = gl_ld_u32_coh(mb_df_slot + li);
+        const uint32_t pos = gl_ld_u32_coh(mb_df_pos + li);
+        if (sid == 0u && slot0_ctx_len_inout != nullptr) {
+            *slot0_ctx_len_inout = pos + acc;
+        }
+        for (uint32_t k = 0u; k < acc; ++k) {
+            commit_src_row_out[total] = base + k;
+            commit_slot_out[total] = sid;
+            commit_pos_out[total] = pos + k;
+            total += 1u;
+        }
+    }
+    *total_commit_b_out = total;
 }
 
