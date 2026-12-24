@@ -5250,11 +5250,12 @@ impl NemoChonkEngine {
 
                 // GPU-chained 2-lane depth-4 MB-MTP controller slices (14 tiny 1-QMD slices -> 1 submit!)
                 let mb_ctl_va = s + scratch::PF_STAGE_BF16 + 0x7_0000;
+                let embed_va = self.embed_va;
                 let make_mb_ctl = |mode: u32, step_d: u32, lane_idx: u32| PNcMbMtpCtrl {
                     scalars_base: s + scratch::SCALARS,
                     mb_ctl_base: mb_ctl_va,
                     pf_stage_base: s + scratch::PF_STAGE_BF16,
-                    embed_table: self.embed_va,
+                    embed_table: embed_va,
                     embed_bf16: s + scratch::EMBED_BF16,
                     mtp_embed_in: s + scratch::MTP_EMBED_IN,
                     mtp_h_cur: s + scratch::MTP_H_CUR,
