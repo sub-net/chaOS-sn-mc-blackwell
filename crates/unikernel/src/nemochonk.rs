@@ -37,14 +37,14 @@ use inference::nemochonk::{
     PNcMoeGroupTiles, PNcMoeMixNormBatch, PNcMoeMxfp4Decode, PNcMoeMxfp4DownMulti,
     PNcMoeMxfp4DownTc, PNcMoeMxfp4UpMulti, PNcMoeMxfp4UpTc, PNcMoeRouter, PNcMtpCheckAccept,
     PNcMtpCombine, PNcMtpDsaMqaWin, PNcMtpDsaStoreWin,
-    PNcMtpStepCtrl, PNcMxfp4Gemm, PNcMxfp4Matvec, PNcMxfp8Gemm, PNcMxfp8Matvec,
+    PNcMtpStepCtrl, PNcMxfp4Gemm, PNcMxfp4Matvec, PNcMxfp8Gemm, PNcMxfp8Matvec, PNcPenUpdate,
     PNcQuantBf16ToMxfp8, PNcQuantI8ToQ2, PNcQuantMxfp4, PNcQuantMxfp8, PNcQuantMxfp8ToNvfp4,
     PNcRmsNormDual, PNcTreeCommitAux, PNcVisActOrCast, PNcVisMha, PNcVisPatchMerge,
     PNcVisRmsNorm, PNcVisRope2d,
     PNcVisSwiglu, PNcWideReadNorm, PNcWideReadNormDual, PNcWideWrite, PNcWideWriteReadNorm,
     VOCAB_SIZE, nc_vis, parse_kernel_bundle, scratch,
 };
-use inference::ipc::MAX_BATCH_SLOTS;
+use inference::ipc::{MAX_BATCH_SLOTS, SamplingParams};
 
 const DEFAULT_NC_MAX_SEQ: u32 = 262_144;
 const MAX_NC_MAX_SEQ: u32 = 1_048_576;
@@ -112,6 +112,7 @@ struct NcActiveSlot {
     rng_seed: u64,
     mtp_synced: bool,
     df_synced: bool,
+    sampling: SamplingParams,
 }
 
 impl Default for NcActiveSlot {
@@ -122,7 +123,27 @@ impl Default for NcActiveSlot {
             rng_seed: 1,
             mtp_synced: false,
             df_synced: false,
+            sampling: SamplingParams::default(),
         }
+    }
+}
+
+impl NcActiveSlot {
+    #[inline]
+    fn encode_samp_cfg(&self, pen_counts_va: u64, sid: usize) -> [u8; 32] {
+        let mut b = [0u8; 32];
+        b[0..4].copy_from_slice(&self.sampling.top_p.to_le_bytes());
+        b[4..8].copy_from_slice(&self.sampling.min_p.to_le_bytes());
+        b[8..12].copy_from_slice(&self.sampling.top_k.to_le_bytes());
+        b[12..16].copy_from_slice(&self.sampling.presence_penalty.to_le_bytes());
+        b[16..20].copy_from_slice(&self.sampling.frequency_penalty.to_le_bytes());
+        let pen_va = if pen_counts_va != 0 && self.sampling.has_penalty() {
+            pen_counts_va + (sid as u64) * (VOCAB_SIZE as u64)
+        } else {
+            0u64
+        };
+        b[24..32].copy_from_slice(&pen_va.to_le_bytes());
+        b
     }
 }
 
@@ -163,6 +184,7 @@ pub struct NemoChonkEngine {
     dsa_layer_stride: u64,
     num_active_slots: usize,
     active_slots: [NcActiveSlot; NC_MAX_ACTIVE_SLOTS],
+    pen_counts_va: u64,
     prefix_slots: [NcPrefixSlot; MAX_NC_PREFIX_SLOTS],
     num_prefix_slots: usize,
     // Native 1-layer MoE MTP speculative decoding state (slot 0)
@@ -229,6 +251,7 @@ pub struct NemoChonkEngine {
     lm_head_sample_mb: GraphSlice,
     lm_head_sample_ver4: GraphSlice,
     lm_head_sample_ver: GraphSlice,
+    pen_update_slice: GraphSlice,
     graph_ready: bool,
     pdl_active: bool,
     pdl_prev_slot: Option<usize>,
@@ -294,8 +317,9 @@ impl NemoChonkEngine {
         }
 
         kprintln!(
-            "[nc]   loaded {} sm_120a v15 kernels ({} B) @ {:#018x}, scratch @ {:#018x}",
+            "[nc]   loaded {} sm_120a v{} kernels ({} B) @ {:#018x}, scratch @ {:#018x}",
             NUM_KERNELS,
+            KERNEL_VERSION,
             kernel_bundle_bytes.len(),
             code_va,
             scratch_va
@@ -320,6 +344,7 @@ impl NemoChonkEngine {
             dsa_layer_stride: 0,
             num_active_slots: 1,
             active_slots: [NcActiveSlot::default(); NC_MAX_ACTIVE_SLOTS],
+            pen_counts_va: 0,
             prefix_slots: [NcPrefixSlot::default(); MAX_NC_PREFIX_SLOTS],
             num_prefix_slots: 0,
             mtp_enabled: false,
@@ -379,6 +404,7 @@ impl NemoChonkEngine {
             lm_head_sample_mb: GraphSlice::default(),
             lm_head_sample_ver4: GraphSlice::default(),
             lm_head_sample_ver: GraphSlice::default(),
+            pen_update_slice: GraphSlice::default(),
             graph_ready: false,
             pdl_active: false,
             pdl_prev_slot: None,
@@ -1175,10 +1201,13 @@ impl NemoChonkEngine {
 
             let total_gdp_bytes = (num_active_slots as u64) * GDP_TOTAL_STATE_BYTES;
             let total_dsa_bytes = (num_active_slots as u64) * dsa_slot_bytes;
+            let pen_bytes = (num_active_slots as u64) * (VOCAB_SIZE as u64);
             let (_, gdp_slots_va) =
                 self.rt.alloc_vram_mapped_deferred(bar0, total_gdp_bytes, 2 * 1024 * 1024)?;
             let (_, dsa_slots_va) =
                 self.rt.alloc_vram_mapped_deferred(bar0, total_dsa_bytes, 2 * 1024 * 1024)?;
+            let (_, pen_counts_va) =
+                self.rt.alloc_vram_mapped_deferred(bar0, pen_bytes, 0x1000)?;
 
             let (mtp_dsa_va, prefix_mtp_h_va) = if has_mtp {
                 let (_, mdsa) = self.rt.alloc_vram_mapped_deferred(
@@ -1276,6 +1305,7 @@ impl NemoChonkEngine {
             self.dsa_layer_ik_sc_bytes = dsa_layer_ik_sc_bytes;
             self.dsa_layer_stride = dsa_layer_stride;
             self.num_active_slots = num_active_slots;
+            self.pen_counts_va = pen_counts_va;
             self.num_prefix_slots = n_prefix;
             self.mtp_enabled = has_mtp;
             self.mtp_dsa_va = mtp_dsa_va;
@@ -1292,6 +1322,8 @@ impl NemoChonkEngine {
 
             self.rt
                 .memset_vram_dma(bar0, bar1, gdp_slots_va, total_gdp_bytes, 0)?;
+            self.rt
+                .memset_vram_dma(bar0, bar1, pen_counts_va, pen_bytes, 0)?;
 
             kprintln!(
                 "[nc]   VRAM mapped v4 ({}blk/H={}/{}E/K={}/MTP={}/DF2={}): weights={} MiB | ActiveSlots={} ({}K)={} MiB | pf_max_b={} | PrefixSlots={} ({} MiB free)",
@@ -3919,6 +3951,7 @@ impl NemoChonkEngine {
                 inv_temp_arr: s + scratch::SCALAR_DF_ZEROS,
                 seed_arr: s + scratch::SCALAR_DF_ZEROS,
                 pos_arr: s + scratch::SCALAR_DF_ZEROS,
+                samp_cfg_ptr: s + scratch::SCALAR_SAMP_CFG,
             },
             true,
         )?;
@@ -3936,10 +3969,11 @@ impl NemoChonkEngine {
                 lm_head_scales,
                 num_slots: slots,
                 _pad: 0,
+                samp_cfg_ptr: s + scratch::SCALAR_SAMP_CFG,
             },
             true,
         )?;
-        // 5. CandidateSelector hidden_projection [256, 3072] + 32-warp greedy walk
+        // 5. CandidateSelector hidden_projection [256, 3072] + 32-warp greedy/ZE walk
         self.push_k(
             NcKernelId::Bf16Gemm,
             [(DF_SEL_RANK as u32).div_ceil(64), 1, 1],
@@ -3967,6 +4001,10 @@ impl NemoChonkEngine {
                 succ_cb: w + dfh.sel_succ_cb,
                 num_slots: slots,
                 _pad: 0,
+                inv_temp_ptr: s + scratch::SCALAR_INV_TEMP,
+                seed_ptr: s + scratch::SCALAR_SEED,
+                pos_ptr: s + scratch::SCALAR_POS,
+                samp_cfg_ptr: s + scratch::SCALAR_SAMP_CFG,
             },
             true,
         )?;
@@ -5190,6 +5228,7 @@ impl NemoChonkEngine {
                 inv_temp_arr: s + scratch::SCALAR_INV_TEMP,
                 seed_arr: s + scratch::SCALAR_SEED,
                 pos_arr: s + scratch::SCALAR_POS,
+                samp_cfg_ptr: s + scratch::SCALAR_SAMP_CFG,
             },
             true,
         )?;
@@ -5209,6 +5248,7 @@ impl NemoChonkEngine {
                 inv_temp_ptr: s + scratch::SCALAR_INV_TEMP,
                 seed_ptr: s + scratch::SCALAR_SEED,
                 pos_ptr: s + scratch::SCALAR_POS,
+                samp_cfg_ptr: s + scratch::SCALAR_SAMP_CFG,
             },
             true,
         )?;
@@ -5230,6 +5270,7 @@ impl NemoChonkEngine {
                 inv_temp_arr: s + scratch::SCALAR_SLOT_INV_TEMP,
                 seed_arr: s + scratch::SCALAR_SLOT_SEED,
                 pos_arr: s + scratch::SCALAR_SLOT_POS,
+                samp_cfg_ptr: s + scratch::SCALAR_SAMP_CFG,
             },
             true,
         )?;
@@ -5249,6 +5290,7 @@ impl NemoChonkEngine {
                 inv_temp_ptr: s + scratch::SCALAR_SLOT_INV_TEMP,
                 seed_ptr: s + scratch::SCALAR_SLOT_SEED,
                 pos_ptr: s + scratch::SCALAR_SLOT_POS,
+                samp_cfg_ptr: s + scratch::SCALAR_SAMP_CFG,
             },
             true,
         )?;
@@ -5271,6 +5313,7 @@ impl NemoChonkEngine {
                     inv_temp_arr: s + scratch::SCALAR_SLOT_INV_TEMP,
                     seed_arr: s + scratch::SCALAR_SLOT_SEED,
                     pos_arr: s + scratch::SCALAR_SLOT_POS,
+                    samp_cfg_ptr: s + scratch::SCALAR_SAMP_CFG,
                 },
                 true,
             )?;
@@ -5290,6 +5333,7 @@ impl NemoChonkEngine {
                     inv_temp_ptr: s + scratch::SCALAR_SLOT_INV_TEMP,
                     seed_ptr: s + scratch::SCALAR_SLOT_SEED,
                     pos_ptr: s + scratch::SCALAR_SLOT_POS,
+                    samp_cfg_ptr: s + scratch::SCALAR_SAMP_CFG,
                 },
                 true,
             )?;
@@ -5313,6 +5357,7 @@ impl NemoChonkEngine {
                     inv_temp_arr: s + scratch::SCALAR_SLOT_INV_TEMP,
                     seed_arr: s + scratch::SCALAR_SLOT_SEED,
                     pos_arr: s + scratch::SCALAR_SLOT_POS,
+                    samp_cfg_ptr: s + scratch::SCALAR_SAMP_CFG,
                 },
                 true,
             )?;
@@ -5332,6 +5377,7 @@ impl NemoChonkEngine {
                     inv_temp_ptr: s + scratch::SCALAR_SLOT_INV_TEMP,
                     seed_ptr: s + scratch::SCALAR_SLOT_SEED,
                     pos_ptr: s + scratch::SCALAR_SLOT_POS,
+                    samp_cfg_ptr: s + scratch::SCALAR_SAMP_CFG,
                 },
                 true,
             )?;
@@ -5356,6 +5402,7 @@ impl NemoChonkEngine {
                     inv_temp_arr: s + scratch::SCALAR_INV_TEMP,
                     seed_arr: s + scratch::SCALAR_SEED,
                     pos_arr: s + scratch::SCALAR_MTP_POS_PLUS1,
+                    samp_cfg_ptr: s + scratch::SCALAR_SAMP_CFG,
                 },
                 true,
             )?;
@@ -5375,10 +5422,32 @@ impl NemoChonkEngine {
                     inv_temp_ptr: s + scratch::SCALAR_INV_TEMP,
                     seed_ptr: s + scratch::SCALAR_SEED,
                     pos_ptr: s + scratch::SCALAR_MTP_POS_PLUS1,
+                    samp_cfg_ptr: s + scratch::SCALAR_SAMP_CFG,
                 },
                 true,
             )?;
             self.lm_head_sample_mtp = self.end_pdl_slice(s_head_mtp)?;
+        }
+
+        // 5b. Per-slot GPU u8[VOCAB] penalty table maintenance slice (invoked only when penalty != 0)
+        if self.pen_counts_va != 0 {
+            let s_pen = self.begin_pdl_slice();
+            self.push_k(
+                NcKernelId::PenUpdate,
+                [64, 1, 1],
+                [256, 1, 1],
+                &PNcPenUpdate {
+                    pen_counts: self.pen_counts_va,
+                    mode_ptr: s + scratch::SCALAR_PEN_MODE,
+                    slot_ptr: s + scratch::SCALAR_PEN_SLOT,
+                    cnt_ptr: s + scratch::SCALAR_PEN_CNT,
+                    toks_ptr: s + scratch::SCALAR_PEN_TOKS,
+                    vocab_size: VOCAB_SIZE as u32,
+                    slot_stride: VOCAB_SIZE as u32,
+                },
+                true,
+            )?;
+            self.pen_update_slice = self.end_pdl_slice(s_pen)?;
         }
 
         self.rt.sync_graphs_to_vram(bar0, bar1)?;
@@ -5691,6 +5760,64 @@ impl NemoChonkEngine {
         Ok(self.recorded_qmds)
     }
 
+    fn zero_pen_slot(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        sid: usize,
+    ) -> Result<(), ExecError> {
+        if self.pen_counts_va == 0
+            || self.pen_update_slice.pb_bytes == 0
+            || !self.active_slots[sid].sampling.has_penalty()
+        {
+            return Ok(());
+        }
+        let mut hdr = [0u8; 8];
+        hdr[0..4].copy_from_slice(&0u32.to_le_bytes());
+        hdr[4..8].copy_from_slice(&(sid as u32).to_le_bytes());
+        self.rt
+            .upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_PEN_MODE, &hdr)?;
+        let _ = self
+            .rt
+            .submit_slices_and_wait(bar0, bar1, &[self.pen_update_slice], 500_000_000)?;
+        Ok(())
+    }
+
+    fn inc_pen_tokens(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        sid: usize,
+        toks: &[u32],
+    ) -> Result<(), ExecError> {
+        if self.pen_counts_va == 0
+            || self.pen_update_slice.pb_bytes == 0
+            || toks.is_empty()
+            || !self.active_slots[sid].sampling.has_penalty()
+        {
+            return Ok(());
+        }
+        for chunk in toks.chunks(16) {
+            let mut pkt = [0u8; 80];
+            pkt[0..4].copy_from_slice(&1u32.to_le_bytes());
+            pkt[4..8].copy_from_slice(&(sid as u32).to_le_bytes());
+            pkt[8..12].copy_from_slice(&(chunk.len() as u32).to_le_bytes());
+            for (i, &tk) in chunk.iter().enumerate() {
+                pkt[16 + i * 4..20 + i * 4].copy_from_slice(&tk.to_le_bytes());
+            }
+            self.rt.upload_vram_dma(
+                bar0,
+                bar1,
+                self.scratch_va + scratch::SCALAR_PEN_MODE,
+                &pkt[..16 + chunk.len() * 4],
+            )?;
+            let _ = self
+                .rt
+                .submit_slices_and_wait(bar0, bar1, &[self.pen_update_slice], 500_000_000)?;
+        }
+        Ok(())
+    }
+
     fn write_solo_scalars(
         &mut self,
         bar0: &MmioRegion,
@@ -5720,8 +5847,15 @@ impl NemoChonkEngine {
             .copy_from_slice(&score_stride.to_le_bytes());
         pkt[scratch::SCALAR_ACTIVE_SLOT as usize..scratch::SCALAR_ACTIVE_SLOT as usize + 4]
             .copy_from_slice(&(slot_id as u32).to_le_bytes());
-        self.rt
-            .upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)
+        let cfg = slot.encode_samp_cfg(self.pen_counts_va, slot_id);
+        self.rt.upload_vram_dma_batch(
+            bar0,
+            bar1,
+            &[
+                (self.scratch_va + scratch::SCALARS, &pkt),
+                (self.scratch_va + scratch::SCALAR_SAMP_CFG, &cfg),
+            ],
+        )
     }
 
     #[inline]
@@ -5743,7 +5877,8 @@ impl NemoChonkEngine {
         batch: u32,
         mode: u32,
     ) -> Result<(), ExecError> {
-        let slot = self.active_slots[(slot_id as usize).min(NC_MAX_ACTIVE_SLOTS - 1)];
+        let slot_idx = (slot_id as usize).min(NC_MAX_ACTIVE_SLOTS - 1);
+        let slot = self.active_slots[slot_idx];
         let mut pkt = [0u8; (scratch::SCALAR_MTP_MODE as usize) + 4];
         pkt[scratch::SCALAR_POS as usize..scratch::SCALAR_POS as usize + 4]
             .copy_from_slice(&mtp_pos.to_le_bytes());
@@ -5766,13 +5901,16 @@ impl NemoChonkEngine {
             .copy_from_slice(&mtp_pos.to_le_bytes());
         pkt[scratch::SCALAR_MTP_MODE as usize..scratch::SCALAR_MTP_MODE as usize + 4]
             .copy_from_slice(&mode.to_le_bytes());
-        self.rt
-            .upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
-        self.rt.upload_vram_dma(
+        let pos_p1 = mtp_pos.saturating_add(1).to_le_bytes();
+        let cfg = slot.encode_samp_cfg(self.pen_counts_va, slot_idx);
+        self.rt.upload_vram_dma_batch(
             bar0,
             bar1,
-            self.scratch_va + scratch::SCALAR_MTP_POS_PLUS1,
-            &(mtp_pos.saturating_add(1)).to_le_bytes(),
+            &[
+                (self.scratch_va + scratch::SCALARS, &pkt),
+                (self.scratch_va + scratch::SCALAR_MTP_POS_PLUS1, &pos_p1),
+                (self.scratch_va + scratch::SCALAR_SAMP_CFG, &cfg),
+            ],
         )
     }
 
@@ -5786,6 +5924,7 @@ impl NemoChonkEngine {
         let l_cnt = lane_slots.len();
         let total = (l_cnt * depth) as u32;
         let mut pkt = [0u8; (scratch::SCALAR_SLOT_SEED as usize) + 16 * 8];
+        let mut cfgs = [0u8; 16 * 32];
         pkt[scratch::SCALAR_BATCH as usize..scratch::SCALAR_BATCH as usize + 4]
             .copy_from_slice(&total.to_le_bytes());
         pkt[scratch::SCALAR_SAMPLE_CNT as usize..scratch::SCALAR_SAMPLE_CNT as usize + 4]
@@ -5798,6 +5937,7 @@ impl NemoChonkEngine {
         let seed_base = scratch::SCALAR_SLOT_SEED as usize;
         for (li, &sid) in lane_slots.iter().enumerate() {
             let st = self.active_slots[sid as usize];
+            let cfg = st.encode_samp_cfg(self.pen_counts_va, sid as usize);
             for r in 0..depth {
                 let row = li * depth + r;
                 pkt[id_base + row * 4..id_base + row * 4 + 4].copy_from_slice(&sid.to_le_bytes());
@@ -5807,10 +5947,20 @@ impl NemoChonkEngine {
                     .copy_from_slice(&st.inv_temp.to_le_bytes());
                 pkt[seed_base + row * 8..seed_base + row * 8 + 8]
                     .copy_from_slice(&st.rng_seed.to_le_bytes());
+                cfgs[row * 32..row * 32 + 32].copy_from_slice(&cfg);
             }
         }
-        self.rt
-            .upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)
+        self.rt.upload_vram_dma_batch(
+            bar0,
+            bar1,
+            &[
+                (self.scratch_va + scratch::SCALARS, &pkt),
+                (
+                    self.scratch_va + scratch::SCALAR_SAMP_CFG,
+                    &cfgs[..(total as usize) * 32],
+                ),
+            ],
+        )
     }
 
     /// Zero Entropy Spec (arXiv:2612.25280) multi-slot draft head scalars:
@@ -5825,6 +5975,7 @@ impl NemoChonkEngine {
     ) -> Result<(), ExecError> {
         let n_lanes = lane_slots.len() as u32;
         let mut pkt = [0u8; (scratch::SCALAR_SLOT_SEED as usize) + 16 * 8];
+        let mut cfgs = [0u8; 16 * 32];
         pkt[scratch::SCALAR_BATCH as usize..scratch::SCALAR_BATCH as usize + 4]
             .copy_from_slice(&n_lanes.to_le_bytes());
         pkt[scratch::SCALAR_SAMPLE_CNT as usize..scratch::SCALAR_SAMPLE_CNT as usize + 4]
@@ -5836,15 +5987,26 @@ impl NemoChonkEngine {
         let seed_base = scratch::SCALAR_SLOT_SEED as usize;
         for (li, &sid) in lane_slots.iter().enumerate() {
             let st = self.active_slots[sid as usize];
+            let cfg = st.encode_samp_cfg(self.pen_counts_va, sid as usize);
             pkt[pos_base + li * 4..pos_base + li * 4 + 4]
                 .copy_from_slice(&st.pos.saturating_add(draft_step).to_le_bytes());
             pkt[inv_base + li * 4..inv_base + li * 4 + 4]
                 .copy_from_slice(&st.inv_temp.to_le_bytes());
             pkt[seed_base + li * 8..seed_base + li * 8 + 8]
                 .copy_from_slice(&st.rng_seed.to_le_bytes());
+            cfgs[li * 32..li * 32 + 32].copy_from_slice(&cfg);
         }
-        self.rt
-            .upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)
+        self.rt.upload_vram_dma_batch(
+            bar0,
+            bar1,
+            &[
+                (self.scratch_va + scratch::SCALARS, &pkt),
+                (
+                    self.scratch_va + scratch::SCALAR_SAMP_CFG,
+                    &cfgs[..(n_lanes as usize) * 32],
+                ),
+            ],
+        )
     }
 
     fn write_mb_scalars(
@@ -5855,6 +6017,7 @@ impl NemoChonkEngine {
     ) -> Result<(), ExecError> {
         let b = lane_slots.len() as u32;
         let mut pkt = [0u8; (scratch::SCALAR_SLOT_SEED as usize) + 16 * 8];
+        let mut cfgs = [0u8; 16 * 32];
         pkt[scratch::SCALAR_BATCH as usize..scratch::SCALAR_BATCH as usize + 4]
             .copy_from_slice(&b.to_le_bytes());
         pkt[scratch::SCALAR_SAMPLE_CNT as usize..scratch::SCALAR_SAMPLE_CNT as usize + 4]
@@ -5867,15 +6030,26 @@ impl NemoChonkEngine {
         let seed_base = scratch::SCALAR_SLOT_SEED as usize;
         for (r, &sid) in lane_slots.iter().enumerate() {
             let st = self.active_slots[sid as usize];
+            let cfg = st.encode_samp_cfg(self.pen_counts_va, sid as usize);
             pkt[id_base + r * 4..id_base + r * 4 + 4].copy_from_slice(&sid.to_le_bytes());
             pkt[pos_base + r * 4..pos_base + r * 4 + 4].copy_from_slice(&st.pos.to_le_bytes());
             pkt[inv_base + r * 4..inv_base + r * 4 + 4]
                 .copy_from_slice(&st.inv_temp.to_le_bytes());
             pkt[seed_base + r * 8..seed_base + r * 8 + 8]
                 .copy_from_slice(&st.rng_seed.to_le_bytes());
+            cfgs[r * 32..r * 32 + 32].copy_from_slice(&cfg);
         }
-        self.rt
-            .upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)
+        self.rt.upload_vram_dma_batch(
+            bar0,
+            bar1,
+            &[
+                (self.scratch_va + scratch::SCALARS, &pkt),
+                (
+                    self.scratch_va + scratch::SCALAR_SAMP_CFG,
+                    &cfgs[..(b as usize) * 32],
+                ),
+            ],
+        )
     }
 
     fn write_ver_scalars(
@@ -5886,7 +6060,9 @@ impl NemoChonkEngine {
         batch: u32,
     ) -> Result<(), ExecError> {
         let st = self.active_slots[0];
+        let cfg = st.encode_samp_cfg(self.pen_counts_va, 0);
         let mut pkt = [0u8; (scratch::SCALAR_SLOT_SEED as usize) + 16 * 8];
+        let mut cfgs = [0u8; 16 * 32];
         pkt[scratch::SCALAR_POS as usize..scratch::SCALAR_POS as usize + 4]
             .copy_from_slice(&start_pos.to_le_bytes());
         pkt[scratch::SCALAR_BATCH as usize..scratch::SCALAR_BATCH as usize + 4]
@@ -5910,9 +6086,19 @@ impl NemoChonkEngine {
                 .copy_from_slice(&st.inv_temp.to_le_bytes());
             pkt[seed_base + r * 8..seed_base + r * 8 + 8]
                 .copy_from_slice(&st.rng_seed.to_le_bytes());
+            cfgs[r * 32..r * 32 + 32].copy_from_slice(&cfg);
         }
-        self.rt
-            .upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)
+        self.rt.upload_vram_dma_batch(
+            bar0,
+            bar1,
+            &[
+                (self.scratch_va + scratch::SCALARS, &pkt),
+                (
+                    self.scratch_va + scratch::SCALAR_SAMP_CFG,
+                    &cfgs[..(batch as usize) * 32],
+                ),
+            ],
+        )
     }
 
     fn check_tok(&mut self, slot_id: usize, raw: u32) -> u32 {
@@ -6028,6 +6214,9 @@ impl NemoChonkEngine {
             self.active_slots[slot_id].mtp_synced = true;
         }
         self.active_slots[slot_id].pos = pos.saturating_add(batch);
+        if want_sample {
+            self.inc_pen_tokens(bar0, bar1, slot_id, &[tok])?;
+        }
         Ok((tok, dt_ns))
     }
 
@@ -6124,7 +6313,9 @@ impl NemoChonkEngine {
         depth: u32,
     ) -> Result<(), ExecError> {
         let slot = self.active_slots[0];
+        let cfg = slot.encode_samp_cfg(self.pen_counts_va, 0);
         let mut pkt = [0u8; (scratch::SCALAR_NEED_ROLLBACK as usize) + 4];
+        let mut cfgs = [0u8; 16 * 32];
         pkt[scratch::SCALAR_POS as usize..scratch::SCALAR_POS as usize + 4]
             .copy_from_slice(&start_pos.to_le_bytes());
         pkt[scratch::SCALAR_BATCH as usize..scratch::SCALAR_BATCH as usize + 4]
@@ -6152,16 +6343,22 @@ impl NemoChonkEngine {
             pkt[io..io + 4].copy_from_slice(&slot.inv_temp.to_le_bytes());
             let so = (scratch::SCALAR_SLOT_SEED as usize) + r * 8;
             pkt[so..so + 8].copy_from_slice(&slot.rng_seed.to_le_bytes());
+            cfgs[r * 32..r * 32 + 32].copy_from_slice(&cfg);
         }
         let d0 = scratch::SCALAR_DRAFT_IDS as usize;
         pkt[d0..d0 + 4].copy_from_slice(&anchor_tok.to_le_bytes());
-        self.rt
-            .upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
-        self.rt.upload_vram_dma(
+        let pos_p1 = start_pos.to_le_bytes();
+        self.rt.upload_vram_dma_batch(
             bar0,
             bar1,
-            self.scratch_va + scratch::SCALAR_MTP_POS_PLUS1,
-            &start_pos.to_le_bytes(),
+            &[
+                (self.scratch_va + scratch::SCALARS, &pkt),
+                (self.scratch_va + scratch::SCALAR_MTP_POS_PLUS1, &pos_p1),
+                (
+                    self.scratch_va + scratch::SCALAR_SAMP_CFG,
+                    &cfgs[..(depth as usize) * 32],
+                ),
+            ],
         )
     }
 
@@ -6241,6 +6438,7 @@ impl NemoChonkEngine {
         self.active_slots[0].pos = start_pos.saturating_add(accept);
         self.active_slots[0].mtp_synced = true;
         self.active_slots[0].df_synced = false;
+        self.inc_pen_tokens(bar0, bar1, 0, &out_toks[..accept as usize])?;
         Ok((accept, out_toks, total_ns))
     }
 
@@ -6253,7 +6451,9 @@ impl NemoChonkEngine {
         verify_b: u32,
     ) -> Result<(), ExecError> {
         let slot = self.active_slots[0];
+        let cfg = slot.encode_samp_cfg(self.pen_counts_va, 0);
         let mut pkt = [0u8; (scratch::SCALAR_SLOT_SEED as usize) + 16 * 8];
+        let mut cfgs = [0u8; 16 * 32];
         pkt[scratch::SCALAR_POS as usize..scratch::SCALAR_POS as usize + 4]
             .copy_from_slice(&start_pos.to_le_bytes());
         pkt[scratch::SCALAR_BATCH as usize..scratch::SCALAR_BATCH as usize + 4]
@@ -6273,6 +6473,9 @@ impl NemoChonkEngine {
             .copy_from_slice(&score_stride.to_le_bytes());
         pkt[scratch::SCALAR_ACTIVE_SLOT as usize..scratch::SCALAR_ACTIVE_SLOT as usize + 4]
             .copy_from_slice(&0u32.to_le_bytes());
+        for r in 0..16usize {
+            cfgs[r * 32..r * 32 + 32].copy_from_slice(&cfg);
+        }
         for r in 0..(verify_b as usize) {
             let po = (scratch::SCALAR_SLOT_POS as usize) + r * 4;
             pkt[po..po + 4].copy_from_slice(&(start_pos + r as u32).to_le_bytes());
@@ -6281,22 +6484,19 @@ impl NemoChonkEngine {
             let so = (scratch::SCALAR_SLOT_SEED as usize) + r * 8;
             pkt[so..so + 8].copy_from_slice(&slot.rng_seed.to_le_bytes());
         }
-        self.rt
-            .upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALARS, &pkt)?;
         let mut df_ctl = [0u8; 8];
         df_ctl[0..4].copy_from_slice(&start_pos.to_le_bytes()); // SCALAR_DF_CTX_LEN
         df_ctl[4..8].copy_from_slice(&anchor_tok.to_le_bytes()); // SCALAR_DF_ANCHOR
-        self.rt.upload_vram_dma(
+        let vb_bytes = verify_b.to_le_bytes();
+        self.rt.upload_vram_dma_batch(
             bar0,
             bar1,
-            self.scratch_va + scratch::SCALAR_DF_CTX_LEN,
-            &df_ctl,
-        )?;
-        self.rt.upload_vram_dma(
-            bar0,
-            bar1,
-            self.scratch_va + scratch::SCALAR_DF_VERIFY_B,
-            &verify_b.to_le_bytes(),
+            &[
+                (self.scratch_va + scratch::SCALARS, &pkt),
+                (self.scratch_va + scratch::SCALAR_DF_CTX_LEN, &df_ctl),
+                (self.scratch_va + scratch::SCALAR_DF_VERIFY_B, &vb_bytes),
+                (self.scratch_va + scratch::SCALAR_SAMP_CFG, &cfgs),
+            ],
         )
     }
 
@@ -6364,6 +6564,7 @@ impl NemoChonkEngine {
         self.active_slots[0].rng_seed = self.active_slots[0].rng_seed.wrapping_add(verify_b as u64);
         self.active_slots[0].df_synced = true;
         self.active_slots[0].mtp_synced = false;
+        self.inc_pen_tokens(bar0, bar1, 0, &out_toks[..accept as usize])?;
         Ok((accept, out_toks, total_ns))
     }
 
@@ -6566,6 +6767,7 @@ impl NemoChonkEngine {
             )?;
             self.active_slots[sid].pos = start_pos.saturating_add(acc as u32);
             self.active_slots[sid].df_synced = false;
+            self.inc_pen_tokens(bar0, bar1, sid, &out_toks[li * 4..li * 4 + acc])?;
         }
 
         Ok((accepts, out_toks, total_ns))
@@ -6665,6 +6867,7 @@ impl NemoChonkEngine {
         self.active_slots[0].pos = start_pos.saturating_add(accept as u32);
         self.active_slots[0].mtp_synced = true;
         self.active_slots[0].df_synced = false;
+        self.inc_pen_tokens(bar0, bar1, 0, &out_toks[..accept])?;
         Ok((accept as u32, out_toks, [0u32; 26], total_ns))
     }
 
@@ -6673,7 +6876,7 @@ impl NemoChonkEngine {
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
         slot_id: u32,
-        temp: f32,
+        sampling: SamplingParams,
         seed: u64,
         _req_loop_depth: u32,
     ) -> Result<(), ExecError> {
@@ -6694,11 +6897,17 @@ impl NemoChonkEngine {
         }
         self.active_slots[sid] = NcActiveSlot {
             pos: 0,
-            inv_temp: if temp > 1.0e-6 { 1.0 / temp } else { 0.0 },
+            inv_temp: if sampling.temperature > 1.0e-6 {
+                1.0 / sampling.temperature
+            } else {
+                0.0
+            },
             rng_seed: seed.max(1),
             mtp_synced: false,
             df_synced: false,
+            sampling,
         };
+        self.zero_pen_slot(bar0, bar1, sid)?;
         Ok(())
     }
 
@@ -6706,11 +6915,11 @@ impl NemoChonkEngine {
         &mut self,
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
-        temp: f32,
+        sampling: SamplingParams,
         seed: u64,
         req_loop_depth: u32,
     ) -> Result<(), ExecError> {
-        self.reset_active_slot(bar0, bar1, 0, temp, seed, req_loop_depth)
+        self.reset_active_slot(bar0, bar1, 0, sampling, seed, req_loop_depth)
     }
 
     pub fn cache_info(&self) -> (u32, u32, u32, u32, u32, u32, u32) {
@@ -6854,7 +7063,9 @@ impl NemoChonkEngine {
         let mut out = [0u32; MAX_BATCH_SLOTS];
         for r in 0..b {
             let v = u32::from_le_bytes(raw[r * 4..r * 4 + 4].try_into().unwrap());
-            out[r] = self.check_tok(lane_slots[r] as usize, v);
+            let sid = lane_slots[r] as usize;
+            out[r] = self.check_tok(sid, v);
+            self.inc_pen_tokens(bar0, bar1, sid, &[out[r]])?;
         }
         Ok((out, dt_ns))
     }
@@ -7059,7 +7270,7 @@ impl NemoChonkEngine {
         bar1: Option<&MmioRegion>,
         active_slot_id: u32,
         cache_slot_id: u32,
-        temp: f32,
+        sampling: SamplingParams,
         seed: u64,
         _req_loop_depth: u32,
     ) -> Result<(u32, u64), ExecError> {
@@ -7115,11 +7326,17 @@ impl NemoChonkEngine {
         let dt = chaos::time::now_ns().saturating_sub(t0);
         self.active_slots[aid] = NcActiveSlot {
             pos: slot.saved_pos,
-            inv_temp: if temp > 1.0e-6 { 1.0 / temp } else { 0.0 },
+            inv_temp: if sampling.temperature > 1.0e-6 {
+                1.0 / sampling.temperature
+            } else {
+                0.0
+            },
             rng_seed: seed.max(1),
             mtp_synced: restore_mtp,
             df_synced: restore_df,
+            sampling,
         };
+        self.zero_pen_slot(bar0, bar1, aid)?;
         Ok((slot.saved_pos, dt))
     }
 
@@ -7255,11 +7472,11 @@ impl NemoChonkEngine {
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
         slot_id: u32,
-        temp: f32,
+        sampling: SamplingParams,
         seed: u64,
         req_loop_depth: u32,
     ) -> Result<(u32, u64), ExecError> {
-        self.restore_prefix_to_slot(bar0, bar1, 0, slot_id, temp, seed, req_loop_depth)
+        self.restore_prefix_to_slot(bar0, bar1, 0, slot_id, sampling, seed, req_loop_depth)
     }
 
     pub fn evict_prefix_slot(&mut self, slot_id: u32) -> Result<u32, ExecError> {

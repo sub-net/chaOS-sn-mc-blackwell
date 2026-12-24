@@ -22,8 +22,8 @@ pub const FLAG_NATIVE_MXFP8: u32 = 1 << 2;
 pub const FLAG_HAS_DFLASH2: u32 = 1 << 3;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
-pub const KERNEL_VERSION: u32 = 25;
-pub const NUM_KERNELS: usize = 107;
+pub const KERNEL_VERSION: u32 = 26;
+pub const NUM_KERNELS: usize = 108;
 
 pub const HIDDEN_SIZE: usize = 3072;
 pub const VOCAB_SIZE: usize = 262_144;
@@ -492,6 +492,7 @@ pub enum NcKernelId {
     MtpDsaMqaWin = 104,
     BootDampMask = 105,
     TreeCommitAux = 106,
+    PenUpdate = 107,
 }
 
 impl NcKernelId {
@@ -575,6 +576,12 @@ pub mod scratch {
     pub const SCALAR_TREE_ANC_MASK: u64 = SCALARS + 1104; // u32[8]  (1104..1136: ancestor bitmask within 0..7)
     pub const SCALAR_WIN_PATH: u64 = SCALARS + 1136;      // u32[8]  (1136..1168: winning path node indices from CheckAccept)
     pub const SCALAR_MTP_POS_PLUS1: u64 = SCALARS + 1168; // u32     (1168..1172: mtp_pos + 1 for Zero Entropy Spec ZE)
+    // Per-lane Ring-0 sampling & penalty config (16 x 32 B = 512 B: [top_p, min_p, top_k, pres_pen, freq_pen, pad, pen_ptr_lo, pen_ptr_hi])
+    pub const SCALAR_SAMP_CFG: u64 = SCALARS + 1280;      // u32[16*8] (1280..1792 < 0x1000)
+    pub const SCALAR_PEN_MODE: u64 = SCALARS + 1792;      // u32 (0=clear slot, 1=increment tokens)
+    pub const SCALAR_PEN_SLOT: u64 = SCALARS + 1796;      // u32 (active slot 0..7)
+    pub const SCALAR_PEN_CNT: u64 = SCALARS + 1800;       // u32 (number of tokens to increment, 1..=16)
+    pub const SCALAR_PEN_TOKS: u64 = SCALARS + 1808;      // u32[16] (1808..1872: generated tokens)
     // Calibration-free ACE Global Spectral Proxy table (`28 MoE layers x 512 experts x f32 = 56 KiB`)
     pub const ACE_GSP_TABLE: u64 = SCALARS + 0x1000;      // 0x1000..0xF000 < 0x10000
     // DAMP (arXiv:2608.27513) per-layer head precision map (`32 GDP layers x 24 heads x u8 = 768 B`: 0..5=FP16, 6..23=FP8)
@@ -1119,6 +1126,7 @@ pub struct PNcLmHeadSample1I8 {
     pub inv_temp_arr: u64, // f32[sample_cnt]
     pub seed_arr: u64,     // u64[sample_cnt]
     pub pos_arr: u64,      // u32[sample_cnt] (base pos when sample_cnt==1; per-slot pos when >1)
+    pub samp_cfg_ptr: u64, // u32[sample_cnt * 8] (0 to disable truncation/penalties)
 }
 
 #[repr(C)]
@@ -1515,6 +1523,7 @@ pub struct PNcLmHeadScreen2I8 {
     pub inv_temp_ptr: u64,
     pub seed_ptr: u64,
     pub pos_ptr: u64,
+    pub samp_cfg_ptr: u64,
 }
 
 #[repr(C)]
@@ -1660,6 +1669,7 @@ pub struct PNcDfLmHeadTop32I8 {
     pub lm_head_scales: u64,
     pub num_slots: u32,
     pub _pad: u32,
+    pub samp_cfg_ptr: u64,
 }
 
 #[repr(C)]
@@ -1673,6 +1683,10 @@ pub struct PNcDfSelectWalk {
     pub succ_cb: u64,
     pub num_slots: u32,
     pub _pad: u32,
+    pub inv_temp_ptr: u64,
+    pub seed_ptr: u64,
+    pub pos_ptr: u64,
+    pub samp_cfg_ptr: u64,
 }
 
 #[repr(C)]
@@ -1818,6 +1832,18 @@ pub struct PNcTreeCommitAux {
     pub win_path_ptr: u64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcPenUpdate {
+    pub pen_counts: u64,
+    pub mode_ptr: u64,
+    pub slot_ptr: u64,
+    pub cnt_ptr: u64,
+    pub toks_ptr: u64,
+    pub vocab_size: u32,
+    pub slot_stride: u32,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1849,6 +1875,11 @@ mod tests {
         assert!(size_of::<PNcMtpDsaMqaWin>() <= 128);
         assert!(size_of::<PNcBootDampMask>() <= 128);
         assert!(size_of::<PNcTreeCommitAux>() <= 128);
+        assert!(size_of::<PNcPenUpdate>() <= 128);
+        assert!(size_of::<PNcLmHeadSample1I8>() <= 128);
+        assert!(size_of::<PNcLmHeadScreen2I8>() <= 128);
+        assert!(size_of::<PNcDfLmHeadTop32I8>() <= 128);
+        assert!(size_of::<PNcDfSelectWalk>() <= 128);
         assert!(size_of::<PNcDsaIndexScoreBatch>() <= 128);
         assert!(size_of::<PNcDsaMqaSplitk>() <= 128);
         assert!(size_of::<PNcGdpConvSiluSnap>() <= 128);

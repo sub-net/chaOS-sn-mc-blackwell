@@ -230,20 +230,20 @@ fn env_u32(name: &str, default: u32) -> u32 {
 }
 
 /// Official dialect-aware sampling defaults, overridable per-request and via env vars.
-/// - Muse Glimmer 1.5: temp=1.0, top_p=0.95, top_k=64, presence_penalty=0.0
-/// - Qwen4 thinking:   temp=1.0, top_p=0.95, top_k=20, presence_penalty=0.0
-/// - MistralV7:        temp=0.7, top_p=0.95, top_k=0,  presence_penalty=0.0
+/// - Muse Glimmer 1.5: temp=1.0, top_p=0.95, top_k=64, min_p=0.0,   presence_penalty=0.0
+/// - Qwen4 thinking:   temp=1.0, top_p=0.95, top_k=20, min_p=0.0,   presence_penalty=0.0
+/// - MistralV7:        temp=0.7, top_p=0.95, top_k=0,  min_p=0.005, presence_penalty=0.0
 fn default_sampling_for_dialect(dialect: ChatDialect) -> SamplingParams {
-    let (def_temp, def_top_p, def_top_k) = match dialect {
-        ChatDialect::MuseGlimmer => (1.0f32, 0.95f32, 64u32),
-        ChatDialect::Qwen4 => (1.0f32, 0.95f32, 20u32),
-        ChatDialect::MistralV7 => (0.7f32, 0.95f32, 0u32),
+    let (def_temp, def_top_p, def_top_k, def_min_p) = match dialect {
+        ChatDialect::MuseGlimmer => (1.0f32, 0.95f32, 64u32, 0.0f32),
+        ChatDialect::Qwen4 => (1.0f32, 0.95f32, 20u32, 0.0f32),
+        ChatDialect::MistralV7 => (0.7f32, 0.95f32, 0u32, 0.005f32),
     };
     SamplingParams {
         temperature: env_f32("CHAOS_DEFAULT_TEMP", def_temp, 0.0, 10.0),
         top_p: env_f32("CHAOS_DEFAULT_TOP_P", def_top_p, 1e-4, 1.0),
         top_k: env_u32("CHAOS_DEFAULT_TOP_K", def_top_k),
-        min_p: env_f32("CHAOS_DEFAULT_MIN_P", 0.0, 0.0, 1.0),
+        min_p: env_f32("CHAOS_DEFAULT_MIN_P", def_min_p, 0.0, 1.0),
         presence_penalty: env_f32("CHAOS_PRESENCE_PENALTY", 0.0, -2.0, 2.0),
         frequency_penalty: env_f32("CHAOS_FREQUENCY_PENALTY", 0.0, -2.0, 2.0),
     }

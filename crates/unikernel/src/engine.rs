@@ -213,7 +213,7 @@ impl ActiveEngine {
     ) -> Result<(), ExecError> {
         match self {
             Self::Qwen4(e) => e.reset_session(bar0, bar1, sampling, seed, req_loop_depth),
-            Self::NemoChonk(e) => e.reset_session(bar0, bar1, sampling.temperature, seed, req_loop_depth),
+            Self::NemoChonk(e) => e.reset_session(bar0, bar1, sampling, seed, req_loop_depth),
             Self::Glimmer(e) => e.reset_session(bar0, bar1, sampling, seed, req_loop_depth),
         }
     }
@@ -317,7 +317,7 @@ impl ActiveEngine {
         match self {
             Self::Qwen4(e) => e.restore_prefix_slot(bar0, bar1, slot_id, sampling, seed, req_loop_depth),
             Self::NemoChonk(e) => {
-                e.restore_prefix_slot(bar0, bar1, slot_id, sampling.temperature, seed, req_loop_depth)
+                e.restore_prefix_slot(bar0, bar1, slot_id, sampling, seed, req_loop_depth)
             }
             Self::Glimmer(e) => {
                 e.restore_prefix_slot(bar0, bar1, slot_id, sampling, seed, req_loop_depth)
@@ -438,7 +438,7 @@ impl ActiveEngine {
         match self {
             Self::Qwen4(e) => e.reset_active_slot(bar0, bar1, slot_id, sampling, seed, req_loop_depth),
             Self::NemoChonk(e) => {
-                e.reset_active_slot(bar0, bar1, slot_id, sampling.temperature, seed, req_loop_depth)
+                e.reset_active_slot(bar0, bar1, slot_id, sampling, seed, req_loop_depth)
             }
             Self::Glimmer(e) => {
                 e.reset_active_slot(bar0, bar1, slot_id, sampling, seed, req_loop_depth)
@@ -472,7 +472,7 @@ impl ActiveEngine {
                 bar1,
                 active_slot_id,
                 cache_slot_id,
-                sampling.temperature,
+                sampling,
                 seed,
                 req_loop_depth,
             ),
