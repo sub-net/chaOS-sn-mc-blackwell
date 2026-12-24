@@ -4152,8 +4152,9 @@ impl NemoChonkEngine {
             },
             true,
         )?;
-        // Windowed-MTP (arXiv:2607.21535): O(1) StreamingLLM ring-buffer MQA (64 sinks + 1,984 recent)!
-        // Eliminates ALL 6 DSA indexer/top-k kernels from MTP draft + shrinks MTP KV 158x (1.04 MiB/slot)!
+        // Windowed-MTP (arXiv:2607.21535) overlapped with Shortcut MoE (SKIP_BUF already ready!):
+        // Attention uses X_BUF/MIX_QKVGBD/MQA_SPLIT/MIX_Y/UPDATE_BUF; Shortcut MoE uses SKIP_BUF/ROUTER_DOWN/TOP_*/MOE_*/NORMED_BUF/ROUTED_BUF (100% disjoint!).
+        // Wave 1 (3-way parallel): w_qkv // router // down_proj
         self.push_nvfp4_linear_act(
             LinearMode::Decode1,
             1,
@@ -4165,80 +4166,6 @@ impl NemoChonkEngine {
             0,
             false,
             false,
-            true,
-        )?;
-        self.push_k(
-            NcKernelId::MtpDsaStoreWin,
-            [1, 1, 1],
-            [128, 1, 1],
-            &PNcMtpDsaStoreWin {
-                qkv: s + scratch::MIX_QKVGBD,
-                kv_layer_base: kv_base,
-                active_slot_ptr: s + scratch::SCALAR_ACTIVE_SLOT,
-                slot_stride: MTP_WIN_SLOT_BYTES,
-                pos_ptr: s + scratch::SCALAR_MTP_POS,
-                batch_ptr: s + scratch::SCALAR_BATCH,
-            },
-            true,
-        )?;
-        self.push_k(
-            NcKernelId::MtpDsaMqaWin,
-            [MQA_SPLITS_DECODE, 1, 1],
-            [512, 1, 1],
-            &PNcMtpDsaMqaWin {
-                split_out: s + scratch::MQA_SPLIT,
-                qkv: s + scratch::MIX_QKVGBD,
-                kv_layer_base: kv_base,
-                active_slot_ptr: s + scratch::SCALAR_ACTIVE_SLOT,
-                slot_stride: MTP_WIN_SLOT_BYTES,
-                pos_ptr: s + scratch::SCALAR_MTP_POS,
-                batch_ptr: s + scratch::SCALAR_BATCH,
-                n_splits: MQA_SPLITS_DECODE,
-                _pad: 0,
-            },
-            true,
-        )?;
-        self.push_k(
-            NcKernelId::DsaMqaReduce,
-            [16, 1, 1],
-            [256, 1, 1],
-            &PNcDsaMqaReduce {
-                y_out: s + scratch::MIX_Y,
-                split_in: s + scratch::MQA_SPLIT,
-                batch_ptr: s + scratch::SCALAR_BATCH,
-                n_splits: MQA_SPLITS_DECODE,
-                _pad: 0,
-                out_q_data: 0,
-                out_q_scales: 0,
-            },
-            true,
-        )?;
-        self.push_nvfp4_linear_act(
-            LinearMode::Decode1,
-            1,
-            s + scratch::UPDATE_BUF,
-            s + scratch::MIX_Y,
-            self.mtp_wo_nvfp4,
-            HIDDEN_SIZE as u32,
-            4096,
-            0,
-            false,
-            false,
-            true,
-        )?;
-        // Residual + FFN norm overlapped with Shortcut MoE router_down (reads pre-attn SKIP_BUF!)
-        self.push_k(
-            NcKernelId::AddResidualNorm,
-            [1, 1, 1],
-            [256, 1, 1],
-            &PNcAddResidualNorm {
-                resid_io: s + scratch::MTP_H_CUR,
-                out_norm: s + scratch::X_BUF,
-                y: s + scratch::UPDATE_BUF,
-                extra: 0,
-                norm_w: w + mtp.ffn_norm,
-                batch_ptr: s + scratch::SCALAR_BATCH,
-            },
             false,
         )?;
         self.push_k(
@@ -4269,7 +4196,21 @@ impl NemoChonkEngine {
             false,
             true,
         )?;
-        // Wave 2: MoeRouterTopk10 // shared_w1
+        // Wave 2 (2-way parallel): MtpDsaStoreWin(1 CTA) // MoeRouterTopk10(1 CTA)
+        self.push_k(
+            NcKernelId::MtpDsaStoreWin,
+            [1, 1, 1],
+            [128, 1, 1],
+            &PNcMtpDsaStoreWin {
+                qkv: s + scratch::MIX_QKVGBD,
+                kv_layer_base: kv_base,
+                active_slot_ptr: s + scratch::SCALAR_ACTIVE_SLOT,
+                slot_stride: MTP_WIN_SLOT_BYTES,
+                pos_ptr: s + scratch::SCALAR_MTP_POS,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+            },
+            false,
+        )?;
         self.push_k(
             NcKernelId::MoeRouterTopk10,
             [1, 1, 1],
@@ -4285,33 +4226,24 @@ impl NemoChonkEngine {
                 gsp_layer: 0,
                 ace_thresh_ptr: 0,
             },
-            false,
-        )?;
-        self.push_nvfp4_linear_act(
-            LinearMode::Decode1,
-            1,
-            s + scratch::FFN_HIDDEN,
-            s + scratch::X_BUF,
-            self.mtp_w1_nvfp4,
-            EXPERT_INTER as u32,
-            HIDDEN_SIZE as u32,
-            0,
-            false,
-            true,
             true,
         )?;
-        // Wave 3: shared_w2 (NVFP4) // MoeMxfp4UpDecode (320 CTAs, 6 CTAs/SM!)
-        self.push_nvfp4_linear_act(
-            LinearMode::Decode1,
-            1,
-            s + scratch::UPDATE_BUF,
-            s + scratch::FFN_HIDDEN,
-            self.mtp_w2_nvfp4,
-            HIDDEN_SIZE as u32,
-            EXPERT_INTER as u32,
-            0,
-            false,
-            false,
+        // Wave 3 (2-way parallel): MtpDsaMqaWin(16 CTAs) // MoeMxfp4UpDecode(320 CTAs) — hides MQA behind UpDecode!
+        self.push_k(
+            NcKernelId::MtpDsaMqaWin,
+            [MQA_SPLITS_DECODE, 1, 1],
+            [512, 1, 1],
+            &PNcMtpDsaMqaWin {
+                split_out: s + scratch::MQA_SPLIT,
+                qkv: s + scratch::MIX_QKVGBD,
+                kv_layer_base: kv_base,
+                active_slot_ptr: s + scratch::SCALAR_ACTIVE_SLOT,
+                slot_stride: MTP_WIN_SLOT_BYTES,
+                pos_ptr: s + scratch::SCALAR_MTP_POS,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+                n_splits: MQA_SPLITS_DECODE,
+                _pad: 0,
+            },
             false,
         )?;
         self.push_k(
@@ -4328,6 +4260,22 @@ impl NemoChonkEngine {
             },
             true,
         )?;
+        // Wave 4 (2-way parallel): DsaMqaReduce(16 CTAs) // MoeMxfp4DownDecode(480 CTAs) — hides Reduce behind DownDecode!
+        self.push_k(
+            NcKernelId::DsaMqaReduce,
+            [16, 1, 1],
+            [256, 1, 1],
+            &PNcDsaMqaReduce {
+                y_out: s + scratch::MIX_Y,
+                split_in: s + scratch::MQA_SPLIT,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+                n_splits: MQA_SPLITS_DECODE,
+                _pad: 0,
+                out_q_data: 0,
+                out_q_scales: 0,
+            },
+            false,
+        )?;
         self.push_k(
             NcKernelId::MoeMxfp4DownDecode,
             [48, 10, 1],
@@ -4341,6 +4289,20 @@ impl NemoChonkEngine {
                 _pad: 0,
             },
             true,
+        )?;
+        // Wave 5 (2-way parallel): wo(384 CTAs) // MoeMixNormBatch(1 CTA) — hides MixNorm behind wo!
+        self.push_nvfp4_linear_act(
+            LinearMode::Decode1,
+            1,
+            s + scratch::UPDATE_BUF,
+            s + scratch::MIX_Y,
+            self.mtp_wo_nvfp4,
+            HIDDEN_SIZE as u32,
+            4096,
+            0,
+            false,
+            false,
+            false,
         )?;
         self.push_k(
             NcKernelId::MoeMixNormBatch,
@@ -4357,6 +4319,21 @@ impl NemoChonkEngine {
             },
             true,
         )?;
+        // Wave 6 (2-way parallel): AddResidualNorm(1 CTA) // up_proj(384 CTAs) — hides AddResNorm behind up_proj!
+        self.push_k(
+            NcKernelId::AddResidualNorm,
+            [1, 1, 1],
+            [256, 1, 1],
+            &PNcAddResidualNorm {
+                resid_io: s + scratch::MTP_H_CUR,
+                out_norm: s + scratch::X_BUF,
+                y: s + scratch::UPDATE_BUF,
+                extra: 0,
+                norm_w: w + mtp.ffn_norm,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+            },
+            false,
+        )?;
         self.push_nvfp4_linear(
             LinearMode::Decode1,
             1,
@@ -4366,6 +4343,33 @@ impl NemoChonkEngine {
             HIDDEN_SIZE as u32,
             EXPERT_LATENT as u32,
             0,
+            false,
+            true,
+        )?;
+        // Wave 7 & 8: shared_w1 (+ relu2) -> shared_w2
+        self.push_nvfp4_linear_act(
+            LinearMode::Decode1,
+            1,
+            s + scratch::FFN_HIDDEN,
+            s + scratch::X_BUF,
+            self.mtp_w1_nvfp4,
+            EXPERT_INTER as u32,
+            HIDDEN_SIZE as u32,
+            0,
+            false,
+            true,
+            true,
+        )?;
+        self.push_nvfp4_linear_act(
+            LinearMode::Decode1,
+            1,
+            s + scratch::UPDATE_BUF,
+            s + scratch::FFN_HIDDEN,
+            self.mtp_w2_nvfp4,
+            HIDDEN_SIZE as u32,
+            EXPERT_INTER as u32,
+            0,
+            false,
             false,
             true,
         )?;
