@@ -25,7 +25,7 @@ pub const FLAG_HAS_DFLASH2: u32 = 1 << 0;
 pub const FLAG_HAS_VISION: u32 = 1 << 1;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHGLKERN";
-pub const KERNEL_VERSION: u32 = 7;
+pub const KERNEL_VERSION: u32 = 8;
 pub const NUM_KERNELS: usize = 55;
 
 pub const HIDDEN_SIZE: usize = 6656;
@@ -428,6 +428,8 @@ pub mod scratch {
     pub const SCALAR_MB_DF_POS: u64 = SCALARS + 5876;       // u32[4]  (5876..5892: per-lane pos & ctx_len)
     pub const SCALAR_MB_DF_SLOT: u64 = SCALARS + 5892;      // u32[4]  (5892..5908: per-lane active slot ID)
     pub const SCALAR_MB_DF_Q2_CNT_HI: u64 = SCALARS + 5908; // u32     (15 for L=3, 30 for L=4)
+    pub const SCALAR_MB_LANE_B: u64 = SCALARS + 5912;       // u32[4]  (5912..5928: per-lane verify token count: 16 or 0)
+    const _MB_DF_SCALAR_BOUNDS: () = assert!(SCALAR_MB_LANE_B + 16 <= EMBED_BF16);
 
     // Target activation buffers (all sized for B <= 512, 64 KiB aligned)
     pub const EMBED_BF16: u64 = 0x0001_0000;           // 6.50 MiB  [512, 6656] BF16 (host upload)

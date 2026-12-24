@@ -179,6 +179,7 @@ struct PrefixEntry {
     hits: u64,
     last_touch: Instant,
     is_system_prefix: bool,
+    is_post_decode: bool,
     hidraft_pages: Vec<Arc<[u8]>>,
 }
 
@@ -745,8 +746,12 @@ const HOST_PREFIX_MIN_TOKENS: usize = 256;
 const PREFIX_INPLACE_MIN_TOKENS: usize = 2048;
 /// Maximum linear token extension for superseding a single-use session ancestor in VRAM or DDR5.
 const PREFIX_SUPERSEDE_MAX_DELTA: usize = 8192;
-/// Maximum pre-faulted park buffers kept warm in DDR5 to avoid per-park `mmap`/page-fault stalls.
+/// Maximum pre-faulted park buffers kept warm in DDR5 (1 small <=32 MiB + 1 large >=64 MiB).
 const PARK_BUF_POOL_MAX: usize = 2;
+/// Small pre-faulted spare park buffer size (covers 16-24 MiB short/NemoChonk parks without RSS bloat).
+const PARK_SMALL_SPARE_BYTES: usize = 24 * 1024 * 1024;
+/// Upper capacity threshold classifying a pooled park buffer as a small spare.
+const PARK_SMALL_MAX_CAP: usize = 32 * 1024 * 1024;
 
 /// One serialized GDDR7 prefix-cache checkpoint parked in host DDR5 RAM.
 struct ParkedPrefixEntry {
@@ -758,8 +763,22 @@ struct ParkedPrefixEntry {
     last_used: u64,
     hits: u64,
     is_system_prefix: bool,
+    is_post_decode: bool,
     data: Vec<u8>,
     hidraft_pages: Vec<Arc<[u8]>>,
+}
+
+/// Minimum uncached prefill tail before emitting a `[prefix-miss]` divergence diagnostic.
+const PREFIX_MISS_DIAG_MIN_UNCACHED: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PrefixLcpDiag {
+    lcp: usize,
+    entry_len: usize,
+    in_ddr5: bool,
+    is_post_decode: bool,
+    tok_in: Option<u32>,
+    tok_cache: Option<u32>,
 }
 
 /// Per-active-slot HiDraft (`arxiv:2612.14420`) host-DDR5 drafter KV page store & ring tracker.
@@ -1670,10 +1689,21 @@ impl ShmClient {
         prev1: u32,
         is_system_prefix: bool,
     ) -> Result<u64, String> {
-        self.save_prefix_checkpoint_from_slot(0, tokens, loop_depth, prev2, prev1, is_system_prefix)
+        self.save_prefix_checkpoint_from_slot(
+            0,
+            tokens,
+            loop_depth,
+            prev2,
+            prev1,
+            is_system_prefix,
+            false,
+        )
     }
 
     /// Save any active slot `active_slot_id` session state into an LRU GDDR7 prefix-cache slot.
+    /// When `is_post_decode` is true (saved after completion, potentially containing client-stripped
+    /// reasoning tokens), it never supersedes a pre-decode checkpoint in VRAM or DDR5.
+    #[allow(clippy::too_many_arguments)]
     pub fn save_prefix_checkpoint_from_slot(
         &mut self,
         active_slot_id: u32,
@@ -1682,6 +1712,7 @@ impl ShmClient {
         prev2: u32,
         prev1: u32,
         is_system_prefix: bool,
+        is_post_decode: bool,
     ) -> Result<u64, String> {
         if self.prefix_slots.is_empty()
             || tokens.len() < 32
@@ -1694,21 +1725,20 @@ impl ShmClient {
             slot.as_ref()
                 .is_some_and(|ent| ent.loop_depth == loop_depth && ent.tokens.as_slice() == tokens)
         }) {
-            if is_system_prefix
-                && let Some(Some(ent)) = self.prefix_slots.get_mut(idx)
-            {
-                ent.is_system_prefix = true;
+            if let Some(Some(ent)) = self.prefix_slots.get_mut(idx) {
+                ent.is_system_prefix |= is_system_prefix;
+                ent.is_post_decode &= is_post_decode;
             }
             self.touch_prefix_slot(idx, false);
             return Ok(0);
         }
         // If a VRAM slot already holds a single-use non-system linear ancestor from this same long
         // session, update it in-place without spilling the obsolete earlier turn to DDR5.
-        let (target_idx, skip_park) =
-            if let Some(anc_idx) = find_vram_linear_ancestor(&self.prefix_slots, tokens, loop_depth)
-            {
-                (anc_idx, true)
-            } else {
+        let (target_idx, skip_park) = if let Some(anc_idx) =
+            find_vram_linear_ancestor(&self.prefix_slots, tokens, loop_depth, is_post_decode)
+        {
+            (anc_idx, true)
+        } else {
                 // Pick first empty slot, or evict via three-tier quick demotion + depth-weighted score
                 // (arxiv:2609.28870 + arxiv:2612.00909).
                 let idx = pick_prefix_eviction_slot(&self.prefix_slots, Instant::now());
@@ -1752,6 +1782,7 @@ impl ShmClient {
             {
                 mirror.last_used = self.prefix_clock;
                 mirror.is_system_prefix |= is_system_prefix;
+                mirror.is_post_decode &= is_post_decode;
             }
             let sid = (active_slot_id as usize).min(MAX_BATCH_SLOTS - 1);
             let n_pages = saved_pos / 64;
@@ -1769,6 +1800,7 @@ impl ShmClient {
                 hits: 0,
                 last_touch: Instant::now(),
                 is_system_prefix,
+                is_post_decode,
                 hidraft_pages,
             });
         }
@@ -1946,6 +1978,7 @@ impl ShmClient {
         let best = self.find_or_promote_prefix_match(tokens, loop_depth, n_tok);
         let (mut cur_pos, mut prev2, mut prev1, restore_ns, cached_tokens) =
             self.restore_or_reset_slot0(best, eos_id, sampling, seed, loop_depth)?;
+        self.log_prefix_miss_diag(tokens, loop_depth, cached_tokens);
 
         // 2. Build sorted semantic checkpoint boundaries strictly inside `(cur_pos .. n_tok)` within `prefix_max_seq`.
         let cps = self.plan_prefix_checkpoints(cur_pos, n_tok, split_points, 32);
@@ -2525,6 +2558,7 @@ impl ShmClient {
         let last_used = ent.last_used;
         let hits = ent.hits;
         let is_system_prefix = ent.is_system_prefix;
+        let is_post_decode = ent.is_post_decode;
         let hidraft_pages = ent.hidraft_pages.clone();
 
         // Avoid duplicate serialization if a clean DDR5 mirror (or strictly fresher linear
@@ -2536,6 +2570,7 @@ impl ShmClient {
             last_used,
             hits,
             is_system_prefix,
+            is_post_decode,
         ) {
             if evict_vram {
                 let _ = self.evict_vram_slot_rpc(slot_idx);
@@ -2681,6 +2716,7 @@ impl ShmClient {
             last_used,
             hits,
             is_system_prefix,
+            is_post_decode,
             data,
             hidraft_pages,
         };
@@ -2728,18 +2764,33 @@ impl ShmClient {
         }
     }
 
-    /// Keep 1 spare park buffer pre-faulted asynchronously off the GPU scheduler thread so
-    /// fresh VRAM->DDR5 parks hit zero 4 KiB page-fault stalls (`wall ≈ dma`).
+    /// Keep up to 2 spare park buffers (1 small 24 MiB + 1 large >=64 MiB) pre-faulted
+    /// asynchronously off the GPU scheduler thread so both short and deep VRAM->DDR5 parks hit
+    /// zero 4 KiB page-fault stalls (`wall ≈ dma`) without trapping oversized DDR5 RSS.
     fn maybe_prefetch_park_buf(&mut self) {
         self.drain_prefetched_park_buf();
         if self.host_prefix_max_bytes < 256 * 1024 * 1024
-            || !self.park_buf_pool.is_empty()
+            || self.park_buf_pool.len() >= PARK_BUF_POOL_MAX
             || self.park_prefetch_rx.is_some()
         {
             return;
         }
+        let has_small = self
+            .park_buf_pool
+            .iter()
+            .any(|b| b.capacity() <= PARK_SMALL_MAX_CAP);
+        let has_large = self
+            .park_buf_pool
+            .iter()
+            .any(|b| b.capacity() > PARK_SMALL_MAX_CAP);
         let max_spare = (self.host_prefix_max_bytes / 4).min(512 * 1024 * 1024);
-        let want = self.park_high_water_bytes.clamp(64 * 1024 * 1024, max_spare);
+        let want = if !has_small {
+            PARK_SMALL_SPARE_BYTES
+        } else if !has_large {
+            self.park_high_water_bytes.clamp(64 * 1024 * 1024, max_spare)
+        } else {
+            return;
+        };
         if self.host_prefix_bytes.saturating_add(want) > self.host_prefix_max_bytes {
             return;
         }
@@ -2987,6 +3038,7 @@ impl ShmClient {
             hits: entry.hits,
             last_touch: Instant::now(),
             is_system_prefix: entry.is_system_prefix,
+            is_post_decode: entry.is_post_decode,
             hidraft_pages: entry.hidraft_pages.clone(),
         });
         // Keep a clean read-only mirror in DDR5 so future VRAM evictions of this prefix
@@ -3034,6 +3086,52 @@ impl ShmClient {
             return Some(promoted);
         }
         vram_best.map(|(idx, len, p2, p1)| (idx, len, p2, p1, 0))
+    }
+
+    /// Emit a compact `[prefix-miss]` line (token indices and token IDs only, no user text)
+    /// whenever a request leaves >= `PREFIX_MISS_DIAG_MIN_UNCACHED` uncached tokens so we can
+    /// separate client mid-prompt mutations from cache eviction or tail-checkpoint divergence.
+    pub fn log_prefix_miss_diag(&self, tokens: &[u32], loop_depth: u32, matched_len: usize) {
+        let uncached = tokens.len().saturating_sub(matched_len);
+        if uncached < PREFIX_MISS_DIAG_MIN_UNCACHED {
+            return;
+        }
+        let vram_used = self.prefix_slots.iter().filter(|s| s.is_some()).count();
+        let ddr5_mib = (self.host_prefix_bytes as f64) / (1024.0 * 1024.0);
+        if let Some(d) =
+            find_best_prefix_lcp(&self.prefix_slots, &self.host_prefix_cache, tokens, loop_depth)
+        {
+            let src = if d.in_ddr5 { "ddr5" } else { "vram" };
+            let kind = if d.is_post_decode { "post" } else { "pre" };
+            let tin = d.tok_in.map_or(-1i64, i64::from);
+            let tca = d.tok_cache.map_or(-1i64, i64::from);
+            eprintln!(
+                "[prefix-miss] prompt={} matched={} uncached={} best_lcp={}/{} ({},{}) diff_at={} tok_in={} tok_cache={} vram={} ddr5={}/{:.0}MiB",
+                tokens.len(),
+                matched_len,
+                uncached,
+                d.lcp,
+                d.entry_len,
+                src,
+                kind,
+                d.lcp,
+                tin,
+                tca,
+                vram_used,
+                self.host_prefix_cache.len(),
+                ddr5_mib,
+            );
+        } else {
+            eprintln!(
+                "[prefix-miss] prompt={} matched={} uncached={} best_lcp=none vram={} ddr5={}/{:.0}MiB",
+                tokens.len(),
+                matched_len,
+                uncached,
+                vram_used,
+                self.host_prefix_cache.len(),
+                ddr5_mib,
+            );
+        }
     }
 
     pub fn reset_active_slot(
@@ -3600,19 +3698,70 @@ fn find_best_host_prefix_match(
     best
 }
 
+fn find_best_prefix_lcp(
+    vram_slots: &[Option<PrefixEntry>],
+    ddr5_cache: &[ParkedPrefixEntry],
+    tokens: &[u32],
+    loop_depth: u32,
+) -> Option<PrefixLcpDiag> {
+    let mut best: Option<PrefixLcpDiag> = None;
+    let mut consider = |ent_toks: &[u32], in_ddr5: bool, is_post_decode: bool| {
+        let lcp = tokens
+            .iter()
+            .zip(ent_toks.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let cand = PrefixLcpDiag {
+            lcp,
+            entry_len: ent_toks.len(),
+            in_ddr5,
+            is_post_decode,
+            tok_in: tokens.get(lcp).copied(),
+            tok_cache: ent_toks.get(lcp).copied(),
+        };
+        let better = match best {
+            None => true,
+            Some(cur) => {
+                cand.lcp > cur.lcp
+                    || (cand.lcp == cur.lcp && cand.entry_len < cur.entry_len)
+            }
+        };
+        if better {
+            best = Some(cand);
+        }
+    };
+    for ent in vram_slots.iter().flatten() {
+        if ent.loop_depth == loop_depth {
+            consider(&ent.tokens, false, ent.is_post_decode);
+        }
+    }
+    for ent in ddr5_cache {
+        if ent.loop_depth == loop_depth {
+            consider(&ent.tokens, true, ent.is_post_decode);
+        }
+    }
+    best
+}
+
 /// Find the longest single-use non-system linear ancestor in VRAM that belongs to the same long
 /// session (`len >= PREFIX_INPLACE_MIN_TOKENS`, `hits <= 1`, delta `<= PREFIX_SUPERSEDE_MAX_DELTA`).
 /// Updating this slot in-place avoids spilling obsolete earlier turns to DDR5.
+/// Post-decode completions (`is_post_decode == true`) never supersede pre-decode checkpoints so
+/// clients that strip thinking tokens still hit the clean `prompt - 1` checkpoint on the next turn.
 fn find_vram_linear_ancestor(
     slots: &[Option<PrefixEntry>],
     tokens: &[u32],
     loop_depth: u32,
+    is_post_decode: bool,
 ) -> Option<usize> {
     let mut best: Option<(usize, usize)> = None;
     for (idx, slot) in slots.iter().enumerate() {
         let Some(ent) = slot else {
             continue;
         };
+        if is_post_decode && !ent.is_post_decode {
+            continue;
+        }
         let clen = ent.tokens.len();
         if ent.loop_depth == loop_depth
             && !ent.is_system_prefix
@@ -3631,7 +3780,7 @@ fn find_vram_linear_ancestor(
 
 /// Check whether a VRAM prefix is already backed by a clean DDR5 mirror (refreshing its
 /// recency/hits/pin metadata in place) or superseded by a strictly fresher linear descendant
-/// of a single-use non-system turn.
+/// of a single-use non-system turn. A post-decode DDR5 entry never covers a pre-decode VRAM entry.
 fn refresh_ddr5_mirror_or_covered(
     cache: &mut [ParkedPrefixEntry],
     tokens: &[u32],
@@ -3639,6 +3788,7 @@ fn refresh_ddr5_mirror_or_covered(
     last_used: u64,
     hits: u64,
     is_system_prefix: bool,
+    is_post_decode: bool,
 ) -> bool {
     if let Some(mirror) = cache
         .iter_mut()
@@ -3647,12 +3797,14 @@ fn refresh_ddr5_mirror_or_covered(
         mirror.last_used = mirror.last_used.max(last_used);
         mirror.hits = mirror.hits.max(hits);
         mirror.is_system_prefix |= is_system_prefix;
+        mirror.is_post_decode &= is_post_decode;
         return true;
     }
     hits == 0
         && !is_system_prefix
         && cache.iter().any(|e| {
             e.loop_depth == loop_depth
+                && (is_post_decode || !e.is_post_decode)
                 && e.tokens.len() > tokens.len()
                 && e.tokens.len() - tokens.len() <= PREFIX_SUPERSEDE_MAX_DELTA
                 && e.tokens.starts_with(tokens)
@@ -3712,8 +3864,8 @@ fn alloc_prefaulted_park_buf(need: usize) -> Vec<u8> {
     buf
 }
 
-/// Recycle a large parked DDR5 buffer into the warm pool (keeping the largest pre-faulted
-/// buffers up to `PARK_BUF_POOL_MAX`) so subsequent parks skip Linux `mmap`/page-fault overhead.
+/// Recycle a parked DDR5 buffer into the warm pool (preserving 1 small <=32 MiB and 1 large
+/// >32 MiB pre-faulted buffer up to `PARK_BUF_POOL_MAX`) so subsequent parks skip page faults.
 fn recycle_park_buf(pool: &mut Vec<Vec<u8>>, mut buf: Vec<u8>) {
     if buf.capacity() < 4 * 1024 * 1024 {
         return;
@@ -3721,22 +3873,52 @@ fn recycle_park_buf(pool: &mut Vec<Vec<u8>>, mut buf: Vec<u8>) {
     buf.clear();
     pool.push(buf);
     while pool.len() > PARK_BUF_POOL_MAX {
-        if let Some((min_idx, _)) = pool.iter().enumerate().min_by_key(|(_, b)| b.capacity()) {
-            pool.swap_remove(min_idx);
+        // Keep one small (<=32 MiB) and one large (>32 MiB) buffer when both classes exist;
+        // drop duplicates within the same size class by keeping the larger capacity in that class.
+        let smalls: Vec<(usize, usize)> = pool
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.capacity() <= PARK_SMALL_MAX_CAP)
+            .map(|(i, b)| (i, b.capacity()))
+            .collect();
+        let drop_idx = if smalls.len() > 1 {
+            smalls.iter().min_by_key(|(_, c)| *c).map(|(i, _)| *i)
+        } else {
+            let larges: Vec<(usize, usize)> = pool
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.capacity() > PARK_SMALL_MAX_CAP)
+                .map(|(i, b)| (i, b.capacity()))
+                .collect();
+            if larges.len() > 1 {
+                larges.iter().min_by_key(|(_, c)| *c).map(|(i, _)| *i)
+            } else {
+                pool.iter().enumerate().min_by_key(|(_, b)| b.capacity()).map(|(i, _)| i)
+            }
+        };
+        if let Some(i) = drop_idx {
+            pool.swap_remove(i);
         } else {
             break;
         }
     }
 }
 
-/// Borrow a pre-faulted buffer from `pool` (preferring the tightest fit `>= need`, else largest).
+/// Borrow a pre-faulted buffer from `pool`, refusing grossly oversized buffers (`cap > max(2*need, 32 MiB)`)
+/// so tiny 16–24 MiB parks never trap 128–256 MiB spare allocations in host DDR5 RSS.
 fn take_park_buf(pool: &mut Vec<Vec<u8>>, need: usize) -> Vec<u8> {
+    let max_cap = need.saturating_mul(2).max(PARK_SMALL_MAX_CAP);
     let picked = pool
         .iter()
         .enumerate()
-        .filter(|(_, b)| b.capacity() >= need)
+        .filter(|(_, b)| b.capacity() >= need && b.capacity() <= max_cap)
         .min_by_key(|(_, b)| b.capacity())
-        .or_else(|| pool.iter().enumerate().max_by_key(|(_, b)| b.capacity()))
+        .or_else(|| {
+            pool.iter()
+                .enumerate()
+                .filter(|(_, b)| b.capacity() < need)
+                .max_by_key(|(_, b)| b.capacity())
+        })
         .map(|(i, _)| i);
     if let Some(i) = picked {
         let mut buf = pool.swap_remove(i);
@@ -3774,6 +3956,7 @@ fn insert_host_cache_entry(
         let e = &cache[i];
         let is_linear_ancestor = e.loop_depth == entry.loop_depth
             && !e.is_system_prefix
+            && (!entry.is_post_decode || e.is_post_decode)
             && e.hits <= 1
             && entry.tokens.len() > e.tokens.len()
             && entry.tokens.len() - e.tokens.len() <= PREFIX_SUPERSEDE_MAX_DELTA
@@ -3822,6 +4005,7 @@ mod prefix_eviction_tests {
             hits,
             last_touch: now - Duration::from_secs(idle_secs),
             is_system_prefix: false,
+            is_post_decode: false,
             hidraft_pages: Vec::new(),
         })
     }
@@ -3946,6 +4130,7 @@ mod prefix_eviction_tests {
                     hits: 0,
                     last_touch: now,
                     is_system_prefix: false,
+                    is_post_decode: false,
                     hidraft_pages: Vec::new(),
                 });
             }
@@ -3981,6 +4166,7 @@ mod prefix_eviction_tests {
             last_used,
             hits,
             is_system_prefix: false,
+            is_post_decode: false,
             data: vec![0u8; bytes],
             hidraft_pages: Vec::new(),
         };
@@ -4018,12 +4204,12 @@ mod prefix_eviction_tests {
         assert!(cache2.iter().any(|e| e.is_system_prefix && e.tokens == vec![10, 20]));
 
         // Clean DDR5 mirror refreshes recency/hits/pin metadata and short-circuits re-export.
-        assert!(refresh_ddr5_mirror_or_covered(&mut cache2, &[10, 20], 2, 99, 4, true));
+        assert!(refresh_ddr5_mirror_or_covered(&mut cache2, &[10, 20], 2, 99, 4, true, false));
         let mirrored = cache2.iter().find(|e| e.tokens == vec![10, 20]).unwrap();
         assert_eq!(mirrored.last_used, 99);
         assert_eq!(mirrored.hits, 4);
         assert!(mirrored.is_system_prefix);
-        assert!(!refresh_ddr5_mirror_or_covered(&mut cache2, &[70, 80], 2, 100, 1, false));
+        assert!(!refresh_ddr5_mirror_or_covered(&mut cache2, &[70, 80], 2, 100, 1, false, false));
 
         // THP MADV_HUGEPAGE only fires when kernel defrag is non-blocking ([never] or [defer]).
         assert!(parse_thp_defrag_nonblocking("always defer defer+madvise madvise [never]\n"));
@@ -4032,14 +4218,20 @@ mod prefix_eviction_tests {
         assert!(!parse_thp_defrag_nonblocking("always defer [defer+madvise] madvise never\n"));
         assert!(!parse_thp_defrag_nonblocking("[always] defer defer+madvise madvise never\n"));
 
-        // Pre-faulted spare park buffer keeps len=0 with full capacity and reuses cleanly via pool.
-        let prefaulted = alloc_prefaulted_park_buf(4 * 1024 * 1024);
-        assert_eq!(prefaulted.len(), 0);
-        assert!(prefaulted.capacity() >= 4 * 1024 * 1024);
+        // Pre-faulted small+large spare park pool keeps both classes and refuses 128 MiB -> 16 MiB bloat.
         let mut p = Vec::new();
-        recycle_park_buf(&mut p, prefaulted);
-        let borrowed = take_park_buf(&mut p, 4 * 1024 * 1024);
-        assert!(borrowed.capacity() >= 4 * 1024 * 1024);
+        recycle_park_buf(&mut p, alloc_prefaulted_park_buf(128 * 1024 * 1024));
+        let small_fresh = take_park_buf(&mut p, 16 * 1024 * 1024);
+        assert!(small_fresh.capacity() < 32 * 1024 * 1024);
+        assert_eq!(p.len(), 1, "128 MiB spare must stay pooled for large parks");
+        recycle_park_buf(&mut p, alloc_prefaulted_park_buf(24 * 1024 * 1024));
+        assert_eq!(p.len(), 2, "pool must keep both 24 MiB small and 128 MiB large spares");
+        let small_hit = take_park_buf(&mut p, 18 * 1024 * 1024);
+        assert!(small_hit.capacity() >= 18 * 1024 * 1024 && small_hit.capacity() <= 32 * 1024 * 1024);
+        assert_eq!(p.len(), 1);
+        let large_hit = take_park_buf(&mut p, 100 * 1024 * 1024);
+        assert!(large_hit.capacity() >= 100 * 1024 * 1024);
+        assert!(p.is_empty());
     }
 
     #[test]
@@ -4057,6 +4249,7 @@ mod prefix_eviction_tests {
             last_used,
             hits,
             is_system_prefix: is_sys,
+            is_post_decode: false,
             data: vec![0u8; 100],
             hidraft_pages: Vec::new(),
         };
@@ -4087,7 +4280,8 @@ mod prefix_eviction_tests {
         let slots = vec![sys, sess];
         let mut ext = vec![1u32; 4200];
         ext[4096] = 9;
-        assert_eq!(find_vram_linear_ancestor(&slots, &ext, 2), Some(1));
+        assert_eq!(find_vram_linear_ancestor(&slots, &ext, 2, false), Some(1));
+        assert_eq!(find_vram_linear_ancestor(&slots, &ext, 2, true), None);
     }
 
     #[test]

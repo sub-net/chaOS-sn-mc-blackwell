@@ -902,6 +902,7 @@ impl Scheduler {
                 (0, job.eos_id, job.eos_id, 0, 0)
             }
         };
+        self.client.log_prefix_miss_diag(&job.prompt_tokens, job.loop_depth, cached);
         let checkpoints = if job.vision.is_none() {
             self.client.plan_prefix_checkpoints(
                 start_idx,
@@ -1409,6 +1410,7 @@ impl Scheduler {
                                 aj.prev2,
                                 aj.prev1,
                                 is_sys,
+                                false,
                             );
                             *cp_idx += 1;
                         }
@@ -1466,6 +1468,7 @@ impl Scheduler {
                                     aj.prev2,
                                     aj.prev1,
                                     is_sys,
+                                    false,
                                 );
                                 *cp_idx += 1;
                             }
@@ -1691,6 +1694,7 @@ impl Scheduler {
                         aj.prev2,
                         aj.prev1,
                         false,
+                        true,
                     );
                 }
                 if fin.reason != "error" && fin.reason != "abort" {
