@@ -22,8 +22,8 @@ pub const FLAG_NATIVE_MXFP8: u32 = 1 << 2;
 pub const FLAG_HAS_DFLASH2: u32 = 1 << 3;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
-pub const KERNEL_VERSION: u32 = 26;
-pub const NUM_KERNELS: usize = 108;
+pub const KERNEL_VERSION: u32 = 27;
+pub const NUM_KERNELS: usize = 109;
 
 pub const HIDDEN_SIZE: usize = 3072;
 pub const VOCAB_SIZE: usize = 262_144;
@@ -493,6 +493,7 @@ pub enum NcKernelId {
     BootDampMask = 105,
     TreeCommitAux = 106,
     PenUpdate = 107,
+    DsaTopk2048Ties = 108,
 }
 
 impl NcKernelId {
@@ -916,6 +917,7 @@ pub struct PNcDsaStoreFp8 {
     pub slot_stride: u64,
     pub pos_ptr: u64,
     pub batch_ptr: u64,
+    pub aux_zero_buf: u64, // 0 or IDX_SCORES + 16 MiB (zeros global_hist/low_hist/out_cnt/tie_cnt)
 }
 
 #[repr(C)]
@@ -1881,6 +1883,7 @@ mod tests {
         assert!(size_of::<PNcDfLmHeadTop32I8>() <= 128);
         assert!(size_of::<PNcDfSelectWalk>() <= 128);
         assert!(size_of::<PNcDsaIndexScoreBatch>() <= 128);
+        assert!(size_of::<PNcDsaStoreFp8>() <= 128);
         assert!(size_of::<PNcDsaMqaSplitk>() <= 128);
         assert!(size_of::<PNcGdpConvSiluSnap>() <= 128);
         assert!(size_of::<PNcGdpRecurSnap>() <= 128);

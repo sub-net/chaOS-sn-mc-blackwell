@@ -2350,6 +2350,11 @@ impl NemoChonkEngine {
                             slot_stride: self.dsa_slot_bytes,
                             pos_ptr: s + scratch::SCALAR_POS,
                             batch_ptr: s + scratch::SCALAR_BATCH,
+                            aux_zero_buf: if max_b < 64 {
+                                s + scratch::IDX_SCORES + 0x0200_0000
+                            } else {
+                                0
+                            },
                         },
                         false,
                     )?;
@@ -2546,6 +2551,11 @@ impl NemoChonkEngine {
                             slot_stride: self.dsa_slot_bytes,
                             pos_ptr: s + scratch::SCALAR_POS,
                             batch_ptr: s + scratch::SCALAR_BATCH,
+                            aux_zero_buf: if max_b < 64 {
+                                s + scratch::IDX_SCORES + 0x0200_0000
+                            } else {
+                                0
+                            },
                         },
                         true,
                     )?;
@@ -2610,12 +2620,12 @@ impl NemoChonkEngine {
                     },
                     true,
                 )?;
-            } else if max_b >= 16 {
-                // LiteTopK + LiteDSA (arXiv:2607.11976): fused zero-materialization indexer+top-2048
-                // (unlocks pf1024 to 256K ctx!) + 4-query grouped shared-KV MQA (4x less KV traffic!).
+            } else if max_b >= 64 {
+                // 4-Query-Per-CTA FP8 Tensor Core LiteTopK + LiteDSA (arXiv:2607.11976):
+                // unlocks pf1024 to 256K ctx with 4x less IK traffic + Tensor Core scoring!
                 self.push_k(
                     NcKernelId::DsaIndexTopkFused,
-                    [max_b, 1, 1],
+                    [max_b.div_ceil(4), 1, 1],
                     [512, 1, 1],
                     &PNcDsaIndexTopkFused {
                         topk_ids_out: s + scratch::IDX_TOPK_IDS,
@@ -2656,9 +2666,11 @@ impl NemoChonkEngine {
                 } else {
                     0
                 };
+                // All-188-SM FP8 Tensor Core single-pass indexer (reads IK ONCE for all B <= 16)
+                // + multi-CTA L2-hot 2-stage exact Top-2048!
                 self.push_k(
                     NcKernelId::DsaIndexScoreBatch,
-                    [128, max_b.div_ceil(4), 1],
+                    [376, 1, 1],
                     [128, 1, 1],
                     &PNcDsaIndexScoreBatch {
                         scores_out: s + scratch::IDX_SCORES,
@@ -2675,10 +2687,24 @@ impl NemoChonkEngine {
                     },
                     true,
                 )?;
+                let topk_n_blk = if max_b <= 4 { 48u32 } else { 16u32 };
                 self.push_k(
                     NcKernelId::DsaTopk2048Batch,
+                    [topk_n_blk, max_b, 1],
+                    [256, 1, 1],
+                    &PNcDsaTopk2048Batch {
+                        topk_ids_out: s + scratch::IDX_TOPK_IDS,
+                        scores_in: s + scratch::IDX_SCORES,
+                        pos_ptr: s + scratch::SCALAR_POS,
+                        batch_ptr: s + scratch::SCALAR_BATCH,
+                        score_stride_ptr: s + scratch::SCALAR_SCORE_STRIDE,
+                    },
+                    true,
+                )?;
+                self.push_k(
+                    NcKernelId::DsaTopk2048Ties,
                     [max_b, 1, 1],
-                    [512, 1, 1],
+                    [256, 1, 1],
                     &PNcDsaTopk2048Batch {
                         topk_ids_out: s + scratch::IDX_TOPK_IDS,
                         scores_in: s + scratch::IDX_SCORES,
@@ -6327,8 +6353,13 @@ impl NemoChonkEngine {
             .copy_from_slice(&slot.rng_seed.to_le_bytes());
         pkt[scratch::SCALAR_SAMPLE_CNT as usize..scratch::SCALAR_SAMPLE_CNT as usize + 4]
             .copy_from_slice(&1u32.to_le_bytes());
+        let score_stride = start_pos
+            .saturating_add(depth)
+            .next_multiple_of(64)
+            .max(64)
+            .min(self.max_seq_len);
         pkt[scratch::SCALAR_SCORE_STRIDE as usize..scratch::SCALAR_SCORE_STRIDE as usize + 4]
-            .copy_from_slice(&self.max_seq_len.to_le_bytes());
+            .copy_from_slice(&score_stride.to_le_bytes());
         pkt[scratch::SCALAR_ACTIVE_SLOT as usize..scratch::SCALAR_ACTIVE_SLOT as usize + 4]
             .copy_from_slice(&0u32.to_le_bytes());
         let mtp_pos = start_pos.saturating_sub(1);

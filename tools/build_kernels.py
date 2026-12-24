@@ -270,6 +270,7 @@ NEMOCHONK_KERNEL_NAMES: list[str] = [
     "k_nc_boot_damp_mask",
     "k_nc_tree_commit_aux",
     "k_nc_pen_update",
+    "k_nc_dsa_topk2048_ties",
 ]
 
 # Canonical Muse Glimmer 1.5 30B kernel order — MUST match `GlKernelId` in `crates/inference/src/glimmer.rs`.
@@ -342,7 +343,7 @@ TARGETS = {
     },
     "nemochonk": {
         "magic": b"CHNCKERN",
-        "version": 26,
+        "version": 27,
         "kernels": NEMOCHONK_KERNEL_NAMES,
         "cubin": "nemochonk.cubin",
     },
