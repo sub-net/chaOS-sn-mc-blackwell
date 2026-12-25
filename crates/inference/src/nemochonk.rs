@@ -514,13 +514,23 @@ impl NemoChonkHeader {
             && self.dash.enabled != 0
             && self.dash.num_layers > 0
             && (self.dash.num_layers as usize) <= DASH_MAX_LAYERS
+            && self.dash.inter_size > 0
+            && (self.dash.inter_size % 16) == 0
             && self.dash.final_norm != 0
+            && (self.dash.flags & DASH_FLAG_SLIMSPEC) != 0
+            && self.dash.slim_w_down != 0
+            && self.dash.slim_w_up != 0
+            && self.dash.slim_rank > 0
+            && self.dash.slim_rank <= (DASH_SLIM_RANK as u32)
+            && (self.dash.slim_rank % 16) == 0
     }
 
     #[inline]
     pub const fn has_dash_dmtp(&self) -> bool {
         self.has_dash()
             && (self.dash.flags & DASH_FLAG_DMTP) != 0
+            && self.dash.dmtp_rank > 0
+            && (self.dash.dmtp_rank % 16) == 0
             && self.dash.dmtp_w_down != 0
             && self.dash.dmtp_w_up != 0
     }
@@ -528,10 +538,6 @@ impl NemoChonkHeader {
     #[inline]
     pub const fn has_dash_slimspec(&self) -> bool {
         self.has_dash()
-            && (self.dash.flags & DASH_FLAG_SLIMSPEC) != 0
-            && self.dash.slim_w_down != 0
-            && self.dash.slim_w_up != 0
-            && self.dash.slim_rank > 0
     }
 
     #[inline]
@@ -2327,6 +2333,15 @@ mod tests {
         assert!(h_dash.has_dash());
         assert!(h_dash.has_dash_dmtp());
         assert!(h_dash.has_dash_slimspec());
+        // Invalid slim_rank (>384 or non-multiple of 16) or missing SlimSpec must be rejected
+        let mut h_bad = h_dash;
+        h_bad.dash.slim_rank = 512;
+        assert!(!h_bad.has_dash());
+        h_bad.dash.slim_rank = 380;
+        assert!(!h_bad.has_dash());
+        h_bad.dash.slim_rank = 384;
+        h_bad.dash.flags &= !DASH_FLAG_SLIMSPEC;
+        assert!(!h_bad.has_dash());
         assert!(size_of::<PNcWideWriteReadNorm>() <= 128);
         assert!(size_of::<PNcWideReadNormDual>() <= 128);
         assert!(size_of::<PNcMoeRouteAndGroup>() <= 128);

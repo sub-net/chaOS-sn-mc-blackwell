@@ -4485,6 +4485,8 @@ impl NemoChonkEngine {
             } else {
                 0
             };
+            let use_live_topk =
+                dsa_kv_va != 0 && l.dsa_layer_idx == (NUM_DSA_LAYERS as u32 - 1);
             self.push_k(
                 NcKernelId::DashDfly2Attn,
                 [DF_Q_HEADS as u32, bs, 1],
@@ -4495,7 +4497,11 @@ impl NemoChonkEngine {
                     k_blk: s + scratch::DF_K_BLK,
                     v_blk: s + scratch::DF_V_BLK,
                     dsa_kv_layer: dsa_kv_va,
-                    topk_ids: s + scratch::IDX_TOPK_IDS,
+                    topk_ids: if use_live_topk {
+                        s + scratch::IDX_TOPK_IDS
+                    } else {
+                        0
+                    },
                     dsa_k_up: if dsa_kv_va != 0 { w + l.dsa_k_up } else { 0 },
                     dsa_v_up: if dsa_kv_va != 0 { w + l.dsa_v_up } else { 0 },
                     ctx_len_ptr: s + scratch::SCALAR_DF_CTX_LEN,
@@ -4627,13 +4633,13 @@ impl NemoChonkEngine {
                     },
                     true,
                 )?;
-                // Normalize 1536-dim GDP output in-place -> DF_GDP_O -> quant -> gdp_wo -> add+post_attn_norm
+                // Normalize 1536-dim GDP output into non-aliasing DF_XN -> quant -> gdp_wo -> add+post_attn_norm
                 self.push_k(
                     NcKernelId::DashDmtpInit,
                     [bs, 1, 1],
                     [256, 1, 1],
                     &PNcDashDmtpInit {
-                        out_buf: s + scratch::DF_GDP_O,
+                        out_buf: s + scratch::DF_XN,
                         aux_in: s + scratch::DF_GDP_O,
                         sub_or_delta: 0,
                         norm_or_ids: w + l.gdp_o_norm,
@@ -4653,7 +4659,7 @@ impl NemoChonkEngine {
                     &PNcQuantMxfp4 {
                         out_data: s + scratch::X_MXFP4_DATA,
                         out_scales: s + scratch::X_MXFP4_SCALES,
-                        x: s + scratch::DF_GDP_O,
+                        x: s + scratch::DF_XN,
                         batch_ptr: s + scratch::SCALAR_DF_BATCH16,
                         k_in: DASH_GDP_OUT_DIM as u32,
                         x_stride: DASH_GDP_OUT_DIM as u32,
@@ -8532,8 +8538,18 @@ impl NemoChonkEngine {
         }
         let mut dmtp_ns = 0u64;
         let mut dmtp_t1: Option<u32> = None;
-        if use_dash && self.dash_dmtp_enabled && self.mtp_enabled && self.active_slots[0].mtp_synced
-        {
+        let run_dmtp = use_dash && self.dash_dmtp_enabled && self.mtp_enabled;
+        if run_dmtp {
+            // Load slot 0's live MTP_H_LAST before Stage A DMTP (matches step_nc_spec)
+            self.rt.copy_vram_dma_batch(
+                bar0,
+                bar1,
+                &[(
+                    self.scratch_va + scratch::MTP_H_LAST,
+                    self.active_mtp_h_va(0),
+                    MTP_H_BYTES,
+                )],
+            )?;
             // DMTP Stage A: 1-step native Windowed-MTP -> T1 + pre-logit h_mtp in MTP_H_CUR
             self.write_mtp_scalars(bar0, bar1, 0, start_pos.saturating_sub(1), 1, 1)?;
             self.rt.upload_vram_dma(
@@ -8609,6 +8625,38 @@ impl NemoChonkEngine {
             &mut raw_acc,
         )?;
         let accept = u32::from_le_bytes(raw_acc).clamp(1, verify_b);
+        let mut sync_ns = 0u64;
+        if run_dmtp {
+            // Keep Windowed-MTP KV ring + active_mtp_h_va(0) synced across continuous DMTP rounds
+            self.write_mtp_scalars(bar0, bar1, 0, start_pos.saturating_sub(1), 2, accept)?;
+            self.rt.upload_vram_dma(
+                bar0,
+                bar1,
+                self.scratch_va + scratch::SCALAR_ACCEPT,
+                &accept.to_le_bytes(),
+            )?;
+            let sync_slice = if accept <= 8 {
+                self.mtp_sync_small
+            } else {
+                self.mtp_sync_body
+            };
+            sync_ns = self.rt.submit_slices_and_wait(
+                bar0,
+                bar1,
+                &[sync_slice, self.mtp_post_commit],
+                2_000_000_000,
+            )?;
+            self.rt.copy_vram_dma_batch(
+                bar0,
+                bar1,
+                &[(
+                    self.active_mtp_h_va(0),
+                    self.scratch_va + scratch::MTP_H_LAST,
+                    MTP_H_BYTES,
+                )],
+            )?;
+        }
+        let total_ns = total_ns.saturating_add(sync_ns);
         let mut out_toks = [0u32; 16];
         for r in 0..(verify_b as usize) {
             let v = u32::from_le_bytes(raw_toks[r * 4..r * 4 + 4].try_into().unwrap());
@@ -8620,8 +8668,8 @@ impl NemoChonkEngine {
         }
         self.active_slots[0].pos = start_pos.saturating_add(accept);
         self.active_slots[0].rng_seed = self.active_slots[0].rng_seed.wrapping_add(verify_b as u64);
-        self.active_slots[0].df_synced = true;
-        self.active_slots[0].mtp_synced = false;
+        self.active_slots[0].df_synced = !use_dash;
+        self.active_slots[0].mtp_synced = run_dmtp;
         self.inc_pen_tokens(bar0, bar1, 0, &out_toks[..accept as usize])?;
         Ok((accept, out_toks, total_ns))
     }

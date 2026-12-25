@@ -16208,8 +16208,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_gdp_tree_wy_ctrl(
 //   mode 3: Variable-`inter_size` SwiGLU (`inter = param0`, `block_size = param1`).
 //           grid=(ceil(inter/256), block_size, 1), block=256.
 extern "C" __global__ void __launch_bounds__(256, 4) k_nc_dash_dmtp_init(
-    uint8_t* __restrict__ out_buf,
-    uint8_t* __restrict__ aux_in,
+    uint8_t* out_buf,
+    uint8_t* aux_in,
     const float* __restrict__ sub_or_delta,
     const void* __restrict__ norm_or_ids,
     const uint32_t* __restrict__ t1_or_extra,
@@ -16468,8 +16468,13 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_dash_dfly2_attn(
     float wl = 0.0f;
 
     const bool use_topk = (ctx_len > topk_cap && topk_ids != nullptr);
+    const uint32_t recent_base = ctx_len - r_cnt;
     for (uint32_t idx = warp; idx < r_cnt; idx += 8u) {
-        const uint32_t pos = use_topk ? __ldg(topk_ids + idx) : idx;
+        uint32_t pos = recent_base + idx;
+        if (use_topk) {
+            const uint32_t cand = __ldg(topk_ids + idx);
+            if (cand < ctx_len) pos = cand;
+        }
         const uint8_t* row = kv_base + (size_t)pos * NC_DSA_KV_ROW_BYTES;
         const float k_sc = __ldg(reinterpret_cast<const float*>(row + 512u) + (lane >> 4));
         const float v_sc = __ldg(reinterpret_cast<const float*>(row + 520u) + (lane >> 4));

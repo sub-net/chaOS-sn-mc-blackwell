@@ -322,11 +322,12 @@ class DFly2SharedDsaAttention(nn.Module):
         v_parts = []
 
         # 1. DFly2 shared target DSA top-2048 cached KV latents (0 drafter KV cache!)
+        # Keep dsa_k_up linear (no k_norm) so sm_120a exact W_uk absorption into Q is bit-identical.
         if self.use_dfly2_dsa and dsa_k_latents is not None and dsa_v_latents is not None:
             r_len = dsa_k_latents.shape[1]
             k_dsa = self.dsa_k_up(dsa_k_latents).view(bsz, r_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
             v_dsa = self.dsa_v_up(dsa_v_latents).view(bsz, r_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
-            k_parts.append(self.k_norm(k_dsa))
+            k_parts.append(k_dsa)
             v_parts.append(v_dsa)
 
         # 2. Optional DFlash-2 tap-fused context hidden states

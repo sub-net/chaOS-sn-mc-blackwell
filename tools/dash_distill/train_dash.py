@@ -474,6 +474,7 @@ def run_train(args: argparse.Namespace) -> None:
             g["lr"] = args.adamw_lr * mult
 
         opt_muon.zero_grad(set_to_none=True)
+        opt_adamw.zero_grad(set_to_none=True)
         accum_loss = 0.0
         for _ in range(args.grad_accum):
             idx = torch.randint(0, input_ids.shape[0], (args.batch_size,))
