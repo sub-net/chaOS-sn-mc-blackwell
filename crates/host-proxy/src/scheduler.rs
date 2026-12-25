@@ -1015,9 +1015,24 @@ impl Scheduler {
                 let mut df2_verify_batch = 0usize;
                 let mut nc_used_depth = 0u32;
                 let step_res = if use_host {
-                    self.client.verify_draft_tokens(
-                        &self.model, aj.prev2, aj.prev1, last_tok, &host_buf, host_k + 1, eos_id,
-                    )
+                    if is_nc && host_k <= 7 {
+                        self.client
+                            .step_nc_pld(last_tok, &host_buf[..host_k])
+                            .map(|(toks, dt_ns)| {
+                                let (mut p2, mut p1) = (aj.prev2, aj.prev1);
+                                let mut cur = last_tok;
+                                for &t in &toks {
+                                    p2 = p1;
+                                    p1 = cur;
+                                    cur = t;
+                                }
+                                (toks, dt_ns, p2, p1)
+                            })
+                    } else {
+                        self.client.verify_draft_tokens(
+                            &self.model, aj.prev2, aj.prev1, last_tok, &host_buf, host_k + 1, eos_id,
+                        )
+                    }
                 } else if self.model.engine_kind() == inference::ipc::EngineKind::Glimmer
                     && self.spec_draft_len > 0
                     && rem >= 2

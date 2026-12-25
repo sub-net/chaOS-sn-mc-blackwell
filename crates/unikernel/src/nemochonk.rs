@@ -246,6 +246,8 @@ pub struct NemoChonkEngine {
     mtp_prep_fin: [GraphSlice; 4],
     mtp_post_check: [GraphSlice; 4],
     mtp_post_commit: GraphSlice,
+    pld_embed_stage4: GraphSlice,
+    pld_embed_stage8: GraphSlice,
     mb_mtp_prep: [[GraphSlice; 2]; 3],
     mb_mtp_prep2: [GraphSlice; 3],
     mb_mtp_save: [GraphSlice; 2],
@@ -415,6 +417,8 @@ impl NemoChonkEngine {
             mtp_prep_fin: [GraphSlice::default(); 4],
             mtp_post_check: [GraphSlice::default(); 4],
             mtp_post_commit: GraphSlice::default(),
+            pld_embed_stage4: GraphSlice::default(),
+            pld_embed_stage8: GraphSlice::default(),
             mb_mtp_prep: [[GraphSlice::default(); 2]; 3],
             mb_mtp_prep2: [GraphSlice::default(); 3],
             mb_mtp_save: [GraphSlice::default(); 2],
@@ -5523,6 +5527,33 @@ impl NemoChonkEngine {
                 )?;
                 self.mtp_prep0 = self.end_pdl_slice(sp0)?;
 
+                // pld_embed_stage4 / pld_embed_stage8: parallel EmbedLookup(DRAFT_IDS[0..k] -> EMBED_BF16[0..k])
+                for &(cnt, is8) in &[(4usize, false), (8usize, true)] {
+                    let sp = self.begin_pdl_slice();
+                    for r in 0..cnt {
+                        self.push_k(
+                            NcKernelId::EmbedLookup,
+                            [3, 1, 1],
+                            [256, 1, 1],
+                            &PNcEmbedLookup {
+                                dst0: s + scratch::EMBED_BF16 + (r as u64) * eb,
+                                dst1: 0,
+                                embed_table: self.embed_va,
+                                tok_id_ptr: s + scratch::SCALAR_DRAFT_IDS + (r as u64) * 4,
+                                vocab_size: VOCAB_SIZE as u32,
+                                _pad: 0,
+                            },
+                            r + 1 == cnt,
+                        )?;
+                    }
+                    let sl = self.end_pdl_slice(sp)?;
+                    if is8 {
+                        self.pld_embed_stage8 = sl;
+                    } else {
+                        self.pld_embed_stage4 = sl;
+                    }
+                }
+
                 // prep_cont[s] (s = 0..6): MtpStepCtrl(s, 0) -> EmbedLookup(DRAFT_IDS[s+1] -> MTP_EMBED_IN, EMBED_BF16[s+1])
                 for s_idx in 0..6usize {
                     let sp = self.begin_pdl_slice();
@@ -7139,6 +7170,160 @@ impl NemoChonkEngine {
         let total_ns = self
             .rt
             .submit_slices_and_wait(bar0, bar1, &chain[..n_slices], 4_000_000_000)?;
+        self.rt.copy_vram_dma_batch(
+            bar0,
+            bar1,
+            &[(
+                self.active_mtp_h_va(0),
+                self.scratch_va + scratch::MTP_H_LAST,
+                MTP_H_BYTES,
+            )],
+        )?;
+        let mut raw_toks = [0u8; 32];
+        let mut raw_acc = [0u8; 4];
+        self.rt.download_vram_dma(
+            bar0,
+            bar1,
+            self.scratch_va + scratch::SCALAR_OUT_TOK,
+            &mut raw_toks[..(depth as usize) * 4],
+        )?;
+        self.rt.download_vram_dma(
+            bar0,
+            bar1,
+            self.scratch_va + scratch::SCALAR_ACCEPT,
+            &mut raw_acc,
+        )?;
+        let accept = u32::from_le_bytes(raw_acc).clamp(1, depth);
+        let mut out_toks = [0u32; 8];
+        for r in 0..(depth as usize) {
+            let v = u32::from_le_bytes(raw_toks[r * 4..r * 4 + 4].try_into().unwrap());
+            out_toks[r] = if (r as u32) < accept {
+                self.check_tok(0, v)
+            } else {
+                v & 0x7FFF_FFFF
+            };
+        }
+        self.active_slots[0].pos = start_pos.saturating_add(accept);
+        self.active_slots[0].mtp_synced = true;
+        self.active_slots[0].df_synced = false;
+        self.inc_pen_tokens(bar0, bar1, 0, &out_toks[..accept as usize])?;
+        Ok((accept, out_toks, total_ns))
+    }
+
+    /// Single-submit lossless PLD/Suffix-Match direct verify (`2 <= draft_toks.len() <= 8`):
+    /// parallel on-GPU EmbedLookup + target verify4/verify8 + on-GPU accept/GDP commit + MTP KV sync
+    /// (zero host embedding uploads, zero MTP draft passes!).
+    pub fn step_nc_pld(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        draft_toks: &[u32],
+    ) -> Result<(u32, [u32; 8], u64), ExecError> {
+        let depth = draft_toks.len() as u32;
+        if !self.graph_ready
+            || !self.mtp_enabled
+            || !self.embed_uploaded
+            || self.embed_va == 0
+            || !(2..=8).contains(&depth)
+            || self.pld_embed_stage8.pb_bytes == 0
+        {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let start_pos = self.active_slots[0].pos;
+        if start_pos == 0 || start_pos.saturating_add(depth) > self.max_seq_len {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        self.rt.copy_vram_dma_batch(
+            bar0,
+            bar1,
+            &[(
+                self.scratch_va + scratch::MTP_H_LAST,
+                self.active_mtp_h_va(0),
+                MTP_H_BYTES,
+            )],
+        )?;
+        let slot = self.active_slots[0];
+        let cfg = slot.encode_samp_cfg(self.pen_counts_va, 0);
+        let mut pkt = [0u8; (scratch::SCALAR_NEED_ROLLBACK as usize) + 4];
+        let mut cfgs = [0u8; 8 * 32];
+        pkt[scratch::SCALAR_POS as usize..scratch::SCALAR_POS as usize + 4]
+            .copy_from_slice(&start_pos.to_le_bytes());
+        pkt[scratch::SCALAR_BATCH as usize..scratch::SCALAR_BATCH as usize + 4]
+            .copy_from_slice(&depth.to_le_bytes());
+        pkt[scratch::SCALAR_INV_TEMP as usize..scratch::SCALAR_INV_TEMP as usize + 4]
+            .copy_from_slice(&slot.inv_temp.to_le_bytes());
+        pkt[scratch::SCALAR_SEED as usize..scratch::SCALAR_SEED as usize + 8]
+            .copy_from_slice(&slot.rng_seed.to_le_bytes());
+        pkt[scratch::SCALAR_SAMPLE_CNT as usize..scratch::SCALAR_SAMPLE_CNT as usize + 4]
+            .copy_from_slice(&depth.to_le_bytes());
+        let score_stride = start_pos
+            .saturating_add(depth)
+            .next_multiple_of(64)
+            .max(64)
+            .min(self.max_seq_len);
+        pkt[scratch::SCALAR_SCORE_STRIDE as usize..scratch::SCALAR_SCORE_STRIDE as usize + 4]
+            .copy_from_slice(&score_stride.to_le_bytes());
+        pkt[scratch::SCALAR_ACTIVE_SLOT as usize..scratch::SCALAR_ACTIVE_SLOT as usize + 4]
+            .copy_from_slice(&0u32.to_le_bytes());
+        for r in 0..(depth as usize) {
+            let po = (scratch::SCALAR_SLOT_POS as usize) + r * 4;
+            pkt[po..po + 4].copy_from_slice(&(start_pos + r as u32).to_le_bytes());
+            let io = (scratch::SCALAR_SLOT_INV_TEMP as usize) + r * 4;
+            pkt[io..io + 4].copy_from_slice(&slot.inv_temp.to_le_bytes());
+            let so = (scratch::SCALAR_SLOT_SEED as usize) + r * 8;
+            pkt[so..so + 8].copy_from_slice(&slot.rng_seed.to_le_bytes());
+            cfgs[r * 32..r * 32 + 32].copy_from_slice(&cfg);
+            let doff = (scratch::SCALAR_DRAFT_IDS as usize) + r * 4;
+            pkt[doff..doff + 4].copy_from_slice(&draft_toks[r].to_le_bytes());
+        }
+        let exec_d = depth.to_le_bytes();
+        let mut lin_tree = [0u8; 64];
+        for i in 0..8usize {
+            let par: i32 = if i == 0 { -1 } else { (i - 1) as i32 };
+            let anc: u32 = (1u32 << (i + 1)) - 1;
+            lin_tree[i * 4..i * 4 + 4].copy_from_slice(&par.to_le_bytes());
+            lin_tree[32 + i * 4..32 + i * 4 + 4].copy_from_slice(&anc.to_le_bytes());
+        }
+        self.rt.upload_vram_dma_batch(
+            bar0,
+            bar1,
+            &[
+                (self.scratch_va + scratch::SCALARS, &pkt),
+                (self.scratch_va + scratch::SCALAR_EXEC_DEPTH, &exec_d),
+                (self.scratch_va + scratch::SCALAR_TREE_PARENT, &lin_tree),
+                (
+                    self.scratch_va + scratch::SCALAR_SAMP_CFG,
+                    &cfgs[..(depth as usize) * 32],
+                ),
+            ],
+        )?;
+        let (embed_sl, ver_body, ver_head) = if depth <= 4 {
+            (
+                self.pld_embed_stage4,
+                self.verify4_body,
+                self.lm_head_sample_ver4,
+            )
+        } else {
+            let h8 = if self.num_active_slots >= 8 {
+                self.lm_head_sample_mb
+            } else {
+                self.lm_head_sample_ver
+            };
+            (self.pld_embed_stage8, self.verify8_body, h8)
+        };
+        let total_ns = self.rt.submit_slices_and_wait(
+            bar0,
+            bar1,
+            &[
+                embed_sl,
+                ver_body,
+                ver_head,
+                self.mtp_post_check[3],
+                self.mtp_sync_small,
+                self.mtp_post_commit,
+            ],
+            4_000_000_000,
+        )?;
         self.rt.copy_vram_dma_batch(
             bar0,
             bar1,

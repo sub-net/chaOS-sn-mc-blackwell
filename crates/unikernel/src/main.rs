@@ -1768,6 +1768,37 @@ fn ipc_poll_loop(
                                     send_error(shm, msg.seq, 52);
                                 }
                             }
+                            inference::ipc::STEP_MODE_NC_VERIFY_PLD => {
+                                let depth = (arg0 as usize).clamp(2, 8);
+                                if p.len() < 8 + depth * 4 {
+                                    send_error(shm, msg.seq, 56);
+                                } else {
+                                    let mut dtoks = [0u32; 8];
+                                    for i in 0..depth {
+                                        let o = 8 + i * 4;
+                                        dtoks[i] = u32::from_le_bytes(p[o..o + 4].try_into().unwrap());
+                                    }
+                                    match eng.step_nc_pld(bar0, bar1.as_ref(), &dtoks[..depth]) {
+                                        Ok((accept, toks, gpu_ns)) => {
+                                            let mut out = [0u8; 44];
+                                            out[0..4].copy_from_slice(&accept.to_le_bytes());
+                                            for i in 0..8 {
+                                                out[4 + i * 4..8 + i * 4]
+                                                    .copy_from_slice(&toks[i].to_le_bytes());
+                                            }
+                                            out[36..44].copy_from_slice(&gpu_ns.to_le_bytes());
+                                            push_reply(
+                                                shm,
+                                                Message::new(MsgType::OutputToken, msg.seq, &out),
+                                            );
+                                        }
+                                        Err(err) => {
+                                            kprintln!("[nc]   NcPld({}) failed: {:?}", depth, err);
+                                            send_error(shm, msg.seq, 56);
+                                        }
+                                    }
+                                }
+                            }
                             inference::ipc::STEP_MODE_NC_SPEC4 => {
                                 let has_depth = p.len() >= 12;
                                 let depth = if has_depth {

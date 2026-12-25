@@ -654,6 +654,18 @@ impl ActiveEngine {
         }
     }
 
+    pub fn step_nc_pld(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        draft_toks: &[u32],
+    ) -> Result<(u32, [u32; 8], u64), ExecError> {
+        match self {
+            Self::Qwen4(_) | Self::Glimmer(_) => Err(ExecError::MissingStaticInfo),
+            Self::NemoChonk(e) => e.step_nc_pld(bar0, bar1, draft_toks),
+        }
+    }
+
     pub fn step_nc_df16(
         &mut self,
         bar0: &MmioRegion,

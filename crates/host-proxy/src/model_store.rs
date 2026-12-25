@@ -2370,6 +2370,32 @@ impl ShmClient {
         Ok((toks, gpu_ns))
     }
 
+    /// Single-RPC, single-GPU-submit lossless PLD/Suffix-Match direct verify (`2 <= depth <= 8`)
+    /// + on-GPU accept/rollback + MTP KV sync (0 host embedding uploads, 0 MTP draft passes!).
+    pub fn step_nc_pld(&mut self, anchor: u32, drafts: &[u32]) -> Result<(Vec<u32>, u64), String> {
+        let n_draft = drafts.len().min(7);
+        let depth = (1 + n_draft) as u32;
+        let mut dp = PayloadWriter::new();
+        dp.u32(depth)
+            .u32(inference::ipc::STEP_MODE_NC_VERIFY_PLD)
+            .u32(anchor);
+        for &t in &drafts[..n_draft] {
+            dp.u32(t);
+        }
+        let resp = self.rpc(MsgType::TokenStep, dp.as_slice(), Duration::from_secs(30))?;
+        let rp = ReplySlice(resp.payload_slice());
+        if rp.len() < 44 {
+            return Err("truncated NcPld reply".into());
+        }
+        let accept = (rp.u32_at(0) as usize).clamp(1, depth as usize);
+        let mut toks = Vec::with_capacity(accept);
+        for i in 0..accept {
+            toks.push(rp.u32_at(4 + i * 4));
+        }
+        let gpu_ns = rp.u64_at(36);
+        Ok((toks, gpu_ns))
+    }
+
     /// Single-RPC, single-GPU-submit fused DFlash-2 (`block_size=16`) draft + target verify +
     /// accept + chained KV ring commit for Muse Glimmer 1.5 (zero host embedding lookups!).
     pub fn step_gl_df16(&mut self, anchor: u32) -> Result<(Vec<u32>, u64), String> {
