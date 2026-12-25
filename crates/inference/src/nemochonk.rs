@@ -440,7 +440,7 @@ impl NemoChonkHeader {
 
     #[inline]
     pub const fn has_rco_experts(&self) -> bool {
-        (self.flags & FLAG_RCO_EXPERTS) != 0 && self._reserved[0] != 0
+        (self.flags & FLAG_RCO_EXPERTS) != 0
     }
 
     #[inline]
@@ -2070,6 +2070,10 @@ mod tests {
         for qt in 1u8..=5u8 {
             assert_eq!(rco_qtype::expert_mat_bytes(qt) % 256, 0);
         }
+        let mut h: NemoChonkHeader = unsafe { core::mem::zeroed() };
+        h.flags = FLAG_RCO_EXPERTS;
+        h._reserved[0] = 0; // valid Region A offset 0
+        assert!(h.has_rco_experts());
         assert!(size_of::<PNcLmHeadSample1I8>() <= 128);
         assert!(size_of::<PNcLmHeadScreen2I8>() <= 128);
         assert!(size_of::<PNcDfLmHeadTop32I8>() <= 128);
