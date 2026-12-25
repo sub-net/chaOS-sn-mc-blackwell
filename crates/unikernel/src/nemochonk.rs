@@ -238,6 +238,7 @@ pub struct NemoChonkEngine {
     gdp_unpack_fp8_slice: GraphSlice,
     gdp_commit_slice: GraphSlice,
     mtp_draft_body: GraphSlice,
+    mb_mtp_draft_body: GraphSlice,
     mtp_sync_body: GraphSlice,
     mtp_sync_small: GraphSlice,
     mtp_prep0: GraphSlice,
@@ -246,8 +247,10 @@ pub struct NemoChonkEngine {
     mtp_post_check: [GraphSlice; 4],
     mtp_post_commit: GraphSlice,
     mb_mtp_prep: [[GraphSlice; 2]; 3],
+    mb_mtp_prep2: [GraphSlice; 3],
     mb_mtp_save: [GraphSlice; 2],
     mb_mtp_head_prep: [GraphSlice; 3],
+    mb_mtp_head_prep2: [GraphSlice; 3],
     mb_mtp_head_save: [GraphSlice; 3],
     mb_mtp_accept_check: GraphSlice,
     mb_gdp_commit: GraphSlice,
@@ -404,6 +407,7 @@ impl NemoChonkEngine {
             gdp_unpack_fp8_slice: GraphSlice::default(),
             gdp_commit_slice: GraphSlice::default(),
             mtp_draft_body: GraphSlice::default(),
+            mb_mtp_draft_body: GraphSlice::default(),
             mtp_sync_body: GraphSlice::default(),
             mtp_sync_small: GraphSlice::default(),
             mtp_prep0: GraphSlice::default(),
@@ -412,8 +416,10 @@ impl NemoChonkEngine {
             mtp_post_check: [GraphSlice::default(); 4],
             mtp_post_commit: GraphSlice::default(),
             mb_mtp_prep: [[GraphSlice::default(); 2]; 3],
+            mb_mtp_prep2: [GraphSlice::default(); 3],
             mb_mtp_save: [GraphSlice::default(); 2],
             mb_mtp_head_prep: [GraphSlice::default(); 3],
+            mb_mtp_head_prep2: [GraphSlice::default(); 3],
             mb_mtp_head_save: [GraphSlice::default(); 3],
             mb_mtp_accept_check: GraphSlice::default(),
             mb_gdp_commit: GraphSlice::default(),
@@ -4198,6 +4204,8 @@ impl NemoChonkEngine {
                 slot_stride: MTP_WIN_SLOT_BYTES,
                 pos_ptr: s + scratch::SCALAR_MTP_POS,
                 batch_ptr: s + scratch::SCALAR_BATCH,
+                multi_slot: 0,
+                _pad: 0,
             },
             true,
         )?;
@@ -4214,7 +4222,7 @@ impl NemoChonkEngine {
                 pos_ptr: s + scratch::SCALAR_MTP_POS,
                 batch_ptr: s + scratch::SCALAR_BATCH,
                 n_splits: MQA_SPLITS_DECODE,
-                _pad: 0,
+                multi_slot: 0,
             },
             true,
         )?;
@@ -4407,6 +4415,401 @@ impl NemoChonkEngine {
         self.end_pdl_slice(slice)
     }
 
+    /// Batched 2-lane MTP draft body (`B = 2`, `LinearMode::Multi4`):
+    /// reads all 8 dense MTP matrices ONCE (instead of 2x) + runs grouped Tensor Core MoE (`K=10` exact),
+    /// keeping `MTP_H_CUR[0..2]` and `X_BUF[0..2]` live in place across draft steps `d = 0..2`!
+    fn record_mb_mtp_draft(&mut self, hdr: &NemoChonkHeader) -> Result<GraphSlice, ExecError> {
+        let mtp = &hdr.mtp;
+        let w = self.weights_va;
+        let s = self.scratch_va;
+        let kv_base = self.mtp_dsa_va;
+        let max_b: u32 = 2;
+
+        let slice = self.begin_pdl_slice();
+        self.push_k(
+            NcKernelId::MtpCombine,
+            [max_b, 1, 1],
+            [256, 1, 1],
+            &PNcMtpCombine {
+                out_z: s + scratch::MTP_Z,
+                h_cur: s + scratch::MTP_H_CUR,
+                h_last: s + scratch::MTP_H_LAST,
+                h_raw_batch: s + scratch::H_RAW_BUF,
+                embed_bf16: s + scratch::MTP_EMBED_IN,
+                norm_h_w: w + mtp.mtp_norm_h,
+                norm_e_w: w + mtp.mtp_norm_e,
+                mode_ptr: s + scratch::SCALAR_MTP_MODE,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+            },
+            true,
+        )?;
+        self.push_nvfp4_linear_act(
+            LinearMode::Multi4,
+            max_b,
+            s + scratch::MTP_H_CUR,
+            s + scratch::MTP_Z,
+            self.mtp_linear_nvfp4,
+            HIDDEN_SIZE as u32,
+            (2 * HIDDEN_SIZE) as u32,
+            0,
+            true,
+            false,
+            true,
+        )?;
+        self.push_k(
+            NcKernelId::RmsNormDual,
+            [max_b, 1, 1],
+            [256, 1, 1],
+            &PNcRmsNormDual {
+                out_x0: s + scratch::X_BUF,
+                out_x1: s + scratch::SKIP_BUF,
+                x_in: s + scratch::MTP_H_CUR,
+                norm_w0: w + mtp.attn_norm,
+                norm_w1: w + mtp.sc_norm,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+            },
+            true,
+        )?;
+        self.push_nvfp4_linear_act(
+            LinearMode::Multi4,
+            max_b,
+            s + scratch::MIX_QKVGBD,
+            s + scratch::X_BUF,
+            self.mtp_wqkv_nvfp4,
+            DSA_QKV_DIM as u32,
+            HIDDEN_SIZE as u32,
+            0,
+            true,
+            false,
+            true,
+        )?;
+        self.push_k(
+            NcKernelId::MtpDsaStoreWin,
+            [max_b, 1, 1],
+            [128, 1, 1],
+            &PNcMtpDsaStoreWin {
+                qkv: s + scratch::MIX_QKVGBD,
+                kv_layer_base: kv_base,
+                active_slot_ptr: s + scratch::SCALAR_SLOT_IDS,
+                slot_stride: MTP_WIN_SLOT_BYTES,
+                pos_ptr: s + scratch::SCALAR_SLOT_POS,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+                multi_slot: 1,
+                _pad: 0,
+            },
+            true,
+        )?;
+        self.push_k(
+            NcKernelId::MtpDsaMqaWin,
+            [MQA_SPLITS_DECODE, max_b, 1],
+            [512, 1, 1],
+            &PNcMtpDsaMqaWin {
+                split_out: s + scratch::MQA_SPLIT,
+                qkv: s + scratch::MIX_QKVGBD,
+                kv_layer_base: kv_base,
+                active_slot_ptr: s + scratch::SCALAR_SLOT_IDS,
+                slot_stride: MTP_WIN_SLOT_BYTES,
+                pos_ptr: s + scratch::SCALAR_SLOT_POS,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+                n_splits: MQA_SPLITS_DECODE,
+                multi_slot: 1,
+            },
+            true,
+        )?;
+        self.push_k(
+            NcKernelId::DsaMqaReduce,
+            [16, max_b, 1],
+            [256, 1, 1],
+            &PNcDsaMqaReduce {
+                y_out: s + scratch::MIX_Y,
+                split_in: s + scratch::MQA_SPLIT,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+                n_splits: MQA_SPLITS_DECODE,
+                _pad: 0,
+                out_q_data: s + scratch::X_MXFP4_DATA,
+                out_q_scales: s + scratch::X_MXFP4_SCALES,
+            },
+            true,
+        )?;
+        self.push_nvfp4_linear_act(
+            LinearMode::Multi4,
+            max_b,
+            s + scratch::UPDATE_BUF,
+            s + scratch::MIX_Y,
+            self.mtp_wo_nvfp4,
+            HIDDEN_SIZE as u32,
+            4096,
+            0,
+            false,
+            false,
+            true,
+        )?;
+        // Wave 1 (3-way parallel): AddResidualNorm(->X_BUF) // Bf16TailStrided(router) // QuantNvfp4(SKIP_BUF->SKIP_MXFP4)
+        self.push_k(
+            NcKernelId::AddResidualNorm,
+            [max_b, 1, 1],
+            [256, 1, 1],
+            &PNcAddResidualNorm {
+                resid_io: s + scratch::MTP_H_CUR,
+                out_norm: s + scratch::X_BUF,
+                y: s + scratch::UPDATE_BUF,
+                extra: 0,
+                norm_w: w + mtp.ffn_norm,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+            },
+            false,
+        )?;
+        self.push_k(
+            NcKernelId::Bf16TailStrided,
+            [(NUM_EXPERTS as u32).div_ceil(8), max_b, 1],
+            [256, 1, 1],
+            &PNcBf16TailStrided {
+                out: s + scratch::ROUTER_DOWN,
+                x: s + scratch::SKIP_BUF,
+                w: w + mtp.w_router_down,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+                n_out: NUM_EXPERTS as u32,
+                k_in: HIDDEN_SIZE as u32,
+                out_stride: MOE_ROUTER_DOWN_DIM as u32,
+                out_col_off: 0,
+            },
+            false,
+        )?;
+        self.push_k(
+            NcKernelId::QuantNvfp4,
+            [(HIDDEN_SIZE as u32).div_ceil(128), max_b, 1],
+            [128, 1, 1],
+            &PNcQuantMxfp4 {
+                out_data: s + scratch::SKIP_MXFP4_DATA,
+                out_scales: s + scratch::SKIP_MXFP4_SCALES,
+                x: s + scratch::SKIP_BUF,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+                k_in: HIDDEN_SIZE as u32,
+                x_stride: HIDDEN_SIZE as u32,
+                x_col_off: 0,
+                _pad: 0,
+            },
+            true,
+        )?;
+        // Wave 2 (3-way parallel): MoeRouterTopk10 // mtp_down(N16, SKIP_MXFP4) // QuantNvfp4(X_BUF->X_MXFP4)
+        self.push_k(
+            NcKernelId::MoeRouterTopk10,
+            [max_b, 1, 1],
+            [32, 1, 1],
+            &PNcMoeRouter {
+                router_down: s + scratch::ROUTER_DOWN,
+                bias: w + mtp.router_bias,
+                ids_out: s + scratch::TOP_IDS,
+                weights_out: s + scratch::TOP_WEIGHTS,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+                routed_scale: hdr.routed_scale,
+                _pad: 0,
+                gsp_layer: 0,
+                ace_thresh_ptr: 0,
+            },
+            false,
+        )?;
+        {
+            let down_w = self.mtp_down_nvfp4;
+            let down_scales = down_w + (EXPERT_LATENT as u64) * ((HIDDEN_SIZE / 2) as u64);
+            self.push_k(
+                NcKernelId::Nvfp4GemmN16,
+                [(EXPERT_LATENT as u32).div_ceil(16), 1, 1],
+                [64, 1, 1],
+                &PNcMxfp4Gemm {
+                    out: s + scratch::ROUTER_DOWN + ((NUM_EXPERTS as u64) * 4),
+                    x_data: s + scratch::SKIP_MXFP4_DATA,
+                    x_scales: s + scratch::SKIP_MXFP4_SCALES,
+                    w_data: down_w,
+                    w_scales: down_scales,
+                    batch_ptr: s + scratch::SCALAR_BATCH,
+                    n_out: EXPERT_LATENT as u32,
+                    k_in: HIDDEN_SIZE as u32,
+                    out_stride: MOE_ROUTER_DOWN_DIM as u32,
+                    _pad: 0,
+                },
+                false,
+            )?;
+        }
+        self.push_k(
+            NcKernelId::QuantNvfp4,
+            [(HIDDEN_SIZE as u32).div_ceil(128), max_b, 1],
+            [128, 1, 1],
+            &PNcQuantMxfp4 {
+                out_data: s + scratch::X_MXFP4_DATA,
+                out_scales: s + scratch::X_MXFP4_SCALES,
+                x: s + scratch::X_BUF,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+                k_in: HIDDEN_SIZE as u32,
+                x_stride: HIDDEN_SIZE as u32,
+                x_col_off: 0,
+                _pad: 0,
+            },
+            true,
+        )?;
+        // Wave 3 (3-way parallel): mtp_w1(N16 + relu2) // MoeGroupTiles(exact K=10) // QuantMxfp4(ROUTER_DOWN->MOE_X_MXFP4)
+        self.push_nvfp4_linear_act(
+            LinearMode::Multi4,
+            max_b,
+            s + scratch::FFN_HIDDEN,
+            s + scratch::X_BUF,
+            self.mtp_w1_nvfp4,
+            EXPERT_INTER as u32,
+            HIDDEN_SIZE as u32,
+            0,
+            false,
+            true,
+            false,
+        )?;
+        self.push_k(
+            NcKernelId::MoeGroupTiles,
+            [1, 1, 1],
+            [512, 1, 1],
+            &PNcMoeGroupTiles {
+                top_ids: s + scratch::TOP_IDS,
+                csr_offsets: s + scratch::CSR_OFFSETS,
+                csr_tok: s + scratch::CSR_TOK,
+                csr_dst: s + scratch::CSR_DST,
+                tile_meta: s + scratch::CSR_TILE_META,
+                tile_off: s + scratch::CSR_TILE_OFF,
+                num_tiles: s + scratch::CSR_NUM_TILES,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+                top_weights: s + scratch::TOP_WEIGHTS,
+                coprune_cfg_ptr: 0,
+                anchor_mask: 0,
+                _pad: 0,
+            },
+            false,
+        )?;
+        self.push_k(
+            NcKernelId::QuantMxfp4,
+            [(EXPERT_LATENT as u32).div_ceil(128), max_b, 1],
+            [128, 1, 1],
+            &PNcQuantMxfp4 {
+                out_data: s + scratch::MOE_X_MXFP4_DATA,
+                out_scales: s + scratch::MOE_X_MXFP4_SCALES,
+                x: s + scratch::ROUTER_DOWN,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+                k_in: EXPERT_LATENT as u32,
+                x_stride: MOE_ROUTER_DOWN_DIM as u32,
+                x_col_off: NUM_EXPERTS as u32,
+                _pad: 0,
+            },
+            true,
+        )?;
+        // Wave 4 (2-way parallel): QuantNvfp4(FFN_HIDDEN->X_MXFP4) // MoeMxfp4UpTcM8(B=2, max_tiles=21)
+        let max_tiles: u32 = (max_b * 10) + (max_b * 10).div_ceil(32);
+        self.push_k(
+            NcKernelId::QuantNvfp4,
+            [(EXPERT_INTER as u32).div_ceil(128), max_b, 1],
+            [128, 1, 1],
+            &PNcQuantMxfp4 {
+                out_data: s + scratch::X_MXFP4_DATA,
+                out_scales: s + scratch::X_MXFP4_SCALES,
+                x: s + scratch::FFN_HIDDEN,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+                k_in: EXPERT_INTER as u32,
+                x_stride: EXPERT_INTER as u32,
+                x_col_off: 0,
+                _pad: 0,
+            },
+            false,
+        )?;
+        self.push_k(
+            NcKernelId::MoeMxfp4UpTcM8,
+            [(EXPERT_INTER as u32) / 64, max_tiles, 1],
+            [128, 1, 1],
+            &PNcMoeMxfp4UpTc {
+                out_data: s + scratch::MOE_MID_MXFP4,
+                out_scales: s + scratch::MOE_MID_SCALES,
+                x_data: s + scratch::MOE_X_MXFP4_DATA,
+                x_scales: s + scratch::MOE_X_MXFP4_SCALES,
+                experts_base: w + mtp.experts_off,
+                csr_tok: s + scratch::CSR_TOK,
+                csr_dst: s + scratch::CSR_DST,
+                tile_meta: s + scratch::CSR_TILE_META,
+                tile_off: s + scratch::CSR_TILE_OFF,
+                num_tiles: s + scratch::CSR_NUM_TILES,
+            },
+            true,
+        )?;
+        // Wave 5 (2-way parallel): mtp_w2(N16) // MoeMxfp4DownTcM8
+        self.push_nvfp4_linear_act(
+            LinearMode::Multi4,
+            max_b,
+            s + scratch::UPDATE_BUF,
+            s + scratch::FFN_HIDDEN,
+            self.mtp_w2_nvfp4,
+            HIDDEN_SIZE as u32,
+            EXPERT_INTER as u32,
+            0,
+            false,
+            false,
+            false,
+        )?;
+        self.push_k(
+            NcKernelId::MoeMxfp4DownTcM8,
+            [(EXPERT_LATENT as u32) / 32, max_tiles, 1],
+            [64, 1, 1],
+            &PNcMoeMxfp4DownTc {
+                partial_out: s + scratch::MOE_PARTIAL,
+                mid_data: s + scratch::MOE_MID_MXFP4,
+                mid_scales: s + scratch::MOE_MID_SCALES,
+                experts_base: w + mtp.experts_off,
+                csr_dst: s + scratch::CSR_DST,
+                tile_meta: s + scratch::CSR_TILE_META,
+                tile_off: s + scratch::CSR_TILE_OFF,
+                num_tiles: s + scratch::CSR_NUM_TILES,
+            },
+            true,
+        )?;
+        // Wave 6: MoeMixNormBatch (inline NVFP4 -> X_MXFP4)
+        self.push_k(
+            NcKernelId::MoeMixNormBatch,
+            [max_b, 1, 1],
+            [256, 1, 1],
+            &PNcMoeMixNormBatch {
+                out_normed: s + scratch::NORMED_BUF,
+                partial: s + scratch::MOE_PARTIAL,
+                top_weights: s + scratch::TOP_WEIGHTS,
+                latent_norm: w + mtp.latent_norm,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+                out_q_data: s + scratch::X_MXFP4_DATA,
+                out_q_scales: s + scratch::X_MXFP4_SCALES,
+            },
+            true,
+        )?;
+        // Wave 7: mtp_up(N16, X_MXFP4 ready!)
+        self.push_nvfp4_linear(
+            LinearMode::Multi4,
+            max_b,
+            s + scratch::ROUTED_BUF,
+            s + scratch::NORMED_BUF,
+            self.mtp_up_nvfp4,
+            HIDDEN_SIZE as u32,
+            EXPERT_LATENT as u32,
+            0,
+            false,
+            true,
+        )?;
+        // Wave 8: Final residual update (MTP_H_CUR[0..2] live for next step!) + mtp_norm -> X_BUF[0..2]
+        self.push_k(
+            NcKernelId::AddResidualNorm,
+            [max_b, 1, 1],
+            [256, 1, 1],
+            &PNcAddResidualNorm {
+                resid_io: s + scratch::MTP_H_CUR,
+                out_norm: s + scratch::X_BUF,
+                y: s + scratch::UPDATE_BUF,
+                extra: s + scratch::ROUTED_BUF,
+                norm_w: w + mtp.mtp_norm,
+                batch_ptr: s + scratch::SCALAR_BATCH,
+            },
+            true,
+        )?;
+        self.end_pdl_slice(slice)
+    }
+
     /// Fast KV-only batched sync of MTP layer 0 (`B <= pf_max_batch`).
     /// Since `n_layers == 1`, prefill and verify commits only need to store exact K/V/IK into `mtp_dsa_va`.
     fn record_mtp_sync(
@@ -4501,6 +4904,8 @@ impl NemoChonkEngine {
                 slot_stride: MTP_WIN_SLOT_BYTES,
                 pos_ptr: s + scratch::SCALAR_MTP_POS,
                 batch_ptr: s + scratch::SCALAR_BATCH,
+                multi_slot: 0,
+                _pad: 0,
             },
             true,
         )?;
@@ -5094,6 +5499,7 @@ impl NemoChonkEngine {
             self.mb_verify_body =
                 self.record_body(hdr, LinearMode::Multi4, true, true, false, 8)?;
             self.mtp_draft_body = self.record_mtp_draft(hdr)?;
+            self.mb_mtp_draft_body = self.record_mb_mtp_draft(hdr)?;
             self.mtp_sync_body = self.record_mtp_sync(hdr, self.pf_max_batch as u32)?;
             self.mtp_sync_small = self.record_mtp_sync(hdr, 8)?;
 
@@ -5293,6 +5699,16 @@ impl NemoChonkEngine {
                         )?;
                         self.mb_mtp_prep[d][li] = self.end_pdl_slice(st)?;
                     }
+                    let st2 = self.begin_pdl_slice();
+                    self.push_k(
+                        NcKernelId::MbMtpCtrl,
+                        [1, 1, 1],
+                        [256, 1, 1],
+                        &make_mb_ctl(8, d as u32, 0),
+                        true,
+                    )?;
+                    self.mb_mtp_prep2[d] = self.end_pdl_slice(st2)?;
+
                     let shp = self.begin_pdl_slice();
                     self.push_k(
                         NcKernelId::MbMtpCtrl,
@@ -5302,6 +5718,16 @@ impl NemoChonkEngine {
                         true,
                     )?;
                     self.mb_mtp_head_prep[d] = self.end_pdl_slice(shp)?;
+
+                    let shp2 = self.begin_pdl_slice();
+                    self.push_k(
+                        NcKernelId::MbMtpCtrl,
+                        [1, 1, 1],
+                        [256, 1, 1],
+                        &make_mb_ctl(9, d as u32, 0),
+                        true,
+                    )?;
+                    self.mb_mtp_head_prep2[d] = self.end_pdl_slice(shp2)?;
 
                     let shs = self.begin_pdl_slice();
                     self.push_k(
@@ -6022,10 +6448,12 @@ impl NemoChonkEngine {
                 );
                 // Boot-time lossless FR-Spec Q2 draft LM-head profile (262K / 128K / 96K / 64K), then restore 262K!
                 if self.embed_va != 0 && self.embed_uploaded {
-                    let mut chain = [GraphSlice::default(); 28];
-                    let n4 = self.build_spec_chain(4, &mut chain);
-                    let n6 = self.build_spec_chain(6, &mut chain);
-                    let n8 = self.build_spec_chain(8, &mut chain);
+                    let mut c4 = [GraphSlice::default(); 28];
+                    let n4 = self.build_spec_chain(4, &mut c4);
+                    let mut c6 = [GraphSlice::default(); 28];
+                    let n6 = self.build_spec_chain(6, &mut c6);
+                    let mut c8 = [GraphSlice::default(); 28];
+                    let n8 = self.build_spec_chain(8, &mut c8);
                     let mut mh = [0u64; 4];
                     let mut s4 = [0u64; 4];
                     let mut s6 = [0u64; 4];
@@ -6035,19 +6463,26 @@ impl NemoChonkEngine {
                         self.write_mtp_scalars(bar0, bar1, 0, 0, 1, 1)?;
                         mh[idx] = self.rt.submit_slices_and_wait(bar0, bar1, &[self.lm_head_sample_mtp], 2_000_000_000)? / 1000;
                         self.write_spec_scalars(bar0, bar1, 1, 1, 4)?;
-                        s4[idx] = self.rt.submit_slices_and_wait(bar0, bar1, &chain[..n4], 4_000_000_000)? / 1000;
+                        s4[idx] = self.rt.submit_slices_and_wait(bar0, bar1, &c4[..n4], 4_000_000_000)? / 1000;
                         self.write_spec_scalars(bar0, bar1, 1, 1, 6)?;
-                        s6[idx] = self.rt.submit_slices_and_wait(bar0, bar1, &chain[..n6], 4_000_000_000)? / 1000;
+                        s6[idx] = self.rt.submit_slices_and_wait(bar0, bar1, &c6[..n6], 4_000_000_000)? / 1000;
                         self.write_spec_scalars(bar0, bar1, 1, 1, 8)?;
-                        s8[idx] = self.rt.submit_slices_and_wait(bar0, bar1, &chain[..n8], 4_000_000_000)? / 1000;
+                        s8[idx] = self.rt.submit_slices_and_wait(bar0, bar1, &c8[..n8], 4_000_000_000)? / 1000;
                     }
                     self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_DRAFT_Q2_TILES, &8192u32.to_le_bytes())?;
+                    // Boot-profile batched 2-lane mb_mtp_draft_body vs 2x solo mtp_draft_body
+                    self.write_mtp_scalars(bar0, bar1, 0, 0, 1, 1)?;
+                    let solo_mtp_body = self.rt.submit_slices_and_wait(bar0, bar1, &[self.mtp_draft_body], 2_000_000_000)? / 1000;
+                    self.write_mb_ver_scalars(bar0, bar1, &[0, 1], 1)?;
+                    self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_MTP_MODE, &5u32.to_le_bytes())?;
+                    let mb_mtp_body = self.rt.submit_slices_and_wait(bar0, bar1, &[self.mb_mtp_draft_body], 2_000_000_000)? / 1000;
                     kprintln!(
-                        "[nc]   frspec-profile (lossless): mtp_head[262k={} 128k={} 96k={} 64k={}]us | spec4[{}/{}/{}/{}]us | spec6[{}/{}/{}/{}]us | spec8[{}/{}/{}/{}]us",
+                        "[nc]   frspec-profile (lossless): mtp_head[262k={} 128k={} 96k={} 64k={}]us | spec4[{}/{}/{}/{}]us | spec6[{}/{}/{}/{}]us | spec8[{}/{}/{}/{}]us | mtp_body[2x1={}us vs mb2={}us]",
                         mh[0], mh[1], mh[2], mh[3],
                         s4[0], s4[1], s4[2], s4[3],
                         s6[0], s6[1], s6[2], s6[3],
-                        s8[0], s8[1], s8[2], s8[3]
+                        s8[0], s8[1], s8[2], s8[3],
+                        solo_mtp_body * 2, mb_mtp_body
                     );
                 }
             }
@@ -7006,8 +7441,8 @@ impl NemoChonkEngine {
         ctl[156..160].copy_from_slice(&self.max_seq_len.to_le_bytes());
         self.rt.upload_vram_dma(bar0, bar1, mb_ctl_va, &ctl)?;
 
-        // Single-submit fused 2-lane depth-4 MTP + FR-Spec shared draft heads + verify
-        // + on-GPU accept check + Twig GDP commit + dual MTP KV sync (0 mid-step syncs/DMAs!)
+        // Single-submit fused batched 2-lane depth-4 MTP + FR-Spec shared draft heads + verify
+        // + on-GPU accept check + Twig GDP commit + dual MTP KV sync (24 slices, 0 mid-step syncs/copies!)
         let head_mtp_mb = if self.lm_head_sample_mb_mtp.pb_bytes != 0 {
             self.lm_head_sample_mb_mtp
         } else {
@@ -7016,16 +7451,12 @@ impl NemoChonkEngine {
         let mut chain = [GraphSlice::default(); 40];
         let mut n = 0usize;
         for d in 0..3usize {
-            chain[n] = self.mb_mtp_prep[d][0];
-            chain[n + 1] = self.mtp_draft_body;
-            chain[n + 2] = self.mb_mtp_save[0];
-            chain[n + 3] = self.mb_mtp_prep[d][1];
-            chain[n + 4] = self.mtp_draft_body;
-            chain[n + 5] = self.mb_mtp_save[1];
-            chain[n + 6] = self.mb_mtp_head_prep[d];
-            chain[n + 7] = head_mtp_mb;
-            chain[n + 8] = self.mb_mtp_head_save[d];
-            n += 9;
+            chain[n] = self.mb_mtp_prep2[d];
+            chain[n + 1] = self.mb_mtp_draft_body;
+            chain[n + 2] = self.mb_mtp_head_prep2[d];
+            chain[n + 3] = head_mtp_mb;
+            chain[n + 4] = self.mb_mtp_head_save[d];
+            n += 5;
         }
         chain[n] = self.mb_verify_body;
         chain[n + 1] = head_ver8;

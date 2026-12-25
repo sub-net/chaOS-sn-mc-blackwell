@@ -22,7 +22,7 @@ pub const FLAG_NATIVE_MXFP8: u32 = 1 << 2;
 pub const FLAG_HAS_DFLASH2: u32 = 1 << 3;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
-pub const KERNEL_VERSION: u32 = 33;
+pub const KERNEL_VERSION: u32 = 34;
 pub const NUM_KERNELS: usize = 111;
 
 pub const HIDDEN_SIZE: usize = 3072;
@@ -1807,6 +1807,8 @@ pub struct PNcMtpDsaStoreWin {
     pub slot_stride: u64,
     pub pos_ptr: u64,
     pub batch_ptr: u64,
+    pub multi_slot: u32,
+    pub _pad: u32,
 }
 
 #[repr(C)]
@@ -1820,7 +1822,7 @@ pub struct PNcMtpDsaMqaWin {
     pub pos_ptr: u64,
     pub batch_ptr: u64,
     pub n_splits: u32,
-    pub _pad: u32,
+    pub multi_slot: u32,
 }
 
 #[repr(C)]
