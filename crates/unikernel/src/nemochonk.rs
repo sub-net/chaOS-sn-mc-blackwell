@@ -2737,7 +2737,7 @@ impl NemoChonkEngine {
                 self.push_k(
                     NcKernelId::DsaMqaSplitk,
                     [n_splits, max_b, 1],
-                    [512, 1, 1],
+                    [64, 1, 1],
                     &PNcDsaMqaSplitk {
                         split_out: s + scratch::MQA_SPLIT,
                         qkv: s + scratch::MIX_QKVGBD,
