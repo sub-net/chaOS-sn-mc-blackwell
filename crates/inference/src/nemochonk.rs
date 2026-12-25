@@ -54,7 +54,7 @@ pub mod rco_qtype {
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
 pub const KERNEL_VERSION: u32 = 41;
-pub const NUM_KERNELS: usize = 127;
+pub const NUM_KERNELS: usize = 128;
 
 pub const HIDDEN_SIZE: usize = 3072;
 pub const VOCAB_SIZE: usize = 262_144;
@@ -580,6 +580,7 @@ pub enum NcKernelId {
     DsaIndexPfEmit = 124,
     DsaIndexPfTies = 125,
     GdpTreeWyVerify = 126,
+    GdpTreeWyCtrl = 127,
 }
 
 impl NcKernelId {

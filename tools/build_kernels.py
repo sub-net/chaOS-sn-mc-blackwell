@@ -289,6 +289,7 @@ NEMOCHONK_KERNEL_NAMES: list[str] = [
     "k_nc_dsa_index_pf_emit",
     "k_nc_dsa_index_pf_ties",
     "k_nc_gdp_tree_wy_verify",
+    "k_nc_gdp_tree_wy_ctrl",
 ]
 
 # Canonical Muse Glimmer 1.5 30B kernel order — MUST match `GlKernelId` in `crates/inference/src/glimmer.rs`.

@@ -15076,3 +15076,334 @@ extern "C" __global__ void __launch_bounds__(256, 3) k_nc_gdp_tree_wy_verify(
         y[((size_t)r * 24u + h) * 64u + vc] = ov * gt * nc_sigmoid(gt);
     }
 }
+
+// ---------------------------------------------------------------------------
+// [127] k_nc_gdp_tree_wy_ctrl: Confidence-Triggered EVICT 2-Way Tree-MTP Controller
+//       (arXiv:2605.00342 EVICT + arXiv:2608.01651 Twig + arXiv:2608.20961 TreeWY).
+//       mode=0, step_d=0: forks B=2 ONLY when step-0 is ambiguous (`p2 >= 0.12 && p1 < 0.80`);
+//                         confident tokens stay B=1 chain (zero wasted Branch B compute!).
+//       mode=0, step_d=1: dynamically drops Branch B back to B=1 if `prefix_p[4] < 0.08`.
+//       mode=0, step_d=2: EVICT cost-benefit pruning & topological compaction into `eff_w in 3..8`
+//                         nodes (plus best free top-2 alt leaves beating `evict_pen`).
+//       mode=1, step_d=1..2: 1-thread ZE position alignment for FR-Spec draft head.
+//       grid=(1, 1, 1), block=256 (0 B stack, --strict-pdl clean).
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(256, 2) k_nc_gdp_tree_wy_ctrl(
+    uint8_t* scalars_base,
+    uint8_t* mb_ctl_base,
+    uint8_t* pf_stage_base,
+    const uint8_t* __restrict__ embed_table,
+    uint8_t* embed_bf16,
+    uint8_t* mtp_embed_in,
+    uint8_t* mtp_h_cur,
+    uint8_t* mtp_h_last,
+    uint8_t* x_buf,
+    uint8_t* h_raw_buf,
+    uint32_t mode,
+    uint32_t step_d,
+    uint32_t lane_idx,
+    uint32_t vocab_size
+) {
+    (void)mb_ctl_base; (void)pf_stage_base; (void)mtp_h_last;
+    (void)x_buf; (void)h_raw_buf; (void)lane_idx;
+    nc_pdl_wait();
+    const uint32_t tid = threadIdx.x;
+    const uint32_t start_pos = *reinterpret_cast<const uint32_t*>(scalars_base + 0u);
+
+    if (mode != 0u) {
+        if (tid == 0u) {
+            uint32_t* s_pos = reinterpret_cast<uint32_t*>(scalars_base + 172u);
+            s_pos[0] = start_pos + step_d;
+            s_pos[1] = start_pos + step_d;
+        }
+        return;
+    }
+
+    constexpr uint32_t EMB_U4 = (NC_WIDTH * 2u) / 16u; // 384 uint4s = 6,144 B
+    constexpr uint32_t H_U4   = (NC_WIDTH * 4u) / 16u; // 768 uint4s = 12,288 B
+
+    uint32_t* out_tok = reinterpret_cast<uint32_t*>(scalars_base + 24u);
+    uint32_t* draft_ids = reinterpret_cast<uint32_t*>(scalars_base + 432u);
+    const float* mtp_conf = reinterpret_cast<const float*>(scalars_base + 768u);
+    float* prefix_p = reinterpret_cast<float*>(scalars_base + 832u);
+    const uint32_t* mtp_top2_tok = reinterpret_cast<const uint32_t*>(scalars_base + 912u);
+    const float* mtp_top2_prob = reinterpret_cast<const float*>(scalars_base + 976u);
+    uint32_t* alt_toks = reinterpret_cast<uint32_t*>(scalars_base + 1040u);
+    float* alt_gains = reinterpret_cast<float*>(scalars_base + 1056u);
+    int32_t* tree_parent = reinterpret_cast<int32_t*>(scalars_base + 1072u);
+    uint32_t* tree_anc_mask = reinterpret_cast<uint32_t*>(scalars_base + 1104u);
+    uint32_t* s_ids = reinterpret_cast<uint32_t*>(scalars_base + 108u);
+    uint32_t* s_pos = reinterpret_cast<uint32_t*>(scalars_base + 172u);
+
+    // Small __shared__ staging guarantees 0 B local stack frame!
+    __shared__ uint32_t s_tok[8];
+    __shared__ uint32_t s_cnt;
+    __shared__ uint32_t s_flag;
+    __shared__ uint32_t s_old_tok[7];
+    __shared__ int32_t  s_old_par[7];
+    __shared__ uint32_t s_old_dep[7];
+    __shared__ uint32_t s_keep[7];
+    __shared__ int32_t  s_new_idx[7];
+
+    if (step_d == 0u) {
+        if (tid == 0u) {
+            const uint32_t t1 = out_tok[0] & 0x7FFFFFFFu;
+            const uint32_t t2 = mtp_top2_tok[0] & 0x7FFFFFFFu;
+            const float p1 = fminf(fmaxf(mtp_conf[0], 0.0f), 1.0f);
+            const float p2 = fminf(fmaxf(mtp_top2_prob[0], 0.0f), 1.0f);
+            const bool do_fork = (p2 >= 0.12f) && (p1 < 0.80f) && (t2 != t1);
+
+            draft_ids[1] = t1;
+            prefix_p[1] = p1;
+            s_tok[0] = (t1 < vocab_size) ? t1 : 0u;
+            *reinterpret_cast<uint32_t*>(scalars_base + 104u) = 4u; // SCALAR_MTP_MODE (H_CUR in-place)
+            s_ids[0] = 0u;
+            s_pos[0] = start_pos;
+
+            if (do_fork) {
+                prefix_p[0] = 1.0f; // forked_full
+                draft_ids[2] = t2;
+                prefix_p[2] = p2;
+                s_tok[1] = (t2 < vocab_size) ? t2 : 0u;
+                *reinterpret_cast<uint32_t*>(scalars_base + 4u) = 2u;  // SCALAR_BATCH
+                *reinterpret_cast<uint32_t*>(scalars_base + 88u) = 2u; // SCALAR_SAMPLE_CNT
+                s_ids[1] = 0x80000001u; // Branch B step 1 (isolated guard slot pos+8)
+                s_pos[1] = start_pos;
+                s_flag = 1u;
+            } else {
+                prefix_p[0] = 0.0f; // un-forked confident chain
+                alt_toks[0] = t2;
+                alt_gains[0] = (t2 != t1) ? p2 : 0.0f;
+                *reinterpret_cast<uint32_t*>(scalars_base + 4u) = 1u;  // SCALAR_BATCH = 1 (lean!)
+                *reinterpret_cast<uint32_t*>(scalars_base + 88u) = 1u; // SCALAR_SAMPLE_CNT = 1
+                s_flag = 0u;
+            }
+        }
+        __syncthreads();
+        const uint4* e1_src = reinterpret_cast<const uint4*>(embed_table + (size_t)s_tok[0] * (NC_WIDTH * 2u));
+        uint4* em0 = reinterpret_cast<uint4*>(mtp_embed_in);
+        uint4* ev1 = reinterpret_cast<uint4*>(embed_bf16 + 1u * (NC_WIDTH * 2u));
+        for (uint32_t i = tid; i < EMB_U4; i += 256u) {
+            const uint4 v1 = e1_src[i];
+            em0[i] = v1;
+            ev1[i] = v1;
+        }
+        if (s_flag != 0u) {
+            const uint4* e2_src = reinterpret_cast<const uint4*>(embed_table + (size_t)s_tok[1] * (NC_WIDTH * 2u));
+            uint4* em1 = reinterpret_cast<uint4*>(mtp_embed_in + (NC_WIDTH * 2u));
+            uint4* ev2 = reinterpret_cast<uint4*>(embed_bf16 + 2u * (NC_WIDTH * 2u));
+            for (uint32_t i = tid; i < EMB_U4; i += 256u) {
+                const uint4 v2 = e2_src[i];
+                em1[i] = v2;
+                ev2[i] = v2;
+            }
+            const uint4* h0 = reinterpret_cast<const uint4*>(mtp_h_cur);
+            uint4* h1 = reinterpret_cast<uint4*>(mtp_h_cur + (NC_WIDTH * 4u));
+            for (uint32_t i = tid; i < H_U4; i += 256u) h1[i] = h0[i];
+        }
+    } else if (step_d == 1u) {
+        if (tid == 0u) {
+            const float fmode = prefix_p[0];
+            *reinterpret_cast<uint32_t*>(scalars_base + 104u) = 4u;
+            s_ids[0] = 0u;
+            s_pos[0] = start_pos + 1u;
+            if (fmode < 0.5f) {
+                // Un-forked B=1 chain step 1
+                const uint32_t t_nxt = out_tok[0] & 0x7FFFFFFFu;
+                const uint32_t a1 = mtp_top2_tok[0] & 0x7FFFFFFFu;
+                const float p1 = prefix_p[1];
+                draft_ids[2] = t_nxt;
+                prefix_p[2] = p1 * fminf(fmaxf(mtp_conf[0], 0.0f), 1.0f);
+                alt_toks[1] = a1;
+                alt_gains[1] = (a1 != t_nxt) ? (p1 * fminf(fmaxf(mtp_top2_prob[0], 0.0f), 1.0f)) : 0.0f;
+                s_tok[0] = (t_nxt < vocab_size) ? t_nxt : 0u;
+                *reinterpret_cast<uint32_t*>(scalars_base + 4u) = 1u;
+                *reinterpret_cast<uint32_t*>(scalars_base + 88u) = 1u;
+                s_flag = 0u;
+            } else {
+                // Forked B=2 step 1 -> optionally drop Branch B at step 2 if prefix_p[4] < 0.08
+                const uint32_t t3 = out_tok[0] & 0x7FFFFFFFu;
+                const uint32_t t4 = out_tok[1] & 0x7FFFFFFFu;
+                const uint32_t a0 = mtp_top2_tok[0] & 0x7FFFFFFFu;
+                const uint32_t a1 = mtp_top2_tok[1] & 0x7FFFFFFFu;
+                const float pA = prefix_p[1];
+                const float pB = prefix_p[2];
+                const float p3 = pA * fminf(fmaxf(mtp_conf[0], 0.0f), 1.0f);
+                const float p4 = pB * fminf(fmaxf(mtp_conf[1], 0.0f), 1.0f);
+                draft_ids[3] = t3;
+                draft_ids[4] = t4;
+                prefix_p[3] = p3;
+                prefix_p[4] = p4;
+                alt_toks[0] = a0;
+                alt_gains[0] = (a0 != t3) ? (pA * fminf(fmaxf(mtp_top2_prob[0], 0.0f), 1.0f)) : 0.0f;
+                alt_toks[1] = a1;
+                alt_gains[1] = (a1 != t4) ? (pB * fminf(fmaxf(mtp_top2_prob[1], 0.0f), 1.0f)) : 0.0f;
+                s_tok[0] = (t3 < vocab_size) ? t3 : 0u;
+                s_tok[1] = (t4 < vocab_size) ? t4 : 0u;
+                const bool keep_b2 = (p4 >= 0.08f);
+                prefix_p[0] = keep_b2 ? 1.0f : 2.0f;
+                *reinterpret_cast<uint32_t*>(scalars_base + 4u) = keep_b2 ? 2u : 1u;
+                *reinterpret_cast<uint32_t*>(scalars_base + 88u) = keep_b2 ? 2u : 1u;
+                s_ids[1] = 0x80000002u;
+                s_pos[1] = start_pos + 1u;
+                s_flag = keep_b2 ? 2u : 1u;
+            }
+        }
+        __syncthreads();
+        const uint4* e0_src = reinterpret_cast<const uint4*>(embed_table + (size_t)s_tok[0] * (NC_WIDTH * 2u));
+        uint4* em0 = reinterpret_cast<uint4*>(mtp_embed_in);
+        uint4* ev0 = reinterpret_cast<uint4*>(embed_bf16 + (size_t)((s_flag == 0u) ? 2u : 3u) * (NC_WIDTH * 2u));
+        for (uint32_t i = tid; i < EMB_U4; i += 256u) {
+            const uint4 v = e0_src[i];
+            em0[i] = v;
+            ev0[i] = v;
+        }
+        if (s_flag == 2u) {
+            const uint4* e1_src = reinterpret_cast<const uint4*>(embed_table + (size_t)s_tok[1] * (NC_WIDTH * 2u));
+            uint4* em1 = reinterpret_cast<uint4*>(mtp_embed_in + (NC_WIDTH * 2u));
+            uint4* ev4 = reinterpret_cast<uint4*>(embed_bf16 + 4u * (NC_WIDTH * 2u));
+            for (uint32_t i = tid; i < EMB_U4; i += 256u) {
+                const uint4 v = e1_src[i];
+                em1[i] = v;
+                ev4[i] = v;
+            }
+        }
+    } else {
+        // step_d == 2u: EVICT cost-benefit pruning & topological tree compaction!
+        if (tid == 0u) {
+            const float rho = *reinterpret_cast<const float*>(scalars_base + 872u);
+            const float* cost_curve = reinterpret_cast<const float*>(scalars_base + 876u);
+            const float evict_pen = (rho > 0.0f)
+                ? fminf(fmaxf(rho * fmaxf(cost_curve[8] - cost_curve[7], 120.0f), 0.06f), 0.25f)
+                : 0.08f;
+            const float fmode = prefix_p[0];
+
+            if (fmode < 0.5f) {
+                // Lean un-forked chain (0->1->2->3) + up to 2 EVICT free top-2 alt leaves (eff_w in 4..6)
+                const uint32_t t3 = out_tok[0] & 0x7FFFFFFFu;
+                const uint32_t a2 = mtp_top2_tok[0] & 0x7FFFFFFFu;
+                draft_ids[3] = t3;
+                alt_toks[2] = a2;
+                alt_gains[2] = (a2 != t3) ? (prefix_p[2] * fminf(fmaxf(mtp_top2_prob[0], 0.0f), 1.0f)) : 0.0f;
+
+                tree_parent[0] = -1; tree_anc_mask[0] = 0x01u; s_pos[0] = start_pos;
+                tree_parent[1] =  0; tree_anc_mask[1] = 0x03u; s_pos[1] = start_pos + 1u;
+                tree_parent[2] =  1; tree_anc_mask[2] = 0x07u; s_pos[2] = start_pos + 2u;
+                tree_parent[3] =  2; tree_anc_mask[3] = 0x0Fu; s_pos[3] = start_pos + 3u;
+
+                uint32_t eff_w = 4u;
+                uint32_t used_mask = 0u;
+                for (uint32_t br = 0u; br < 2u; ++br) {
+                    uint32_t best_s = 3u;
+                    float best_g = evict_pen;
+                    for (uint32_t s = 0u; s < 3u; ++s) {
+                        if ((used_mask & (1u << s)) != 0u) continue;
+                        if (alt_toks[s] != draft_ids[s + 1u] && alt_gains[s] >= best_g) {
+                            best_g = alt_gains[s];
+                            best_s = s;
+                        }
+                    }
+                    if (best_s >= 3u) break;
+                    used_mask |= (1u << best_s);
+                    const uint32_t slot = eff_w++;
+                    draft_ids[slot] = alt_toks[best_s];
+                    tree_parent[slot] = (int32_t)best_s;
+                    tree_anc_mask[slot] = tree_anc_mask[best_s] | (1u << slot);
+                    s_pos[slot] = start_pos + (best_s + 1u);
+                }
+                for (uint32_t k = 0u; k < eff_w; ++k) {
+                    const uint32_t tk = draft_ids[k];
+                    s_tok[k] = (tk < vocab_size) ? tk : 0u;
+                }
+                s_cnt = eff_w;
+                s_flag = 3u; // embed_bf16[0..2] already staged; copy 3..eff_w-1
+                *reinterpret_cast<uint32_t*>(scalars_base + 4u) = eff_w;
+                *reinterpret_cast<uint32_t*>(scalars_base + 88u) = eff_w;
+                *reinterpret_cast<uint32_t*>(scalars_base + 864u) = eff_w;
+            } else {
+                // Forked 2-way tree -> EVICT-prune dead leaves & topologically compact into 3..8 nodes!
+                const bool has_b2 = (fmode < 1.5f);
+                const uint32_t t5 = out_tok[0] & 0x7FFFFFFFu;
+                const float p5 = prefix_p[3] * fminf(fmaxf(mtp_conf[0], 0.0f), 1.0f);
+                const uint32_t t6 = has_b2 ? (out_tok[1] & 0x7FFFFFFFu) : 0u;
+                const float p6 = has_b2 ? (prefix_p[4] * fminf(fmaxf(mtp_conf[1], 0.0f), 1.0f)) : 0.0f;
+
+                s_old_tok[0] = draft_ids[0]; s_old_par[0] = -1; s_old_dep[0] = 0u; s_keep[0] = 1u;
+                s_old_tok[1] = draft_ids[1]; s_old_par[1] =  0; s_old_dep[1] = 1u; s_keep[1] = 1u;
+                s_old_tok[2] = draft_ids[2]; s_old_par[2] =  0; s_old_dep[2] = 1u; s_keep[2] = 1u;
+                s_old_tok[3] = draft_ids[3]; s_old_par[3] =  1; s_old_dep[3] = 2u; s_keep[3] = (prefix_p[3] >= 0.05f) ? 1u : 0u;
+                s_old_tok[4] = draft_ids[4]; s_old_par[4] =  2; s_old_dep[4] = 2u; s_keep[4] = (prefix_p[4] >= evict_pen) ? 1u : 0u;
+                s_old_tok[5] = t5;           s_old_par[5] =  3; s_old_dep[5] = 3u; s_keep[5] = (s_keep[3] != 0u && p5 >= evict_pen) ? 1u : 0u;
+                s_old_tok[6] = t6;           s_old_par[6] =  4; s_old_dep[6] = 3u; s_keep[6] = (has_b2 && s_keep[4] != 0u && p6 >= evict_pen) ? 1u : 0u;
+
+                uint32_t eff_w = 0u;
+                for (uint32_t oi = 0u; oi < 7u; ++oi) {
+                    if (s_keep[oi] != 0u) {
+                        const uint32_t ni = eff_w++;
+                        s_new_idx[oi] = (int32_t)ni;
+                        draft_ids[ni] = s_old_tok[oi];
+                        if (oi == 0u) {
+                            tree_parent[ni] = -1;
+                            tree_anc_mask[ni] = 1u;
+                        } else {
+                            const int32_t np = s_new_idx[s_old_par[oi]];
+                            tree_parent[ni] = np;
+                            tree_anc_mask[ni] = tree_anc_mask[np] | (1u << ni);
+                        }
+                        s_pos[ni] = start_pos + s_old_dep[oi];
+                    } else {
+                        s_new_idx[oi] = -1;
+                    }
+                }
+
+                // Append best free top-2 alt leaf whose parent survived & gain >= evict_pen
+                if (eff_w < 8u) {
+                    const uint32_t a5 = mtp_top2_tok[0] & 0x7FFFFFFFu;
+                    const float g5 = prefix_p[3] * fminf(fmaxf(mtp_top2_prob[0], 0.0f), 1.0f);
+                    const uint32_t a6 = has_b2 ? (mtp_top2_tok[1] & 0x7FFFFFFFu) : 0u;
+                    const float g6 = has_b2 ? (prefix_p[4] * fminf(fmaxf(mtp_top2_prob[1], 0.0f), 1.0f)) : 0.0f;
+
+                    uint32_t best_t = 0u;
+                    int32_t best_op = -1;
+                    float best_g = evict_pen;
+
+                    if (s_new_idx[1] >= 0 && alt_toks[0] != s_old_tok[3] && alt_gains[0] >= best_g) {
+                        best_g = alt_gains[0]; best_t = alt_toks[0]; best_op = 1;
+                    }
+                    if (s_new_idx[2] >= 0 && alt_toks[1] != s_old_tok[4] && alt_gains[1] >= best_g) {
+                        best_g = alt_gains[1]; best_t = alt_toks[1]; best_op = 2;
+                    }
+                    if (s_new_idx[3] >= 0 && a5 != t5 && g5 >= best_g) {
+                        best_g = g5; best_t = a5; best_op = 3;
+                    }
+                    if (has_b2 && s_new_idx[4] >= 0 && a6 != t6 && g6 >= best_g) {
+                        best_g = g6; best_t = a6; best_op = 4;
+                    }
+                    if (best_op >= 0) {
+                        const uint32_t ni = eff_w++;
+                        const int32_t np = s_new_idx[best_op];
+                        draft_ids[ni] = best_t;
+                        tree_parent[ni] = np;
+                        tree_anc_mask[ni] = tree_anc_mask[np] | (1u << ni);
+                        s_pos[ni] = start_pos + s_old_dep[best_op] + 1u;
+                    }
+                }
+                for (uint32_t k = 0u; k < eff_w; ++k) {
+                    const uint32_t tk = draft_ids[k];
+                    s_tok[k] = (tk < vocab_size) ? tk : 0u;
+                }
+                s_cnt = eff_w;
+                s_flag = 1u; // copy embed_bf16[1..eff_w-1] cleanly after compaction!
+                *reinterpret_cast<uint32_t*>(scalars_base + 4u) = eff_w;
+                *reinterpret_cast<uint32_t*>(scalars_base + 88u) = eff_w;
+                *reinterpret_cast<uint32_t*>(scalars_base + 864u) = eff_w;
+            }
+        }
+        __syncthreads();
+        for (uint32_t k = s_flag; k < s_cnt; ++k) {
+            const uint4* es = reinterpret_cast<const uint4*>(embed_table + (size_t)s_tok[k] * (NC_WIDTH * 2u));
+            uint4* ed = reinterpret_cast<uint4*>(embed_bf16 + (size_t)k * (NC_WIDTH * 2u));
+            for (uint32_t i = tid; i < EMB_U4; i += 256u) ed[i] = es[i];
+        }
+    }
+}

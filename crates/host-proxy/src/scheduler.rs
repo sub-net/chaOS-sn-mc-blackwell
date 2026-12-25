@@ -767,7 +767,7 @@ impl Scheduler {
             .unwrap_or(true);
         let nc_tree8_enabled = std::env::var("CHAOS_NC_TREE8")
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-            .unwrap_or(false);
+            .unwrap_or(true);
         let mut free_slots = [false; MAX_BATCH_SLOTS];
         for s in free_slots.iter_mut().take(max_slots) {
             *s = true;

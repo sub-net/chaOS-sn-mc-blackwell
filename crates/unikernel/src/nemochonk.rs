@@ -6121,14 +6121,14 @@ impl NemoChonkEngine {
                 )?;
                 self.mb_mtp_sync_done = self.end_pdl_slice(ssd)?;
 
-                // Solo 3-step 8-node Dynamic B=2 Tree-MTP controller slices (`mode=10`, `mode=11`)
+                // Solo 3-step 8-node Confidence-Triggered EVICT Tree-MTP controller slices (`mode=0`, `mode=1`)
                 for d in 0..3usize {
                     let st = self.begin_pdl_slice();
                     self.push_k(
-                        NcKernelId::MbMtpCtrl,
+                        NcKernelId::GdpTreeWyCtrl,
                         [1, 1, 1],
                         [256, 1, 1],
-                        &make_mb_ctl(10, d as u32, 0),
+                        &make_mb_ctl(0, d as u32, 0),
                         true,
                     )?;
                     self.tree_ctrl[d] = self.end_pdl_slice(st)?;
@@ -6136,10 +6136,10 @@ impl NemoChonkEngine {
                 for d in 0..2usize {
                     let sh = self.begin_pdl_slice();
                     self.push_k(
-                        NcKernelId::MbMtpCtrl,
+                        NcKernelId::GdpTreeWyCtrl,
                         [1, 1, 1],
                         [256, 1, 1],
-                        &make_mb_ctl(11, (d + 1) as u32, 0),
+                        &make_mb_ctl(1, (d + 1) as u32, 0),
                         true,
                     )?;
                     self.tree_head_prep[d] = self.end_pdl_slice(sh)?;
