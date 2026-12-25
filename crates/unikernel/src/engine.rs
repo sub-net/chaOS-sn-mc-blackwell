@@ -705,6 +705,18 @@ impl ActiveEngine {
         }
     }
 
+    pub fn set_coprune_cfg(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        cfg: u32,
+    ) -> Result<(), ExecError> {
+        match self {
+            Self::NemoChonk(e) => e.set_coprune_cfg(bar0, bar1, cfg),
+            Self::Qwen4(_) | Self::Glimmer(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
     pub fn stage_vis_patches(
         &mut self,
         bar0: &MmioRegion,
