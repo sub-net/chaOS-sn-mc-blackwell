@@ -14,14 +14,15 @@ use chaos::pci::MmioRegion;
 use inference::nemochonk::{
     DENSE_INTER, DF_BLOCK_SIZE, DF_CONV_PROJ_DIM, DF_INTER, DF_KV_DIM, DF_NUM_DRAFTS,
     DF_NUM_LAYERS, DF_NUM_TAPS, DF_Q_DIM, DF_Q_HEADS, DF_QKV_DIM, DF_RING_LAYER_OFFS,
-    DF_RING_SLOT_BYTES, DF_RMS_NORM_EPS, DF_SEL_RANK, DSA_IDX_KW_DIM, DSA_IK_ROW_BYTES,
+    DF_RING_SLOT_BYTES, DF_RMS_NORM_EPS, DF_SEL_RANK, DRIFTGUARD_MASK_BYTES, DSA_IDX_KW_DIM,
+    DSA_IK_ROW_BYTES,
     DSA_IK_SC_BYTES, DSA_KV_ROW_BYTES, DSA_QKV_DIM, DSA_TOKEN_ALL_LAYERS_BYTES, EXPERT_INTER,
     EXPERT_LATENT, FFN_DENSE, FFN_MOE, GDP_BETA_DECAY_DIM, GDP_LAYER_STATE_BYTES,
     GDP_PREFIX_TOTAL_BYTES, GDP_QKVGBD_DIM, GDP_QKV_GATE_DIM, GDP_STATE_S_OFF,
     GDP_TOTAL_STATE_BYTES, HIDDEN_SIZE, KERNEL_VERSION, KernelMeta, LM_HEAD_GRID, MIXER_DSA,
     MIXER_GDP, MOE_ROUTER_DOWN_DIM, MTP_WIN_SLOT_BYTES, NC_MAX_ACTIVE_SLOTS, NC_MAX_BATCH,
     NC_MAX_VERIFY_BATCH, NUM_BLOCKS, NUM_DSA_LAYERS, NUM_EXPERTS, NUM_GDP_LAYERS, NUM_KERNELS,
-    NcKernelId, NemoChonkDfHeader, NemoChonkHeader,
+    NcDriftGuardCfg, NcKernelId, NemoChonkDfHeader, NemoChonkHeader,
     PNcAddResidualNorm, PNcBf16Linear, PNcBf16TailStrided, PNcBf16ToF32, PNcBootAceGsp,
     PNcBootDampMask, PNcDfCheckAccept,
     PNcDfConv4PostAddNorm, PNcDfConv4Pre, PNcDfInitBlock, PNcDfLmHeadTop32I8, PNcDfQkNormRopeKv,
@@ -188,6 +189,7 @@ pub struct NemoChonkEngine {
     num_active_slots: usize,
     active_slots: [NcActiveSlot; NC_MAX_ACTIVE_SLOTS],
     pen_counts_va: u64,
+    driftguard_mask_va: u64,
     prefix_slots: [NcPrefixSlot; MAX_NC_PREFIX_SLOTS],
     num_prefix_slots: usize,
     // Native 1-layer MoE MTP speculative decoding state (slot 0)
@@ -274,6 +276,9 @@ pub struct NemoChonkEngine {
     lm_head_sample_mb: GraphSlice,
     lm_head_sample_mb_mtp: GraphSlice,
     lm_head_sample_ver4: GraphSlice,
+    lm_head_sample_ver8: GraphSlice,
+    lm_head_sample_mb_ver8: GraphSlice,
+    lm_head_sample_mb_ver16: GraphSlice,
     lm_head_sample_ver: GraphSlice,
     pen_update_slice: GraphSlice,
     graph_ready: bool,
@@ -369,6 +374,7 @@ impl NemoChonkEngine {
             num_active_slots: 1,
             active_slots: [NcActiveSlot::default(); NC_MAX_ACTIVE_SLOTS],
             pen_counts_va: 0,
+            driftguard_mask_va: 0,
             prefix_slots: [NcPrefixSlot::default(); MAX_NC_PREFIX_SLOTS],
             num_prefix_slots: 0,
             mtp_enabled: false,
@@ -448,6 +454,9 @@ impl NemoChonkEngine {
             lm_head_sample_mb: GraphSlice::default(),
             lm_head_sample_mb_mtp: GraphSlice::default(),
             lm_head_sample_ver4: GraphSlice::default(),
+            lm_head_sample_ver8: GraphSlice::default(),
+            lm_head_sample_mb_ver8: GraphSlice::default(),
+            lm_head_sample_mb_ver16: GraphSlice::default(),
             lm_head_sample_ver: GraphSlice::default(),
             pen_update_slice: GraphSlice::default(),
             graph_ready: false,
@@ -1237,6 +1246,11 @@ impl NemoChonkEngine {
                 self.rt.alloc_vram_mapped_deferred(bar0, total_dsa_bytes, 2 * 1024 * 1024)?;
             let (_, pen_counts_va) =
                 self.rt.alloc_vram_mapped_deferred(bar0, pen_bytes, 0x1000)?;
+            let (_, driftguard_mask_va) = self.rt.alloc_vram_mapped_deferred(
+                bar0,
+                DRIFTGUARD_MASK_BYTES as u64,
+                0x1000,
+            )?;
 
             let (mtp_dsa_va, prefix_mtp_h_va) = if has_mtp {
                 let (_, mdsa) = self.rt.alloc_vram_mapped_deferred(
@@ -1335,6 +1349,7 @@ impl NemoChonkEngine {
             self.dsa_layer_stride = dsa_layer_stride;
             self.num_active_slots = num_active_slots;
             self.pen_counts_va = pen_counts_va;
+            self.driftguard_mask_va = driftguard_mask_va;
             self.num_prefix_slots = n_prefix;
             self.mtp_enabled = has_mtp;
             self.mtp_dsa_va = mtp_dsa_va;
@@ -1353,6 +1368,13 @@ impl NemoChonkEngine {
                 .memset_vram_dma(bar0, bar1, gdp_slots_va, total_gdp_bytes, 0)?;
             self.rt
                 .memset_vram_dma(bar0, bar1, pen_counts_va, pen_bytes, 0)?;
+            self.rt.memset_vram_dma(
+                bar0,
+                bar1,
+                driftguard_mask_va,
+                DRIFTGUARD_MASK_BYTES as u64,
+                0,
+            )?;
 
             kprintln!(
                 "[nc]   VRAM mapped v4 ({}blk/H={}/{}E/K={}/MTP={}/DF2={}): weights={} MiB | ActiveSlots={} ({}K)={} MiB | pf_max_b={} | PrefixSlots={} ({} MiB free)",
@@ -6138,6 +6160,8 @@ impl NemoChonkEngine {
                 seed_ptr: s + scratch::SCALAR_SEED,
                 pos_ptr: s + scratch::SCALAR_POS,
                 samp_cfg_ptr: s + scratch::SCALAR_SAMP_CFG,
+                dg_mode: 0,
+                _dg_pad: 0,
             },
             true,
         )?;
@@ -6197,6 +6221,8 @@ impl NemoChonkEngine {
                 seed_ptr: s + scratch::SCALAR_SLOT_SEED,
                 pos_ptr: s + scratch::SCALAR_SLOT_POS,
                 samp_cfg_ptr: s + scratch::SCALAR_SAMP_CFG,
+                dg_mode: 0,
+                _dg_pad: 0,
             },
             true,
         )?;
@@ -6257,6 +6283,8 @@ impl NemoChonkEngine {
                     seed_ptr: s + scratch::SCALAR_SLOT_SEED,
                     pos_ptr: s + scratch::SCALAR_SLOT_POS,
                     samp_cfg_ptr: s + scratch::SCALAR_SAMP_CFG,
+                    dg_mode: 0,
+                    _dg_pad: 0,
                 },
                 true,
             )?;
@@ -6318,10 +6346,83 @@ impl NemoChonkEngine {
                     seed_ptr: s + scratch::SCALAR_SLOT_SEED,
                     pos_ptr: s + scratch::SCALAR_SLOT_POS,
                     samp_cfg_ptr: s + scratch::SCALAR_SAMP_CFG,
+                    dg_mode: 1,
+                    _dg_pad: 0,
                 },
                 true,
             )?;
             self.lm_head_sample_ver4 = self.end_pdl_slice(s_head_ver4)?;
+
+            // Dedicated verify heads with DriftGuard top-64 probe emission (0 overhead when off!):
+            // - ver8 (grid=8, dg_mode=1) for solo spec6/spec8, tree8, and PLD>4
+            // - mb_ver8 (grid=8, dg_mode=2) & mb_ver16 (grid=16, dg_mode=2) for MB spec
+            for &(grid_n, dg_mode, slot_id) in &[(8u32, 1u32, 0usize), (8u32, 2u32, 1usize), (16u32, 2u32, 2usize)] {
+                let shv = self.begin_pdl_slice();
+                self.push_k(
+                    NcKernelId::QuantXToQ2,
+                    [grid_n.div_ceil(8) * 8, 1, 1],
+                    [128, 1, 1],
+                    &PNcQuantXToQ2 {
+                        q2_xi: s + scratch::SCREEN_Q2_XI,
+                        q2_xd: s + scratch::SCREEN_Q2_XD,
+                        q2_xs: s + scratch::SCREEN_Q2_XS,
+                        q2_bad: s + scratch::SCREEN_Q2_BAD,
+                        x_final: s + scratch::X_BUF,
+                        batch_ptr: s + scratch::SCALAR_BATCH,
+                        sample_cnt_ptr: s + scratch::SCALAR_SAMPLE_CNT,
+                    },
+                    true,
+                )?;
+                self.push_k(
+                    NcKernelId::LmHeadScreen1Q2Multi,
+                    [LM_HEAD_GRID, 1, 1],
+                    [128, 1, 1],
+                    &PNcLmHeadSample1I8 {
+                        vals_out: s + scratch::SCREEN_CAND_VALS,
+                        ids_out: s + scratch::SCREEN_CAND_IDS,
+                        x_final: s + scratch::SCREEN_Q2_XI,
+                        lm_head_i8: lm_head_q2,
+                        lm_head_scales: lm_head_q2_sc,
+                        batch_ptr: s + scratch::SCALAR_BATCH,
+                        sample_cnt_ptr: s + scratch::SCALAR_SAMPLE_CNT,
+                        inv_temp_arr: s + scratch::SCALAR_SLOT_INV_TEMP,
+                        seed_arr: s + scratch::SCALAR_SLOT_SEED,
+                        pos_arr: s + scratch::SCALAR_SLOT_POS,
+                        samp_cfg_ptr: s + scratch::SCALAR_SAMP_CFG,
+                        q2_perm: lm_head_q2_perm,
+                        n_tiles_ptr: 0,
+                    },
+                    true,
+                )?;
+                self.push_k(
+                    NcKernelId::LmHeadScreen2I8,
+                    [grid_n, 1, 1],
+                    [512, 1, 1],
+                    &PNcLmHeadScreen2I8 {
+                        out_toks_ptr: s + scratch::SCALAR_OUT_TOK,
+                        cand_vals: s + scratch::SCREEN_CAND_VALS,
+                        cand_ids: s + scratch::SCREEN_CAND_IDS,
+                        x_final: s + scratch::X_BUF,
+                        lm_head_i8,
+                        lm_head_scales,
+                        batch_ptr: s + scratch::SCALAR_BATCH,
+                        sample_cnt_ptr: s + scratch::SCALAR_SAMPLE_CNT,
+                        inv_temp_ptr: s + scratch::SCALAR_SLOT_INV_TEMP,
+                        seed_ptr: s + scratch::SCALAR_SLOT_SEED,
+                        pos_ptr: s + scratch::SCALAR_SLOT_POS,
+                        samp_cfg_ptr: s + scratch::SCALAR_SAMP_CFG,
+                        dg_mode,
+                        _dg_pad: 0,
+                    },
+                    true,
+                )?;
+                let sl = self.end_pdl_slice(shv)?;
+                match slot_id {
+                    0 => self.lm_head_sample_ver8 = sl,
+                    1 => self.lm_head_sample_mb_ver8 = sl,
+                    _ => self.lm_head_sample_mb_ver16 = sl,
+                }
+            }
 
             // Shared L-lane (L=1..8) FR-Spec Q2 MTP draft head for `step_nc_mb_spec4` (tile-capped!)
             let s_head_mb_mtp = self.begin_pdl_slice();
@@ -6378,6 +6479,8 @@ impl NemoChonkEngine {
                     seed_ptr: s + scratch::SCALAR_SLOT_SEED,
                     pos_ptr: s + scratch::SCALAR_SLOT_POS,
                     samp_cfg_ptr: s + scratch::SCALAR_SAMP_CFG,
+                    dg_mode: 0,
+                    _dg_pad: 0,
                 },
                 true,
             )?;
@@ -6423,6 +6526,8 @@ impl NemoChonkEngine {
                     seed_ptr: s + scratch::SCALAR_SEED,
                     pos_ptr: s + scratch::SCALAR_MTP_POS_PLUS1,
                     samp_cfg_ptr: s + scratch::SCALAR_SAMP_CFG,
+                    dg_mode: 0,
+                    _dg_pad: 0,
                 },
                 true,
             )?;
@@ -6454,11 +6559,21 @@ impl NemoChonkEngine {
         self.graph_ready = true;
         // Initialize lossless FR-Spec Q2 draft tile cap to full 262K (8192 tiles) before boot profile
         let full_q2_tiles: u32 = (VOCAB_SIZE / 32) as u32;
-        self.rt.upload_vram_dma(
+        let dg_cfg_off = NcDriftGuardCfg::OFF.to_gpu_bytes();
+        let dg_init_state = Self::default_dg_state_bytes();
+        let dg_zero_lock = 0u32.to_le_bytes();
+        self.rt.upload_vram_dma_batch(
             bar0,
             bar1,
-            self.scratch_va + scratch::SCALAR_DRAFT_Q2_TILES,
-            &full_q2_tiles.to_le_bytes(),
+            &[
+                (
+                    self.scratch_va + scratch::SCALAR_DRAFT_Q2_TILES,
+                    &full_q2_tiles.to_le_bytes(),
+                ),
+                (self.scratch_va + scratch::SCALAR_DG_CFG, &dg_cfg_off),
+                (self.scratch_va + scratch::SCALAR_DG_STATE, &dg_init_state),
+                (self.scratch_va + scratch::SCALAR_DG_SPAN_LOCK, &dg_zero_lock),
+            ],
         )?;
 
         // Boot profile: dec1, pf128, mb4, mtp1, ver4, then zero state.
@@ -6597,16 +6712,16 @@ impl NemoChonkEngine {
             );
             let (sp3, sp4, sp6, sp8) = if self.embed_va != 0 && self.embed_uploaded {
                 let mut chain = [GraphSlice::default(); 28];
-                self.write_spec_scalars(bar0, bar1, 1, 1, 3)?;
+                self.write_spec_scalars(bar0, bar1, 1, 1, 3, 0)?;
                 let n3 = self.build_spec_chain(3, &mut chain);
                 let s3 = self.rt.submit_slices_and_wait(bar0, bar1, &chain[..n3], 4_000_000_000)?;
-                self.write_spec_scalars(bar0, bar1, 1, 1, 4)?;
+                self.write_spec_scalars(bar0, bar1, 1, 1, 4, 0)?;
                 let n4 = self.build_spec_chain(4, &mut chain);
                 let s4 = self.rt.submit_slices_and_wait(bar0, bar1, &chain[..n4], 4_000_000_000)?;
-                self.write_spec_scalars(bar0, bar1, 1, 1, 6)?;
+                self.write_spec_scalars(bar0, bar1, 1, 1, 6, 0)?;
                 let n6 = self.build_spec_chain(6, &mut chain);
                 let s6 = self.rt.submit_slices_and_wait(bar0, bar1, &chain[..n6], 4_000_000_000)?;
-                self.write_spec_scalars(bar0, bar1, 1, 1, 8)?;
+                self.write_spec_scalars(bar0, bar1, 1, 1, 8, 0)?;
                 let n8 = self.build_spec_chain(8, &mut chain);
                 let s8 = self.rt.submit_slices_and_wait(bar0, bar1, &chain[..n8], 4_000_000_000)?;
                 (s3, s4, s6, s8)
@@ -6825,13 +6940,13 @@ impl NemoChonkEngine {
                         self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_DRAFT_Q2_TILES, &tiles.to_le_bytes())?;
                         self.write_mtp_scalars(bar0, bar1, 0, 0, 1, 1)?;
                         mh[idx] = self.rt.submit_slices_and_wait(bar0, bar1, &[self.lm_head_sample_mtp], 2_000_000_000)? / 1000;
-                        self.write_spec_scalars(bar0, bar1, 1, 1, 4)?;
+                        self.write_spec_scalars(bar0, bar1, 1, 1, 4, 0)?;
                         s4[idx] = self.rt.submit_slices_and_wait(bar0, bar1, &c4[..n4], 4_000_000_000)? / 1000;
-                        self.write_spec_scalars(bar0, bar1, 1, 1, 6)?;
+                        self.write_spec_scalars(bar0, bar1, 1, 1, 6, 0)?;
                         s6[idx] = self.rt.submit_slices_and_wait(bar0, bar1, &c6[..n6], 4_000_000_000)? / 1000;
-                        self.write_spec_scalars(bar0, bar1, 1, 1, 8)?;
+                        self.write_spec_scalars(bar0, bar1, 1, 1, 8, 0)?;
                         s8[idx] = self.rt.submit_slices_and_wait(bar0, bar1, &c8[..n8], 4_000_000_000)? / 1000;
-                        self.write_spec_scalars(bar0, bar1, 1, 1, 8)?;
+                        self.write_spec_scalars(bar0, bar1, 1, 1, 8, 0)?;
                         t8[idx] = self.rt.submit_slices_and_wait(bar0, bar1, &ct8[..nt8], 4_000_000_000)? / 1000;
                     }
                     self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_DRAFT_Q2_TILES, &8192u32.to_le_bytes())?;
@@ -7404,7 +7519,9 @@ impl NemoChonkEngine {
             out[n + 1] = self.lm_head_sample_ver4;
         } else {
             out[n] = self.verify8_body;
-            out[n + 1] = if self.num_active_slots >= 8 {
+            out[n + 1] = if self.lm_head_sample_ver8.pb_bytes != 0 {
+                self.lm_head_sample_ver8
+            } else if self.num_active_slots >= 8 {
                 self.lm_head_sample_mb
             } else {
                 self.lm_head_sample_ver
@@ -7422,7 +7539,9 @@ impl NemoChonkEngine {
         } else {
             self.lm_head_sample_mb
         };
-        let head_ver8 = if self.num_active_slots >= 8 {
+        let head_ver8 = if self.lm_head_sample_ver8.pb_bytes != 0 {
+            self.lm_head_sample_ver8
+        } else if self.num_active_slots >= 8 {
             self.lm_head_sample_mb
         } else {
             self.lm_head_sample_ver
@@ -7454,6 +7573,7 @@ impl NemoChonkEngine {
         start_pos: u32,
         anchor_tok: u32,
         depth: u32,
+        span_lock: u32,
     ) -> Result<(), ExecError> {
         let slot = self.active_slots[0];
         let cfg = slot.encode_samp_cfg(self.pen_counts_va, 0);
@@ -7496,6 +7616,7 @@ impl NemoChonkEngine {
         let d0 = scratch::SCALAR_DRAFT_IDS as usize;
         pkt[d0..d0 + 4].copy_from_slice(&anchor_tok.to_le_bytes());
         let pos_p1 = start_pos.to_le_bytes();
+        let span_bytes = (span_lock & 1).to_le_bytes();
         self.rt.upload_vram_dma_batch(
             bar0,
             bar1,
@@ -7506,6 +7627,7 @@ impl NemoChonkEngine {
                     self.scratch_va + scratch::SCALAR_SAMP_CFG,
                     &cfgs[..(depth as usize) * 32],
                 ),
+                (self.scratch_va + scratch::SCALAR_DG_SPAN_LOCK, &span_bytes),
             ],
         )
     }
@@ -7522,12 +7644,14 @@ impl NemoChonkEngine {
         if !self.graph_ready || !self.mtp_enabled || !self.embed_uploaded || self.embed_va == 0 {
             return Err(ExecError::MissingStaticInfo);
         }
-        let is_tree8 = depth_req == 108 && self.tree_ctrl[0].pb_bytes != 0;
-        let depth = if is_tree8 || depth_req >= 8 {
+        let span_lock = (depth_req >> 31) & 1;
+        let depth_raw = depth_req & 0x7FFF_FFFF;
+        let is_tree8 = depth_raw == 108 && self.tree_ctrl[0].pb_bytes != 0;
+        let depth = if is_tree8 || depth_raw >= 8 {
             8u32
-        } else if depth_req >= 6 {
+        } else if depth_raw >= 6 {
             6u32
-        } else if depth_req >= 4 {
+        } else if depth_raw >= 4 {
             4u32
         } else {
             3u32
@@ -7545,7 +7669,7 @@ impl NemoChonkEngine {
                 MTP_H_BYTES,
             )],
         )?;
-        self.write_spec_scalars(bar0, bar1, start_pos, anchor_tok, depth)?;
+        self.write_spec_scalars(bar0, bar1, start_pos, anchor_tok, depth, span_lock)?;
         let mut chain = [GraphSlice::default(); 28];
         let n_slices = if is_tree8 {
             self.build_tree8_chain(&mut chain)
@@ -7603,6 +7727,7 @@ impl NemoChonkEngine {
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
         draft_toks: &[u32],
+        span_lock: u32,
     ) -> Result<(u32, [u32; 8], u64), ExecError> {
         let depth = draft_toks.len() as u32;
         if !self.graph_ready
@@ -7669,6 +7794,7 @@ impl NemoChonkEngine {
             lin_tree[i * 4..i * 4 + 4].copy_from_slice(&par.to_le_bytes());
             lin_tree[32 + i * 4..32 + i * 4 + 4].copy_from_slice(&anc.to_le_bytes());
         }
+        let span_bytes = (span_lock & 1).to_le_bytes();
         self.rt.upload_vram_dma_batch(
             bar0,
             bar1,
@@ -7680,6 +7806,7 @@ impl NemoChonkEngine {
                     self.scratch_va + scratch::SCALAR_SAMP_CFG,
                     &cfgs[..(depth as usize) * 32],
                 ),
+                (self.scratch_va + scratch::SCALAR_DG_SPAN_LOCK, &span_bytes),
             ],
         )?;
         let (embed_sl, ver_body, ver_head) = if depth <= 4 {
@@ -7689,7 +7816,9 @@ impl NemoChonkEngine {
                 self.lm_head_sample_ver4,
             )
         } else {
-            let h8 = if self.num_active_slots >= 8 {
+            let h8 = if self.lm_head_sample_ver8.pb_bytes != 0 {
+                self.lm_head_sample_ver8
+            } else if self.num_active_slots >= 8 {
                 self.lm_head_sample_mb
             } else {
                 self.lm_head_sample_ver
@@ -7880,6 +8009,75 @@ impl NemoChonkEngine {
     /// in ONE `mb_verify_body + head_ver8` pass, commits Twig GDP factors for both lanes in ONE
     /// launch, and syncs both lanes' MTP KV rings in ONE GPU-chained post-verify submit (0 DMA copies!).
     /// Runtime LuckySpec CoPrune configuration (`0` = exact K=10; `k_min | (resid<<8) | (use_anc<<16)`).
+    fn default_dg_state_bytes() -> [u8; 128] {
+        let mut st = [0u8; 128];
+        // ledger[0..8] = 0.0, consec[0..8] = 0, rar[0..8] = 0.65, zero_streak[0..8] = 0
+        for s in 0..8usize {
+            st[64 + s * 4..68 + s * 4].copy_from_slice(&0.65f32.to_le_bytes());
+        }
+        st
+    }
+
+    fn reset_dg_slot(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        sid: usize,
+    ) -> Result<(), ExecError> {
+        if sid >= 8 {
+            return Ok(());
+        }
+        let off = (sid as u64) * 4;
+        let zero_f = 0.0f32.to_le_bytes();
+        let zero_u = 0u32.to_le_bytes();
+        let init_rar = 0.65f32.to_le_bytes();
+        self.rt.upload_vram_dma_batch(
+            bar0,
+            bar1,
+            &[
+                (self.scratch_va + scratch::SCALAR_DG_LEDGER + off, &zero_f),
+                (self.scratch_va + scratch::SCALAR_DG_CONSEC + off, &zero_u),
+                (self.scratch_va + scratch::SCALAR_DG_RAR + off, &init_rar),
+                (self.scratch_va + scratch::SCALAR_DG_ZERO_STREAK + off, &zero_u),
+            ],
+        )
+    }
+
+    /// Configure opt-in DriftGuard (`arXiv:2612.19204`) + AdaptiveSpec (`arXiv:2609.02897`),
+    /// optionally uploading the 32 KiB protected-token bitmask (`262,144` bits) once at boot.
+    pub fn set_driftguard_cfg(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        cfg_raw: &[u8; 40],
+        mask_opt: Option<&[u8]>,
+    ) -> Result<u32, ExecError> {
+        if !self.graph_ready || self.driftguard_mask_va == 0 {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        if let Some(mask) = mask_opt {
+            if mask.len() != DRIFTGUARD_MASK_BYTES {
+                return Err(ExecError::MissingStaticInfo);
+            }
+            self.rt
+                .upload_vram_dma(bar0, bar1, self.driftguard_mask_va, mask)?;
+        }
+        let cfg = NcDriftGuardCfg::from_ipc_bytes(cfg_raw, self.driftguard_mask_va);
+        let cfg_bytes = cfg.to_gpu_bytes();
+        let st_bytes = Self::default_dg_state_bytes();
+        let zero_lock = 0u32.to_le_bytes();
+        self.rt.upload_vram_dma_batch(
+            bar0,
+            bar1,
+            &[
+                (self.scratch_va + scratch::SCALAR_DG_CFG, &cfg_bytes),
+                (self.scratch_va + scratch::SCALAR_DG_STATE, &st_bytes),
+                (self.scratch_va + scratch::SCALAR_DG_SPAN_LOCK, &zero_lock),
+            ],
+        )?;
+        Ok(cfg.flags)
+    }
+
     pub fn set_coprune_cfg(
         &mut self,
         bar0: &MmioRegion,
@@ -7960,6 +8158,7 @@ impl NemoChonkEngine {
         lane_slots: &[u32],
         anchors: &[u32],
         depth_req: usize,
+        lane_span_mask: u32,
     ) -> Result<([u8; MAX_BATCH_SLOTS], [u32; 32], u64), ExecError> {
         let l_cnt = lane_slots.len();
         if !self.graph_ready
@@ -8000,14 +8199,21 @@ impl NemoChonkEngine {
         }
         let s = self.scratch_va;
         let (ver_body, ver_head) = if total_b <= 8 {
-            let head_ver8 = if self.num_active_slots >= 8 {
+            let head_ver8 = if self.lm_head_sample_mb_ver8.pb_bytes != 0 {
+                self.lm_head_sample_mb_ver8
+            } else if self.num_active_slots >= 8 {
                 self.lm_head_sample_mb
             } else {
                 self.lm_head_sample_ver
             };
             (self.mb_verify_body, head_ver8)
         } else {
-            (self.mb_verify16_body, self.lm_head_sample_ver)
+            let head_ver16 = if self.lm_head_sample_mb_ver16.pb_bytes != 0 {
+                self.lm_head_sample_mb_ver16
+            } else {
+                self.lm_head_sample_ver
+            };
+            (self.mb_verify16_body, head_ver16)
         };
         let mb_ctl_va = s + scratch::PF_STAGE_BF16 + 0x7_0000;
 
@@ -8035,7 +8241,15 @@ impl NemoChonkEngine {
         ctl[612..616].copy_from_slice(&self.max_seq_len.to_le_bytes());
         ctl[616..620].copy_from_slice(&(l_cnt as u32).to_le_bytes());
         ctl[620..624].copy_from_slice(&(depth as u32).to_le_bytes());
-        self.rt.upload_vram_dma(bar0, bar1, mb_ctl_va, &ctl)?;
+        let span_bytes = (lane_span_mask & 0xFF).to_le_bytes();
+        self.rt.upload_vram_dma_batch(
+            bar0,
+            bar1,
+            &[
+                (mb_ctl_va, &ctl),
+                (self.scratch_va + scratch::SCALAR_DG_SPAN_LOCK, &span_bytes),
+            ],
+        )?;
 
         // Single-submit fused batched L-lane (L=1..8, B=L*D<=16) MTP + FR-Spec shared draft heads
         // + mb_verify_body/mb_verify16_body + on-GPU accept check + Twig GDP commit + L-lane MTP KV sync!
@@ -8247,6 +8461,7 @@ impl NemoChonkEngine {
             sampling,
         };
         self.zero_pen_slot(bar0, bar1, sid)?;
+        self.reset_dg_slot(bar0, bar1, sid)?;
         Ok(())
     }
 
@@ -8676,6 +8891,7 @@ impl NemoChonkEngine {
             sampling,
         };
         self.zero_pen_slot(bar0, bar1, aid)?;
+        self.reset_dg_slot(bar0, bar1, aid)?;
         Ok((slot.saved_pos, dt))
     }
 

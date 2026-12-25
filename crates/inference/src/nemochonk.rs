@@ -53,7 +53,7 @@ pub mod rco_qtype {
 }
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
-pub const KERNEL_VERSION: u32 = 41;
+pub const KERNEL_VERSION: u32 = 42;
 pub const NUM_KERNELS: usize = 128;
 
 pub const HIDDEN_SIZE: usize = 3072;
@@ -663,6 +663,302 @@ pub const fn encode_acceptmoe_cfg(
 /// Default AcceptMoE config (`beta=0.50, p_step=0.72, anchor=1, k_floor=0` -> `0x0101_4832`).
 pub const COPRUNE_ACCEPTMOE_DEFAULT: u32 = encode_acceptmoe_cfg(50, 72, true, 0);
 
+/// DriftGuard (`arXiv:2612.19204`) + AdaptiveSpec (`arXiv:2609.02897`) flags in `NcDriftGuardCfg.flags`.
+pub const DG_FLAG_ENABLED: u32 = 1 << 0;
+pub const DG_FLAG_PIVOT_TRUNC: u32 = 1 << 1;
+pub const DG_FLAG_ADAPTIVE_SPEC: u32 = 1 << 2;
+
+/// Protected-vocabulary bitmask size in bytes (`VOCAB_SIZE / 8 = 32,768 B = 32 KiB`).
+pub const DRIFTGUARD_MASK_BYTES: usize = VOCAB_SIZE / 8;
+
+/// GPU control block for DriftGuard (`arXiv:2612.19204`) + AdaptiveSpec (`arXiv:2609.02897`).
+/// Lives at `scratch::SCALAR_DG_CFG` (`64 B`, exact `#[repr(C)]` match with `kernels/nemochonk_sm120a.cu`).
+/// `flags == 0` disables all DriftGuard/AdaptiveSpec logic with zero overhead and bit-exact behavior.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NcDriftGuardCfg {
+    pub flags: u32,      // +0:  0=off, bit0=enabled, bit1=pivot_trunc, bit2=adaptive_spec
+    pub r_max: u32,      // +4:  max 1-indexed draft rank in top-64 (e.g. 6 or 12)
+    pub m_consec: u32,   // +8:  max consecutive relaxed accepts (e.g. 2 or 3)
+    pub _pad0: u32,      // +12
+    pub tau_sharp: f32,  // +16: Gate 2 sharpness threshold (reject if p_y >= tau_sharp)
+    pub alpha: f32,      // +20: Gate 3 ratio threshold (reject if p_d / p_mode < alpha)
+    pub p_min: f32,      // +24: Gate 3 absolute prob floor (reject if p_d < p_min)
+    pub d_max: f32,      // +28: Gate 5 leaky-integrator deficit cap D_max
+    pub gamma: f32,      // +32: Gate 5 leaky-integrator decay factor gamma in (0, 1)
+    pub tau_piv: f32,    // +36: DriftGuard+ PivotTrunc bonus delta_12 threshold (0.0 = off)
+    pub mask_va: u64,    // +40: GPU VA of 32 KiB protected-token bitmask (filled by Ring-0)
+    pub _pad1: u64,      // +48
+    pub _pad2: u64,      // +56
+}
+
+impl NcDriftGuardCfg {
+    /// Disabled (100% lossless/exact, 0.0 overhead).
+    pub const OFF: Self = Self {
+        flags: 0,
+        r_max: 0,
+        m_consec: 0,
+        _pad0: 0,
+        tau_sharp: 0.0,
+        alpha: 1.0,
+        p_min: 1.0,
+        d_max: 0.0,
+        gamma: 0.0,
+        tau_piv: 0.0,
+        mask_va: 0,
+        _pad1: 0,
+        _pad2: 0,
+    };
+
+    /// DriftGuard Safe (`arXiv:2612.19204` Table 5, `D_max=3.0`) + AdaptiveSpec.
+    pub const SAFE: Self = Self {
+        flags: DG_FLAG_ENABLED | DG_FLAG_ADAPTIVE_SPEC,
+        r_max: 6,
+        m_consec: 2,
+        _pad0: 0,
+        tau_sharp: 0.95,
+        alpha: 0.14,
+        p_min: 0.040,
+        d_max: 3.0,
+        gamma: 0.82,
+        tau_piv: 0.0,
+        mask_va: 0,
+        _pad1: 0,
+        _pad2: 0,
+    };
+
+    /// DriftGuard Strict (extra-conservative math/code fidelity + PivotTrunc).
+    pub const STRICT: Self = Self {
+        flags: DG_FLAG_ENABLED | DG_FLAG_PIVOT_TRUNC | DG_FLAG_ADAPTIVE_SPEC,
+        r_max: 4,
+        m_consec: 1,
+        _pad0: 0,
+        tau_sharp: 0.90,
+        alpha: 0.25,
+        p_min: 0.080,
+        d_max: 1.8,
+        gamma: 0.78,
+        tau_piv: 1.2,
+        mask_va: 0,
+        _pad1: 0,
+        _pad2: 0,
+    };
+
+    /// DriftGuard Fast / Aggressive (`arXiv:2612.19204` Table 5, `D_max=5.5`) + AdaptiveSpec.
+    pub const FAST: Self = Self {
+        flags: DG_FLAG_ENABLED | DG_FLAG_ADAPTIVE_SPEC,
+        r_max: 12,
+        m_consec: 3,
+        _pad0: 0,
+        tau_sharp: 0.98,
+        alpha: 0.06,
+        p_min: 0.015,
+        d_max: 5.5,
+        gamma: 0.85,
+        tau_piv: 0.0,
+        mask_va: 0,
+        _pad1: 0,
+        _pad2: 0,
+    };
+
+    /// AdaptiveSpec (`arXiv:2609.02897`) ratio margin (`kappa=0.20`) guarded by red-zone + ledger.
+    pub const ADAPTIVE: Self = Self {
+        flags: DG_FLAG_ENABLED | DG_FLAG_ADAPTIVE_SPEC,
+        r_max: 16,
+        m_consec: 3,
+        _pad0: 0,
+        tau_sharp: 0.98,
+        alpha: 0.20,
+        p_min: 0.0,
+        d_max: 4.0,
+        gamma: 0.85,
+        tau_piv: 0.0,
+        mask_va: 0,
+        _pad1: 0,
+        _pad2: 0,
+    };
+
+    #[inline]
+    pub const fn is_enabled(self) -> bool {
+        (self.flags & DG_FLAG_ENABLED) != 0
+    }
+
+    #[inline]
+    pub const fn is_adaptive_spec(self) -> bool {
+        (self.flags & DG_FLAG_ADAPTIVE_SPEC) != 0
+    }
+
+    #[inline]
+    pub const fn has_pivot_trunc(self) -> bool {
+        (self.flags & DG_FLAG_PIVOT_TRUNC) != 0 && self.tau_piv > 0.0
+    }
+
+    /// Serialize the 40-byte IPC payload prefix (`flags..tau_piv`; `mask_va` is filled by Ring-0).
+    #[inline]
+    pub fn to_ipc_bytes(self) -> [u8; 40] {
+        let mut out = [0u8; 40];
+        out[0..4].copy_from_slice(&self.flags.to_le_bytes());
+        out[4..8].copy_from_slice(&self.r_max.to_le_bytes());
+        out[8..12].copy_from_slice(&self.m_consec.to_le_bytes());
+        out[12..16].copy_from_slice(&0u32.to_le_bytes());
+        out[16..20].copy_from_slice(&self.tau_sharp.to_le_bytes());
+        out[20..24].copy_from_slice(&self.alpha.to_le_bytes());
+        out[24..28].copy_from_slice(&self.p_min.to_le_bytes());
+        out[28..32].copy_from_slice(&self.d_max.to_le_bytes());
+        out[32..36].copy_from_slice(&self.gamma.to_le_bytes());
+        out[36..40].copy_from_slice(&self.tau_piv.to_le_bytes());
+        out
+    }
+
+    /// Deserialize the 40-byte IPC payload prefix and attach `mask_va`, clamping invalid floats.
+    #[inline]
+    pub fn from_ipc_bytes(raw: &[u8; 40], mask_va: u64) -> Self {
+        let flags = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        if (flags & DG_FLAG_ENABLED) == 0 {
+            return Self::OFF;
+        }
+        let r_max = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]).clamp(1, 64);
+        let m_consec = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]).clamp(1, 8);
+        let clamp_f = |o: usize, lo: f32, hi: f32, def: f32| -> f32 {
+            let v = f32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
+            if v.is_finite() { v.clamp(lo, hi) } else { def }
+        };
+        let tau_sharp = clamp_f(16, 0.0, 1.0, 0.95);
+        let alpha = clamp_f(20, 0.0, 1.0, 0.14);
+        let p_min = clamp_f(24, 0.0, 1.0, 0.04);
+        let d_max = clamp_f(28, 0.0, 32.0, 3.0);
+        let gamma = clamp_f(32, 0.0, 0.999, 0.82);
+        let tau_piv = clamp_f(36, 0.0, 16.0, 0.0);
+        Self {
+            flags,
+            r_max,
+            m_consec,
+            _pad0: 0,
+            tau_sharp,
+            alpha,
+            p_min,
+            d_max,
+            gamma,
+            tau_piv,
+            mask_va,
+            _pad1: 0,
+            _pad2: 0,
+        }
+    }
+
+    /// Serialize the full 64-byte GPU struct (`SCALAR_DG_CFG`).
+    #[inline]
+    pub fn to_gpu_bytes(self) -> [u8; 64] {
+        let mut out = [0u8; 64];
+        out[0..40].copy_from_slice(&self.to_ipc_bytes());
+        out[40..48].copy_from_slice(&self.mask_va.to_le_bytes());
+        out
+    }
+}
+
+/// Per-row DriftGuard probe emitted by `k_nc_lm_head_screen2_i8` (`24 B`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NcDriftGuardProbe {
+    pub p_y: f32,     // +0
+    pub p_d: f32,     // +4
+    pub ratio: f32,   // +8
+    pub deficit: f32, // +12
+    pub rank_d: u32,  // +16
+    pub _pad: u32,    // +20
+}
+
+/// Reference implementation of DriftGuard (`arXiv:2612.19204` Alg. 1) 5-gate mismatch check,
+/// matching `k_nc_mtp_check_accept` and `k_nc_mb_mtp_ctrl` mode 7.
+/// Returns `Some(next_ledger)` if all 5 gates accept the relaxed draft token, else `None`.
+#[inline]
+pub fn driftguard_eval_gates(
+    cfg: &NcDriftGuardCfg,
+    span_locked: bool,
+    tgt_protected: bool,
+    draft_protected: bool,
+    probe: &NcDriftGuardProbe,
+    ledger: f32,
+    consec: u32,
+) -> Option<f32> {
+    if !cfg.is_enabled() {
+        return None;
+    }
+    // Gate 1 (Bidirectional Red-Zone + span lock)
+    if span_locked || tgt_protected || draft_protected {
+        return None;
+    }
+    // Gate 4 (Anchor spacing)
+    if consec >= cfg.m_consec {
+        return None;
+    }
+    // Gate 2 (Sharpness)
+    if !probe.p_y.is_finite() || probe.p_y >= cfg.tau_sharp {
+        return None;
+    }
+    // Gate 3 (Rank & ratio & absolute floor: p_d >= max(p_min, alpha * p_mode))
+    if probe.rank_d == 0 || probe.rank_d > cfg.r_max {
+        return None;
+    }
+    if !probe.ratio.is_finite() || probe.ratio < cfg.alpha {
+        return None;
+    }
+    if !probe.p_d.is_finite() || probe.p_d < cfg.p_min {
+        return None;
+    }
+    // Gate 5 (Leaky-integrator deficit ledger)
+    if !probe.deficit.is_finite() || probe.deficit < 0.0 {
+        return None;
+    }
+    let l_next = cfg.gamma * ledger + probe.deficit;
+    if l_next > cfg.d_max {
+        return None;
+    }
+    Some(l_next)
+}
+
+/// Reference implementation of DriftGuard+ PivotTrunc on a pruned bonus row (`a >= 1`).
+#[inline]
+pub fn driftguard_should_pivot_trunc(
+    cfg: &NcDriftGuardCfg,
+    accept: u32,
+    delta_12: f32,
+    bonus_protected: bool,
+    span_locked: bool,
+) -> bool {
+    cfg.is_enabled()
+        && cfg.has_pivot_trunc()
+        && accept >= 2
+        && delta_12.is_finite()
+        && delta_12 < cfg.tau_piv
+        && (bonus_protected || span_locked)
+}
+
+/// Reference implementation of AdaptiveSpec (`arXiv:2609.02897`) Draft Confidence Score
+/// `DCS_t = min(1, p_draft(top1_t) * RAR_t / 0.5)` and EMA update (`alpha_ema = 0.3`).
+#[inline]
+pub fn adaptivespec_dcs_prob(p_draft: f32, rar: f32) -> f32 {
+    let eff_rar = if rar < 0.25 { 0.25 } else { rar };
+    let v = p_draft * eff_rar * 2.0;
+    if v < 0.0 {
+        0.0
+    } else if v > 1.0 {
+        1.0
+    } else {
+        v
+    }
+}
+
+#[inline]
+pub fn adaptivespec_update_rar(rar: f32, accept: u32, eff_depth: u32) -> f32 {
+    let step_rate = if eff_depth > 1 {
+        ((accept.saturating_sub(1)) as f32) / ((eff_depth - 1) as f32)
+    } else {
+        0.0
+    };
+    (0.7 * rar + 0.3 * step_rate).clamp(0.0, 1.0)
+}
+
 #[inline]
 pub fn parse_kernel_bundle(raw: &[u8]) -> Option<NcKernelBundle<'_>> {
     crate::bundle::KernelBundle::parse(raw, &KERNEL_MAGIC, KERNEL_VERSION)
@@ -729,6 +1025,18 @@ pub mod scratch {
     pub const SCALAR_PEN_SLOT: u64 = SCALARS + 1796;      // u32 (active slot 0..7)
     pub const SCALAR_PEN_CNT: u64 = SCALARS + 1800;       // u32 (number of tokens to increment, 1..=16)
     pub const SCALAR_PEN_TOKS: u64 = SCALARS + 1808;      // u32[16] (1808..1872: generated tokens)
+    // DriftGuard (arXiv:2612.19204) + AdaptiveSpec (arXiv:2609.02897) GPU control, per-slot ledger,
+    // and Screen2I8 -> CheckAccept probe slots (`1920..2640 < 0x1000` ACE_GSP_TABLE).
+    pub const SCALAR_DG_CFG: u64 = SCALARS + 1920;        // 64 B (`NcDriftGuardCfg`, 1920..1984)
+    pub const SCALAR_DG_STATE: u64 = SCALARS + 1984;      // 128 B (`f32 ledger[8], u32 consec[8], f32 rar[8], u32 zero_streak[8]`, 1984..2112)
+    pub const SCALAR_DG_LEDGER: u64 = SCALAR_DG_STATE;    // f32[8] (1984..2016)
+    pub const SCALAR_DG_CONSEC: u64 = SCALAR_DG_STATE + 32; // u32[8] (2016..2048)
+    pub const SCALAR_DG_RAR: u64 = SCALAR_DG_STATE + 64;    // f32[8] (2048..2080)
+    pub const SCALAR_DG_ZERO_STREAK: u64 = SCALAR_DG_STATE + 96; // u32[8] (2080..2112)
+    pub const SCALAR_DG_SPAN_LOCK: u64 = SCALARS + 2112;  // u32 (bitmask: solo=bit0, MB lane li=bit li, 2112..2116)
+    pub const SCALAR_DG_MB_PROBE_TOK: u64 = SCALARS + 2120; // u32[16] (2120..2184: MB child draft token per verify row)
+    pub const SCALAR_DG_PROBES: u64 = SCALARS + 2192;     // 16 x 24 B = 384 B (`NcDriftGuardProbe[16]`, 2192..2576)
+    pub const SCALAR_DG_DELTA12: u64 = SCALARS + 2576;    // f32[16] (2576..2640: top1-top2 margin per verify row)
     // Calibration-free ACE Global Spectral Proxy table (`28 MoE layers x 512 experts x f32 = 56 KiB`)
     pub const ACE_GSP_TABLE: u64 = SCALARS + 0x1000;      // 0x1000..0xF000 < 0x10000
     // DAMP (arXiv:2608.27513) per-layer head precision map (`32 GDP layers x 24 heads x u8 = 768 B`: 0..5=FP16, 6..23=FP8)
@@ -1727,6 +2035,8 @@ pub struct PNcLmHeadScreen2I8 {
     pub seed_ptr: u64,
     pub pos_ptr: u64,
     pub samp_cfg_ptr: u64,
+    pub dg_mode: u32, // 0 = non-verify/disabled, 1 = solo/tree verify, 2 = multi-batch verify
+    pub _dg_pad: u32,
 }
 
 #[repr(C)]
@@ -2267,5 +2577,113 @@ mod tests {
         assert_eq!(scratch::SCALAR_ACCEPT_PROB, scratch::SCALAR_COPRUNE_CFG + 12);
         assert!(scratch::SCALAR_ACCEPT_PROB + 32 <= scratch::SCALAR_SAMP_CFG);
         assert_eq!(COPRUNE_ACCEPTMOE_DEFAULT, 0x0101_4832);
+        // DriftGuard + AdaptiveSpec ABI & scratch layout invariants
+        assert_eq!(KERNEL_VERSION, 42);
+        assert_eq!(size_of::<NcDriftGuardCfg>(), 64);
+        assert_eq!(size_of::<NcDriftGuardProbe>(), 24);
+        assert_eq!(size_of::<PNcLmHeadScreen2I8>(), 104);
+        assert!(size_of::<PNcLmHeadScreen2I8>() <= 128);
+        assert_eq!(DRIFTGUARD_MASK_BYTES, 32_768);
+        assert!(scratch::SCALAR_PEN_TOKS + 64 <= scratch::SCALAR_DG_CFG);
+        assert_eq!(scratch::SCALAR_DG_STATE, scratch::SCALAR_DG_CFG + 64);
+        assert_eq!(scratch::SCALAR_DG_SPAN_LOCK, scratch::SCALAR_DG_STATE + 128);
+        assert!(scratch::SCALAR_DG_DELTA12 + 64 <= scratch::ACE_GSP_TABLE);
+    }
+
+    #[test]
+    fn driftguard_five_gates_ledger_bounds_and_off_invariance() {
+        let probe_ok = NcDriftGuardProbe {
+            p_y: 0.60,
+            p_d: 0.15,
+            ratio: 0.25,
+            deficit: 1.386,
+            rank_d: 3,
+            _pad: 0,
+        };
+        // Exact zero-effect when OFF
+        assert_eq!(
+            driftguard_eval_gates(&NcDriftGuardCfg::OFF, false, false, false, &probe_ok, 0.0, 0),
+            None
+        );
+        assert!(!driftguard_should_pivot_trunc(&NcDriftGuardCfg::OFF, 3, 0.2, true, true));
+
+        let safe = NcDriftGuardCfg::SAFE;
+        // Gate 1: bidirectional red-zone + span lock
+        assert_eq!(driftguard_eval_gates(&safe, true, false, false, &probe_ok, 0.0, 0), None);
+        assert_eq!(driftguard_eval_gates(&safe, false, true, false, &probe_ok, 0.0, 0), None);
+        assert_eq!(driftguard_eval_gates(&safe, false, false, true, &probe_ok, 0.0, 0), None);
+        // Gate 2: sharpness p_y >= tau_sharp (0.95)
+        let sharp = NcDriftGuardProbe { p_y: 0.95, ..probe_ok };
+        assert_eq!(driftguard_eval_gates(&safe, false, false, false, &sharp, 0.0, 0), None);
+        // Gate 3: rank > R_max (6), ratio < alpha (0.14), p_d < p_min (0.04)
+        let bad_rank = NcDriftGuardProbe { rank_d: 7, ..probe_ok };
+        let bad_ratio = NcDriftGuardProbe { ratio: 0.139, ..probe_ok };
+        let bad_floor = NcDriftGuardProbe { p_d: 0.039, ..probe_ok };
+        assert_eq!(driftguard_eval_gates(&safe, false, false, false, &bad_rank, 0.0, 0), None);
+        assert_eq!(driftguard_eval_gates(&safe, false, false, false, &bad_ratio, 0.0, 0), None);
+        assert_eq!(driftguard_eval_gates(&safe, false, false, false, &bad_floor, 0.0, 0), None);
+        // Gate 4: consecutive cap c >= m_consec (2)
+        assert_eq!(driftguard_eval_gates(&safe, false, false, false, &probe_ok, 0.0, 2), None);
+
+        // Gate 5: leaky-integrator accumulation, decay, and cap D_max = 3.0
+        let l1 = driftguard_eval_gates(&safe, false, false, false, &probe_ok, 0.0, 0).unwrap();
+        assert!((l1 - 1.386).abs() < 1e-5);
+        let l2 = driftguard_eval_gates(&safe, false, false, false, &probe_ok, l1, 1).unwrap();
+        assert!((l2 - (0.82 * 1.386 + 1.386)).abs() < 1e-5);
+        assert!(l2 <= safe.d_max);
+        // Third step after an exact-match reset (c=0, L *= gamma) would exceed D_max if deficit is large
+        let l_decayed = l2 * safe.gamma;
+        let big_def = NcDriftGuardProbe { deficit: 1.90, ratio: 0.15, p_d: 0.09, ..probe_ok };
+        assert!(safe.gamma * l_decayed + big_def.deficit > safe.d_max);
+        assert_eq!(
+            driftguard_eval_gates(&safe, false, false, false, &big_def, l_decayed, 0),
+            None
+        );
+
+        // Theorem 2 asymptotic ledger rate <= (1 - gamma) * D_max over long stream
+        let mut ledger = 0.0f32;
+        let mut consec = 0u32;
+        let mut total_def = 0.0f32;
+        let steps = 500usize;
+        for step in 0..steps {
+            if step % 3 == 2 {
+                // exact match or bonus token decays ledger
+                consec = 0;
+                ledger *= safe.gamma;
+            } else if let Some(ln) = driftguard_eval_gates(&safe, false, false, false, &probe_ok, ledger, consec) {
+                total_def += probe_ok.deficit;
+                ledger = ln;
+                consec += 1;
+            } else {
+                consec = 0;
+                ledger *= safe.gamma;
+            }
+            assert!(ledger <= safe.d_max + 1e-5);
+        }
+        let asymp_bound = (1.0 - safe.gamma) * safe.d_max + safe.d_max / (steps as f32);
+        assert!(total_def / (steps as f32) <= asymp_bound + 1e-3);
+
+        // PivotTrunc fires only when enabled, accept >= 2, delta_12 < tau_piv, and (R or span)
+        let strict = NcDriftGuardCfg::STRICT;
+        assert!(driftguard_should_pivot_trunc(&strict, 2, 0.8, true, false));
+        assert!(driftguard_should_pivot_trunc(&strict, 4, 1.19, false, true));
+        assert!(!driftguard_should_pivot_trunc(&strict, 1, 0.2, true, true));
+        assert!(!driftguard_should_pivot_trunc(&strict, 3, 1.25, true, true));
+        assert!(!driftguard_should_pivot_trunc(&strict, 3, 0.5, false, false));
+
+        // AdaptiveSpec DCS + EMA
+        assert!((adaptivespec_dcs_prob(0.40, 0.75) - 0.60).abs() < 1e-6);
+        assert!((adaptivespec_dcs_prob(0.80, 0.90) - 1.00).abs() < 1e-6);
+        assert!((adaptivespec_update_rar(0.50, 4, 4) - 0.65).abs() < 1e-6);
+
+        // IPC round-trip preserves exact fields & forces OFF cleanly
+        let ipc = safe.to_ipc_bytes();
+        let rt = NcDriftGuardCfg::from_ipc_bytes(&ipc, 0xDEAD_BEEF);
+        assert_eq!(rt.mask_va, 0xDEAD_BEEF);
+        assert_eq!(rt.flags, safe.flags);
+        assert_eq!(rt.r_max, safe.r_max);
+        assert!((rt.d_max - safe.d_max).abs() < 1e-6);
+        let off_rt = NcDriftGuardCfg::from_ipc_bytes(&NcDriftGuardCfg::OFF.to_ipc_bytes(), 0x1234);
+        assert_eq!(off_rt, NcDriftGuardCfg::OFF);
     }
 }

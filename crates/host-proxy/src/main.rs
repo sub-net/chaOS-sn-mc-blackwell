@@ -705,6 +705,34 @@ fn main() -> ExitCode {
                 } else if let Err(e) = client.set_frspec_perm(None, 8192) {
                     eprintln!("[nc] set_frspec_perm(8192) warning: {e}");
                 }
+                let dg_cfg = parse_nc_driftguard_env();
+                if dg_cfg.is_enabled() {
+                    let t_mask = std::time::Instant::now();
+                    let (mask, protected_cnt) =
+                        build_nc_driftguard_mask(&tokenizer, inference::nemochonk::VOCAB_SIZE);
+                    match client.set_driftguard_cfg(dg_cfg, Some(&mask)) {
+                        Ok(flags) => eprintln!(
+                            "[nc] DriftGuard+AdaptiveSpec active: flags=0x{flags:x} tau_sharp={:.2} alpha={:.3} p_min={:.3} r_max={} m={} d_max={:.2} gamma={:.2} tau_piv={:.2} | protected={}/{} ({:.1}%, built={:.1}ms)",
+                            dg_cfg.tau_sharp,
+                            dg_cfg.alpha,
+                            dg_cfg.p_min,
+                            dg_cfg.r_max,
+                            dg_cfg.m_consec,
+                            dg_cfg.d_max,
+                            dg_cfg.gamma,
+                            dg_cfg.tau_piv,
+                            protected_cnt,
+                            inference::nemochonk::VOCAB_SIZE,
+                            (protected_cnt as f64) * 100.0 / (inference::nemochonk::VOCAB_SIZE as f64),
+                            t_mask.elapsed().as_secs_f64() * 1e3,
+                        ),
+                        Err(e) => eprintln!("[nc] set_driftguard_cfg warning: {e}"),
+                    }
+                } else if let Err(e) =
+                    client.set_driftguard_cfg(inference::nemochonk::NcDriftGuardCfg::OFF, None)
+                {
+                    eprintln!("[nc] set_driftguard_cfg(off) warning: {e}");
+                }
             }
 
             if cfg.cmd == "serve" {
@@ -714,10 +742,12 @@ fn main() -> ExitCode {
                 let max_seq_len = client.max_seq_len();
                 let batch_slots = client.active_slot_count();
                 let model = Arc::new(model);
+                let tokenizer = Arc::new(tokenizer);
                 let metrics = Arc::new(ProxyMetrics::default());
                 let digit0 = tokenizer.digit0_token_id();
                 let job_tx = server::spawn_gpu_scheduler(
                     Arc::clone(&model),
+                    Arc::clone(&tokenizer),
                     client,
                     digit0,
                     Arc::clone(&metrics),
@@ -933,6 +963,250 @@ fn build_nc_frspec_perm(tokenizer: &tokenizer::Tokenizer, vocab_size: usize) -> 
     perm
 }
 
+/// Parse `CHAOS_NC_DRIFTGUARD` (default: `off` -> 100% exact / zero overhead).
+/// Supported presets: `off`, `default` / `safe`, `safe+`, `strict`, `fast` / `aggressive`,
+/// `fast+`, `adaptive` / `adaptivespec`, plus optional `:key=val` overrides
+/// (`dmax`, `alpha`/`kappa`, `tau`, `pmin`, `rmax`, `m`, `gamma`/`g`, `piv`, `adapt`, `noadapt`).
+fn parse_nc_driftguard_env() -> inference::nemochonk::NcDriftGuardCfg {
+    match std::env::var("CHAOS_NC_DRIFTGUARD") {
+        Ok(v) => parse_nc_driftguard_str(&v),
+        Err(_) => inference::nemochonk::NcDriftGuardCfg::OFF,
+    }
+}
+
+fn parse_nc_driftguard_str(input: &str) -> inference::nemochonk::NcDriftGuardCfg {
+    use inference::nemochonk::{
+        DG_FLAG_ADAPTIVE_SPEC, DG_FLAG_PIVOT_TRUNC, NcDriftGuardCfg,
+    };
+    let raw = input.trim().to_ascii_lowercase();
+    if raw.is_empty() || matches!(raw.as_str(), "0" | "off" | "false" | "exact" | "none") {
+        return NcDriftGuardCfg::OFF;
+    }
+    let (head, rest) = raw.split_once(':').unwrap_or((raw.as_str(), ""));
+    let mut cfg = match head {
+        "default" | "safe" | "on" | "true" | "1" => NcDriftGuardCfg::SAFE,
+        "default+" | "safe+" => {
+            let mut c = NcDriftGuardCfg::SAFE;
+            c.flags |= DG_FLAG_PIVOT_TRUNC;
+            c.tau_piv = 1.2;
+            c
+        }
+        "strict" => NcDriftGuardCfg::STRICT,
+        "fast" | "aggressive" => NcDriftGuardCfg::FAST,
+        "fast+" | "aggressive+" => {
+            let mut c = NcDriftGuardCfg::FAST;
+            c.flags |= DG_FLAG_PIVOT_TRUNC;
+            c.tau_piv = 1.2;
+            c
+        }
+        "adaptive" | "adaptivespec" => NcDriftGuardCfg::ADAPTIVE,
+        _ => return NcDriftGuardCfg::OFF,
+    };
+    for part in rest.split([':', ',']).filter(|s| !s.is_empty()) {
+        if part == "noadapt" {
+            cfg.flags &= !DG_FLAG_ADAPTIVE_SPEC;
+        } else if part == "adapt" {
+            cfg.flags |= DG_FLAG_ADAPTIVE_SPEC;
+        } else if part == "piv" {
+            cfg.flags |= DG_FLAG_PIVOT_TRUNC;
+            if cfg.tau_piv <= 0.0 {
+                cfg.tau_piv = 1.2;
+            }
+        } else if part == "nopiv" {
+            cfg.flags &= !DG_FLAG_PIVOT_TRUNC;
+            cfg.tau_piv = 0.0;
+        } else if let Some((k, v)) = part.split_once('=') {
+            match k {
+                "dmax" | "d" => {
+                    if let Ok(f) = v.parse::<f32>() && f.is_finite() {
+                        cfg.d_max = f.clamp(0.0, 32.0);
+                    }
+                }
+                "alpha" | "kappa" | "a" => {
+                    if let Ok(f) = v.parse::<f32>() && f.is_finite() {
+                        cfg.alpha = f.clamp(0.0, 1.0);
+                    }
+                }
+                "tau" | "sharp" => {
+                    if let Ok(f) = v.parse::<f32>() && f.is_finite() {
+                        cfg.tau_sharp = f.clamp(0.0, 1.0);
+                    }
+                }
+                "pmin" => {
+                    if let Ok(f) = v.parse::<f32>() && f.is_finite() {
+                        cfg.p_min = f.clamp(0.0, 1.0);
+                    }
+                }
+                "rmax" | "r" => {
+                    if let Ok(n) = v.parse::<u32>() {
+                        cfg.r_max = n.clamp(1, 64);
+                    }
+                }
+                "m" | "consec" => {
+                    if let Ok(n) = v.parse::<u32>() {
+                        cfg.m_consec = n.clamp(1, 8);
+                    }
+                }
+                "gamma" | "g" => {
+                    if let Ok(f) = v.parse::<f32>() && f.is_finite() {
+                        cfg.gamma = f.clamp(0.0, 0.999);
+                    }
+                }
+                "piv" => {
+                    if let Ok(f) = v.parse::<f32>() && f.is_finite() {
+                        if f > 0.0 {
+                            cfg.flags |= DG_FLAG_PIVOT_TRUNC;
+                            cfg.tau_piv = f.clamp(0.0, 16.0);
+                        } else {
+                            cfg.flags &= !DG_FLAG_PIVOT_TRUNC;
+                            cfg.tau_piv = 0.0;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    cfg
+}
+
+/// Classify whether a Tekken vocabulary token belongs to the DriftGuard+ protected red-zone `R`
+/// (`arXiv:2612.19204` §3.1): special/EOS, digits, operators/brackets/delimiters/punctuation,
+/// Python multi-space indentation / control chars, control & negation keywords, DriftGuard+
+/// English arithmetic quantifiers, and CJK fullwidth digits / negation / numerals / math symbols.
+fn is_driftguard_protected_token(id: u32, bytes: &[u8], is_stop: bool) -> bool {
+    // (f) EOS, all Tekken control/special tokens (0..1000), empty or raw incomplete UTF-8 byte tokens
+    if id < 1000 || is_stop || bytes.is_empty() {
+        return true;
+    }
+    let Ok(s) = std::str::from_utf8(bytes) else {
+        return true;
+    };
+    // (c) Python multi-space indentation (`>= 2` spaces), tabs/newlines, or pure whitespace
+    if s.contains("  ") || s.chars().all(|c| c.is_whitespace()) {
+        return true;
+    }
+    for &b in bytes {
+        // Control chars (\n, \r, \t, etc.)
+        if b < 0x20 || b == 0x7F {
+            return true;
+        }
+        // (a) ASCII digits 0-9
+        if b.is_ascii_digit() {
+            return true;
+        }
+        // (b) Math/logic/comparison/code operators, brackets, delimiters, quotes, identifiers `_`
+        if matches!(
+            b,
+            b'+' | b'-'
+                | b'*'
+                | b'/'
+                | b'%'
+                | b'='
+                | b'!'
+                | b'<'
+                | b'>'
+                | b'&'
+                | b'|'
+                | b'^'
+                | b'~'
+                | b'?'
+                | b':'
+                | b';'
+                | b','
+                | b'.'
+                | b'('
+                | b')'
+                | b'['
+                | b']'
+                | b'{'
+                | b'}'
+                | b'\\'
+                | b'`'
+                | b'"'
+                | b'\''
+                | b'#'
+                | b'@'
+                | b'$'
+                | b'_'
+        ) {
+            return true;
+        }
+    }
+    // (e) CJK fullwidth digits, CJK negation/numerals, Unicode arrows/math operators
+    for c in s.chars() {
+        let cp = c as u32;
+        if (0xFF10..=0xFF19).contains(&cp)
+            || (0x2070..=0x209F).contains(&cp)
+            || (0x2190..=0x22FF).contains(&cp)
+            || matches!(
+                c,
+                '×' | '÷' | '±' | '¬' | '°' | 'µ' | '¹' | '²' | '³'
+                    | '不' | '没' | '沒' | '非' | '无' | '無' | '未' | '否' | '别' | '勿'
+                    | '零' | '〇' | '一' | '二' | '三' | '四' | '五' | '六' | '七' | '八' | '九'
+                    | '十' | '百' | '千' | '万' | '萬' | '亿' | '億' | '两' | '兩'
+            )
+        {
+            return true;
+        }
+    }
+    // (d) Control & negation keywords + DriftGuard+ English arithmetic quantifiers
+    let word = s.trim();
+    if word.is_ascii() && (1..=12).contains(&word.len()) {
+        let mut lower_buf = [0u8; 12];
+        for (i, &b) in word.as_bytes().iter().enumerate() {
+            lower_buf[i] = b.to_ascii_lowercase();
+        }
+        if let Ok(lw) = std::str::from_utf8(&lower_buf[..word.len()]) {
+            if matches!(
+                lw,
+                // Negation & boolean/null literals
+                "not" | "no" | "nor" | "never" | "none" | "neither" | "cannot" | "without"
+                    | "false" | "true" | "null" | "nil" | "nan" | "inf" | "undefined"
+                // Control & code syntax keywords
+                    | "if" | "elif" | "else" | "for" | "while" | "loop" | "match" | "switch"
+                    | "case" | "break" | "continue" | "return" | "yield" | "raise" | "throw"
+                    | "try" | "except" | "catch" | "finally" | "def" | "fn" | "func" | "function"
+                    | "class" | "struct" | "enum" | "impl" | "trait" | "pub" | "let" | "const"
+                    | "var" | "mut" | "static" | "async" | "await" | "import" | "from" | "export"
+                    | "use" | "mod" | "in" | "is" | "as" | "and" | "or" | "xor" | "pass" | "del"
+                    | "assert" | "with" | "lambda" | "select" | "where" | "delete" | "drop"
+                    | "insert" | "update"
+                // DriftGuard+ arithmetic quantifiers & number words
+                    | "half" | "twice" | "double" | "triple" | "quadruple" | "quarter" | "third"
+                    | "fourth" | "fifth" | "total" | "remaining" | "remainder" | "sum"
+                    | "difference" | "product" | "quotient" | "fewer" | "more" | "less"
+                    | "greater" | "smaller" | "larger" | "equal" | "equals" | "plus" | "minus"
+                    | "times" | "divided" | "percent" | "percentage" | "ratio" | "average"
+                    | "mean" | "median" | "minimum" | "maximum" | "min" | "max"
+                    | "zero" | "one" | "two" | "three" | "four" | "five" | "six" | "seven"
+                    | "eight" | "nine" | "ten" | "hundred" | "thousand" | "million" | "billion"
+                    | "negative" | "positive" | "even" | "odd" | "prime"
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Build the 32 KiB (`vocab_size / 8 = 32,768 B`) protected-vocabulary bitmask once at boot.
+/// Bit `(id & 7)` of `mask[id >> 3]` (equivalently `(u32_word[id >> 5] >> (id & 31)) & 1` on GPU)
+/// is `1` iff token `id` is protected.
+fn build_nc_driftguard_mask(tokenizer: &tokenizer::Tokenizer, vocab_size: usize) -> (Vec<u8>, usize) {
+    let mut mask = vec![0u8; vocab_size.div_ceil(8)];
+    let mut protected = 0usize;
+    for id in 0..vocab_size {
+        let tid = id as u32;
+        if is_driftguard_protected_token(tid, tokenizer.token_bytes(tid), tokenizer.is_stop_token(tid))
+        {
+            mask[id >> 3] |= 1u8 << (id & 7);
+            protected += 1;
+        }
+    }
+    (mask, protected)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -991,5 +1265,95 @@ mod tests {
         let zu: f32 = unif.iter().sum();
         let h2_u = zu.log2() - unif.iter().map(|&x| x * x.log2()).sum::<f32>() / zu;
         assert!((h2_u.exp2() - 8.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn parse_nc_driftguard_presets_and_overrides() {
+        use inference::nemochonk::{DG_FLAG_ADAPTIVE_SPEC, DG_FLAG_PIVOT_TRUNC, NcDriftGuardCfg};
+        assert_eq!(parse_nc_driftguard_str(""), NcDriftGuardCfg::OFF);
+        assert_eq!(parse_nc_driftguard_str("off"), NcDriftGuardCfg::OFF);
+        assert_eq!(parse_nc_driftguard_str("exact"), NcDriftGuardCfg::OFF);
+        assert!(!parse_nc_driftguard_str("0").is_enabled());
+
+        assert_eq!(parse_nc_driftguard_str("default"), NcDriftGuardCfg::SAFE);
+        assert_eq!(parse_nc_driftguard_str("safe"), NcDriftGuardCfg::SAFE);
+        assert_eq!(parse_nc_driftguard_str("strict"), NcDriftGuardCfg::STRICT);
+        assert_eq!(parse_nc_driftguard_str("fast"), NcDriftGuardCfg::FAST);
+        assert_eq!(parse_nc_driftguard_str("aggressive"), NcDriftGuardCfg::FAST);
+        assert_eq!(parse_nc_driftguard_str("adaptive"), NcDriftGuardCfg::ADAPTIVE);
+
+        let safe_p = parse_nc_driftguard_str("safe+");
+        assert_ne!(safe_p.flags & DG_FLAG_PIVOT_TRUNC, 0);
+        assert!((safe_p.tau_piv - 1.2).abs() < 1e-6);
+
+        let custom = parse_nc_driftguard_str("default:dmax=4.2:alpha=0.10:rmax=8:m=3:g=0.84:piv=1.1:noadapt");
+        assert!(custom.is_enabled());
+        assert!((custom.d_max - 4.2).abs() < 1e-6);
+        assert!((custom.alpha - 0.10).abs() < 1e-6);
+        assert_eq!(custom.r_max, 8);
+        assert_eq!(custom.m_consec, 3);
+        assert!((custom.gamma - 0.84).abs() < 1e-6);
+        assert_ne!(custom.flags & DG_FLAG_PIVOT_TRUNC, 0);
+        assert!((custom.tau_piv - 1.1).abs() < 1e-6);
+        assert_eq!(custom.flags & DG_FLAG_ADAPTIVE_SPEC, 0);
+    }
+
+    #[test]
+    fn driftguard_bitmask_classifies_tekken_tokens_and_packs_u32_parity() {
+        // Special tokens & EOS (0..1000) -> protected
+        assert!(is_driftguard_protected_token(2, b"</s>", true));
+        assert!(is_driftguard_protected_token(9, b"[TOOL_CALLS]", false));
+        assert!(is_driftguard_protected_token(34, b"[THINK]", false));
+        // Digits, operators, brackets, punctuation, multi-space indent -> protected
+        assert!(is_driftguard_protected_token(1048, b"0", false));
+        assert!(is_driftguard_protected_token(2042, b" 42", false));
+        assert!(is_driftguard_protected_token(1043, b"+", false));
+        assert!(is_driftguard_protected_token(1061, b" == ", false));
+        assert!(is_driftguard_protected_token(1040, b"(", false));
+        assert!(is_driftguard_protected_token(1123, b"{", false));
+        assert!(is_driftguard_protected_token(1046, b".", false));
+        assert!(is_driftguard_protected_token(1044, b",", false));
+        assert!(is_driftguard_protected_token(1010, b"\n", false));
+        assert!(is_driftguard_protected_token(1500, b"    ", false));
+        assert!(is_driftguard_protected_token(1501, b"foo_bar", false));
+        // Control/negation keywords & DriftGuard+ arithmetic quantifiers -> protected
+        assert!(is_driftguard_protected_token(1800, b" not", false));
+        assert!(is_driftguard_protected_token(1801, b" return", false));
+        assert!(is_driftguard_protected_token(1802, b" if", false));
+        assert!(is_driftguard_protected_token(1803, b" half", false));
+        assert!(is_driftguard_protected_token(1804, b" total", false));
+        assert!(is_driftguard_protected_token(1805, b" remaining", false));
+        // CJK fullwidth digits, negation, numerals, math symbols -> protected
+        assert!(is_driftguard_protected_token(50000, "不".as_bytes(), false));
+        assert!(is_driftguard_protected_token(50001, "没有".as_bytes(), false));
+        assert!(is_driftguard_protected_token(50002, "三".as_bytes(), false));
+        assert!(is_driftguard_protected_token(50003, "５".as_bytes(), false));
+        assert!(is_driftguard_protected_token(50004, "≤".as_bytes(), false));
+        // Incomplete raw UTF-8 bytes -> protected
+        assert!(is_driftguard_protected_token(1200, &[0xE2, 0x80], false));
+
+        // Ordinary prose words -> ELIGIBLE (not protected)
+        assert!(!is_driftguard_protected_token(1500, b" the", false));
+        assert!(!is_driftguard_protected_token(1501, b" system", false));
+        assert!(!is_driftguard_protected_token(1502, b" quickly", false));
+        assert!(!is_driftguard_protected_token(1503, b" explanation", false));
+        assert!(!is_driftguard_protected_token(1504, b" architecture", false));
+        assert!(!is_driftguard_protected_token(1505, "Bonjour".as_bytes(), false));
+
+        // Verify little-endian u32 bit addressing matches GPU `(mask_u32[tok >> 5] >> (tok & 31)) & 1`
+        let mut mask = vec![0u8; inference::nemochonk::DRIFTGUARD_MASK_BYTES];
+        let test_ids = [2usize, 9, 31, 32, 33, 1000, 12345, 262_143];
+        for &id in &test_ids {
+            mask[id >> 3] |= 1u8 << (id & 7);
+        }
+        for &id in &test_ids {
+            let w_off = (id >> 5) * 4;
+            let word = u32::from_le_bytes(mask[w_off..w_off + 4].try_into().unwrap());
+            assert_eq!((word >> (id & 31)) & 1, 1);
+        }
+        // Unset neighbor bit stays 0
+        let w_off = (12346usize >> 5) * 4;
+        let word = u32::from_le_bytes(mask[w_off..w_off + 4].try_into().unwrap());
+        assert_eq!((word >> (12346 & 31)) & 1, 0);
     }
 }

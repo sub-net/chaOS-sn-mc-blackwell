@@ -914,6 +914,7 @@ pub struct ShmClient {
     guest_engine: Option<EngineKind>,
     guest_model_loaded: bool,
     nc_coprune_cfg: u32,
+    nc_driftguard_cfg: inference::nemochonk::NcDriftGuardCfg,
 }
 
 // SAFETY: Synchronized externally (owned by the GPU scheduler thread in `serve`).
@@ -972,6 +973,7 @@ impl ShmClient {
             guest_engine: None,
             guest_model_loaded: false,
             nc_coprune_cfg: 0,
+            nc_driftguard_cfg: inference::nemochonk::NcDriftGuardCfg::OFF,
         })
     }
 
@@ -2352,11 +2354,19 @@ impl ShmClient {
         Ok((out_toks, dt_verify, np2, np1))
     }
 
-    /// Single-RPC, single-GPU-submit fused N-step MTP draft + verify (`depth in {4, 6, 8}`) +
+    /// Single-RPC, single-GPU-submit fused N-step MTP draft + verify (`depth in {3, 4, 6, 8, 108}`) +
     /// on-GPU rollback + MTP sync for NemoChonk (zero host embedding lookups or PCIe bulk uploads!).
-    pub fn step_nc_spec(&mut self, anchor: u32, depth: u32) -> Result<(Vec<u32>, u64), String> {
+    /// When `span_lock` is true, bit 31 tells Ring-0 DriftGuard to hold exact verification inside
+    /// an active tool-call or LaTeX math/`\boxed{}` span.
+    pub fn step_nc_spec(
+        &mut self,
+        anchor: u32,
+        depth: u32,
+        span_lock: bool,
+    ) -> Result<(Vec<u32>, u64), String> {
+        let depth_word = (depth & 0x7FFF_FFFF) | if span_lock { 0x8000_0000 } else { 0 };
         let mut dp = PayloadWriter::new();
-        dp.u32(anchor).u32(STEP_MODE_NC_SPEC4).u32(depth);
+        dp.u32(anchor).u32(STEP_MODE_NC_SPEC4).u32(depth_word);
         let resp = self.rpc(MsgType::TokenStep, dp.as_slice(), Duration::from_secs(30))?;
         let rp = ReplySlice(resp.payload_slice());
         if rp.len() < 44 {
@@ -2374,11 +2384,17 @@ impl ShmClient {
 
     /// Single-RPC, single-GPU-submit lossless PLD/Suffix-Match direct verify (`2 <= depth <= 8`)
     /// + on-GPU accept/rollback + MTP KV sync (0 host embedding uploads, 0 MTP draft passes!).
-    pub fn step_nc_pld(&mut self, anchor: u32, drafts: &[u32]) -> Result<(Vec<u32>, u64), String> {
+    pub fn step_nc_pld(
+        &mut self,
+        anchor: u32,
+        drafts: &[u32],
+        span_lock: bool,
+    ) -> Result<(Vec<u32>, u64), String> {
         let n_draft = drafts.len().min(7);
         let depth = (1 + n_draft) as u32;
+        let arg0 = depth | if span_lock { 0x8000_0000 } else { 0 };
         let mut dp = PayloadWriter::new();
-        dp.u32(depth)
+        dp.u32(arg0)
             .u32(inference::ipc::STEP_MODE_NC_VERIFY_PLD)
             .u32(anchor);
         for &t in &drafts[..n_draft] {
@@ -2494,6 +2510,47 @@ impl ShmClient {
         self.nc_coprune_cfg
     }
 
+    /// Return the last DriftGuard + AdaptiveSpec config installed on the Ring-0 NemoChonk engine.
+    #[inline]
+    pub fn nc_driftguard_cfg(&self) -> inference::nemochonk::NcDriftGuardCfg {
+        self.nc_driftguard_cfg
+    }
+
+    /// Install opt-in DriftGuard (`arXiv:2612.19204`) + AdaptiveSpec (`arXiv:2609.02897`) config
+    /// and (when enabled) upload the 32 KiB protected-vocabulary bitmask once at boot.
+    pub fn set_driftguard_cfg(
+        &mut self,
+        cfg: inference::nemochonk::NcDriftGuardCfg,
+        mask: Option<&[u8]>,
+    ) -> Result<u32, String> {
+        let mask_len = if let Some(m) = mask {
+            if m.len() != inference::nemochonk::DRIFTGUARD_MASK_BYTES {
+                return Err(format!(
+                    "invalid DriftGuard bitmask length {} (expected {})",
+                    m.len(),
+                    inference::nemochonk::DRIFTGUARD_MASK_BYTES
+                ));
+            }
+            self.bulk_mut(m.len()).copy_from_slice(m);
+            m.len() as u32
+        } else {
+            0u32
+        };
+        let ipc_bytes = cfg.to_ipc_bytes();
+        let mut dp = PayloadWriter::new();
+        dp.u32(mask_len)
+            .u32(inference::ipc::STEP_MODE_SET_DRIFTGUARD);
+        dp.push_bytes(&ipc_bytes);
+        let resp = self.rpc(MsgType::TokenStep, dp.as_slice(), Duration::from_secs(5))?;
+        self.nc_driftguard_cfg = cfg;
+        let flags = if resp.payload.len() >= 4 {
+            u32::from_le_bytes(resp.payload[0..4].try_into().unwrap())
+        } else {
+            cfg.flags
+        };
+        Ok(flags)
+    }
+
     /// Configure NemoChonk LuckySpec CoPrune or AcceptMoE (`0` = exact K=10), optionally
     /// uploading 8 per-depth commitment probabilities (`SCALAR_ACCEPT_PROB[0..8]`).
     pub fn set_coprune_cfg_with_probs(
@@ -2568,6 +2625,7 @@ impl ShmClient {
         &mut self,
         lanes: &[(u32, u32, u32, u32)],
         depth: usize,
+        lane_span_mask: u32,
     ) -> Result<(Vec<(Vec<u32>, u32, u32)>, u64), String> {
         let l_cnt = lanes.len();
         if !(1..=MAX_BATCH_SLOTS).contains(&l_cnt)
@@ -2585,7 +2643,7 @@ impl ShmClient {
             }
             packed_slots |= (sid & 0xF) << (li * 4);
         }
-        let arg0 = (l_cnt as u32) | ((depth as u32) << 8);
+        let arg0 = (l_cnt as u32) | ((depth as u32) << 8) | ((lane_span_mask & 0xFF) << 16);
         let mut dp = PayloadWriter::new();
         dp.u32(arg0)
             .u32(inference::ipc::STEP_MODE_NC_MB_SPEC4)
