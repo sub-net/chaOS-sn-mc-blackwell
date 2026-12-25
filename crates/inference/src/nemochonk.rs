@@ -22,7 +22,7 @@ pub const FLAG_NATIVE_MXFP8: u32 = 1 << 2;
 pub const FLAG_HAS_DFLASH2: u32 = 1 << 3;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
-pub const KERNEL_VERSION: u32 = 36;
+pub const KERNEL_VERSION: u32 = 37;
 pub const NUM_KERNELS: usize = 111;
 
 pub const HIDDEN_SIZE: usize = 3072;

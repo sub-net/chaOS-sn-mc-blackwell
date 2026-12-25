@@ -2360,7 +2360,7 @@ impl ShmClient {
         if rp.len() < 44 {
             return Err("truncated NcSpec reply".into());
         }
-        let max_d = depth.clamp(3, 8) as usize;
+        let max_d = if depth == 108 { 8usize } else { depth.clamp(3, 8) as usize };
         let accept = (rp.u32_at(0) as usize).clamp(1, max_d);
         let mut toks = Vec::with_capacity(accept);
         for i in 0..accept {

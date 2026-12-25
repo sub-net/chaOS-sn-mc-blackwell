@@ -509,6 +509,7 @@ struct Scheduler {
     extra_slot_max_seq: usize,
     use_dflash2: bool,
     nc_df_verify_b: u32,
+    nc_tree8_enabled: bool,
     q4_tree_size: usize,
     q4_tree_min_prob: f32,
     q4_tree_stage2: bool,
@@ -591,6 +592,9 @@ impl Scheduler {
         let host_draft_enabled = std::env::var("CHAOS_HOST_DRAFT")
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
             .unwrap_or(true);
+        let nc_tree8_enabled = std::env::var("CHAOS_NC_TREE8")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
         let mut free_slots = [false; MAX_BATCH_SLOTS];
         for s in free_slots.iter_mut().take(max_slots) {
             *s = true;
@@ -609,6 +613,7 @@ impl Scheduler {
             extra_slot_max_seq,
             use_dflash2,
             nc_df_verify_b,
+            nc_tree8_enabled,
             q4_tree_size,
             q4_tree_min_prob,
             q4_tree_stage2,
@@ -1114,7 +1119,15 @@ impl Scheduler {
                     } else {
                         3u32
                     };
-                    let depth = aj.nc_spec_depth.min(max_d);
+                    let depth = if self.nc_tree8_enabled
+                        && avail >= 8
+                        && aj.nc_spec_depth <= 4
+                        && aj.nc_spec_ema < 3.0
+                    {
+                        108u32
+                    } else {
+                        aj.nc_spec_depth.min(max_d)
+                    };
                     nc_used_depth = depth;
                     self.client.step_nc_spec(last_tok, depth).map(|(toks, dt_ns)| {
                         let (mut p2, mut p1) = (aj.prev2, aj.prev1);
@@ -1288,6 +1301,16 @@ impl Scheduler {
                                         if acc <= 2 || (acc <= 3 && aj.nc_spec_ema < 3.0) {
                                             aj.nc_spec_depth = 4;
                                         }
+                                    }
+                                }
+                                108 => {
+                                    // 3-step 8-node Tree-MTP (max 4 tokens/step on A or B):
+                                    // promote to linear spec6 when confidence rises (`acc >= 4 && ema >= 3.0`)!
+                                    aj.nc_spec_full_streak = 0;
+                                    if acc >= 4 && aj.nc_spec_ema >= 3.0 {
+                                        aj.nc_spec_depth = 6;
+                                    } else {
+                                        aj.nc_spec_depth = 4;
                                     }
                                 }
                                 _ => {

@@ -248,6 +248,8 @@ pub struct NemoChonkEngine {
     mtp_post_commit: GraphSlice,
     pld_embed_stage4: GraphSlice,
     pld_embed_stage8: GraphSlice,
+    tree_ctrl: [GraphSlice; 3],
+    tree_head_prep: [GraphSlice; 2],
     mb_mtp_prep: [[GraphSlice; 2]; 3],
     mb_mtp_prep2: [GraphSlice; 3],
     mb_mtp_save: [GraphSlice; 2],
@@ -419,6 +421,8 @@ impl NemoChonkEngine {
             mtp_post_commit: GraphSlice::default(),
             pld_embed_stage4: GraphSlice::default(),
             pld_embed_stage8: GraphSlice::default(),
+            tree_ctrl: [GraphSlice::default(); 3],
+            tree_head_prep: [GraphSlice::default(); 2],
             mb_mtp_prep: [[GraphSlice::default(); 2]; 3],
             mb_mtp_prep2: [GraphSlice::default(); 3],
             mb_mtp_save: [GraphSlice::default(); 2],
@@ -5830,6 +5834,30 @@ impl NemoChonkEngine {
                     true,
                 )?;
                 self.mb_mtp_sync_done = self.end_pdl_slice(ssd)?;
+
+                // Solo 3-step 8-node Dynamic B=2 Tree-MTP controller slices (`mode=10`, `mode=11`)
+                for d in 0..3usize {
+                    let st = self.begin_pdl_slice();
+                    self.push_k(
+                        NcKernelId::MbMtpCtrl,
+                        [1, 1, 1],
+                        [256, 1, 1],
+                        &make_mb_ctl(10, d as u32, 0),
+                        true,
+                    )?;
+                    self.tree_ctrl[d] = self.end_pdl_slice(st)?;
+                }
+                for d in 0..2usize {
+                    let sh = self.begin_pdl_slice();
+                    self.push_k(
+                        NcKernelId::MbMtpCtrl,
+                        [1, 1, 1],
+                        [256, 1, 1],
+                        &make_mb_ctl(11, (d + 1) as u32, 0),
+                        true,
+                    )?;
+                    self.tree_head_prep[d] = self.end_pdl_slice(sh)?;
+                }
             }
         }
 
@@ -6489,10 +6517,13 @@ impl NemoChonkEngine {
                     let n6 = self.build_spec_chain(6, &mut c6);
                     let mut c8 = [GraphSlice::default(); 28];
                     let n8 = self.build_spec_chain(8, &mut c8);
+                    let mut ct8 = [GraphSlice::default(); 28];
+                    let nt8 = self.build_tree8_chain(&mut ct8);
                     let mut mh = [0u64; 4];
                     let mut s4 = [0u64; 4];
                     let mut s6 = [0u64; 4];
                     let mut s8 = [0u64; 4];
+                    let mut t8 = [0u64; 4];
                     for (idx, tiles) in [8192u32, 4096, 3072, 2048].iter().enumerate() {
                         self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_DRAFT_Q2_TILES, &tiles.to_le_bytes())?;
                         self.write_mtp_scalars(bar0, bar1, 0, 0, 1, 1)?;
@@ -6503,6 +6534,8 @@ impl NemoChonkEngine {
                         s6[idx] = self.rt.submit_slices_and_wait(bar0, bar1, &c6[..n6], 4_000_000_000)? / 1000;
                         self.write_spec_scalars(bar0, bar1, 1, 1, 8)?;
                         s8[idx] = self.rt.submit_slices_and_wait(bar0, bar1, &c8[..n8], 4_000_000_000)? / 1000;
+                        self.write_spec_scalars(bar0, bar1, 1, 1, 8)?;
+                        t8[idx] = self.rt.submit_slices_and_wait(bar0, bar1, &ct8[..nt8], 4_000_000_000)? / 1000;
                     }
                     self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_DRAFT_Q2_TILES, &8192u32.to_le_bytes())?;
                     // Boot-profile batched 2-lane & 4-lane mb_mtp_draft_body vs 2x solo mtp_draft_body
@@ -6515,11 +6548,12 @@ impl NemoChonkEngine {
                     self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_MTP_MODE, &5u32.to_le_bytes())?;
                     let mb4_mtp_body = self.rt.submit_slices_and_wait(bar0, bar1, &[self.mb_mtp_draft_body], 2_000_000_000)? / 1000;
                     kprintln!(
-                        "[nc]   frspec-profile (lossless): mtp_head[262k={} 128k={} 96k={} 64k={}]us | spec4[{}/{}/{}/{}]us | spec6[{}/{}/{}/{}]us | spec8[{}/{}/{}/{}]us | mtp_body[2x1={}us mb2={}us mb4={}us]",
+                        "[nc]   frspec-profile (lossless): mtp_head[262k={} 128k={} 96k={} 64k={}]us | spec4[{}/{}/{}/{}]us | spec6[{}/{}/{}/{}]us | spec8[{}/{}/{}/{}]us | tree8[{}/{}/{}/{}]us | mtp_body[2x1={}us mb2={}us mb4={}us]",
                         mh[0], mh[1], mh[2], mh[3],
                         s4[0], s4[1], s4[2], s4[3],
                         s6[0], s6[1], s6[2], s6[3],
                         s8[0], s8[1], s8[2], s8[3],
+                        t8[0], t8[1], t8[2], t8[3],
                         solo_mtp_body * 2, mb2_mtp_body, mb4_mtp_body
                     );
                 }
@@ -7074,6 +7108,37 @@ impl NemoChonkEngine {
         n + 5
     }
 
+    fn build_tree8_chain(&self, out: &mut [GraphSlice; 28]) -> usize {
+        let head_mtp_mb = if self.lm_head_sample_mb_mtp.pb_bytes != 0 {
+            self.lm_head_sample_mb_mtp
+        } else {
+            self.lm_head_sample_mb
+        };
+        let head_ver8 = if self.num_active_slots >= 8 {
+            self.lm_head_sample_mb
+        } else {
+            self.lm_head_sample_ver
+        };
+        out[0] = self.mtp_prep0;
+        out[1] = self.mtp_draft_body;
+        out[2] = self.lm_head_sample_mtp;
+        out[3] = self.tree_ctrl[0];
+        out[4] = self.mb_mtp_draft_body;
+        out[5] = self.tree_head_prep[0];
+        out[6] = head_mtp_mb;
+        out[7] = self.tree_ctrl[1];
+        out[8] = self.mb_mtp_draft_body;
+        out[9] = self.tree_head_prep[1];
+        out[10] = head_mtp_mb;
+        out[11] = self.tree_ctrl[2];
+        out[12] = self.verify8_body;
+        out[13] = head_ver8;
+        out[14] = self.mtp_post_check[3];
+        out[15] = self.mtp_sync_small;
+        out[16] = self.mtp_post_commit;
+        17
+    }
+
     fn write_spec_scalars(
         &mut self,
         bar0: &MmioRegion,
@@ -7149,7 +7214,8 @@ impl NemoChonkEngine {
         if !self.graph_ready || !self.mtp_enabled || !self.embed_uploaded || self.embed_va == 0 {
             return Err(ExecError::MissingStaticInfo);
         }
-        let depth = if depth_req >= 8 {
+        let is_tree8 = depth_req == 108 && self.tree_ctrl[0].pb_bytes != 0;
+        let depth = if is_tree8 || depth_req >= 8 {
             8u32
         } else if depth_req >= 6 {
             6u32
@@ -7173,7 +7239,11 @@ impl NemoChonkEngine {
         )?;
         self.write_spec_scalars(bar0, bar1, start_pos, anchor_tok, depth)?;
         let mut chain = [GraphSlice::default(); 28];
-        let n_slices = self.build_spec_chain(depth, &mut chain);
+        let n_slices = if is_tree8 {
+            self.build_tree8_chain(&mut chain)
+        } else {
+            self.build_spec_chain(depth, &mut chain)
+        };
         let total_ns = self
             .rt
             .submit_slices_and_wait(bar0, bar1, &chain[..n_slices], 4_000_000_000)?;
