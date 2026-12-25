@@ -22,7 +22,7 @@ pub const FLAG_NATIVE_MXFP8: u32 = 1 << 2;
 pub const FLAG_HAS_DFLASH2: u32 = 1 << 3;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
-pub const KERNEL_VERSION: u32 = 31;
+pub const KERNEL_VERSION: u32 = 32;
 pub const NUM_KERNELS: usize = 111;
 
 pub const HIDDEN_SIZE: usize = 3072;
@@ -579,6 +579,7 @@ pub mod scratch {
     pub const SCALAR_TREE_ANC_MASK: u64 = SCALARS + 1104; // u32[8]  (1104..1136: ancestor bitmask within 0..7)
     pub const SCALAR_WIN_PATH: u64 = SCALARS + 1136;      // u32[8]  (1136..1168: winning path node indices from CheckAccept)
     pub const SCALAR_MTP_POS_PLUS1: u64 = SCALARS + 1168; // u32     (1168..1172: mtp_pos + 1 for Zero Entropy Spec ZE)
+    pub const SCALAR_COPRUNE_CFG: u64 = SCALARS + 1172;   // u32     (1172..1176: LuckySpec CoPrune cfg: k_min | resid<<8 | anc<<16; 0=exact)
     // Per-lane Ring-0 sampling & penalty config (16 x 32 B = 512 B: [top_p, min_p, top_k, pres_pen, freq_pen, pad, pen_ptr_lo, pen_ptr_hi])
     pub const SCALAR_SAMP_CFG: u64 = SCALARS + 1280;      // u32[16*8] (1280..1792 < 0x1000)
     pub const SCALAR_PEN_MODE: u64 = SCALARS + 1792;      // u32 (0=clear slot, 1=increment tokens)
@@ -1025,6 +1026,10 @@ pub struct PNcMoeGroupTiles {
     pub tile_off: u64,
     pub num_tiles: u64,
     pub batch_ptr: u64,
+    pub top_weights: u64,
+    pub coprune_cfg_ptr: u64,
+    pub anchor_mask: u32,
+    pub _pad: u32,
 }
 
 #[repr(C)]
@@ -1900,6 +1905,7 @@ mod tests {
         assert!(size_of::<PNcWideWriteReadNorm>() <= 128);
         assert!(size_of::<PNcWideReadNormDual>() <= 128);
         assert!(size_of::<PNcMoeRouteAndGroup>() <= 128);
+        assert!(size_of::<PNcMoeGroupTiles>() <= 128);
         assert!(size_of::<PNcMoeRouter>() <= 128);
         assert!(size_of::<PNcDsaIndexTopkFused>() <= 128);
         assert!(size_of::<PNcDsaMqaGroupPf>() <= 128);

@@ -3066,7 +3066,7 @@ impl NemoChonkEngine {
                         true,
                         true,
                     )?;
-                    // Wave 3 (3-way parallel): MoeGroupTiles // QuantMxfp4(down_proj) // QuantNvfp4(FFN_HIDDEN)
+                    // Wave 3 (3-way parallel): MoeGroupTiles (+ optional LuckySpec CoPrune on spec verify) // QuantMxfp4 // QuantNvfp4
                     self.push_k(
                         NcKernelId::MoeGroupTiles,
                         [1, 1, 1],
@@ -3080,6 +3080,10 @@ impl NemoChonkEngine {
                             tile_off: s + scratch::CSR_TILE_OFF,
                             num_tiles: s + scratch::CSR_NUM_TILES,
                             batch_ptr: s + scratch::SCALAR_BATCH,
+                            top_weights: s + scratch::TOP_WEIGHTS,
+                            coprune_cfg_ptr: if snap_gdp { s + scratch::SCALAR_COPRUNE_CFG } else { 0 },
+                            anchor_mask: if multi_slot { 0x11 } else { 0x01 },
+                            _pad: 0,
                         },
                         false,
                     )?;
@@ -3308,6 +3312,10 @@ impl NemoChonkEngine {
                             tile_off: s + scratch::CSR_TILE_OFF,
                             num_tiles: s + scratch::CSR_NUM_TILES,
                             batch_ptr: s + scratch::SCALAR_BATCH,
+                            top_weights: 0,
+                            coprune_cfg_ptr: 0,
+                            anchor_mask: 0,
+                            _pad: 0,
                         },
                         false,
                     )?;
@@ -4896,6 +4904,7 @@ impl NemoChonkEngine {
                 top_ids: s + scratch::TOP_IDS, csr_offsets: s + scratch::CSR_OFFSETS, csr_tok: s + scratch::CSR_TOK,
                 csr_dst: s + scratch::CSR_DST, tile_meta: s + scratch::CSR_TILE_META, tile_off: s + scratch::CSR_TILE_OFF,
                 num_tiles: s + scratch::CSR_NUM_TILES, batch_ptr: s + scratch::SCALAR_BATCH,
+                top_weights: 0, coprune_cfg_ptr: 0, anchor_mask: 0, _pad: 0,
             }, true)?;
             let max_t4: u32 = 42;
             self.push_k(NcKernelId::MoeMxfp4UpTcM8, [(EXPERT_INTER as u32) / 64, max_t4, 1], [128, 1, 1], &PNcMoeMxfp4UpTc {
@@ -4915,6 +4924,7 @@ impl NemoChonkEngine {
                 top_ids: s + scratch::TOP_IDS, csr_offsets: s + scratch::CSR_OFFSETS, csr_tok: s + scratch::CSR_TOK,
                 csr_dst: s + scratch::CSR_DST, tile_meta: s + scratch::CSR_TILE_META, tile_off: s + scratch::CSR_TILE_OFF,
                 num_tiles: s + scratch::CSR_NUM_TILES, batch_ptr: s + scratch::SCALAR_BATCH,
+                top_weights: 0, coprune_cfg_ptr: 0, anchor_mask: 0, _pad: 0,
             }, true)?;
             self.push_k(NcKernelId::MoeMxfp4UpMulti, [16, max_t4, 1], [256, 1, 1], &PNcMoeMxfp4UpMulti {
                 mid_bf16: s + scratch::MOE_MID_BF16, x_in: s + scratch::ROUTER_DOWN,
@@ -5870,6 +5880,41 @@ impl NemoChonkEngine {
                 d_ace50,
                 if d_ace50 > 0 { 1_000_000 / d_ace50 } else { 0 },
             );
+            // Boot-time LuckySpec CoPrune A/B profile (ver4 / ver8_m4 / mbver8 at exact K=10 vs k6r2a1 / k5r0a1 / k5r0), then restore 0 (exact K=10)!
+            if self.mtp_enabled {
+                let head_ver8 = if self.num_active_slots >= 8 {
+                    self.lm_head_sample_mb
+                } else {
+                    self.lm_head_sample_ver
+                };
+                let cfg_k6r2a1: u32 = 6 | (2 << 8) | (1 << 16);
+                let cfg_k5r0a1: u32 = 5 | (1 << 16);
+                let cfg_k5r0: u32 = 5;
+                self.write_ver_scalars(bar0, bar1, 0, 4)?;
+                self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_COPRUNE_CFG, &cfg_k6r2a1.to_le_bytes())?;
+                let v4_62a = self.rt.submit_slices_and_wait(bar0, bar1, &[self.verify4_body, self.lm_head_sample_ver4], 2_000_000_000)? / 1000;
+                self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_COPRUNE_CFG, &cfg_k5r0a1.to_le_bytes())?;
+                let v4_50a = self.rt.submit_slices_and_wait(bar0, bar1, &[self.verify4_body, self.lm_head_sample_ver4], 2_000_000_000)? / 1000;
+                self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_COPRUNE_CFG, &cfg_k5r0.to_le_bytes())?;
+                let v4_50 = self.rt.submit_slices_and_wait(bar0, bar1, &[self.verify4_body, self.lm_head_sample_ver4], 2_000_000_000)? / 1000;
+                self.write_ver_scalars(bar0, bar1, 0, 8)?;
+                self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_COPRUNE_CFG, &cfg_k6r2a1.to_le_bytes())?;
+                let v8_62a = self.rt.submit_slices_and_wait(bar0, bar1, &[self.verify8_body, head_ver8], 2_000_000_000)? / 1000;
+                self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_COPRUNE_CFG, &cfg_k5r0a1.to_le_bytes())?;
+                let v8_50a = self.rt.submit_slices_and_wait(bar0, bar1, &[self.verify8_body, head_ver8], 2_000_000_000)? / 1000;
+                self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_COPRUNE_CFG, &cfg_k5r0.to_le_bytes())?;
+                let v8_50 = self.rt.submit_slices_and_wait(bar0, bar1, &[self.verify8_body, head_ver8], 2_000_000_000)? / 1000;
+                self.write_mb_ver_scalars(bar0, bar1, &[0, 1], 4)?;
+                self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_COPRUNE_CFG, &cfg_k5r0a1.to_le_bytes())?;
+                let mb_50a = self.rt.submit_slices_and_wait(bar0, bar1, &[self.mb_verify_body, head_ver8], 2_000_000_000)? / 1000;
+                self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_COPRUNE_CFG, &cfg_k5r0.to_le_bytes())?;
+                let mb_50 = self.rt.submit_slices_and_wait(bar0, bar1, &[self.mb_verify_body, head_ver8], 2_000_000_000)? / 1000;
+                self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_COPRUNE_CFG, &0u32.to_le_bytes())?;
+                kprintln!(
+                    "[nc]   coprune-profile: ver4[exact={}us k6r2a1={}us k5r0a1={}us k5r0={}us] | ver8[k6r2a1={}us k5r0a1={}us k5r0={}us] | mbver8[k5r0a1={}us k5r0={}us] [live default=0 exact]",
+                    ver4_ns / 1000, v4_62a, v4_50a, v4_50, v8_62a, v8_50a, v8_50, mb_50a, mb_50
+                );
+            }
         }
         self.rt
             .memset_vram_dma(bar0, bar1, self.gdp_slots_va, total_gdp_bytes, 0)?;
@@ -6693,6 +6738,24 @@ impl NemoChonkEngine {
     /// Drafts 3 steps per lane sharing ONE `lm_head_sample_mb` per step, verifies all 8 tokens
     /// in ONE `mb_verify_body + head_ver8` pass, commits Twig GDP factors for both lanes in ONE
     /// launch, and syncs both lanes' MTP KV rings in ONE GPU-chained post-verify submit (0 DMA copies!).
+    /// Runtime LuckySpec CoPrune configuration (`0` = exact K=10; `k_min | (resid<<8) | (use_anc<<16)`).
+    pub fn set_coprune_cfg(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        cfg: u32,
+    ) -> Result<(), ExecError> {
+        if !self.graph_ready {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        self.rt.upload_vram_dma(
+            bar0,
+            bar1,
+            self.scratch_va + scratch::SCALAR_COPRUNE_CFG,
+            &cfg.to_le_bytes(),
+        )
+    }
+
     pub fn step_nc_mb_spec4(
         &mut self,
         bar0: &MmioRegion,

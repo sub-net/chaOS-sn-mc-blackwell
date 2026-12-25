@@ -671,6 +671,20 @@ fn main() -> ExitCode {
                 let _ = client.query_cache_info();
             }
 
+            if model.engine_kind() == inference::ipc::EngineKind::NemoChonk {
+                let coprune_cfg = parse_nc_coprune_env();
+                if let Err(e) = client.set_coprune_cfg(coprune_cfg) {
+                    eprintln!("[nc] set_coprune_cfg(0x{coprune_cfg:06x}) warning: {e}");
+                } else if coprune_cfg != 0 {
+                    eprintln!(
+                        "[nc] LuckySpec CoPrune active: cfg=0x{coprune_cfg:06x} (k_min={} resid={} anchor={})",
+                        coprune_cfg & 0xFF,
+                        (coprune_cfg >> 8) & 0xFF,
+                        (coprune_cfg >> 16) & 1
+                    );
+                }
+            }
+
             if cfg.cmd == "serve" {
                 let vision_backend = VisionBackend::from_engine(model.engine_kind());
                 let vision_enabled = cfg.vision_safetensors.is_some() && vision_backend.is_some();
@@ -741,5 +755,49 @@ fn main() -> ExitCode {
             usage();
             ExitCode::from(2)
         }
+    }
+}
+
+fn parse_nc_coprune_env() -> u32 {
+    let raw = match std::env::var("CHAOS_NC_COPRUNE") {
+        Ok(v) => v.trim().to_ascii_lowercase(),
+        Err(_) => return 0,
+    };
+    if raw.is_empty() || matches!(raw.as_str(), "0" | "off" | "false" | "exact") {
+        return 0;
+    }
+    if let Some(hex) = raw.strip_prefix("0x") {
+        if let Ok(v) = u32::from_str_radix(hex, 16) {
+            return v;
+        }
+    }
+    if let Ok(v) = raw.parse::<u32>() {
+        return v;
+    }
+    // Shorthand like "k6r2a1", "k5r0a1", "k5r0", "k4r2"
+    let mut k_min = 0u32;
+    let mut resid = 0u32;
+    let mut anc = 0u32;
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let tag = bytes[i];
+        i += 1;
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        let val: u32 = raw[start..i].parse().unwrap_or(0);
+        match tag {
+            b'k' => k_min = val.min(9),
+            b'r' => resid = val.min(32),
+            b'a' => anc = if val != 0 { 1 } else { 0 },
+            _ => {}
+        }
+    }
+    if k_min == 0 {
+        0
+    } else {
+        k_min | (resid << 8) | (anc << 16)
     }
 }

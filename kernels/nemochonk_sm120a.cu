@@ -2540,22 +2540,31 @@ extern "C" __global__ void k_nc_quant_mxfp4(
 //      Parallel 512-expert CSR + 32-token tile emission (`tile_meta = (eid<<16)|cnt`).
 // ---------------------------------------------------------------------------
 // [23] k_nc_moe_group_tiles: 512-thread bit-packed parallel CSR + 3-tier LPT
-//      tile emission (heavy 17..32 -> medium 9..16 -> light 1..8) + exact
-//      reciprocal `/ 10` (zero integer division).
+//      tile emission + optional LuckySpec CoPrune (arXiv:2612.19204) & AcceptMoE
+//      anchor protection (arXiv:2608.02989) for B=2..8 speculative verify windows!
 // ---------------------------------------------------------------------------
 extern "C" __global__ void k_nc_moe_group_tiles(
-    const uint32_t* __restrict__ top_ids,
+    uint32_t* __restrict__ top_ids,
     uint32_t* __restrict__ csr_offsets,
     uint32_t* __restrict__ csr_tok,
     uint32_t* __restrict__ csr_dst,
     uint32_t* __restrict__ tile_meta,
     uint32_t* __restrict__ tile_off,
     uint32_t* __restrict__ num_tiles,
-    const uint32_t* __restrict__ batch_ptr
+    const uint32_t* __restrict__ batch_ptr,
+    float* __restrict__ top_weights,
+    const uint32_t* __restrict__ coprune_cfg_ptr,
+    uint32_t anchor_mask
 ) {
     nc_pdl_wait();
     __shared__ uint32_t s_cnt[512];
     __shared__ uint32_t s_cur[512];
+    __shared__ uint32_t s_core[512];
+    __shared__ float s_util[512];
+    __shared__ float s_tok_sum[8];
+    __shared__ float s_tok_kept[8];
+    __shared__ float s_warp_u[16];
+    __shared__ uint32_t s_warp_e[16];
     __shared__ uint32_t s_warp_c[16];
     __shared__ uint32_t s_warp_p[16];
     __shared__ uint32_t s_tot_p;
@@ -2563,7 +2572,94 @@ extern "C" __global__ void k_nc_moe_group_tiles(
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
-    const uint32_t n_pairs = (*batch_ptr) * (uint32_t)NC_TOPK;
+    const uint32_t B = *batch_ptr;
+    const uint32_t n_pairs = B * (uint32_t)NC_TOPK;
+
+    const uint32_t cp_cfg = (top_weights != nullptr && coprune_cfg_ptr != nullptr && B >= 2u && B <= 8u)
+        ? (*coprune_cfg_ptr) : 0u;
+    const uint32_t k_min = cp_cfg & 0xFFu;
+    if (k_min >= 1u && k_min < (uint32_t)NC_TOPK) {
+        const uint32_t resid_budget = (cp_cfg >> 8) & 0xFFu;
+        const uint32_t use_anc = (cp_cfg >> 16) & 1u;
+        s_core[tid] = 0u;
+        s_util[tid] = 0.0f;
+        if (tid < 8u) {
+            s_tok_sum[tid] = 0.0f;
+            s_tok_kept[tid] = 0.0f;
+        }
+        __syncthreads();
+
+        uint32_t my_t = 0u;
+        uint32_t my_e = 0xFFFFFFFFu;
+        float my_w = 0.0f;
+        if (tid < n_pairs) {
+            my_t = (uint32_t)(((uint64_t)tid * 0xCCCCCCCDULL) >> 35);
+            const uint32_t my_k = tid - my_t * 10u;
+            my_e = top_ids[tid];
+            my_w = top_weights[tid];
+            if (my_e < 512u && my_w > 0.0f) {
+                atomicAdd(&s_tok_sum[my_t], my_w);
+                const bool is_anc = (use_anc != 0u) && (((anchor_mask >> my_t) & 1u) != 0u);
+                if (my_k < k_min || is_anc) {
+                    s_core[my_e] = 1u;
+                }
+            }
+        }
+        __syncthreads();
+
+        if (tid < n_pairs && my_e < 512u && my_w > 0.0f && s_core[my_e] == 0u) {
+            const float norm_u = my_w / (s_tok_sum[my_t] + 1.0e-20f);
+            atomicAdd(&s_util[my_e], norm_u);
+        }
+        __syncthreads();
+
+        for (uint32_t r = 0u; r < resid_budget; ++r) {
+            float bu = s_util[tid];
+            uint32_t be = tid;
+#pragma unroll
+            for (int d = 16; d > 0; d >>= 1) {
+                const float ou = __shfl_xor_sync(0xffffffffu, bu, d);
+                const uint32_t oe = __shfl_xor_sync(0xffffffffu, be, d);
+                if (ou > bu || (ou == bu && oe < be)) { bu = ou; be = oe; }
+            }
+            if (lane == 0u) {
+                s_warp_u[warp] = bu;
+                s_warp_e[warp] = be;
+            }
+            __syncthreads();
+            if (warp == 0u) {
+                float wu = (lane < 16u) ? s_warp_u[lane] : 0.0f;
+                uint32_t we = (lane < 16u) ? s_warp_e[lane] : 512u;
+#pragma unroll
+                for (int d = 8; d > 0; d >>= 1) {
+                    const float ou = __shfl_xor_sync(0xffffffffu, wu, d);
+                    const uint32_t oe = __shfl_xor_sync(0xffffffffu, we, d);
+                    if (ou > wu || (ou == wu && oe < we)) { wu = ou; we = oe; }
+                }
+                if (lane == 0u && wu > 0.0f && we < 512u) {
+                    s_core[we] = 1u;
+                    s_util[we] = 0.0f;
+                }
+            }
+            __syncthreads();
+        }
+
+        if (tid < n_pairs) {
+            if (my_e < 512u && my_w > 0.0f && s_core[my_e] != 0u) {
+                atomicAdd(&s_tok_kept[my_t], my_w);
+            } else {
+                top_ids[tid] = 0xFFFFFFFFu;
+                top_weights[tid] = 0.0f;
+                my_e = 0xFFFFFFFFu;
+            }
+        }
+        __syncthreads();
+        if (tid < n_pairs && my_e < 512u && my_w > 0.0f) {
+            const float scale = s_tok_sum[my_t] / (s_tok_kept[my_t] + 1.0e-20f);
+            top_weights[tid] = my_w * scale;
+        }
+        __syncthreads();
+    }
 
     s_cnt[tid] = 0u;
     __syncthreads();

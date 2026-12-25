@@ -2460,6 +2460,14 @@ impl ShmClient {
         Ok((results, gpu_ns))
     }
 
+    /// Configure NemoChonk LuckySpec CoPrune (`0` = exact K=10; `k_min | (resid<<8) | (use_anc<<16)`).
+    pub fn set_coprune_cfg(&mut self, cfg: u32) -> Result<(), String> {
+        let mut dp = PayloadWriter::new();
+        dp.u32(cfg).u32(inference::ipc::STEP_MODE_SET_COPRUNE);
+        let _ = self.rpc(MsgType::TokenStep, dp.as_slice(), Duration::from_secs(5))?;
+        Ok(())
+    }
+
     /// Multi-slot depth-4 MTP speculative decode (`2 <= L <= 4` slots in 1 RPC) for NemoChonk.
     /// Each lane tuple is `(slot_id, prev2, prev1, anchor_tok)`.
     #[allow(clippy::type_complexity)]

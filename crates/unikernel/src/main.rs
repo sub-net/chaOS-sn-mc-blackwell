@@ -1945,6 +1945,18 @@ fn ipc_poll_loop(
                                     send_error(shm, msg.seq, 56);
                                 }
                             }
+                            inference::ipc::STEP_MODE_SET_COPRUNE => {
+                                match eng.set_coprune_cfg(bar0, bar1.as_ref(), arg0) {
+                                    Ok(()) => {
+                                        kprintln!("[nc]   set_coprune_cfg=0x{:06x}", arg0);
+                                        push_reply(
+                                            shm,
+                                            Message::new(MsgType::ModelAck, msg.seq, &arg0.to_le_bytes()),
+                                        );
+                                    }
+                                    Err(_) => send_error(shm, msg.seq, 60),
+                                }
+                            }
                             inference::ipc::STEP_MODE_VIS_STAGE => {
                                 let len = arg0 as usize;
                                 let byte_off = if p.len() >= 12 {

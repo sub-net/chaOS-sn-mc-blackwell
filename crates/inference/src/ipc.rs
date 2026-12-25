@@ -41,6 +41,7 @@ pub const STEP_MODE_NC_DF16: u32 = 33;
 pub const STEP_MODE_SET_POWER_LIMIT: u32 = 34;
 pub const STEP_MODE_Q4_TREE_DRAFT: u32 = 35;
 pub const STEP_MODE_Q4_TREE_VERIFY: u32 = 36;
+pub const STEP_MODE_SET_COPRUNE: u32 = 37;
 
 /// Per-request sampling parameters carried over host<->guest IPC on session/slot reset & restore.
 #[derive(Debug, Clone, Copy, PartialEq)]

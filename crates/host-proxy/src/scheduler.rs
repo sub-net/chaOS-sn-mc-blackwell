@@ -1255,11 +1255,8 @@ impl Scheduler {
                                 }
                                 4 => {
                                     if acc >= 4 {
-                                        aj.nc_spec_full_streak = aj.nc_spec_full_streak.saturating_add(1);
-                                        if aj.nc_spec_full_streak >= 2 {
-                                            aj.nc_spec_depth = 6;
-                                            aj.nc_spec_full_streak = 0;
-                                        }
+                                        aj.nc_spec_depth = 6;
+                                        aj.nc_spec_full_streak = 0;
                                     } else {
                                         aj.nc_spec_full_streak = 0;
                                         if acc <= 1 && aj.nc_spec_ema < 1.65 {
@@ -1269,14 +1266,11 @@ impl Scheduler {
                                 }
                                 6 => {
                                     if acc >= 6 {
-                                        aj.nc_spec_full_streak = aj.nc_spec_full_streak.saturating_add(1);
-                                        if aj.nc_spec_full_streak >= 2 {
-                                            aj.nc_spec_depth = 8;
-                                            aj.nc_spec_full_streak = 0;
-                                        }
+                                        aj.nc_spec_depth = 8;
+                                        aj.nc_spec_full_streak = 0;
                                     } else {
                                         aj.nc_spec_full_streak = 0;
-                                        if acc <= 3 {
+                                        if acc <= 2 || (acc <= 3 && aj.nc_spec_ema < 3.0) {
                                             aj.nc_spec_depth = 4;
                                         }
                                     }
