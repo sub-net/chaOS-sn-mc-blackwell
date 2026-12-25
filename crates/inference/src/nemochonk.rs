@@ -53,8 +53,8 @@ pub mod rco_qtype {
 }
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
-pub const KERNEL_VERSION: u32 = 40;
-pub const NUM_KERNELS: usize = 126;
+pub const KERNEL_VERSION: u32 = 41;
+pub const NUM_KERNELS: usize = 127;
 
 pub const HIDDEN_SIZE: usize = 3072;
 pub const VOCAB_SIZE: usize = 262_144;
@@ -579,6 +579,7 @@ pub enum NcKernelId {
     QuantXToQ2 = 123,
     DsaIndexPfEmit = 124,
     DsaIndexPfTies = 125,
+    GdpTreeWyVerify = 126,
 }
 
 impl NcKernelId {
@@ -1417,6 +1418,20 @@ pub struct PNcGdpRecurSnap {
     pub tree_parent_ptr: u64, // 0 = linear chain, else i32[8] parent indices for TreeWY verify
 }
 
+/// Standalone parameter packet for parallel 2-barrier Twig/TreeWY GDP verification
+/// (`k_nc_gdp_tree_wy_verify`, decoupled from `PNcGdpRecurSnap`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcGdpTreeWyVerify {
+    pub y: u64,
+    pub qkvgbd: u64,
+    pub state_s: u64,
+    pub snap_s_base: u64,
+    pub snap_stride: u64,
+    pub batch_ptr: u64,
+    pub tree_parent_ptr: u64,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct PNcBf16ToF32 {
@@ -2163,6 +2178,7 @@ mod tests {
         assert!(size_of::<PNcDsaMqaSplitk>() <= 128);
         assert!(size_of::<PNcGdpConvSiluSnap>() <= 128);
         assert!(size_of::<PNcGdpRecurSnap>() <= 128);
+        assert_eq!(size_of::<PNcGdpTreeWyVerify>(), 56);
         assert_eq!(GDP_PREFIX_LAYER_BYTES % 4096, 0);
         assert_eq!(MTP_WIN_SLOT_BYTES % 4096, 0);
         assert!(scratch::ACE_GSP_TABLE + 28 * 512 * 4 <= scratch::DAMP_SLOT_TABLE);

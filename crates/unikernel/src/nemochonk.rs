@@ -31,6 +31,7 @@ use inference::nemochonk::{
     PNcEmbedLookup, PNcGdpCommitFactors, PNcGdpConvSilu, PNcGdpConvSiluPar, PNcGdpConvSiluSnap,
     PNcGdpGatedNorm,
     PNcGdpHistCommit, PNcGdpRecur, PNcGdpRecurSnap, PNcGdpRollback, PNcGdpStatePack,
+    PNcGdpTreeWyVerify,
     PNcGdpWyPrep, PNcGdpWyRecur, PNcInitWide, PNcLayerNorm, PNcLmHeadSample1I8,
     PNcLmHeadScreen2I8, PNcMbDsaIndexScore, PNcMbDsaMqaSplitk, PNcMbDsaStoreFp8,
     PNcMbDsaTopk2048, PNcMbGdpCommitFactors, PNcMbGdpConvSilu, PNcMbGdpConvSiluSnap,
@@ -2128,6 +2129,43 @@ impl NemoChonkEngine {
                         slot_stride: GDP_TOTAL_STATE_BYTES,
                         slot_ids_ptr: s + scratch::SCALAR_SLOT_IDS,
                         batch_ptr: s + scratch::SCALAR_BATCH,
+                    },
+                    true,
+                )?;
+            } else if snap_gdp && max_b == 8 {
+                let snap_base = self.gdp_snap_va + (b.mixer_idx as u64) * GDP_LAYER_STATE_BYTES;
+                self.push_k(
+                    NcKernelId::GdpConvSiluSnap,
+                    [42, 1, 1],
+                    [128, 1, 1],
+                    &PNcGdpConvSiluSnap {
+                        qkvgbd: s + scratch::MIX_QKVGBD,
+                        conv_q_w: w + b.q_conv1d,
+                        conv_k_w: w + b.k_conv1d,
+                        conv_v_w: w + b.v_conv1d,
+                        a_log: w + b.a_log,
+                        dt_bias: w + b.dt_bias,
+                        state_base: st_base,
+                        snap_base,
+                        snap_stride: GDP_TOTAL_STATE_BYTES,
+                        batch_ptr: s + scratch::SCALAR_BATCH,
+                        tree_parent_ptr: s + scratch::SCALAR_TREE_PARENT,
+                    },
+                    true,
+                )?;
+                // Parallel 2-barrier Twig/TreeWY GDP verification (`GdpTreeWyVerify`, zero `sm_s` state checkpoints!)
+                self.push_k(
+                    NcKernelId::GdpTreeWyVerify,
+                    [8, 24, 1],
+                    [256, 1, 1],
+                    &PNcGdpTreeWyVerify {
+                        y: s + scratch::MIX_Y,
+                        qkvgbd: s + scratch::MIX_QKVGBD,
+                        state_s: st_base + GDP_STATE_S_OFF,
+                        snap_s_base: snap_base + GDP_STATE_S_OFF,
+                        snap_stride: GDP_TOTAL_STATE_BYTES,
+                        batch_ptr: s + scratch::SCALAR_BATCH,
+                        tree_parent_ptr: s + scratch::SCALAR_TREE_PARENT,
                     },
                     true,
                 )?;

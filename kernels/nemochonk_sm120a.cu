@@ -14846,3 +14846,233 @@ extern "C" __global__ void __launch_bounds__(256, 4) k_nc_dsa_index_pf_ties(
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// [126] k_nc_gdp_tree_wy_verify: Rollback-Free Parallel Twig/TreeWY GDP Tree Verification
+//       (arXiv:2608.01651 Twig + arXiv:2608.20961 TreeWY + arXiv:2611.36424 §2.2.3 n_h=3 GDP).
+//       grid=(8, 24, 1), block=256 (8 warps = 8 value rows/CTA, 22,144 B smem -> 3-4 CTAs/SM!).
+//       - Keeps `state_s` 100% read-only; ZERO `sm_s[7][8][128]` (28.7 KiB) state checkpoints!
+//       - Only 2 `__syncthreads()` barriers total for ALL T <= 8 nodes (vs 16 in sequential snap)!
+//       - Exact division-free relative decay matrix `rel_g[r_i][r_j]` (zero NaN even if g_r == 0).
+//       - Solves exact unit lower-triangular `(I + G) U = R` (N = 3*T <= 24) in warp registers/SMEM,
+//         skips non-ancestor tree branches, computes all T outputs in parallel, and emits compact
+//         (z=U, k, g) factors bit-exact compatible with `k_nc_gdp_commit_factors`!
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(256, 3) k_nc_gdp_tree_wy_verify(
+    float* __restrict__ y,
+    const float* qkvgbd,
+    float* __restrict__ state_s,
+    uint8_t* __restrict__ snap_s_base,
+    uint64_t snap_stride,
+    const uint32_t* batch_ptr,
+    const int32_t* tree_parent_ptr
+) {
+    nc_pdl_wait();
+    const uint32_t B_raw = nc_ld_u32_coh(batch_ptr);
+    if (B_raw == 0u) return;
+    const uint32_t B = (B_raw < 8u) ? B_raw : 8u;
+    const uint32_t N = B * 3u;
+
+    __shared__ float sm_k[24][128];   // 12,288 B
+    __shared__ float sm_q[8][128];    //  4,096 B
+    __shared__ float sm_v[24][8];     //    768 B
+    __shared__ float sm_gt[8][8];     //    256 B
+    __shared__ float sm_beta[24];     //     96 B
+    __shared__ float sm_g[8];         //     32 B
+    __shared__ float sm_P[8];         //     32 B
+    __shared__ float sm_rel_g[8][8];  //    256 B
+    __shared__ uint32_t sm_anc[8];    //     32 B
+    __shared__ float sm_G[24][25];    //  2,400 B (padded stride 25 -> 0 bank conflicts)
+    __shared__ float sm_C[8][25];     //    800 B
+    __shared__ float sm_R[8][25];     //    800 B (per-warp RHS -> in-place solved U)
+    __shared__ float sm_sq[8][9];     //    288 B (Total static smem = 22,144 B -> 4 CTAs/SM!)
+
+    const uint32_t h = blockIdx.y;
+    const uint32_t vc_base = blockIdx.x * 8u;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t vc = vc_base + warp;
+
+    // Issue read-only S_pre load early so DRAM latency overlaps Q/K/V/beta/g SMEM staging!
+    const float* s_row = state_s + ((size_t)h * 64u + vc) * 128u;
+    float s[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) s[i] = s_row[lane + (uint32_t)i * 32u];
+
+    // Stage all B nodes' Q, K, V, gt, beta, g into SMEM in one parallel sweep + emit compact (k, g) factors
+    for (uint32_t r = 0u; r < B; ++r) {
+        const float* row = qkvgbd + (size_t)r * NC_GDP_QKVGBD;
+        const uint32_t base_k = r * 3u;
+        float k0_v = 0.0f, k1_v = 0.0f, k2_v = 0.0f;
+        if (tid < 128u) {
+            sm_q[r][tid] = row[h * 128u + tid];
+            k0_v = row[3072u + (h * 3u + 0u) * 128u + tid];
+            sm_k[base_k + 0u][tid] = k0_v;
+        } else {
+            const uint32_t u = tid - 128u;
+            k1_v = row[3072u + (h * 3u + 1u) * 128u + u];
+            k2_v = row[3072u + (h * 3u + 2u) * 128u + u];
+            sm_k[base_k + 1u][u] = k1_v;
+            sm_k[base_k + 2u][u] = k2_v;
+        }
+        if (tid < 24u) {
+            const uint32_t stp = tid >> 3;
+            const uint32_t c = tid & 7u;
+            sm_v[base_k + stp][c] = row[12288u + (h * 3u + stp) * 64u + vc_base + c];
+        }
+        if (tid < 8u) {
+            sm_gt[r][tid] = row[16896u + h * 64u + vc_base + tid];
+        }
+        if (tid < 3u) {
+            sm_beta[base_k + tid] = nc_ld_f32_cg(row + 18432u + h * 3u + tid);
+        }
+        float gr_val = 0.0f;
+        if (tid == 0u) {
+            gr_val = nc_ld_f32_cg(row + 18504u + h);
+            sm_g[r] = gr_val;
+        }
+        if (blockIdx.x == 0u) {
+            uint8_t* f_head = snap_s_base + (uint64_t)r * snap_stride + (size_t)h * NC_GDP_FACTOR_HEAD_BYTES;
+            float* f_k = reinterpret_cast<float*>(f_head + 768u);
+            float* f_g = reinterpret_cast<float*>(f_head + 2304u);
+            if (tid < 128u) {
+                f_k[0u * 128u + tid] = k0_v;
+            } else {
+                const uint32_t u = tid - 128u;
+                f_k[1u * 128u + u] = k1_v;
+                f_k[2u * 128u + u] = k2_v;
+            }
+            if (tid == 0u) *f_g = gr_val;
+        }
+    }
+
+    // Exact division-free ancestor bitmasks, cumulative decay P[r], and relative decay rel_g[r_i][r_j]
+    if (tid == 0u) {
+        for (uint32_t r = 0u; r < B; ++r) {
+            const int32_t par = (tree_parent_ptr != nullptr) ? tree_parent_ptr[r] : ((int32_t)r - 1);
+            const float gr = sm_g[r];
+            for (uint32_t j = 0u; j < B; ++j) sm_rel_g[r][j] = 0.0f;
+            if (par < 0 || par >= (int32_t)r) {
+                sm_anc[r] = (1u << r);
+                sm_P[r] = gr;
+                sm_rel_g[r][r] = 1.0f;
+            } else {
+                const uint32_t up = (uint32_t)par;
+                sm_anc[r] = sm_anc[up] | (1u << r);
+                sm_P[r] = gr * sm_P[up];
+                for (uint32_t j = 0u; j <= up; ++j) {
+                    sm_rel_g[r][j] = gr * sm_rel_g[up][j];
+                }
+                sm_rel_g[r][r] = 1.0f;
+            }
+        }
+    }
+    __syncthreads(); // BARRIER #1 of 2
+
+    // Phase 1: Parallel head-shared G[N][N] (strict lower tri) and C[B][N] across all 8 warps!
+    for (uint32_t i = warp; i < N; i += 8u) {
+        const uint32_t r_i = (i * 11u) >> 5; // exact i / 3 for 0 <= i < 24
+        const uint32_t anc_i = sm_anc[r_i];
+        const float bi = sm_beta[i];
+        float ki[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) ki[k] = sm_k[i][lane + (uint32_t)k * 32u];
+        for (uint32_t j = 0u; j < i; ++j) {
+            const uint32_t r_j = (j * 11u) >> 5;
+            if ((anc_i & (1u << r_j)) != 0u) {
+                float d = 0.0f;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) d = fmaf(ki[k], sm_k[j][lane + (uint32_t)k * 32u], d);
+                d = nc_warp_sum(d);
+                if (lane == 0u) sm_G[i][j] = bi * sm_rel_g[r_i][r_j] * d;
+            } else if (lane == 0u) {
+                sm_G[i][j] = 0.0f;
+            }
+        }
+    }
+    if (warp < B) {
+        const uint32_t r = warp;
+        const uint32_t anc_r = sm_anc[r];
+        float qr[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) qr[k] = sm_q[r][lane + (uint32_t)k * 32u];
+        for (uint32_t j = 0u; j < N; ++j) {
+            const uint32_t r_j = (j * 11u) >> 5;
+            if ((anc_r & (1u << r_j)) != 0u) {
+                float d = 0.0f;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) d = fmaf(qr[k], sm_k[j][lane + (uint32_t)k * 32u], d);
+                d = nc_warp_sum(d);
+                if (lane == 0u) sm_C[r][j] = sm_rel_g[r][r_j] * d;
+            } else if (lane == 0u) {
+                sm_C[r][j] = 0.0f;
+            }
+        }
+    }
+
+    // Phase 1b (warp-private, overlapped before Barrier #2): compute R[i] = beta[i]*(v[i] - P[r_i]*(S_pre*k[i]))
+    // and sq[r] = P[r]*(S_pre*q[r]) directly from read-only register `s[4]`!
+    for (uint32_t i = 0u; i < N; ++i) {
+        const uint32_t r_i = (i * 11u) >> 5;
+        float sk = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) sk = fmaf(s[k], sm_k[i][lane + (uint32_t)k * 32u], sk);
+        sk = nc_warp_sum(sk);
+        if (lane == 0u) {
+            sm_R[warp][i] = (sm_v[i][warp] - sm_P[r_i] * sk) * sm_beta[i];
+        }
+    }
+    for (uint32_t r = 0u; r < B; ++r) {
+        float sq = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) sq = fmaf(s[k], sm_q[r][lane + (uint32_t)k * 32u], sq);
+        sq = nc_warp_sum(sq);
+        if (lane == 0u) sm_sq[warp][r] = sm_P[r] * sq;
+    }
+    __syncthreads(); // BARRIER #2 of 2 (final barrier!)
+
+    // Phase 2 (ZERO CTA barriers!): warp-local unit lower-triangular solve `(I + G) U = R`
+    // skipping non-ancestor tree branches, followed by parallel factor & output writeback!
+    if (lane == 0u) {
+        for (uint32_t i = 0u; i < N; ++i) {
+            float ui = sm_R[warp][i];
+            const uint32_t r_i = (i * 11u) >> 5;
+            const uint32_t anc_i = sm_anc[r_i];
+            for (uint32_t r_j = 0u; r_j <= r_i; ++r_j) {
+                if ((anc_i & (1u << r_j)) == 0u) continue;
+                const uint32_t j_end = (r_j == r_i) ? i : (r_j * 3u + 3u);
+                for (uint32_t j = r_j * 3u; j < j_end; ++j) {
+                    ui = fmaf(-sm_G[i][j], sm_R[warp][j], ui);
+                }
+            }
+            sm_R[warp][i] = ui;
+        }
+    }
+    __syncwarp();
+
+    // Emit compact U (= exact delta) factors into `snap_s_base` in parallel (1 lane per sub-step!)
+    if (lane < N) {
+        const uint32_t r = (lane * 11u) >> 5;
+        const uint32_t stp = lane - r * 3u;
+        uint8_t* f_head = snap_s_base + (uint64_t)r * snap_stride + (size_t)h * NC_GDP_FACTOR_HEAD_BYTES;
+        reinterpret_cast<float*>(f_head)[stp * 64u + vc] = sm_R[warp][lane];
+    }
+
+    // Compute all B tree outputs `O_r = (P_r * (S_pre q_r) + sum_{j <=* r} C[r][j] * U[j]) * scale * silu(gt)` in parallel!
+    if (lane < B) {
+        const uint32_t r = lane;
+        const uint32_t anc_r = sm_anc[r];
+        float ov = sm_sq[warp][r];
+        for (uint32_t r_j = 0u; r_j <= r; ++r_j) {
+            if ((anc_r & (1u << r_j)) == 0u) continue;
+            const uint32_t jb = r_j * 3u;
+            ov = fmaf(sm_C[r][jb + 0u], sm_R[warp][jb + 0u], ov);
+            ov = fmaf(sm_C[r][jb + 1u], sm_R[warp][jb + 1u], ov);
+            ov = fmaf(sm_C[r][jb + 2u], sm_R[warp][jb + 2u], ov);
+        }
+        ov *= 0.08838834764831845f;
+        const float gt = sm_gt[r][warp];
+        y[((size_t)r * 24u + h) * 64u + vc] = ov * gt * nc_sigmoid(gt);
+    }
+}
