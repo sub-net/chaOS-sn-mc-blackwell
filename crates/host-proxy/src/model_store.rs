@@ -601,7 +601,7 @@ impl MappedModel {
 
     #[inline]
     pub fn nc_has_dflash2(&self) -> bool {
-        self.nc_header().is_some_and(|h| h.has_dflash2())
+        self.nc_header().is_some_and(|h| h.has_dflash2() || h.has_dash())
     }
 
     #[inline]
