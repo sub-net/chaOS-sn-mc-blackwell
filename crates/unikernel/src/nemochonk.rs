@@ -28,7 +28,7 @@ use inference::nemochonk::{
     PNcDfRmsNorm, PNcDfSelectWalk, PNcDfSwiglu, PNcDfTapCopy, PNcDfWindowGqa,
     PNcDsaIndexScoreBatch, PNcDsaIndexTopkFused, PNcDsaMqaGroupPf, PNcDsaMqaReduce,
     PNcDsaMqaSplitk, PNcDsaStoreFp8, PNcDsaTopk2048Batch,
-    PNcEmbedLookup, PNcGdpCommitFactors, PNcGdpConvSilu, PNcGdpConvSiluPar, PNcGdpConvSiluSnap,
+    PNcEmbedLookup, PNcGdpCommitFactors, PNcGdpConvSiluPar,
     PNcGdpGatedNorm,
     PNcGdpHistCommit, PNcGdpRecur, PNcGdpRecurSnap, PNcGdpRollback, PNcGdpStatePack,
     PNcGdpTreeWyVerify,
@@ -2164,12 +2164,15 @@ impl NemoChonkEngine {
                     true,
                 )?;
             } else if snap_gdp {
+                // Fused split-dv Conv1D + SiLU + L2-norm + beta/g + TreeWY rank-3 Householder recurrence
+                // (1 launch instead of 2: eliminates 32 ConvSiluSnap launches, qkvgbd round-trips & redundant tap/hist loads!)
                 let snap_base = self.gdp_snap_va + (b.mixer_idx as u64) * GDP_LAYER_STATE_BYTES;
                 self.push_k(
-                    NcKernelId::GdpConvSiluSnap,
-                    [42, 1, 1],
-                    [128, 1, 1],
-                    &PNcGdpConvSiluSnap {
+                    NcKernelId::GdpRecurSnap,
+                    [8, 24, 1],
+                    [256, 1, 1],
+                    &PNcGdpRecurSnap {
+                        y: s + scratch::MIX_Y,
                         qkvgbd: s + scratch::MIX_QKVGBD,
                         conv_q_w: w + b.q_conv1d,
                         conv_k_w: w + b.k_conv1d,
@@ -2178,21 +2181,6 @@ impl NemoChonkEngine {
                         dt_bias: w + b.dt_bias,
                         state_base: st_base,
                         snap_base,
-                        snap_stride: GDP_TOTAL_STATE_BYTES,
-                        batch_ptr: s + scratch::SCALAR_BATCH,
-                        tree_parent_ptr: s + scratch::SCALAR_TREE_PARENT,
-                    },
-                    true,
-                )?;
-                self.push_k(
-                    NcKernelId::GdpRecurSnap,
-                    [8, 24, 1],
-                    [256, 1, 1],
-                    &PNcGdpRecurSnap {
-                        y: s + scratch::MIX_Y,
-                        qkvgbd: s + scratch::MIX_QKVGBD,
-                        state_s: st_base + GDP_STATE_S_OFF,
-                        snap_s_base: snap_base + GDP_STATE_S_OFF,
                         snap_stride: GDP_TOTAL_STATE_BYTES,
                         batch_ptr: s + scratch::SCALAR_BATCH,
                         tree_parent_ptr: s + scratch::SCALAR_TREE_PARENT,
@@ -2260,24 +2248,7 @@ impl NemoChonkEngine {
                     true,
                 )?;
             } else {
-                self.push_k(
-                    NcKernelId::GdpConvSilu,
-                    [42, 1, 1],
-                    [128, 1, 1],
-                    &PNcGdpConvSilu {
-                        qkvgbd: s + scratch::MIX_QKVGBD,
-                        conv_q_w: w + b.q_conv1d,
-                        conv_k_w: w + b.k_conv1d,
-                        conv_v_w: w + b.v_conv1d,
-                        a_log: w + b.a_log,
-                        dt_bias: w + b.dt_bias,
-                        state_base: st_base,
-                        active_slot_ptr: s + scratch::SCALAR_ACTIVE_SLOT,
-                        slot_stride: GDP_TOTAL_STATE_BYTES,
-                        batch_ptr: s + scratch::SCALAR_BATCH,
-                    },
-                    true,
-                )?;
+                // Fused split-dv Conv1D + SiLU + L2-norm + beta/g + float4 rank-3 Householder recurrence (-32 launches on dec1!)
                 self.push_k(
                     NcKernelId::GdpRecur,
                     [8, 24, 1],
@@ -2285,7 +2256,12 @@ impl NemoChonkEngine {
                     &PNcGdpRecur {
                         y: s + scratch::MIX_Y,
                         qkvgbd: s + scratch::MIX_QKVGBD,
-                        state_s: st_base + GDP_STATE_S_OFF,
+                        conv_q_w: w + b.q_conv1d,
+                        conv_k_w: w + b.k_conv1d,
+                        conv_v_w: w + b.v_conv1d,
+                        a_log: w + b.a_log,
+                        dt_bias: w + b.dt_bias,
+                        state_base: st_base,
                         active_slot_ptr: s + scratch::SCALAR_ACTIVE_SLOT,
                         slot_stride: GDP_TOTAL_STATE_BYTES,
                         batch_ptr: s + scratch::SCALAR_BATCH,
@@ -3111,7 +3087,7 @@ impl NemoChonkEngine {
                 }
                 LinearMode::Multi4 => {
                     // Both SKIP_BUF (+ SKIP_MXFP4) and X_BUF (+ X_MXFP4) are ALREADY ready from fused WideWriteReadNorm!
-                    // Wave 1: Bf16TailStrided(router, 3 MiB L2-resident!) — zero QuantNvfp4 overhead!
+                    // Wave 1 (3-way parallel): router(BF16) // down_proj(N16) // shared_w1(N16 + relu2) (-1 serial barrier/layer!)
                     self.push_k(
                         NcKernelId::Bf16TailStrided,
                         [(NUM_EXPERTS as u32).div_ceil(8), max_b, 1],
@@ -3125,25 +3101,6 @@ impl NemoChonkEngine {
                             k_in: HIDDEN_SIZE as u32,
                             out_stride: MOE_ROUTER_DOWN_DIM as u32,
                             out_col_off: 0,
-                        },
-                        true,
-                    )?;
-                    // Wave 2 (3-way parallel): MoeRouterTopk10 // down_proj(N16) // shared_w1(N16 + relu2)
-                    // (both MoeRouterTopk10 & down_proj are 100% hidden behind shared_w1!)
-                    self.push_k(
-                        NcKernelId::MoeRouterTopk10,
-                        [max_b, 1, 1],
-                        [32, 1, 1],
-                        &PNcMoeRouter {
-                            router_down: s + scratch::ROUTER_DOWN,
-                            bias: w + b.router_bias,
-                            ids_out: s + scratch::TOP_IDS,
-                            weights_out: s + scratch::TOP_WEIGHTS,
-                            batch_ptr: s + scratch::SCALAR_BATCH,
-                            routed_scale: hdr.routed_scale,
-                            _pad: 0,
-                            gsp_layer: self.block_ace_gsp[bi],
-                            ace_thresh_ptr: s + scratch::SCALAR_ACE_THRESH,
                         },
                         false,
                     )?;
@@ -3183,24 +3140,21 @@ impl NemoChonkEngine {
                         true,
                         true,
                     )?;
-                    // Wave 3 (3-way parallel): MoeGroupTiles (+ optional LuckySpec CoPrune on spec verify) // QuantMxfp4 // QuantNvfp4
+                    // Wave 2 (3-way parallel): MoeRouterTopk10 // QuantMxfp4 // QuantNvfp4
                     self.push_k(
-                        NcKernelId::MoeGroupTiles,
-                        [1, 1, 1],
-                        [512, 1, 1],
-                        &PNcMoeGroupTiles {
-                            top_ids: s + scratch::TOP_IDS,
-                            csr_offsets: s + scratch::CSR_OFFSETS,
-                            csr_tok: s + scratch::CSR_TOK,
-                            csr_dst: s + scratch::CSR_DST,
-                            tile_meta: s + scratch::CSR_TILE_META,
-                            tile_off: s + scratch::CSR_TILE_OFF,
-                            num_tiles: s + scratch::CSR_NUM_TILES,
+                        NcKernelId::MoeRouterTopk10,
+                        [max_b, 1, 1],
+                        [32, 1, 1],
+                        &PNcMoeRouter {
+                            router_down: s + scratch::ROUTER_DOWN,
+                            bias: w + b.router_bias,
+                            ids_out: s + scratch::TOP_IDS,
+                            weights_out: s + scratch::TOP_WEIGHTS,
                             batch_ptr: s + scratch::SCALAR_BATCH,
-                            top_weights: s + scratch::TOP_WEIGHTS,
-                            coprune_cfg_ptr: if snap_gdp { s + scratch::SCALAR_COPRUNE_CFG } else { 0 },
-                            anchor_mask: if multi_slot { u32::MAX } else { 0x01 },
+                            routed_scale: hdr.routed_scale,
                             _pad: 0,
+                            gsp_layer: self.block_ace_gsp[bi],
+                            ace_thresh_ptr: s + scratch::SCALAR_ACE_THRESH,
                         },
                         false,
                     )?;
@@ -3238,7 +3192,28 @@ impl NemoChonkEngine {
                         },
                         true,
                     )?;
-                    // Wave 3 (2-way parallel): shared ffn_w2(Nvfp4GemmN16) // MoeUp (RCO or MXFP4)!
+                    // Wave 3 (2-way parallel): MoeGroupTiles (+ CoPrune) // shared_w2(N16)
+                    // (hides 100% of single-CTA MoeGroupTiles latency behind shared_w2 & frees MoeUp from contention!)
+                    self.push_k(
+                        NcKernelId::MoeGroupTiles,
+                        [1, 1, 1],
+                        [512, 1, 1],
+                        &PNcMoeGroupTiles {
+                            top_ids: s + scratch::TOP_IDS,
+                            csr_offsets: s + scratch::CSR_OFFSETS,
+                            csr_tok: s + scratch::CSR_TOK,
+                            csr_dst: s + scratch::CSR_DST,
+                            tile_meta: s + scratch::CSR_TILE_META,
+                            tile_off: s + scratch::CSR_TILE_OFF,
+                            num_tiles: s + scratch::CSR_NUM_TILES,
+                            batch_ptr: s + scratch::SCALAR_BATCH,
+                            top_weights: s + scratch::TOP_WEIGHTS,
+                            coprune_cfg_ptr: if snap_gdp { s + scratch::SCALAR_COPRUNE_CFG } else { 0 },
+                            anchor_mask: if multi_slot { u32::MAX } else { 0x01 },
+                            _pad: 0,
+                        },
+                        false,
+                    )?;
                     self.push_nvfp4_linear_act(
                         lin_mode,
                         max_b,
@@ -3250,8 +3225,9 @@ impl NemoChonkEngine {
                         HIDDEN_SIZE as u32,
                         false,
                         false,
-                        false,
+                        true,
                     )?;
+                    // Wave 4: MoeUp (RCO or 6-CTA/SM MXFP4) solo on full GDDR7 BW!
                     let max_tiles: u32 = ((max_b * 10).min(NUM_EXPERTS as u32)) + (max_b * 10).div_ceil(32);
                     if hdr.has_rco_experts() {
                         let up_k = NcKernelId::moe_rco_up_m8(b.w1_rco_qtype())
@@ -5554,16 +5530,12 @@ impl NemoChonkEngine {
             )?;
             let p_v4_wq_gemm = self.end_pdl_slice(k1)?;
             let k2 = self.begin_pdl_slice();
-            self.push_k(NcKernelId::GdpConvSiluSnap, [42, 1, 1], [128, 1, 1], &PNcGdpConvSiluSnap {
-                qkvgbd: s + scratch::MIX_QKVGBD, conv_q_w: w + b_gm.q_conv1d, conv_k_w: w + b_gm.k_conv1d,
-                conv_v_w: w + b_gm.v_conv1d, a_log: w + b_gm.a_log, dt_bias: w + b_gm.dt_bias,
-                state_base: st_gm, snap_base: sn_gm, snap_stride: GDP_TOTAL_STATE_BYTES, batch_ptr: s + scratch::SCALAR_BATCH,
-                tree_parent_ptr: 0,
-            }, true)?;
             self.push_k(NcKernelId::GdpRecurSnap, [8, 24, 1], [256, 1, 1], &PNcGdpRecurSnap {
-                y: s + scratch::MIX_Y, qkvgbd: s + scratch::MIX_QKVGBD, state_s: st_gm + GDP_STATE_S_OFF,
-                snap_s_base: sn_gm + GDP_STATE_S_OFF, snap_stride: GDP_TOTAL_STATE_BYTES, batch_ptr: s + scratch::SCALAR_BATCH,
-                tree_parent_ptr: 0,
+                y: s + scratch::MIX_Y, qkvgbd: s + scratch::MIX_QKVGBD,
+                conv_q_w: w + b_gm.q_conv1d, conv_k_w: w + b_gm.k_conv1d, conv_v_w: w + b_gm.v_conv1d,
+                a_log: w + b_gm.a_log, dt_bias: w + b_gm.dt_bias,
+                state_base: st_gm, snap_base: sn_gm, snap_stride: GDP_TOTAL_STATE_BYTES,
+                batch_ptr: s + scratch::SCALAR_BATCH, tree_parent_ptr: 0,
             }, true)?;
             self.push_k(NcKernelId::GdpGatedNorm, [24, 4, 1], [32, 1, 1], &PNcGdpGatedNorm {
                 y: s + scratch::MIX_Y, o_norm: w + b_gm.o_norm, batch_ptr: s + scratch::SCALAR_BATCH,
