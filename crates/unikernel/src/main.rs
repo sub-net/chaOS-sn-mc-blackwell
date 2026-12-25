@@ -1935,13 +1935,14 @@ fn ipc_poll_loop(
                                 }
                             }
                             inference::ipc::STEP_MODE_NC_MB_SPEC4 => {
-                                let l_cnt = (arg0 as usize).min(4);
-                                if l_cnt >= 2 && p.len() >= 12 + l_cnt * 4 {
+                                let l_cnt = ((arg0 & 0xFF) as usize).min(inference::ipc::MAX_BATCH_SLOTS);
+                                let depth_req = ((arg0 >> 8) & 0xFF) as usize;
+                                if l_cnt >= 1 && p.len() >= 12 + l_cnt * 4 {
                                     let packed = u32::from_le_bytes(p[8..12].try_into().unwrap());
-                                    let mut lane_slots = [0u32; 4];
-                                    let mut anchors = [0u32; 4];
+                                    let mut lane_slots = [0u32; inference::ipc::MAX_BATCH_SLOTS];
+                                    let mut anchors = [0u32; inference::ipc::MAX_BATCH_SLOTS];
                                     for li in 0..l_cnt {
-                                        lane_slots[li] = (packed >> (li * 8)) & 0xFF;
+                                        lane_slots[li] = (packed >> (li * 4)) & 0xF;
                                         let off = 12 + li * 4;
                                         anchors[li] = u32::from_le_bytes(p[off..off + 4].try_into().unwrap());
                                     }
@@ -1950,16 +1951,17 @@ fn ipc_poll_loop(
                                         bar1.as_ref(),
                                         &lane_slots[..l_cnt],
                                         &anchors[..l_cnt],
+                                        depth_req,
                                     ) {
                                         Ok((accepts, toks, gpu_ns)) => {
-                                            if let Some(bulk) = shm_bulk_slice_mut(shm, 64) {
-                                                for i in 0..16 {
+                                            if let Some(bulk) = shm_bulk_slice_mut(shm, 128) {
+                                                for i in 0..32 {
                                                     bulk[i * 4..i * 4 + 4]
                                                         .copy_from_slice(&toks[i].to_le_bytes());
                                                 }
-                                                let mut out = [0u8; 12];
-                                                out[0..4].copy_from_slice(&accepts);
-                                                out[4..12].copy_from_slice(&gpu_ns.to_le_bytes());
+                                                let mut out = [0u8; 16];
+                                                out[0..8].copy_from_slice(&accepts);
+                                                out[8..16].copy_from_slice(&gpu_ns.to_le_bytes());
                                                 push_reply(
                                                     shm,
                                                     Message::new(MsgType::OutputToken, msg.seq, &out),

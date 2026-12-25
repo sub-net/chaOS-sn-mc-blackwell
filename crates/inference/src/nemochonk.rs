@@ -685,6 +685,7 @@ pub mod scratch {
     pub const SCALAR_MTP_POS_PLUS1: u64 = SCALARS + 1168; // u32     (1168..1172: mtp_pos + 1 for Zero Entropy Spec ZE)
     pub const SCALAR_COPRUNE_CFG: u64 = SCALARS + 1172;   // u32     (1172..1176: LuckySpec CoPrune cfg: k_min | resid<<8 | anc<<16; 0=exact)
     pub const SCALAR_DRAFT_Q2_TILES: u64 = SCALARS + 1176;// u32     (1176..1180: FR-Spec Q2 draft tile cap <= 8192; 8192=full 262K)
+    pub const SCALAR_MB_ANCHOR_MASK: u64 = SCALARS + 1180;// u32     (1180..1184: dynamic multi-batch anchor bitmask for CoPrune a1)
     // Per-lane Ring-0 sampling & penalty config (16 x 32 B = 512 B: [top_p, min_p, top_k, pres_pen, freq_pen, pad, pen_ptr_lo, pen_ptr_hi])
     pub const SCALAR_SAMP_CFG: u64 = SCALARS + 1280;      // u32[16*8] (1280..1792 < 0x1000)
     pub const SCALAR_PEN_MODE: u64 = SCALARS + 1792;      // u32 (0=clear slot, 1=increment tokens)

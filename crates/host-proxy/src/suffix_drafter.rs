@@ -179,6 +179,7 @@ pub struct SuffixDrafter {
     cons_single: usize,
     digit0: Option<u32>,
     grammar_templates: Vec<Vec<u32>>,
+    grammar_single_triggers: Vec<u32>,
     tokens: Vec<u32>,
     buckets: Vec<[u32; WAYS]>,
     mask: usize,
@@ -204,6 +205,7 @@ impl SuffixDrafter {
             cons_single: 0,
             digit0,
             grammar_templates: Vec::new(),
+            grammar_single_triggers: Vec::new(),
             tokens: Vec::with_capacity(capacity_tokens.min(65_536)),
             buckets: vec![[EMPTY_POS; WAYS]; cap],
             mask: cap - 1,
@@ -220,6 +222,13 @@ impl SuffixDrafter {
     /// continuation (out-degree 1) so proposals are verified losslessly by the target model.
     pub fn set_grammar_templates(&mut self, templates: Vec<Vec<u32>>) {
         self.grammar_templates = templates;
+    }
+
+    /// Register tokenizer-specific special token IDs (e.g. Tekken `[TOOL_CALLS]=9`, `[ARGS]=32`)
+    /// allowed to trigger an `m == 1` grammar template match in addition to Qwen4's `>= 248_000`.
+    pub fn set_grammar_single_triggers(&mut self, triggers: &[u32]) {
+        self.grammar_single_triggers.clear();
+        self.grammar_single_triggers.extend_from_slice(triggers);
     }
 
     #[cfg(test)]
@@ -708,7 +717,10 @@ impl SuffixDrafter {
                 if m < best_match {
                     break;
                 }
-                if m == 1 && tpl[0] < 248_000 {
+                if m == 1
+                    && tpl[0] < 248_000
+                    && !self.grammar_single_triggers.contains(&tpl[0])
+                {
                     continue;
                 }
                 if self.tokens[n - m..] == tpl[..m] {
@@ -999,5 +1011,34 @@ mod tests {
 
         let k2 = d.propose_grammar_after(&[10, 20, 30], 8, &mut out);
         assert_eq!(&out[..k2], &[40, 50, 60]);
+    }
+
+    #[test]
+    fn tekken_special_trigger_fires_on_single_token_without_affecting_other_dialects() {
+        const TEKKEN_TC: u32 = 9;
+        const TEKKEN_ARGS: u32 = 32;
+        let t1 = vec![TEKKEN_TC, 1500, 1501, TEKKEN_ARGS, 1600, 1601];
+        let t2 = vec![TEKKEN_TC, 1500, 1502, TEKKEN_ARGS, 1700, 1701];
+        let mut out = [0u32; 16];
+
+        // Without Tekken single-token trigger registered, low token ID 9 must NOT fire at m==1.
+        let mut d_qwen = SuffixDrafter::new(3, 64, 512, Some(D0));
+        d_qwen.set_grammar_templates(vec![t1.clone()]);
+        d_qwen.append(&[TEKKEN_TC]);
+        assert_eq!(d_qwen.propose_grammar(8, &mut out), 0);
+
+        // With Tekken triggers registered, single-tool `[TOOL_CALLS]` immediately emits full prefix.
+        let mut d_nc = SuffixDrafter::new(3, 64, 512, Some(D0));
+        d_nc.set_grammar_single_triggers(&[TEKKEN_TC, TEKKEN_ARGS]);
+        d_nc.set_grammar_templates(vec![t1.clone()]);
+        d_nc.append(&[TEKKEN_TC]);
+        let (k, src) = d_nc.propose(8, &mut out);
+        assert_eq!(src, DraftSource::Grammar);
+        assert_eq!(&out[..k], &[1500, 1501, TEKKEN_ARGS, 1600, 1601]);
+
+        // With two tools sharing only `[TOOL_CALLS, 1500]`, only the common prefix is proposed.
+        d_nc.set_grammar_templates(vec![t1, t2]);
+        let k_shared = d_nc.propose_grammar(8, &mut out);
+        assert_eq!(&out[..k_shared], &[1500]);
     }
 }
