@@ -2537,23 +2537,33 @@ impl ShmClient {
         }
     }
 
-    /// Multi-slot depth-4 MTP speculative decode (`2 <= L <= 4` slots in 1 RPC) for NemoChonk.
-    /// Each lane tuple is `(slot_id, prev2, prev1, anchor_tok)`.
+    /// Multi-slot MTP speculative decode (`1 <= L <= 8` slots, `depth in 2..=4`, `L * depth <= 16`)
+    /// in 1 RPC for NemoChonk. Each lane tuple is `(slot_id, prev2, prev1, anchor_tok)`.
     #[allow(clippy::type_complexity)]
     pub fn step_nc_mb_spec4(
         &mut self,
         lanes: &[(u32, u32, u32, u32)],
+        depth: usize,
     ) -> Result<(Vec<(Vec<u32>, u32, u32)>, u64), String> {
         let l_cnt = lanes.len();
-        if !(2..=4).contains(&l_cnt) {
-            return Err(format!("invalid nc_mb_spec4 lane count {l_cnt}"));
+        if !(1..=MAX_BATCH_SLOTS).contains(&l_cnt)
+            || !(2..=4).contains(&depth)
+            || l_cnt * depth > 16
+        {
+            return Err(format!(
+                "invalid nc_mb_spec4 config: lanes={l_cnt}, depth={depth}"
+            ));
         }
         let mut packed_slots = 0u32;
         for (li, &(sid, _, _, _)) in lanes.iter().enumerate() {
-            packed_slots |= (sid & 0xFF) << (li * 8);
+            if sid >= MAX_BATCH_SLOTS as u32 {
+                return Err(format!("invalid nc_mb_spec4 slot_id {sid}"));
+            }
+            packed_slots |= (sid & 0xF) << (li * 4);
         }
+        let arg0 = (l_cnt as u32) | ((depth as u32) << 8);
         let mut dp = PayloadWriter::new();
-        dp.u32(l_cnt as u32)
+        dp.u32(arg0)
             .u32(inference::ipc::STEP_MODE_NC_MB_SPEC4)
             .u32(packed_slots);
         for &(_, _, _, anchor_tok) in lanes {
@@ -2561,15 +2571,15 @@ impl ShmClient {
         }
         let resp = self.rpc(MsgType::TokenStep, dp.as_slice(), Duration::from_secs(30))?;
         let rp = ReplySlice(resp.payload_slice());
-        if rp.len() < 12 {
+        if rp.len() < 16 {
             return Err("truncated NcMbSpec4 reply".into());
         }
-        let acc_raw = rp.u32_at(0).to_le_bytes();
-        let gpu_ns = rp.u64_at(4);
-        let obulk = ReplySlice(self.bulk_slice(64));
+        let acc_raw = &rp.0[0..8];
+        let gpu_ns = rp.u64_at(8);
+        let obulk = ReplySlice(self.bulk_slice(128));
         let mut results = Vec::with_capacity(l_cnt);
         for (li, &(_, mut p2, mut p1, mut cur)) in lanes.iter().enumerate() {
-            let acc = (acc_raw[li] as usize).clamp(1, 4);
+            let acc = (acc_raw[li] as usize).clamp(1, depth);
             let mut toks = Vec::with_capacity(acc);
             for r in 0..acc {
                 let t = obulk.u32_at((li * 4 + r) * 4);

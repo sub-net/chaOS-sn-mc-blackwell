@@ -710,10 +710,11 @@ impl ActiveEngine {
         bar1: Option<&MmioRegion>,
         lane_slots: &[u32],
         anchors: &[u32],
-    ) -> Result<([u8; 4], [u32; 16], u64), ExecError> {
+        depth_req: usize,
+    ) -> Result<([u8; MAX_BATCH_SLOTS], [u32; 32], u64), ExecError> {
         match self {
             Self::Qwen4(_) | Self::Glimmer(_) => Err(ExecError::MissingStaticInfo),
-            Self::NemoChonk(e) => e.step_nc_mb_spec4(bar0, bar1, lane_slots, anchors),
+            Self::NemoChonk(e) => e.step_nc_mb_spec4(bar0, bar1, lane_slots, anchors, depth_req),
         }
     }
 

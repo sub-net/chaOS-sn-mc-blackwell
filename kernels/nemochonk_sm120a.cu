@@ -2561,8 +2561,8 @@ extern "C" __global__ void k_nc_moe_group_tiles(
     __shared__ uint32_t s_cur[512];
     __shared__ uint32_t s_core[512];
     __shared__ float s_util[512];
-    __shared__ float s_tok_sum[8];
-    __shared__ float s_tok_kept[8];
+    __shared__ float s_tok_sum[16];
+    __shared__ float s_tok_kept[16];
     __shared__ float s_warp_u[16];
     __shared__ uint32_t s_warp_e[16];
     __shared__ uint32_t s_warp_c[16];
@@ -2575,15 +2575,18 @@ extern "C" __global__ void k_nc_moe_group_tiles(
     const uint32_t B = *batch_ptr;
     const uint32_t n_pairs = B * (uint32_t)NC_TOPK;
 
-    const uint32_t cp_cfg = (top_weights != nullptr && coprune_cfg_ptr != nullptr && B >= 2u && B <= 8u)
+    const uint32_t cp_cfg = (top_weights != nullptr && coprune_cfg_ptr != nullptr && B >= 2u && B <= 16u)
         ? (*coprune_cfg_ptr) : 0u;
     const uint32_t k_min = cp_cfg & 0xFFu;
     if (k_min >= 1u && k_min < (uint32_t)NC_TOPK) {
         const uint32_t resid_budget = (cp_cfg >> 8) & 0xFFu;
         const uint32_t use_anc = (cp_cfg >> 16) & 1u;
+        const uint32_t eff_anchor_mask = (anchor_mask == 0xFFFFFFFFu)
+            ? coprune_cfg_ptr[2]
+            : anchor_mask;
         s_core[tid] = 0u;
         s_util[tid] = 0.0f;
-        if (tid < 8u) {
+        if (tid < 16u) {
             s_tok_sum[tid] = 0.0f;
             s_tok_kept[tid] = 0.0f;
         }
@@ -2599,7 +2602,7 @@ extern "C" __global__ void k_nc_moe_group_tiles(
             my_w = top_weights[tid];
             if (my_e < 512u && my_w > 0.0f) {
                 atomicAdd(&s_tok_sum[my_t], my_w);
-                const bool is_anc = (use_anc != 0u) && (((anchor_mask >> my_t) & 1u) != 0u);
+                const bool is_anc = (use_anc != 0u) && (((eff_anchor_mask >> my_t) & 1u) != 0u);
                 if (my_k < k_min || is_anc) {
                     s_core[my_e] = 1u;
                 }
@@ -8607,7 +8610,8 @@ extern "C" __global__ void k_nc_mb_gdp_conv_silu_snap(
     nc_pdl_wait();
     const uint32_t lane_idx = blockIdx.y;
     const uint32_t B = *batch_ptr;
-    const uint32_t D = (B >= 4u && slot_ids_ptr[0] == slot_ids_ptr[2]) ? 4u : 2u;
+    const uint32_t D = (B >= 4u && slot_ids_ptr[0] == slot_ids_ptr[3]) ? 4u
+                     : (B >= 3u && slot_ids_ptr[0] == slot_ids_ptr[2]) ? 3u : 2u;
     const uint32_t L = B / D;
     if (lane_idx >= L) return;
     const int head = (int)(blockIdx.x * 4u + (threadIdx.x >> 5));
@@ -8659,7 +8663,8 @@ extern "C" __global__ void __launch_bounds__(256, 4) k_nc_mb_gdp_recur_snap(
     nc_pdl_wait();
     const uint32_t lane_idx = blockIdx.z;
     const uint32_t B = *batch_ptr;
-    const uint32_t D = (B >= 4u && slot_ids_ptr[0] == slot_ids_ptr[2]) ? 4u : 2u;
+    const uint32_t D = (B >= 4u && slot_ids_ptr[0] == slot_ids_ptr[3]) ? 4u
+                     : (B >= 3u && slot_ids_ptr[0] == slot_ids_ptr[2]) ? 3u : 2u;
     const uint32_t L = B / D;
     if (lane_idx >= L) return;
 
@@ -12351,25 +12356,30 @@ extern "C" __global__ void __launch_bounds__(256, 4) k_nc_dsa_topk2048_ties(
 
 // ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
-// [109] k_nc_mb_gdp_commit_factors: 1-Launch L-Lane (L=2..4) x 32-Layer Twig GDP Commit!
-//       grid=(8, 24, 128), block=256 (blockIdx.z = li * 32 + layer).
+// [109] k_nc_mb_gdp_commit_factors: 1-Launch L-Lane (L=1..8) x 32-Layer Twig GDP Commit!
+//       grid=(8, 24, 256), block=256 (blockIdx.z = li * 32 + layer).
 // ---------------------------------------------------------------------------
 struct NcMbMtpCtlBuf {
-    uint32_t sids[4];          // +0
-    uint32_t pos[4];           // +16
-    float    inv_temp[4];      // +32
-    uint64_t seed[4];          // +48
-    uint32_t anchors[4];       // +80
-    uint64_t h_slot_va[4];     // +96
-    uint32_t samp_cfg[4][8];   // +128
-    uint32_t drafts[4][3];     // +256 (written by GPU in mode=3)
-    uint32_t score_stride;     // +304
-    uint32_t max_seq_len;      // +308
-    uint32_t n_lanes;          // +312 (2, 3, or 4)
-    uint32_t depth;            // +316 (4 for L=2, 2 for L=3..4)
-    uint32_t accepts[4];       // +320 (written by GPU in mode=7)
-    uint32_t ver_toks[8];      // +336..368 (raw verify out_tok[0..L*depth] copied by mode=7)
+    uint32_t sids[8];          // +0
+    uint32_t pos[8];           // +32
+    float    inv_temp[8];      // +64
+    uint64_t seed[8];          // +96
+    uint32_t anchors[8];       // +160
+    uint64_t h_slot_va[8];     // +192
+    uint32_t samp_cfg[8][8];   // +256
+    uint32_t drafts[8][3];     // +512 (written by GPU in mode=3)
+    uint32_t score_stride;     // +608
+    uint32_t max_seq_len;      // +612
+    uint32_t n_lanes;          // +616 (1..8)
+    uint32_t depth;            // +620 (2..4, n_lanes * depth <= 16)
+    uint32_t accepts[8];       // +624 (written by GPU in mode=7)
+    uint32_t ver_toks[16];     // +656..720 (raw verify out_tok[0..L*depth] copied by mode=7)
 };
+static_assert(sizeof(NcMbMtpCtlBuf) == 720, "NcMbMtpCtlBuf size mismatch");
+static_assert(__builtin_offsetof(NcMbMtpCtlBuf, drafts) == 512, "NcMbMtpCtlBuf drafts offset");
+static_assert(__builtin_offsetof(NcMbMtpCtlBuf, score_stride) == 608, "NcMbMtpCtlBuf score_stride offset");
+static_assert(__builtin_offsetof(NcMbMtpCtlBuf, accepts) == 624, "NcMbMtpCtlBuf accepts offset");
+static_assert(__builtin_offsetof(NcMbMtpCtlBuf, ver_toks) == 656, "NcMbMtpCtlBuf ver_toks offset");
 
 extern "C" __global__ void __launch_bounds__(256, 4) k_nc_mb_gdp_commit_factors(
     uint8_t* __restrict__ state_base,
@@ -12656,7 +12666,9 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_mb_mtp_ctrl(
       const uint32_t L = ctl->n_lanes;
       const uint32_t D = ctl->depth;
       if ((mode & 1u) == 0u) {
-        // mode 8: Batched L-lane (L=2..4) MTP draft prep for `step_d` (ZERO save/restore copies!)
+        // mode 8: Batched L-lane (L=1..8) MTP draft prep for `step_d` (ZERO save/restore copies!)
+        // Stages initial hidden states directly into `mtp_h_cur[0..L]` (12 MiB) so L=5..8 never
+        // overflows the 64 KiB `mtp_h_last` buffer!
         for (uint32_t li = 0u; li < L; ++li) {
             const uint32_t tok_raw = (step_d == 0u) ? ctl->anchors[li] : ctl->drafts[li][step_d - 1u];
             const uint32_t tok = (tok_raw < vocab_size) ? tok_raw : (vocab_size - 1u);
@@ -12670,7 +12682,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_mb_mtp_ctrl(
             }
             if (step_d == 0u) {
                 const uint4* h_src = reinterpret_cast<const uint4*>(ctl->h_slot_va[li]);
-                uint4* h_dst = reinterpret_cast<uint4*>(mtp_h_last + (size_t)li * (NC_WIDTH * 4u));
+                uint4* h_dst = reinterpret_cast<uint4*>(mtp_h_cur + (size_t)li * (NC_WIDTH * 4u));
                 for (uint32_t i = tid; i < H_U4; i += 256u) {
                     h_dst[i] = h_src[i];
                 }
@@ -12680,7 +12692,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_mb_mtp_ctrl(
             *reinterpret_cast<uint32_t*>(scalars_base + 4u) = L;                  // SCALAR_BATCH
             *reinterpret_cast<uint32_t*>(scalars_base + 88u) = L;                 // SCALAR_SAMPLE_CNT
             *reinterpret_cast<uint32_t*>(scalars_base + 92u) = ctl->max_seq_len;  // SCALAR_SCORE_STRIDE
-            *reinterpret_cast<uint32_t*>(scalars_base + 104u) = (step_d == 0u) ? 5u : 4u; // SCALAR_MTP_MODE
+            *reinterpret_cast<uint32_t*>(scalars_base + 104u) = 4u;               // SCALAR_MTP_MODE (batched h_cur)
             uint32_t* s_ids = reinterpret_cast<uint32_t*>(scalars_base + 108u);
             uint32_t* s_pos = reinterpret_cast<uint32_t*>(scalars_base + 172u);
             for (uint32_t li = 0u; li < L; ++li) {
@@ -12785,7 +12797,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_mb_mtp_ctrl(
           }
         } else {
           // mode 3: Save L drafted tokens; on final step (step_d + 2 == D), stage final L embeddings + write mb_ver_scalars!
-          __shared__ uint32_t s_tok[4];
+          __shared__ uint32_t s_tok[8];
           if (tid == 0u) {
               const uint32_t* out_tok = reinterpret_cast<const uint32_t*>(scalars_base + 24u);
               for (uint32_t li = 0u; li < L; ++li) {
@@ -12808,12 +12820,14 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_mb_mtp_ctrl(
                   *reinterpret_cast<uint32_t*>(scalars_base + 4u) = total_b;            // SCALAR_BATCH
                   *reinterpret_cast<uint32_t*>(scalars_base + 88u) = total_b;           // SCALAR_SAMPLE_CNT
                   *reinterpret_cast<uint32_t*>(scalars_base + 92u) = ctl->score_stride; // SCALAR_SCORE_STRIDE
+                  uint32_t anc_mask = 0u;
                   uint32_t* s_ids = reinterpret_cast<uint32_t*>(scalars_base + 108u);
                   uint32_t* s_pos = reinterpret_cast<uint32_t*>(scalars_base + 172u);
                   float* s_inv = reinterpret_cast<float*>(scalars_base + 236u);
                   uint64_t* s_seed = reinterpret_cast<uint64_t*>(scalars_base + 304u);
                   uint32_t* s_cfg = reinterpret_cast<uint32_t*>(scalars_base + 1280u);
                   for (uint32_t li = 0u; li < L; ++li) {
+                      anc_mask |= (1u << (li * D));
                       for (uint32_t r = 0u; r < D; ++r) {
                           const uint32_t row = li * D + r;
                           s_ids[row] = ctl->sids[li];
@@ -12823,6 +12837,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_mb_mtp_ctrl(
                           for (uint32_t k = 0u; k < 8u; ++k) s_cfg[row * 8u + k] = ctl->samp_cfg[li][k];
                       }
                   }
+                  *reinterpret_cast<uint32_t*>(scalars_base + 1180u) = anc_mask;        // SCALAR_MB_ANCHOR_MASK
               }
           }
         }
@@ -12831,10 +12846,10 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_mb_mtp_ctrl(
       const uint32_t L = ctl->n_lanes;
       const uint32_t D = ctl->depth;
       if ((mode & 2u) == 0u) {
-        // mode 4 (generalized for lane_idx in 0..L-1):
+        // mode 4 (generalized for lane_idx in 0..L-1, L <= 8):
         // Save previous lane's h_slot_va (if lane_idx > 0), copy lane_idx's h_slot_va -> mtp_h_last,
         // stage H_RAW_BUF & EMBED_BF16 rows [li*D .. li*D+acc_li] -> [0..acc_li], and arm mtp_sync_small!
-        const uint32_t li = lane_idx & 3u;
+        const uint32_t li = lane_idx & 7u;
         const uint32_t acc = ctl->accepts[li];
         if (li > 0u) {
             const uint32_t prev_acc = ctl->accepts[li - 1u];
