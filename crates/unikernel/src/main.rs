@@ -1979,9 +1979,14 @@ fn ipc_poll_loop(
                                 }
                             }
                             inference::ipc::STEP_MODE_SET_COPRUNE => {
-                                match eng.set_coprune_cfg(bar0, bar1.as_ref(), arg0) {
+                                let probs: Option<[u8; 32]> = if p.len() >= 40 {
+                                    Some(p[8..40].try_into().unwrap())
+                                } else {
+                                    None
+                                };
+                                match eng.set_coprune_cfg(bar0, bar1.as_ref(), arg0, probs.as_ref()) {
                                     Ok(()) => {
-                                        kprintln!("[nc]   set_coprune_cfg=0x{:06x}", arg0);
+                                        kprintln!("[nc]   set_coprune_cfg=0x{:08x}", arg0);
                                         push_reply(
                                             shm,
                                             Message::new(MsgType::ModelAck, msg.seq, &arg0.to_le_bytes()),

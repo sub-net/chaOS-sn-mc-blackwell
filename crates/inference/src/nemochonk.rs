@@ -626,6 +626,38 @@ impl NcKernelId {
 
 pub type NcKernelBundle<'a> = crate::bundle::KernelBundle<'a, NUM_KERNELS>;
 
+/// Bit 24 flag in `SCALAR_COPRUNE_CFG` selecting AcceptMoE (`arxiv:2608.02989`) self-sizing
+/// commitment-weighted eligible expert selection with L2 energy-preserving weight rescaling.
+pub const COPRUNE_ACCEPTMOE_FLAG: u32 = 0x0100_0000;
+
+/// Encode AcceptMoE configuration into `SCALAR_COPRUNE_CFG`:
+/// - `beta_pct`: `round(beta * 100)` clamped to `0..=200` (default `50` -> `beta = 0.50`)
+/// - `p_step_pct`: geometric per-step commitment decay `round(p * 100)` in `20..=99` (default `72`)
+/// - `use_anc`: protect root/anchor token top-10 experts exactly (`true` by default)
+/// - `k_floor`: optional per-token minimum surviving expert floor `0..=9` (default `0`, pure AcceptMoE)
+#[inline]
+pub const fn encode_acceptmoe_cfg(
+    beta_pct: u32,
+    p_step_pct: u32,
+    use_anc: bool,
+    k_floor: u32,
+) -> u32 {
+    let b = if beta_pct > 200 { 200 } else { beta_pct };
+    let p = if p_step_pct < 20 {
+        20
+    } else if p_step_pct > 99 {
+        99
+    } else {
+        p_step_pct
+    };
+    let a = if use_anc { 1u32 } else { 0u32 };
+    let kf = if k_floor > 9 { 9 } else { k_floor };
+    COPRUNE_ACCEPTMOE_FLAG | b | (p << 8) | (a << 16) | (kf << 17)
+}
+
+/// Default AcceptMoE config (`beta=0.50, p_step=0.72, anchor=1, k_floor=0` -> `0x0101_4832`).
+pub const COPRUNE_ACCEPTMOE_DEFAULT: u32 = encode_acceptmoe_cfg(50, 72, true, 0);
+
 #[inline]
 pub fn parse_kernel_bundle(raw: &[u8]) -> Option<NcKernelBundle<'_>> {
     crate::bundle::KernelBundle::parse(raw, &KERNEL_MAGIC, KERNEL_VERSION)
@@ -682,9 +714,10 @@ pub mod scratch {
     pub const SCALAR_TREE_ANC_MASK: u64 = SCALARS + 1104; // u32[8]  (1104..1136: ancestor bitmask within 0..7)
     pub const SCALAR_WIN_PATH: u64 = SCALARS + 1136;      // u32[8]  (1136..1168: winning path node indices from CheckAccept)
     pub const SCALAR_MTP_POS_PLUS1: u64 = SCALARS + 1168; // u32     (1168..1172: mtp_pos + 1 for Zero Entropy Spec ZE)
-    pub const SCALAR_COPRUNE_CFG: u64 = SCALARS + 1172;   // u32     (1172..1176: LuckySpec CoPrune cfg: k_min | resid<<8 | anc<<16; 0=exact)
+    pub const SCALAR_COPRUNE_CFG: u64 = SCALARS + 1172;   // u32     (1172..1176: LuckySpec CoPrune or AcceptMoE cfg; 0=exact)
     pub const SCALAR_DRAFT_Q2_TILES: u64 = SCALARS + 1176;// u32     (1176..1180: FR-Spec Q2 draft tile cap <= 8192; 8192=full 262K)
-    pub const SCALAR_MB_ANCHOR_MASK: u64 = SCALARS + 1180;// u32     (1180..1184: dynamic multi-batch anchor bitmask for CoPrune a1)
+    pub const SCALAR_MB_ANCHOR_MASK: u64 = SCALARS + 1180;// u32     (1180..1184: dynamic multi-batch anchor bitmask for CoPrune/AcceptMoE)
+    pub const SCALAR_ACCEPT_PROB: u64 = SCALARS + 1184;   // f32[8]  (1184..1216: optional AcceptMoE per-depth commitment probs p_d; 0=geometric prior)
     // Per-lane Ring-0 sampling & penalty config (16 x 32 B = 512 B: [top_p, min_p, top_k, pres_pen, freq_pen, pad, pen_ptr_lo, pen_ptr_hi])
     pub const SCALAR_SAMP_CFG: u64 = SCALARS + 1280;      // u32[16*8] (1280..1792 < 0x1000)
     pub const SCALAR_PEN_MODE: u64 = SCALARS + 1792;      // u32 (0=clear slot, 1=increment tokens)
@@ -2091,5 +2124,9 @@ mod tests {
         assert!(scratch::X_MXFP8_DATA + 1024 * 3072 <= scratch::SKIP_MXFP4_DATA);
         assert!(scratch::SKIP_MXFP4_DATA + 1024 * 1536 <= scratch::SKIP_MXFP4_SCALES);
         assert!(scratch::SKIP_MXFP4_SCALES + 1024 * 192 <= scratch::X_MXFP8_SCALES);
+        assert_eq!(scratch::SCALAR_MB_ANCHOR_MASK, scratch::SCALAR_COPRUNE_CFG + 8);
+        assert_eq!(scratch::SCALAR_ACCEPT_PROB, scratch::SCALAR_COPRUNE_CFG + 12);
+        assert!(scratch::SCALAR_ACCEPT_PROB + 32 <= scratch::SCALAR_SAMP_CFG);
+        assert_eq!(COPRUNE_ACCEPTMOE_DEFAULT, 0x0101_4832);
     }
 }

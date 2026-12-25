@@ -6680,6 +6680,7 @@ impl NemoChonkEngine {
                 let cfg_k6r2a1: u32 = 6 | (2 << 8) | (1 << 16);
                 let cfg_k5r0a1: u32 = 5 | (1 << 16);
                 let cfg_k5r0: u32 = 5;
+                let cfg_accept: u32 = inference::nemochonk::COPRUNE_ACCEPTMOE_DEFAULT;
                 self.write_ver_scalars(bar0, bar1, 0, 4)?;
                 self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_COPRUNE_CFG, &cfg_k6r2a1.to_le_bytes())?;
                 let v4_62a = self.rt.submit_slices_and_wait(bar0, bar1, &[self.verify4_body, self.lm_head_sample_ver4], 2_000_000_000)? / 1000;
@@ -6687,6 +6688,8 @@ impl NemoChonkEngine {
                 let v4_50a = self.rt.submit_slices_and_wait(bar0, bar1, &[self.verify4_body, self.lm_head_sample_ver4], 2_000_000_000)? / 1000;
                 self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_COPRUNE_CFG, &cfg_k5r0.to_le_bytes())?;
                 let v4_50 = self.rt.submit_slices_and_wait(bar0, bar1, &[self.verify4_body, self.lm_head_sample_ver4], 2_000_000_000)? / 1000;
+                self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_COPRUNE_CFG, &cfg_accept.to_le_bytes())?;
+                let v4_acc = self.rt.submit_slices_and_wait(bar0, bar1, &[self.verify4_body, self.lm_head_sample_ver4], 2_000_000_000)? / 1000;
                 self.write_ver_scalars(bar0, bar1, 0, 8)?;
                 self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_COPRUNE_CFG, &cfg_k6r2a1.to_le_bytes())?;
                 let v8_62a = self.rt.submit_slices_and_wait(bar0, bar1, &[self.verify8_body, head_ver8], 2_000_000_000)? / 1000;
@@ -6694,35 +6697,47 @@ impl NemoChonkEngine {
                 let v8_50a = self.rt.submit_slices_and_wait(bar0, bar1, &[self.verify8_body, head_ver8], 2_000_000_000)? / 1000;
                 self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_COPRUNE_CFG, &cfg_k5r0.to_le_bytes())?;
                 let v8_50 = self.rt.submit_slices_and_wait(bar0, bar1, &[self.verify8_body, head_ver8], 2_000_000_000)? / 1000;
+                self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_COPRUNE_CFG, &cfg_accept.to_le_bytes())?;
+                let v8_acc = self.rt.submit_slices_and_wait(bar0, bar1, &[self.verify8_body, head_ver8], 2_000_000_000)? / 1000;
                 self.write_mb_ver_scalars(bar0, bar1, &[0, 1], 4)?;
                 self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_COPRUNE_CFG, &cfg_k5r0a1.to_le_bytes())?;
                 let mb_50a = self.rt.submit_slices_and_wait(bar0, bar1, &[self.mb_verify_body, head_ver8], 2_000_000_000)? / 1000;
                 self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_COPRUNE_CFG, &cfg_k5r0.to_le_bytes())?;
                 let mb_50 = self.rt.submit_slices_and_wait(bar0, bar1, &[self.mb_verify_body, head_ver8], 2_000_000_000)? / 1000;
-                let (mb12_ex, mb12_50) = if self.num_active_slots >= 4 {
+                self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_COPRUNE_CFG, &cfg_accept.to_le_bytes())?;
+                let mb_acc = self.rt.submit_slices_and_wait(bar0, bar1, &[self.mb_verify_body, head_ver8], 2_000_000_000)? / 1000;
+                let (mb12_ex, mb12_50, mb12_acc) = if self.num_active_slots >= 4 {
                     self.write_mb_ver_scalars(bar0, bar1, &[0, 1, 2, 3], 3)?;
                     self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_COPRUNE_CFG, &0u32.to_le_bytes())?;
                     let ex = self.rt.submit_slices_and_wait(bar0, bar1, &[self.mb_verify16_body, self.lm_head_sample_ver], 2_000_000_000)? / 1000;
                     self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_COPRUNE_CFG, &cfg_k5r0.to_le_bytes())?;
                     let c50 = self.rt.submit_slices_and_wait(bar0, bar1, &[self.mb_verify16_body, self.lm_head_sample_ver], 2_000_000_000)? / 1000;
-                    (ex, c50)
+                    self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_COPRUNE_CFG, &cfg_accept.to_le_bytes())?;
+                    let acc = self.rt.submit_slices_and_wait(bar0, bar1, &[self.mb_verify16_body, self.lm_head_sample_ver], 2_000_000_000)? / 1000;
+                    (ex, c50, acc)
                 } else {
-                    (0, 0)
+                    (0, 0, 0)
                 };
-                let (mb16_ex, mb16_50) = if self.num_active_slots >= 8 {
+                let (mb16_ex, mb16_50, mb16_acc) = if self.num_active_slots >= 8 {
                     self.write_mb_ver_scalars(bar0, bar1, &[0, 1, 2, 3, 4, 5, 6, 7], 2)?;
                     self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_COPRUNE_CFG, &0u32.to_le_bytes())?;
                     let ex = self.rt.submit_slices_and_wait(bar0, bar1, &[self.mb_verify16_body, self.lm_head_sample_ver], 2_000_000_000)? / 1000;
                     self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_COPRUNE_CFG, &cfg_k5r0.to_le_bytes())?;
                     let c50 = self.rt.submit_slices_and_wait(bar0, bar1, &[self.mb_verify16_body, self.lm_head_sample_ver], 2_000_000_000)? / 1000;
-                    (ex, c50)
+                    self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_COPRUNE_CFG, &cfg_accept.to_le_bytes())?;
+                    let acc = self.rt.submit_slices_and_wait(bar0, bar1, &[self.mb_verify16_body, self.lm_head_sample_ver], 2_000_000_000)? / 1000;
+                    (ex, c50, acc)
                 } else {
-                    (0, 0)
+                    (0, 0, 0)
                 };
                 self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_COPRUNE_CFG, &0u32.to_le_bytes())?;
                 kprintln!(
-                    "[nc]   coprune-profile: ver4[exact={}us k6r2a1={}us k5r0a1={}us k5r0={}us] | ver8[k6r2a1={}us k5r0a1={}us k5r0={}us] | mbver8[k5r0a1={}us k5r0={}us] | mbver12[exact={}us k5r0={}us] | mbver16[exact={}us k5r0={}us] [live default=0 exact]",
-                    ver4_ns / 1000, v4_62a, v4_50a, v4_50, v8_62a, v8_50a, v8_50, mb_50a, mb_50, mb12_ex, mb12_50, mb16_ex, mb16_50
+                    "[nc]   coprune-profile: ver4[exact={}us k6r2a1={}us k5r0a1={}us k5r0={}us accept={}us] | ver8[k6r2a1={}us k5r0a1={}us k5r0={}us accept={}us] | mbver8[k5r0a1={}us k5r0={}us accept={}us] | mbver12[exact={}us k5r0={}us accept={}us] | mbver16[exact={}us k5r0={}us accept={}us] [live default=0 exact]",
+                    ver4_ns / 1000, v4_62a, v4_50a, v4_50, v4_acc,
+                    v8_62a, v8_50a, v8_50, v8_acc,
+                    mb_50a, mb_50, mb_acc,
+                    mb12_ex, mb12_50, mb12_acc,
+                    mb16_ex, mb16_50, mb16_acc
                 );
                 // Boot-time lossless FR-Spec Q2 draft LM-head profile (262K / 128K / 96K / 64K), then restore 262K!
                 if self.embed_va != 0 && self.embed_uploaded {
@@ -7803,15 +7818,24 @@ impl NemoChonkEngine {
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
         cfg: u32,
+        accept_probs: Option<&[u8; 32]>,
     ) -> Result<(), ExecError> {
         if !self.graph_ready {
             return Err(ExecError::MissingStaticInfo);
         }
-        self.rt.upload_vram_dma(
+        let zeros = [0u8; 32];
+        let p_bytes: &[u8] = match accept_probs {
+            Some(p) => p,
+            None => &zeros,
+        };
+        let cfg_bytes = cfg.to_le_bytes();
+        self.rt.upload_vram_dma_batch(
             bar0,
             bar1,
-            self.scratch_va + scratch::SCALAR_COPRUNE_CFG,
-            &cfg.to_le_bytes(),
+            &[
+                (self.scratch_va + scratch::SCALAR_COPRUNE_CFG, &cfg_bytes),
+                (self.scratch_va + scratch::SCALAR_ACCEPT_PROB, p_bytes),
+            ],
         )
     }
 
