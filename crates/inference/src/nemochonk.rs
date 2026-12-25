@@ -53,7 +53,7 @@ pub mod rco_qtype {
 }
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
-pub const KERNEL_VERSION: u32 = 38;
+pub const KERNEL_VERSION: u32 = 39;
 pub const NUM_KERNELS: usize = 123;
 
 pub const HIDDEN_SIZE: usize = 3072;

@@ -2992,7 +2992,7 @@ impl NemoChonkEngine {
                         self.push_k(
                             dn_k,
                             [24, 10, 1],
-                            [64, 1, 1],
+                            [128, 1, 1],
                             &PNcMoeRcoDown {
                                 partial_out: s + scratch::MOE_PARTIAL,
                                 mid_bf16: s + scratch::MOE_MID_BF16,
@@ -3243,7 +3243,7 @@ impl NemoChonkEngine {
                         self.push_k(
                             dn_k,
                             [24, max_tiles, 1],
-                            [64, 1, 1],
+                            [128, 1, 1],
                             &PNcMoeRcoDown {
                                 partial_out: s + scratch::MOE_PARTIAL,
                                 mid_bf16: s + scratch::MOE_MID_BF16,
@@ -5496,7 +5496,7 @@ impl NemoChonkEngine {
                     x_stride: MOE_ROUTER_DOWN_DIM as u32, x_col_off: NUM_EXPERTS as u32,
                     qtype: b_gm.w1_rco_qtype() as u32, _pad: 0,
                 }, true)?;
-                self.push_k(dn_k, [24, max_t4, 1], [64, 1, 1], &PNcMoeRcoDown {
+                self.push_k(dn_k, [24, max_t4, 1], [128, 1, 1], &PNcMoeRcoDown {
                     partial_out: s + scratch::MOE_PARTIAL, mid_bf16: s + scratch::MOE_MID_BF16,
                     experts_base: w + b_gm.experts_off, tables_fp16: w + hdr.rco_tables_off(),
                     csr_dst: s + scratch::CSR_DST, tile_meta: s + scratch::CSR_TILE_META,
