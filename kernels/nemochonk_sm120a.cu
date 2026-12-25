@@ -152,6 +152,37 @@ __device__ __forceinline__ uint4 nc_ld_v4_evict128(const void* p, uint64_t pol) 
     return r;
 }
 
+__device__ __forceinline__ uint2 nc_ld_v2_evict(const void* p, uint64_t pol) {
+    uint2 r;
+    asm volatile(
+        "ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v2.u32 {%0,%1}, [%2], %3;"
+        : "=r"(r.x), "=r"(r.y)
+        : "l"(p), "l"(pol));
+    return r;
+}
+
+__device__ __forceinline__ void nc_mxcode_cfg_info(
+    uint32_t cfg,
+    uint32_t& qb_rows,
+    uint32_t& qb_shift,
+    uint32_t& qb_stride,
+    uint32_t& is_post
+) {
+    is_post = (cfg >= 4u) ? 1u : 0u;
+    const uint32_t sub = cfg - (is_post ? 4u : 1u); // 0->128, 1->64, 2->32
+    qb_shift = 7u - sub;
+    qb_rows = 1u << qb_shift;
+    qb_stride = 512u + (qb_rows << 5) + (is_post ? 16u : (qb_rows << 2));
+}
+
+__device__ __forceinline__ uint32_t nc_mxcode_pack2(
+    const uint32_t* __restrict__ cb,
+    uint32_t b_lo,
+    uint32_t b_hi
+) {
+    return __byte_perm(cb[b_lo], cb[b_hi], 0x5410u);
+}
+
 __device__ __forceinline__ uint32_t nc_ld_u32_evict(const void* p, uint64_t pol) {
     uint32_t r;
     asm volatile(
@@ -16191,6 +16222,925 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_gdp_tree_wy_ctrl(
             const uint4* es = reinterpret_cast<const uint4*>(embed_table + (size_t)s_tok[k] * (NC_WIDTH * 2u));
             uint4* ed = reinterpret_cast<uint4*>(embed_bf16 + (size_t)k * (NC_WIDTH * 2u));
             for (uint32_t i = tid; i < EMB_U4; i += 256u) ed[i] = es[i];
+        }
+    }
+}
+
+// ===========================================================================
+// MXCode (arXiv:2611.00403) VQ-Compressed OCP MXFP4 MoE Kernels (`sm_120a`)
+// Zero global materialization, zero FP conversions: SMEM u32-padded codebook LUT
+// -> PRMT directly into `mma.sync.aligned.kind::mxf4.block_scale.scale_vec::2X.m16n8k64`!
+// Supports PreScale {128,64,32}x128 (2.50/2.75/3.25 bpw) + PostScale {128,64}x128 (2.25/2.50 bpw).
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// [128] k_nc_moe_mxcode_up_tc_m8: Low-Batch (B=1 via tile_meta==0 OR sub<=8) MXCode MoE Up TC!
+//       grid=(64, max_tiles), block=128 (4 warps x 16 rows = 64 rows/CTA), BK=128 (6 steps for K=768).
+//       5,248 B smem -> 6 CTAs/SM, 0 sm_a writes, 0 weight ldmatrix, 2x coalesced uint2 index loads!
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(128, 6) k_nc_moe_mxcode_up_tc_m8(
+    uint8_t* __restrict__ out_data,
+    uint8_t* __restrict__ out_scales,
+    const uint8_t* __restrict__ x_data,
+    const uint8_t* __restrict__ x_scales,
+    const uint8_t* __restrict__ experts_base,
+    const uint32_t* __restrict__ csr_tok,
+    const uint32_t* __restrict__ csr_dst,
+    const uint32_t* __restrict__ tile_meta,
+    const uint32_t* __restrict__ tile_off,
+    const uint32_t* __restrict__ num_tiles,
+    uint64_t expert_stride,
+    uint32_t cfg,
+    uint32_t _pad
+) {
+    nc_pdl_wait();
+    (void)_pad;
+    const uint64_t evict_pol = nc_l2_evict_first_policy();
+    const uint32_t ti = blockIdx.y;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t group = lane >> 2;
+    const uint32_t t4 = lane & 3u;
+
+    __shared__ union {
+        struct {
+            uint32_t cb[2][2][256]; // 4,096 B (double-buffered u32-padded LUTs: 0 half-bank conflict!)
+            uint8_t b[2][8][64];    // 1,024 B (double-buffered cp.async activations, BK=128)
+            uint32_t sb[2][8];      //    64 B
+        } mma;
+        float epi[8][68];           // 2,176 B
+    } smem;
+    __shared__ uint32_t s_tok[8];
+    __shared__ uint32_t s_dst[8];
+
+    uint32_t eid, sub;
+    if (tile_meta == nullptr) {
+        if (ti >= (uint32_t)NC_TOPK) return;
+        eid = csr_tok[ti];
+        if (eid >= (uint32_t)NC_EXPERTS) return;
+        sub = 1u;
+        if (tid == 0u) {
+            s_tok[0] = 0u;
+            s_dst[0] = ti;
+        }
+    } else {
+        if (ti >= *num_tiles) return;
+        const uint32_t meta = tile_meta[ti];
+        eid = meta >> 16;
+        sub = meta & 0xFFFFu;
+        const uint32_t start = tile_off[ti];
+        if (tid < 8u) {
+            s_tok[tid] = (tid < sub) ? csr_tok[start + tid] : 0u;
+            s_dst[tid] = (tid < sub) ? csr_dst[start + tid] : 0u;
+        }
+    }
+    __syncthreads();
+
+    uint32_t qb_rows, qb_shift, qb_stride, is_post;
+    nc_mxcode_cfg_info(cfg, qb_rows, qb_shift, qb_stride, is_post);
+    const uint32_t qb_mask = qb_rows - 1u;
+    constexpr uint32_t QK = (uint32_t)(NC_LATENT / 128); // 6
+    const uint32_t n0 = blockIdx.x * 64u;
+
+    const uint8_t* w1_base = experts_base + (uint64_t)eid * expert_stride;
+    const uint32_t qbn0 = n0 >> qb_shift;
+    const uint32_t qbn1 = (n0 + 32u) >> qb_shift;
+    const uint8_t* qb0_base = w1_base + (size_t)(qbn0 * QK) * (size_t)qb_stride;
+    const uint8_t* qb1_base = w1_base + (size_t)(qbn1 * QK) * (size_t)qb_stride;
+
+    const uint32_t r0 = n0 + warp * 16u + group;
+    const uint32_t my_qbn = r0 >> qb_shift;
+    const uint32_t my_r0_loc = r0 & qb_mask;
+    const uint32_t my_r1_loc = my_r0_loc + 8u;
+    const uint32_t my_ar_loc = my_r0_loc + ((t4 & 1u) << 3);
+    const uint32_t cb_slot = (qb_rows == 32u) ? (warp >> 1) : 0u;
+    const uint8_t* my_qb_base = w1_base + (size_t)(my_qbn * QK) * (size_t)qb_stride;
+    const uint32_t idx_r0_off = 512u + (my_r0_loc << 5) + (t4 << 3);
+    const uint32_t idx_r1_off = 512u + (my_r1_loc << 5) + (t4 << 3);
+    const uint32_t sc_off = 512u + (qb_rows << 5) + (is_post ? 0u : (my_ar_loc << 2));
+
+    const uint32_t b_row = lane & 7u;
+    const uint32_t b_c16_hi = (lane & 8u) ? 1u : 0u;
+    const uint32_t b_sw = (b_row >> 1) & 3u;
+
+    auto issue_b = [&](uint32_t stg, uint32_t it) {
+        if (tid < 32u) {
+            const uint32_t r = tid >> 2;
+            const uint32_t c16 = tid & 3u;
+            const bool pred = (r < sub);
+            const uint8_t* gptr = x_data + (size_t)(pred ? s_tok[r] : 0u) * (NC_LATENT / 2) + (it << 6) + (c16 << 4);
+            nc_cp_async_ca_16(nc_smem_u32addr(&smem.mma.b[stg][r][(c16 ^ ((r >> 1) & 3u)) << 4]), gptr, pred);
+        }
+        nc_cp_async_commit();
+    };
+    auto load_sfa = [&](const uint8_t* my_qb) -> uint32_t {
+        if (t4 >= 2u) return 0x7F7F7F7Fu;
+        if (is_post) {
+            return (uint32_t)__ldg(my_qb + sc_off) * 0x01010101u;
+        }
+        return nc_ld_u32_evict(my_qb + sc_off, evict_pol);
+    };
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    uint2 idx0, idx1;
+    uint32_t sfa;
+
+    // Prologue (it = 0)
+    {
+        issue_b(0u, 0u);
+        const uint32_t cb_w0 = nc_ld_u32_evict(reinterpret_cast<const uint32_t*>(qb0_base) + tid, evict_pol);
+        uint32_t cb_w1 = 0u;
+        if (qb_rows == 32u) {
+            cb_w1 = nc_ld_u32_evict(reinterpret_cast<const uint32_t*>(qb1_base) + tid, evict_pol);
+        }
+        idx0 = nc_ld_v2_evict(my_qb_base + idx_r0_off, evict_pol);
+        idx1 = nc_ld_v2_evict(my_qb_base + idx_r1_off, evict_pol);
+        sfa = load_sfa(my_qb_base);
+        uint32_t sb = 0x7F7F7F7Fu;
+        if (tid < 8u && tid < sub) {
+            sb = nc_ld_u32_coh(x_scales + (size_t)s_tok[tid] * (NC_LATENT / 32));
+        }
+        smem.mma.cb[0][0][tid * 2u] = cb_w0 & 0xFFFFu;
+        smem.mma.cb[0][0][tid * 2u + 1u] = cb_w0 >> 16;
+        if (qb_rows == 32u) {
+            smem.mma.cb[0][1][tid * 2u] = cb_w1 & 0xFFFFu;
+            smem.mma.cb[0][1][tid * 2u + 1u] = cb_w1 >> 16;
+        }
+        if (tid < 8u) smem.mma.sb[0][tid] = sb;
+        nc_cp_async_wait_group<0>();
+        __syncthreads();
+    }
+
+    // K = 768 -> 6 iterations of BK = 128
+#pragma unroll 1
+    for (uint32_t it = 0u; it < QK; ++it) {
+        const uint32_t cur = it & 1u;
+        const uint32_t nxt = cur ^ 1u;
+        const bool has_next = (it + 1u) < QK;
+
+        uint32_t cb_w0 = 0u, cb_w1 = 0u, sfa_nxt = 0x7F7F7F7Fu, sb_nxt = 0x7F7F7F7Fu;
+        uint2 idx0_nxt = make_uint2(0u, 0u), idx1_nxt = make_uint2(0u, 0u);
+        if (has_next) {
+            const uint32_t it_n = it + 1u;
+            const size_t qb_off = (size_t)it_n * (size_t)qb_stride;
+            issue_b(nxt, it_n);
+            cb_w0 = nc_ld_u32_evict(reinterpret_cast<const uint32_t*>(qb0_base + qb_off) + tid, evict_pol);
+            if (qb_rows == 32u) {
+                cb_w1 = nc_ld_u32_evict(reinterpret_cast<const uint32_t*>(qb1_base + qb_off) + tid, evict_pol);
+            }
+            const uint8_t* my_qb_n = my_qb_base + qb_off;
+            idx0_nxt = nc_ld_v2_evict(my_qb_n + idx_r0_off, evict_pol);
+            idx1_nxt = nc_ld_v2_evict(my_qb_n + idx_r1_off, evict_pol);
+            sfa_nxt = load_sfa(my_qb_n);
+            if (tid < 8u && tid < sub) {
+                sb_nxt = nc_ld_u32_coh(x_scales + (size_t)s_tok[tid] * (NC_LATENT / 32) + (it_n << 2));
+            }
+        }
+
+        const uint32_t* cb_cur = smem.mma.cb[cur][cb_slot];
+        const uint32_t sfb = (t4 == 0u) ? smem.mma.sb[cur][group] : 0x7F7F7F7Fu;
+        {
+            const uint32_t a0 = nc_mxcode_pack2(cb_cur, idx0.x & 0xFFu, (idx0.x >> 8) & 0xFFu);
+            const uint32_t a2 = nc_mxcode_pack2(cb_cur, (idx0.x >> 16) & 0xFFu, idx0.x >> 24);
+            const uint32_t a1 = nc_mxcode_pack2(cb_cur, idx1.x & 0xFFu, (idx1.x >> 8) & 0xFFu);
+            const uint32_t a3 = nc_mxcode_pack2(cb_cur, (idx1.x >> 16) & 0xFFu, idx1.x >> 24);
+            uint32_t b0, b1;
+            nc_ldmatrix_x2(b0, b1, nc_smem_u32addr(&smem.mma.b[cur][b_row][((0u + b_c16_hi) ^ b_sw) << 4]));
+            nc_mma_m16n8k64_mxf4<0>(acc0, acc1, acc2, acc3, a0, a1, a2, a3, b0, b1, sfa, sfb);
+        }
+        {
+            const uint32_t a0 = nc_mxcode_pack2(cb_cur, idx0.y & 0xFFu, (idx0.y >> 8) & 0xFFu);
+            const uint32_t a2 = nc_mxcode_pack2(cb_cur, (idx0.y >> 16) & 0xFFu, idx0.y >> 24);
+            const uint32_t a1 = nc_mxcode_pack2(cb_cur, idx1.y & 0xFFu, (idx1.y >> 8) & 0xFFu);
+            const uint32_t a3 = nc_mxcode_pack2(cb_cur, (idx1.y >> 16) & 0xFFu, idx1.y >> 24);
+            uint32_t b0, b1;
+            nc_ldmatrix_x2(b0, b1, nc_smem_u32addr(&smem.mma.b[cur][b_row][((2u + b_c16_hi) ^ b_sw) << 4]));
+            nc_mma_m16n8k64_mxf4<2>(acc0, acc1, acc2, acc3, a0, a1, a2, a3, b0, b1, sfa, sfb);
+        }
+
+        if (has_next) {
+            smem.mma.cb[nxt][0][tid * 2u] = cb_w0 & 0xFFFFu;
+            smem.mma.cb[nxt][0][tid * 2u + 1u] = cb_w0 >> 16;
+            if (qb_rows == 32u) {
+                smem.mma.cb[nxt][1][tid * 2u] = cb_w1 & 0xFFFFu;
+                smem.mma.cb[nxt][1][tid * 2u + 1u] = cb_w1 >> 16;
+            }
+            if (tid < 8u) smem.mma.sb[nxt][tid] = sb_nxt;
+            idx0 = idx0_nxt;
+            idx1 = idx1_nxt;
+            sfa = sfa_nxt;
+            nc_cp_async_wait_group<0>();
+            __syncthreads();
+        }
+    }
+    __syncthreads();
+
+    const uint32_t c0 = warp * 16u + group;
+    const uint32_t c1 = c0 + 8u;
+    const uint32_t t0 = t4 * 2u;
+    if (t0 < sub) {
+        smem.epi[t0][c0] = nc_clamped_relu2_val(acc0);
+        smem.epi[t0][c1] = nc_clamped_relu2_val(acc2);
+    }
+    if (t0 + 1u < sub) {
+        smem.epi[t0 + 1u][c0] = nc_clamped_relu2_val(acc1);
+        smem.epi[t0 + 1u][c1] = nc_clamped_relu2_val(acc3);
+    }
+    __syncthreads();
+
+    const uint32_t total_blks = sub * 2u;
+    for (uint32_t bi = warp; bi < total_blks; bi += 4u) {
+        const uint32_t tk = bi >> 1;
+        const uint32_t qblk = bi & 1u;
+        const uint32_t dst_slot = s_dst[tk];
+        const float v = smem.epi[tk][qblk * 32u + lane];
+        const float amax = nc_warp_max(fabsf(v));
+        uint8_t ue8m0;
+        float inv_sc;
+        nc_ue8m0_from_amax(amax, 1.0f / 6.0f, ue8m0, inv_sc);
+        const float qv = v * inv_sc;
+        const float q_hi = __shfl_down_sync(0xffffffffu, qv, 1);
+        const uint32_t b0 = (uint32_t)nc_f32x2_to_e2m1x2(qv, q_hi);
+        const uint32_t b1 = __shfl_down_sync(0xffffffffu, b0, 2);
+        const uint32_t b2 = __shfl_down_sync(0xffffffffu, b0, 4);
+        const uint32_t b3 = __shfl_down_sync(0xffffffffu, b0, 6);
+        const uint32_t w0 = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        const uint32_t w1 = __shfl_down_sync(0xffffffffu, w0, 8);
+        const uint32_t w2 = __shfl_down_sync(0xffffffffu, w0, 16);
+        const uint32_t w3 = __shfl_down_sync(0xffffffffu, w0, 24);
+        const uint32_t g_blk = (n0 >> 5) + qblk;
+        if (lane == 0u) {
+            *reinterpret_cast<uint4*>(out_data + (size_t)dst_slot * (NC_INTER / 2) + g_blk * 16u) =
+                make_uint4(w0, w1, w2, w3);
+            out_scales[(size_t)dst_slot * (NC_INTER / 32) + g_blk] = ue8m0;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// [129] k_nc_moe_mxcode_down_tc_m8: Low-Batch (B=1 via tile_meta==0 OR sub<=8) MXCode MoE Down TC!
+//       grid=(24, max_tiles), block=64 (2 warps x 16 rows = 32 rows/CTA), BK=128 (32 steps for K=4096).
+//       3,168 B smem -> 6+ CTAs/SM (1 codebook per CTA for ALL qb_rows in {32,64,128}!).
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(64, 6) k_nc_moe_mxcode_down_tc_m8(
+    float* __restrict__ partial_out,
+    const uint8_t* __restrict__ mid_data,
+    const uint8_t* __restrict__ mid_scales,
+    const uint8_t* __restrict__ experts_base,
+    const uint32_t* __restrict__ csr_dst,
+    const uint32_t* __restrict__ tile_meta,
+    const uint32_t* __restrict__ tile_off,
+    const uint32_t* __restrict__ num_tiles,
+    uint64_t expert_stride,
+    uint64_t w2_off,
+    uint32_t cfg,
+    uint32_t _pad
+) {
+    nc_pdl_wait();
+    (void)_pad;
+    const uint64_t evict_pol = nc_l2_evict_first_policy();
+    const uint32_t ti = blockIdx.y;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t group = lane >> 2;
+    const uint32_t t4 = lane & 3u;
+
+    __shared__ uint32_t sm_cb[2][256];            // 2,048 B (double-buffered u32-padded LUT)
+    __shared__ __align__(16) uint8_t sm_b[2][8][64]; // 1,024 B (double-buffered cp.async)
+    __shared__ uint32_t sm_sb[2][8];              //    64 B
+    __shared__ uint32_t s_dst[8];                 //    32 B (Total: 3,168 B!)
+
+    uint32_t eid, sub;
+    if (tile_meta == nullptr) {
+        if (ti >= (uint32_t)NC_TOPK) return;
+        eid = csr_dst[ti];
+        if (eid >= (uint32_t)NC_EXPERTS) return;
+        sub = 1u;
+        if (tid == 0u) s_dst[0] = ti;
+    } else {
+        if (ti >= *num_tiles) return;
+        const uint32_t meta = tile_meta[ti];
+        eid = meta >> 16;
+        sub = meta & 0xFFFFu;
+        const uint32_t start = tile_off[ti];
+        if (tid < 8u) {
+            s_dst[tid] = (tid < sub) ? csr_dst[start + tid] : 0u;
+        }
+    }
+    __syncthreads();
+
+    uint32_t qb_rows, qb_shift, qb_stride, is_post;
+    nc_mxcode_cfg_info(cfg, qb_rows, qb_shift, qb_stride, is_post);
+    const uint32_t qb_mask = qb_rows - 1u;
+    constexpr uint32_t QK = (uint32_t)(NC_INTER / 128); // 32
+    const uint32_t n0 = blockIdx.x * 32u;
+
+    // BN = 32 <= min(qb_rows) = 32 -> all 32 rows share ONE single QBlock!
+    const uint8_t* w2_base = experts_base + (uint64_t)eid * expert_stride + w2_off;
+    const uint32_t qbn = n0 >> qb_shift;
+    const uint8_t* qb_base = w2_base + (size_t)(qbn * QK) * (size_t)qb_stride;
+
+    const uint32_t r0 = n0 + warp * 16u + group;
+    const uint32_t my_r0_loc = r0 & qb_mask;
+    const uint32_t my_r1_loc = my_r0_loc + 8u;
+    const uint32_t my_ar_loc = my_r0_loc + ((t4 & 1u) << 3);
+    const uint32_t idx_r0_off = 512u + (my_r0_loc << 5) + (t4 << 3);
+    const uint32_t idx_r1_off = 512u + (my_r1_loc << 5) + (t4 << 3);
+    const uint32_t sc_off = 512u + (qb_rows << 5) + (is_post ? 0u : (my_ar_loc << 2));
+
+    const uint32_t b_row = lane & 7u;
+    const uint32_t b_c16_hi = (lane & 8u) ? 1u : 0u;
+    const uint32_t b_sw = (b_row >> 1) & 3u;
+
+    auto issue_b = [&](uint32_t stg, uint32_t it) {
+        if (tid < 32u) {
+            const uint32_t r = tid >> 2;
+            const uint32_t c16 = tid & 3u;
+            const bool pred = (r < sub);
+            const uint8_t* gptr = mid_data + (size_t)(pred ? s_dst[r] : 0u) * (NC_INTER / 2) + (it << 6) + (c16 << 4);
+            nc_cp_async_ca_16(nc_smem_u32addr(&sm_b[stg][r][(c16 ^ ((r >> 1) & 3u)) << 4]), gptr, pred);
+        }
+        nc_cp_async_commit();
+    };
+    auto load_sfa = [&](const uint8_t* qb_p) -> uint32_t {
+        if (t4 >= 2u) return 0x7F7F7F7Fu;
+        if (is_post) {
+            return (uint32_t)__ldg(qb_p + sc_off) * 0x01010101u;
+        }
+        return nc_ld_u32_evict(qb_p + sc_off, evict_pol);
+    };
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    uint2 idx0, idx1;
+    uint32_t sfa;
+
+    // Prologue (it = 0)
+    {
+        issue_b(0u, 0u);
+        const uint2 cb_v = nc_ld_v2_evict(reinterpret_cast<const uint2*>(qb_base) + tid, evict_pol);
+        idx0 = nc_ld_v2_evict(qb_base + idx_r0_off, evict_pol);
+        idx1 = nc_ld_v2_evict(qb_base + idx_r1_off, evict_pol);
+        sfa = load_sfa(qb_base);
+        uint32_t sb = 0x7F7F7F7Fu;
+        if (tid < 8u && tid < sub) {
+            sb = nc_ld_u32_coh(mid_scales + (size_t)s_dst[tid] * (NC_INTER / 32));
+        }
+        sm_cb[0][tid * 4u + 0u] = cb_v.x & 0xFFFFu;
+        sm_cb[0][tid * 4u + 1u] = cb_v.x >> 16;
+        sm_cb[0][tid * 4u + 2u] = cb_v.y & 0xFFFFu;
+        sm_cb[0][tid * 4u + 3u] = cb_v.y >> 16;
+        if (tid < 8u) sm_sb[0][tid] = sb;
+        nc_cp_async_wait_group<0>();
+        __syncthreads();
+    }
+
+    // K = 4096 -> 32 iterations of BK = 128
+#pragma unroll 1
+    for (uint32_t it = 0u; it < QK; ++it) {
+        const uint32_t cur = it & 1u;
+        const uint32_t nxt = cur ^ 1u;
+        const bool has_next = (it + 1u) < QK;
+
+        uint2 cb_v = make_uint2(0u, 0u);
+        uint2 idx0_nxt = make_uint2(0u, 0u), idx1_nxt = make_uint2(0u, 0u);
+        uint32_t sfa_nxt = 0x7F7F7F7Fu, sb_nxt = 0x7F7F7F7Fu;
+        if (has_next) {
+            const uint32_t it_n = it + 1u;
+            const uint8_t* qb_n = qb_base + (size_t)it_n * (size_t)qb_stride;
+            issue_b(nxt, it_n);
+            cb_v = nc_ld_v2_evict(reinterpret_cast<const uint2*>(qb_n) + tid, evict_pol);
+            idx0_nxt = nc_ld_v2_evict(qb_n + idx_r0_off, evict_pol);
+            idx1_nxt = nc_ld_v2_evict(qb_n + idx_r1_off, evict_pol);
+            sfa_nxt = load_sfa(qb_n);
+            if (tid < 8u && tid < sub) {
+                sb_nxt = nc_ld_u32_coh(mid_scales + (size_t)s_dst[tid] * (NC_INTER / 32) + (it_n << 2));
+            }
+        }
+
+        const uint32_t* cb_cur = sm_cb[cur];
+        const uint32_t sfb = (t4 == 0u) ? sm_sb[cur][group] : 0x7F7F7F7Fu;
+        {
+            const uint32_t a0 = nc_mxcode_pack2(cb_cur, idx0.x & 0xFFu, (idx0.x >> 8) & 0xFFu);
+            const uint32_t a2 = nc_mxcode_pack2(cb_cur, (idx0.x >> 16) & 0xFFu, idx0.x >> 24);
+            const uint32_t a1 = nc_mxcode_pack2(cb_cur, idx1.x & 0xFFu, (idx1.x >> 8) & 0xFFu);
+            const uint32_t a3 = nc_mxcode_pack2(cb_cur, (idx1.x >> 16) & 0xFFu, idx1.x >> 24);
+            uint32_t b0, b1;
+            nc_ldmatrix_x2(b0, b1, nc_smem_u32addr(&sm_b[cur][b_row][((0u + b_c16_hi) ^ b_sw) << 4]));
+            nc_mma_m16n8k64_mxf4<0>(acc0, acc1, acc2, acc3, a0, a1, a2, a3, b0, b1, sfa, sfb);
+        }
+        {
+            const uint32_t a0 = nc_mxcode_pack2(cb_cur, idx0.y & 0xFFu, (idx0.y >> 8) & 0xFFu);
+            const uint32_t a2 = nc_mxcode_pack2(cb_cur, (idx0.y >> 16) & 0xFFu, idx0.y >> 24);
+            const uint32_t a1 = nc_mxcode_pack2(cb_cur, idx1.y & 0xFFu, (idx1.y >> 8) & 0xFFu);
+            const uint32_t a3 = nc_mxcode_pack2(cb_cur, (idx1.y >> 16) & 0xFFu, idx1.y >> 24);
+            uint32_t b0, b1;
+            nc_ldmatrix_x2(b0, b1, nc_smem_u32addr(&sm_b[cur][b_row][((2u + b_c16_hi) ^ b_sw) << 4]));
+            nc_mma_m16n8k64_mxf4<2>(acc0, acc1, acc2, acc3, a0, a1, a2, a3, b0, b1, sfa, sfb);
+        }
+
+        if (has_next) {
+            sm_cb[nxt][tid * 4u + 0u] = cb_v.x & 0xFFFFu;
+            sm_cb[nxt][tid * 4u + 1u] = cb_v.x >> 16;
+            sm_cb[nxt][tid * 4u + 2u] = cb_v.y & 0xFFFFu;
+            sm_cb[nxt][tid * 4u + 3u] = cb_v.y >> 16;
+            if (tid < 8u) sm_sb[nxt][tid] = sb_nxt;
+            idx0 = idx0_nxt;
+            idx1 = idx1_nxt;
+            sfa = sfa_nxt;
+            nc_cp_async_wait_group<0>();
+            __syncthreads();
+        }
+    }
+
+    const uint32_t row0 = n0 + warp * 16u + group;
+    const uint32_t row1 = row0 + 8u;
+    const uint32_t t0 = t4 * 2u;
+    if (t0 < sub) {
+        const uint32_t d0 = s_dst[t0];
+        partial_out[(size_t)d0 * NC_LATENT + row0] = acc0;
+        partial_out[(size_t)d0 * NC_LATENT + row1] = acc2;
+    }
+    if (t0 + 1u < sub) {
+        const uint32_t d1 = s_dst[t0 + 1u];
+        partial_out[(size_t)d1 * NC_LATENT + row0] = acc1;
+        partial_out[(size_t)d1 * NC_LATENT + row1] = acc3;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// [130] k_nc_moe_mxcode_up_tc: Prefill (sub <= 32) MXCode MoE Up TC!
+//       grid=(32, max_tiles), block=256 (8 warps x 16 rows = 128 rows/CTA), BK=128 (6 steps).
+//       17,152 B smem -> 3 CTAs/SM, 1 unpack feeds up to 4 OMMA.SF.16864 token tiles!
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(256, 3) k_nc_moe_mxcode_up_tc(
+    uint8_t* __restrict__ out_data,
+    uint8_t* __restrict__ out_scales,
+    const uint8_t* __restrict__ x_data,
+    const uint8_t* __restrict__ x_scales,
+    const uint8_t* __restrict__ experts_base,
+    const uint32_t* __restrict__ csr_tok,
+    const uint32_t* __restrict__ csr_dst,
+    const uint32_t* __restrict__ tile_meta,
+    const uint32_t* __restrict__ tile_off,
+    const uint32_t* __restrict__ num_tiles,
+    uint64_t expert_stride,
+    uint32_t cfg,
+    uint32_t _pad
+) {
+    nc_pdl_wait();
+    (void)_pad;
+    const uint64_t evict_pol = nc_l2_evict_first_policy();
+    const uint32_t ti = blockIdx.y;
+    if (ti >= *num_tiles) return;
+
+    __shared__ union {
+        struct {
+            uint32_t cb[2][4][256]; // 8,192 B (up to 4 QBlock codebooks for qb_rows=32)
+            uint8_t b[2][32][64];   // 4,096 B
+            uint32_t sb[2][32];     //   256 B (Total MMA: 12,544 B)
+        } mma;
+        float epi[32][132];         // 16,896 B
+    } smem;
+    __shared__ uint32_t s_tok[32];
+    __shared__ uint32_t s_dst[32];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t group = lane >> 2;
+    const uint32_t t4 = lane & 3u;
+
+    const uint32_t meta = tile_meta[ti];
+    const uint32_t eid = meta >> 16;
+    const uint32_t sub = meta & 0xFFFFu;
+    const uint32_t start = tile_off[ti];
+    const uint32_t n0 = blockIdx.x * 128u;
+
+    if (tid < 32u) {
+        s_tok[tid] = (tid < sub) ? csr_tok[start + tid] : 0u;
+        s_dst[tid] = (tid < sub) ? csr_dst[start + tid] : 0u;
+    }
+    __syncthreads();
+
+    uint32_t qb_rows, qb_shift, qb_stride, is_post;
+    nc_mxcode_cfg_info(cfg, qb_rows, qb_shift, qb_stride, is_post);
+    const uint32_t qb_mask = qb_rows - 1u;
+    const uint32_t n_cb = 128u >> qb_shift; // 1, 2, or 4
+    constexpr uint32_t QK = (uint32_t)(NC_LATENT / 128); // 6
+
+    const uint8_t* w1_base = experts_base + (uint64_t)eid * expert_stride;
+    const uint32_t qbn_base = n0 >> qb_shift;
+    const uint32_t tid_s = tid >> 7;   // 0 or 1
+    const uint32_t tid_c = tid & 127u; // 0..127
+    const uint8_t* cb_p0_base = w1_base + (size_t)((qbn_base + tid_s) * QK) * (size_t)qb_stride;
+    const uint8_t* cb_p2_base = w1_base + (size_t)((qbn_base + 2u + tid_s) * QK) * (size_t)qb_stride;
+
+    const uint32_t r0 = n0 + warp * 16u + group;
+    const uint32_t my_qbn = r0 >> qb_shift;
+    const uint32_t my_r0_loc = r0 & qb_mask;
+    const uint32_t my_r1_loc = my_r0_loc + 8u;
+    const uint32_t my_ar_loc = my_r0_loc + ((t4 & 1u) << 3);
+    const uint32_t cb_slot = (warp << 4) >> qb_shift;
+    const uint8_t* my_qb_base = w1_base + (size_t)(my_qbn * QK) * (size_t)qb_stride;
+    const uint32_t idx_r0_off = 512u + (my_r0_loc << 5) + (t4 << 3);
+    const uint32_t idx_r1_off = 512u + (my_r1_loc << 5) + (t4 << 3);
+    const uint32_t sc_off = 512u + (qb_rows << 5) + (is_post ? 0u : (my_ar_loc << 2));
+
+    const uint32_t b_row0 = ((lane & 16u) ? 8u : 0u) + (lane & 7u);
+    const uint32_t b_row1 = b_row0 + 16u;
+    const uint32_t b_c16_hi = (lane & 8u) ? 1u : 0u;
+    const uint32_t b_sw = (b_row0 >> 1) & 3u;
+
+    auto issue_b = [&](uint32_t stg, uint32_t it) {
+        if (tid < 128u) {
+            const uint32_t r = tid >> 2;
+            const uint32_t c16 = tid & 3u;
+            const bool pred = (r < sub);
+            const uint8_t* gptr = x_data + (size_t)(pred ? s_tok[r] : 0u) * (NC_LATENT / 2) + (it << 6) + (c16 << 4);
+            nc_cp_async_ca_16(nc_smem_u32addr(&smem.mma.b[stg][r][(c16 ^ ((r >> 1) & 3u)) << 4]), gptr, pred);
+        }
+        nc_cp_async_commit();
+    };
+    auto load_sfa = [&](const uint8_t* my_qb) -> uint32_t {
+        if (t4 >= 2u) return 0x7F7F7F7Fu;
+        if (is_post) {
+            return (uint32_t)__ldg(my_qb + sc_off) * 0x01010101u;
+        }
+        return nc_ld_u32_evict(my_qb + sc_off, evict_pol);
+    };
+
+    float acc[4][4];
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+#pragma unroll
+        for (int f = 0; f < 4; ++f) acc[nt][f] = 0.0f;
+    }
+
+    uint2 idx0, idx1;
+    uint32_t sfa;
+
+    // Prologue (it = 0)
+    {
+        issue_b(0u, 0u);
+        uint32_t cb_w0 = 0u, cb_w2 = 0u;
+        if (tid_s < n_cb) cb_w0 = nc_ld_u32_evict(reinterpret_cast<const uint32_t*>(cb_p0_base) + tid_c, evict_pol);
+        if (n_cb == 4u)   cb_w2 = nc_ld_u32_evict(reinterpret_cast<const uint32_t*>(cb_p2_base) + tid_c, evict_pol);
+        idx0 = nc_ld_v2_evict(my_qb_base + idx_r0_off, evict_pol);
+        idx1 = nc_ld_v2_evict(my_qb_base + idx_r1_off, evict_pol);
+        sfa = load_sfa(my_qb_base);
+        uint32_t sb = 0x7F7F7F7Fu;
+        if (tid < 32u && tid < sub) {
+            sb = nc_ld_u32_coh(x_scales + (size_t)s_tok[tid] * (NC_LATENT / 32));
+        }
+        if (tid_s < n_cb) {
+            smem.mma.cb[0][tid_s][tid_c * 2u] = cb_w0 & 0xFFFFu;
+            smem.mma.cb[0][tid_s][tid_c * 2u + 1u] = cb_w0 >> 16;
+        }
+        if (n_cb == 4u) {
+            smem.mma.cb[0][2u + tid_s][tid_c * 2u] = cb_w2 & 0xFFFFu;
+            smem.mma.cb[0][2u + tid_s][tid_c * 2u + 1u] = cb_w2 >> 16;
+        }
+        if (tid < 32u) smem.mma.sb[0][tid] = sb;
+        nc_cp_async_wait_group<0>();
+        __syncthreads();
+    }
+
+#pragma unroll 1
+    for (uint32_t it = 0u; it < QK; ++it) {
+        const uint32_t cur = it & 1u;
+        const uint32_t nxt = cur ^ 1u;
+        const bool has_next = (it + 1u) < QK;
+
+        uint32_t cb_w0 = 0u, cb_w2 = 0u, sfa_nxt = 0x7F7F7F7Fu, sb_nxt = 0x7F7F7F7Fu;
+        uint2 idx0_nxt = make_uint2(0u, 0u), idx1_nxt = make_uint2(0u, 0u);
+        if (has_next) {
+            const uint32_t it_n = it + 1u;
+            const size_t qb_off = (size_t)it_n * (size_t)qb_stride;
+            issue_b(nxt, it_n);
+            if (tid_s < n_cb) cb_w0 = nc_ld_u32_evict(reinterpret_cast<const uint32_t*>(cb_p0_base + qb_off) + tid_c, evict_pol);
+            if (n_cb == 4u)   cb_w2 = nc_ld_u32_evict(reinterpret_cast<const uint32_t*>(cb_p2_base + qb_off) + tid_c, evict_pol);
+            const uint8_t* my_qb_n = my_qb_base + qb_off;
+            idx0_nxt = nc_ld_v2_evict(my_qb_n + idx_r0_off, evict_pol);
+            idx1_nxt = nc_ld_v2_evict(my_qb_n + idx_r1_off, evict_pol);
+            sfa_nxt = load_sfa(my_qb_n);
+            if (tid < 32u && tid < sub) {
+                sb_nxt = nc_ld_u32_coh(x_scales + (size_t)s_tok[tid] * (NC_LATENT / 32) + (it_n << 2));
+            }
+        }
+
+        const uint32_t* cb_cur = smem.mma.cb[cur][cb_slot];
+        const uint32_t sfb0 = (t4 == 0u) ? smem.mma.sb[cur][group] : 0x7F7F7F7Fu;
+        const uint32_t sfb1 = (t4 == 0u && sub > 8u) ? smem.mma.sb[cur][8u + group] : 0x7F7F7F7Fu;
+        const uint32_t sfb2 = (t4 == 0u && sub > 16u) ? smem.mma.sb[cur][16u + group] : 0x7F7F7F7Fu;
+        const uint32_t sfb3 = (t4 == 0u && sub > 24u) ? smem.mma.sb[cur][24u + group] : 0x7F7F7F7Fu;
+
+#define NC_MXCODE_UP_STEP(BID_VAL, C16_LO, WORD0, WORD1) do {                                                            \
+            const uint32_t a0 = nc_mxcode_pack2(cb_cur, (WORD0) & 0xFFu, ((WORD0) >> 8) & 0xFFu);                        \
+            const uint32_t a2 = nc_mxcode_pack2(cb_cur, ((WORD0) >> 16) & 0xFFu, (WORD0) >> 24);                         \
+            const uint32_t a1 = nc_mxcode_pack2(cb_cur, (WORD1) & 0xFFu, ((WORD1) >> 8) & 0xFFu);                        \
+            const uint32_t a3 = nc_mxcode_pack2(cb_cur, ((WORD1) >> 16) & 0xFFu, (WORD1) >> 24);                         \
+            uint32_t b0, b1, b2, b3;                                                                                     \
+            nc_ldmatrix_x4(b0, b1, b2, b3, nc_smem_u32addr(&smem.mma.b[cur][b_row0][(((C16_LO) + b_c16_hi) ^ b_sw) << 4])); \
+            nc_mma_m16n8k64_mxf4<BID_VAL>(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a0, a1, a2, a3, b0, b1, sfa, sfb0); \
+            if (sub > 8u) {                                                                                              \
+                nc_mma_m16n8k64_mxf4<BID_VAL>(acc[1][0], acc[1][1], acc[1][2], acc[1][3], a0, a1, a2, a3, b2, b3, sfa, sfb1); \
+            }                                                                                                            \
+            if (sub > 16u) {                                                                                             \
+                nc_ldmatrix_x4(b0, b1, b2, b3, nc_smem_u32addr(&smem.mma.b[cur][b_row1][(((C16_LO) + b_c16_hi) ^ b_sw) << 4])); \
+                nc_mma_m16n8k64_mxf4<BID_VAL>(acc[2][0], acc[2][1], acc[2][2], acc[2][3], a0, a1, a2, a3, b0, b1, sfa, sfb2); \
+                if (sub > 24u) {                                                                                         \
+                    nc_mma_m16n8k64_mxf4<BID_VAL>(acc[3][0], acc[3][1], acc[3][2], acc[3][3], a0, a1, a2, a3, b2, b3, sfa, sfb3); \
+                }                                                                                                        \
+            }                                                                                                            \
+        } while (0)
+
+        NC_MXCODE_UP_STEP(0, 0u, idx0.x, idx1.x);
+        NC_MXCODE_UP_STEP(2, 2u, idx0.y, idx1.y);
+#undef NC_MXCODE_UP_STEP
+
+        if (has_next) {
+            if (tid_s < n_cb) {
+                smem.mma.cb[nxt][tid_s][tid_c * 2u] = cb_w0 & 0xFFFFu;
+                smem.mma.cb[nxt][tid_s][tid_c * 2u + 1u] = cb_w0 >> 16;
+            }
+            if (n_cb == 4u) {
+                smem.mma.cb[nxt][2u + tid_s][tid_c * 2u] = cb_w2 & 0xFFFFu;
+                smem.mma.cb[nxt][2u + tid_s][tid_c * 2u + 1u] = cb_w2 >> 16;
+            }
+            if (tid < 32u) smem.mma.sb[nxt][tid] = sb_nxt;
+            idx0 = idx0_nxt;
+            idx1 = idx1_nxt;
+            sfa = sfa_nxt;
+            nc_cp_async_wait_group<0>();
+            __syncthreads();
+        }
+    }
+    __syncthreads();
+
+    const uint32_t c0 = warp * 16u + group;
+    const uint32_t c1 = c0 + 8u;
+    const uint32_t tk_sub = t4 * 2u;
+#pragma unroll
+    for (uint32_t nt = 0u; nt < 4u; ++nt) {
+        const uint32_t t0 = nt * 8u + tk_sub;
+        if (t0 < sub) {
+            smem.epi[t0][c0] = nc_clamped_relu2_val(acc[nt][0]);
+            smem.epi[t0][c1] = nc_clamped_relu2_val(acc[nt][2]);
+        }
+        if (t0 + 1u < sub) {
+            smem.epi[t0 + 1u][c0] = nc_clamped_relu2_val(acc[nt][1]);
+            smem.epi[t0 + 1u][c1] = nc_clamped_relu2_val(acc[nt][3]);
+        }
+    }
+    __syncthreads();
+
+    const uint32_t total_blks = sub * 4u;
+    for (uint32_t bi = warp; bi < total_blks; bi += 8u) {
+        const uint32_t tk = bi >> 2;
+        const uint32_t qblk = bi & 3u;
+        const uint32_t dst_slot = s_dst[tk];
+        const float v = smem.epi[tk][qblk * 32u + lane];
+        const float amax = nc_warp_max(fabsf(v));
+        uint8_t ue8m0;
+        float inv_sc;
+        nc_ue8m0_from_amax(amax, 1.0f / 6.0f, ue8m0, inv_sc);
+        const float qv = v * inv_sc;
+        const float q_hi = __shfl_down_sync(0xffffffffu, qv, 1);
+        const uint32_t b0 = (uint32_t)nc_f32x2_to_e2m1x2(qv, q_hi);
+        const uint32_t b1 = __shfl_down_sync(0xffffffffu, b0, 2);
+        const uint32_t b2 = __shfl_down_sync(0xffffffffu, b0, 4);
+        const uint32_t b3 = __shfl_down_sync(0xffffffffu, b0, 6);
+        const uint32_t w0 = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        const uint32_t w1 = __shfl_down_sync(0xffffffffu, w0, 8);
+        const uint32_t w2 = __shfl_down_sync(0xffffffffu, w0, 16);
+        const uint32_t w3 = __shfl_down_sync(0xffffffffu, w0, 24);
+        const uint32_t g_blk = (n0 >> 5) + qblk;
+        if (lane == 0u) {
+            *reinterpret_cast<uint4*>(out_data + (size_t)dst_slot * (NC_INTER / 2) + g_blk * 16u) =
+                make_uint4(w0, w1, w2, w3);
+            out_scales[(size_t)dst_slot * (NC_INTER / 32) + g_blk] = ue8m0;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// [131] k_nc_moe_mxcode_down_tc: Prefill (sub <= 32) MXCode MoE Down TC!
+//       grid=(6, max_tiles), block=256 (8 warps x 16 rows = 128 rows/CTA), BK=128 (32 steps).
+//       12,672 B smem -> 3+ CTAs/SM, 1 unpack feeds up to 4 OMMA.SF.16864 token tiles!
+// ---------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(256, 3) k_nc_moe_mxcode_down_tc(
+    float* __restrict__ partial_out,
+    const uint8_t* __restrict__ mid_data,
+    const uint8_t* __restrict__ mid_scales,
+    const uint8_t* __restrict__ experts_base,
+    const uint32_t* __restrict__ csr_dst,
+    const uint32_t* __restrict__ tile_meta,
+    const uint32_t* __restrict__ tile_off,
+    const uint32_t* __restrict__ num_tiles,
+    uint64_t expert_stride,
+    uint64_t w2_off,
+    uint32_t cfg,
+    uint32_t _pad
+) {
+    nc_pdl_wait();
+    (void)_pad;
+    const uint64_t evict_pol = nc_l2_evict_first_policy();
+    const uint32_t ti = blockIdx.y;
+    if (ti >= *num_tiles) return;
+
+    __shared__ uint32_t sm_cb[2][4][256];              // 8,192 B
+    __shared__ __align__(16) uint8_t sm_b[2][32][64];  // 4,096 B
+    __shared__ uint32_t sm_sb[2][32];                  //   256 B
+    __shared__ uint32_t s_dst[32];                     //   128 B (Total: 12,672 B)
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t group = lane >> 2;
+    const uint32_t t4 = lane & 3u;
+
+    const uint32_t meta = tile_meta[ti];
+    const uint32_t eid = meta >> 16;
+    const uint32_t sub = meta & 0xFFFFu;
+    const uint32_t start = tile_off[ti];
+    const uint32_t n0 = blockIdx.x * 128u;
+
+    if (tid < 32u) {
+        s_dst[tid] = (tid < sub) ? csr_dst[start + tid] : 0u;
+    }
+    __syncthreads();
+
+    uint32_t qb_rows, qb_shift, qb_stride, is_post;
+    nc_mxcode_cfg_info(cfg, qb_rows, qb_shift, qb_stride, is_post);
+    const uint32_t qb_mask = qb_rows - 1u;
+    const uint32_t n_cb = 128u >> qb_shift;
+    constexpr uint32_t QK = (uint32_t)(NC_INTER / 128); // 32
+
+    const uint8_t* w2_base = experts_base + (uint64_t)eid * expert_stride + w2_off;
+    const uint32_t qbn_base = n0 >> qb_shift;
+    const uint32_t tid_s = tid >> 7;
+    const uint32_t tid_c = tid & 127u;
+    const uint8_t* cb_p0_base = w2_base + (size_t)((qbn_base + tid_s) * QK) * (size_t)qb_stride;
+    const uint8_t* cb_p2_base = w2_base + (size_t)((qbn_base + 2u + tid_s) * QK) * (size_t)qb_stride;
+
+    const uint32_t r0 = n0 + warp * 16u + group;
+    const uint32_t my_qbn = r0 >> qb_shift;
+    const uint32_t my_r0_loc = r0 & qb_mask;
+    const uint32_t my_r1_loc = my_r0_loc + 8u;
+    const uint32_t my_ar_loc = my_r0_loc + ((t4 & 1u) << 3);
+    const uint32_t cb_slot = (warp << 4) >> qb_shift;
+    const uint8_t* my_qb_base = w2_base + (size_t)(my_qbn * QK) * (size_t)qb_stride;
+    const uint32_t idx_r0_off = 512u + (my_r0_loc << 5) + (t4 << 3);
+    const uint32_t idx_r1_off = 512u + (my_r1_loc << 5) + (t4 << 3);
+    const uint32_t sc_off = 512u + (qb_rows << 5) + (is_post ? 0u : (my_ar_loc << 2));
+
+    const uint32_t b_row0 = ((lane & 16u) ? 8u : 0u) + (lane & 7u);
+    const uint32_t b_row1 = b_row0 + 16u;
+    const uint32_t b_c16_hi = (lane & 8u) ? 1u : 0u;
+    const uint32_t b_sw = (b_row0 >> 1) & 3u;
+
+    auto issue_b = [&](uint32_t stg, uint32_t it) {
+        if (tid < 128u) {
+            const uint32_t r = tid >> 2;
+            const uint32_t c16 = tid & 3u;
+            const bool pred = (r < sub);
+            const uint8_t* gptr = mid_data + (size_t)(pred ? s_dst[r] : 0u) * (NC_INTER / 2) + (it << 6) + (c16 << 4);
+            nc_cp_async_ca_16(nc_smem_u32addr(&sm_b[stg][r][(c16 ^ ((r >> 1) & 3u)) << 4]), gptr, pred);
+        }
+        nc_cp_async_commit();
+    };
+    auto load_sfa = [&](const uint8_t* my_qb) -> uint32_t {
+        if (t4 >= 2u) return 0x7F7F7F7Fu;
+        if (is_post) {
+            return (uint32_t)__ldg(my_qb + sc_off) * 0x01010101u;
+        }
+        return nc_ld_u32_evict(my_qb + sc_off, evict_pol);
+    };
+
+    float acc[4][4];
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+#pragma unroll
+        for (int f = 0; f < 4; ++f) acc[nt][f] = 0.0f;
+    }
+
+    uint2 idx0, idx1;
+    uint32_t sfa;
+
+    // Prologue (it = 0)
+    {
+        issue_b(0u, 0u);
+        uint32_t cb_w0 = 0u, cb_w2 = 0u;
+        if (tid_s < n_cb) cb_w0 = nc_ld_u32_evict(reinterpret_cast<const uint32_t*>(cb_p0_base) + tid_c, evict_pol);
+        if (n_cb == 4u)   cb_w2 = nc_ld_u32_evict(reinterpret_cast<const uint32_t*>(cb_p2_base) + tid_c, evict_pol);
+        idx0 = nc_ld_v2_evict(my_qb_base + idx_r0_off, evict_pol);
+        idx1 = nc_ld_v2_evict(my_qb_base + idx_r1_off, evict_pol);
+        sfa = load_sfa(my_qb_base);
+        uint32_t sb = 0x7F7F7F7Fu;
+        if (tid < 32u && tid < sub) {
+            sb = nc_ld_u32_coh(mid_scales + (size_t)s_dst[tid] * (NC_INTER / 32));
+        }
+        if (tid_s < n_cb) {
+            sm_cb[0][tid_s][tid_c * 2u] = cb_w0 & 0xFFFFu;
+            sm_cb[0][tid_s][tid_c * 2u + 1u] = cb_w0 >> 16;
+        }
+        if (n_cb == 4u) {
+            sm_cb[0][2u + tid_s][tid_c * 2u] = cb_w2 & 0xFFFFu;
+            sm_cb[0][2u + tid_s][tid_c * 2u + 1u] = cb_w2 >> 16;
+        }
+        if (tid < 32u) sm_sb[0][tid] = sb;
+        nc_cp_async_wait_group<0>();
+        __syncthreads();
+    }
+
+#pragma unroll 1
+    for (uint32_t it = 0u; it < QK; ++it) {
+        const uint32_t cur = it & 1u;
+        const uint32_t nxt = cur ^ 1u;
+        const bool has_next = (it + 1u) < QK;
+
+        uint32_t cb_w0 = 0u, cb_w2 = 0u, sfa_nxt = 0x7F7F7F7Fu, sb_nxt = 0x7F7F7F7Fu;
+        uint2 idx0_nxt = make_uint2(0u, 0u), idx1_nxt = make_uint2(0u, 0u);
+        if (has_next) {
+            const uint32_t it_n = it + 1u;
+            const size_t qb_off = (size_t)it_n * (size_t)qb_stride;
+            issue_b(nxt, it_n);
+            if (tid_s < n_cb) cb_w0 = nc_ld_u32_evict(reinterpret_cast<const uint32_t*>(cb_p0_base + qb_off) + tid_c, evict_pol);
+            if (n_cb == 4u)   cb_w2 = nc_ld_u32_evict(reinterpret_cast<const uint32_t*>(cb_p2_base + qb_off) + tid_c, evict_pol);
+            const uint8_t* my_qb_n = my_qb_base + qb_off;
+            idx0_nxt = nc_ld_v2_evict(my_qb_n + idx_r0_off, evict_pol);
+            idx1_nxt = nc_ld_v2_evict(my_qb_n + idx_r1_off, evict_pol);
+            sfa_nxt = load_sfa(my_qb_n);
+            if (tid < 32u && tid < sub) {
+                sb_nxt = nc_ld_u32_coh(mid_scales + (size_t)s_dst[tid] * (NC_INTER / 32) + (it_n << 2));
+            }
+        }
+
+        const uint32_t* cb_cur = sm_cb[cur][cb_slot];
+        const uint32_t sfb0 = (t4 == 0u) ? sm_sb[cur][group] : 0x7F7F7F7Fu;
+        const uint32_t sfb1 = (t4 == 0u && sub > 8u) ? sm_sb[cur][8u + group] : 0x7F7F7F7Fu;
+        const uint32_t sfb2 = (t4 == 0u && sub > 16u) ? sm_sb[cur][16u + group] : 0x7F7F7F7Fu;
+        const uint32_t sfb3 = (t4 == 0u && sub > 24u) ? sm_sb[cur][24u + group] : 0x7F7F7F7Fu;
+
+#define NC_MXCODE_DN_STEP(BID_VAL, C16_LO, WORD0, WORD1) do {                                                            \
+            const uint32_t a0 = nc_mxcode_pack2(cb_cur, (WORD0) & 0xFFu, ((WORD0) >> 8) & 0xFFu);                        \
+            const uint32_t a2 = nc_mxcode_pack2(cb_cur, ((WORD0) >> 16) & 0xFFu, (WORD0) >> 24);                         \
+            const uint32_t a1 = nc_mxcode_pack2(cb_cur, (WORD1) & 0xFFu, ((WORD1) >> 8) & 0xFFu);                        \
+            const uint32_t a3 = nc_mxcode_pack2(cb_cur, ((WORD1) >> 16) & 0xFFu, (WORD1) >> 24);                         \
+            uint32_t b0, b1, b2, b3;                                                                                     \
+            nc_ldmatrix_x4(b0, b1, b2, b3, nc_smem_u32addr(&sm_b[cur][b_row0][(((C16_LO) + b_c16_hi) ^ b_sw) << 4]));    \
+            nc_mma_m16n8k64_mxf4<BID_VAL>(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a0, a1, a2, a3, b0, b1, sfa, sfb0); \
+            if (sub > 8u) {                                                                                              \
+                nc_mma_m16n8k64_mxf4<BID_VAL>(acc[1][0], acc[1][1], acc[1][2], acc[1][3], a0, a1, a2, a3, b2, b3, sfa, sfb1); \
+            }                                                                                                            \
+            if (sub > 16u) {                                                                                             \
+                nc_ldmatrix_x4(b0, b1, b2, b3, nc_smem_u32addr(&sm_b[cur][b_row1][(((C16_LO) + b_c16_hi) ^ b_sw) << 4])); \
+                nc_mma_m16n8k64_mxf4<BID_VAL>(acc[2][0], acc[2][1], acc[2][2], acc[2][3], a0, a1, a2, a3, b0, b1, sfa, sfb2); \
+                if (sub > 24u) {                                                                                         \
+                    nc_mma_m16n8k64_mxf4<BID_VAL>(acc[3][0], acc[3][1], acc[3][2], acc[3][3], a0, a1, a2, a3, b2, b3, sfa, sfb3); \
+                }                                                                                                        \
+            }                                                                                                            \
+        } while (0)
+
+        NC_MXCODE_DN_STEP(0, 0u, idx0.x, idx1.x);
+        NC_MXCODE_DN_STEP(2, 2u, idx0.y, idx1.y);
+#undef NC_MXCODE_DN_STEP
+
+        if (has_next) {
+            if (tid_s < n_cb) {
+                sm_cb[nxt][tid_s][tid_c * 2u] = cb_w0 & 0xFFFFu;
+                sm_cb[nxt][tid_s][tid_c * 2u + 1u] = cb_w0 >> 16;
+            }
+            if (n_cb == 4u) {
+                sm_cb[nxt][2u + tid_s][tid_c * 2u] = cb_w2 & 0xFFFFu;
+                sm_cb[nxt][2u + tid_s][tid_c * 2u + 1u] = cb_w2 >> 16;
+            }
+            if (tid < 32u) sm_sb[nxt][tid] = sb_nxt;
+            idx0 = idx0_nxt;
+            idx1 = idx1_nxt;
+            sfa = sfa_nxt;
+            nc_cp_async_wait_group<0>();
+            __syncthreads();
+        }
+    }
+
+    const uint32_t row0 = n0 + warp * 16u + group;
+    const uint32_t row1 = row0 + 8u;
+    const uint32_t tk_sub = t4 * 2u;
+#pragma unroll
+    for (uint32_t nt = 0u; nt < 4u; ++nt) {
+        const uint32_t t0 = nt * 8u + tk_sub;
+        if (t0 < sub) {
+            const uint32_t d0 = s_dst[t0];
+            partial_out[(size_t)d0 * NC_LATENT + row0] = acc[nt][0];
+            partial_out[(size_t)d0 * NC_LATENT + row1] = acc[nt][2];
+        }
+        if (t0 + 1u < sub) {
+            const uint32_t d1 = s_dst[t0 + 1u];
+            partial_out[(size_t)d1 * NC_LATENT + row0] = acc[nt][1];
+            partial_out[(size_t)d1 * NC_LATENT + row1] = acc[nt][3];
         }
     }
 }

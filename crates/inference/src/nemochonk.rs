@@ -21,6 +21,62 @@ pub const FLAG_I8_LM_HEAD: u32 = 1 << 1;
 pub const FLAG_NATIVE_MXFP8: u32 = 1 << 2;
 pub const FLAG_HAS_DFLASH2: u32 = 1 << 3;
 pub const FLAG_RCO_EXPERTS: u32 = 1 << 4;
+pub const FLAG_MXCODE_EXPERTS: u32 = 1 << 5;
+
+/// MXCode (arXiv:2611.00403) VQ-compressed OCP MXFP4 routed-expert configs packed into
+/// `NemoChonkBlockOffsets._pad` (`(w1_cfg as u32) | ((w2_cfg as u32) << 8)`) when
+/// `FLAG_MXCODE_EXPERTS` is set.
+///
+/// Each `[qb_rows, 128]` QBlock stores (16-byte aligned, row-major over `(qb_n, qb_k)`):
+/// - `codebook[256]` (`uint16_t`, 512 B): 256 centroids of 4 packed FP4 E2M1 nibbles
+/// - `indices[qb_rows][32]` (`uint8_t`, `qb_rows * 32` B): MMA `t4`-interleaved row indices
+/// - `scales`: `qb_rows * 4` B UE8M0 (`PreScale`) or 16 B (`PostScale`, byte 0 = shared UE8M0)
+pub mod mxcode_cfg {
+    pub const NONE: u8 = 0;
+    pub const PRESCALE_128: u8 = 1;  // 128x128 PreScale  (5,120 B/QB, 2.500 bpw, 1.70x)
+    pub const PRESCALE_64: u8 = 2;   //  64x128 PreScale  (2,816 B/QB, 2.750 bpw, 1.55x)
+    pub const PRESCALE_32: u8 = 3;   //  32x128 PreScale  (1,664 B/QB, 3.250 bpw, 1.31x)
+    pub const POSTSCALE_128: u8 = 4; // 128x128 PostScale (4,624 B/QB, 2.258 bpw, 1.88x)
+    pub const POSTSCALE_64: u8 = 5;  //  64x128 PostScale (2,576 B/QB, 2.516 bpw, 1.69x)
+
+    #[inline]
+    pub const fn qblock_rows(cfg: u8) -> u64 {
+        match cfg {
+            PRESCALE_128 | POSTSCALE_128 => 128,
+            PRESCALE_64 | POSTSCALE_64 => 64,
+            PRESCALE_32 => 32,
+            _ => 0,
+        }
+    }
+
+    #[inline]
+    pub const fn qblock_bytes(cfg: u8) -> u64 {
+        match cfg {
+            PRESCALE_128 => 5_120,
+            PRESCALE_64 => 2_816,
+            PRESCALE_32 => 1_664,
+            POSTSCALE_128 => 4_624,
+            POSTSCALE_64 => 2_576,
+            _ => 0,
+        }
+    }
+
+    #[inline]
+    pub const fn is_valid(cfg: u8) -> bool {
+        cfg >= PRESCALE_128 && cfg <= POSTSCALE_64
+    }
+
+    /// Exact byte size of one routed expert matrix (`w1 [4096, 768]` or `w2 [768, 4096]`,
+    /// both `3,145,728` weights, always 256-byte aligned).
+    #[inline]
+    pub const fn expert_mat_bytes(cfg: u8) -> u64 {
+        let r = qblock_rows(cfg);
+        if r == 0 {
+            return 0;
+        }
+        (3_145_728 / (r * 128)) * qblock_bytes(cfg)
+    }
+}
 
 /// CHNC3RCO MoE routed-expert GGML quant type codes packed into `NemoChonkBlockOffsets._pad`
 /// (`(w1_qt as u32) | ((w2_qt as u32) << 8)`).
@@ -53,8 +109,8 @@ pub mod rco_qtype {
 }
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
-pub const KERNEL_VERSION: u32 = 41;
-pub const NUM_KERNELS: usize = 128;
+pub const KERNEL_VERSION: u32 = 42;
+pub const NUM_KERNELS: usize = 132;
 
 pub const HIDDEN_SIZE: usize = 3072;
 pub const VOCAB_SIZE: usize = 262_144;
@@ -362,6 +418,31 @@ impl NemoChonkBlockOffsets {
     pub const fn rco_expert_stride(&self) -> u64 {
         self.rco_w1_bytes() + self.rco_w2_bytes()
     }
+
+    #[inline]
+    pub const fn w1_mxcode_cfg(&self) -> u8 {
+        (self._pad & 0xFF) as u8
+    }
+
+    #[inline]
+    pub const fn w2_mxcode_cfg(&self) -> u8 {
+        ((self._pad >> 8) & 0xFF) as u8
+    }
+
+    #[inline]
+    pub const fn mxcode_w1_bytes(&self) -> u64 {
+        mxcode_cfg::expert_mat_bytes(self.w1_mxcode_cfg())
+    }
+
+    #[inline]
+    pub const fn mxcode_w2_bytes(&self) -> u64 {
+        mxcode_cfg::expert_mat_bytes(self.w2_mxcode_cfg())
+    }
+
+    #[inline]
+    pub const fn mxcode_expert_stride(&self) -> u64 {
+        self.mxcode_w1_bytes() + self.mxcode_w2_bytes()
+    }
 }
 
 #[repr(C)]
@@ -441,6 +522,11 @@ impl NemoChonkHeader {
     #[inline]
     pub const fn has_rco_experts(&self) -> bool {
         (self.flags & FLAG_RCO_EXPERTS) != 0
+    }
+
+    #[inline]
+    pub const fn has_mxcode_experts(&self) -> bool {
+        (self.flags & FLAG_MXCODE_EXPERTS) != 0
     }
 
     #[inline]
@@ -581,6 +667,10 @@ pub enum NcKernelId {
     DsaIndexPfTies = 125,
     GdpTreeWyVerify = 126,
     GdpTreeWyCtrl = 127,
+    MoeMxcodeUpTcM8 = 128,
+    MoeMxcodeDownTcM8 = 129,
+    MoeMxcodeUpTc = 130,
+    MoeMxcodeDownTc = 131,
 }
 
 impl NcKernelId {
@@ -2120,6 +2210,41 @@ pub struct PNcMoeRcoDown {
     pub _pad: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcMoeMxcodeUp {
+    pub out_data: u64,
+    pub out_scales: u64,
+    pub x_data: u64,
+    pub x_scales: u64,
+    pub experts_base: u64,
+    pub csr_tok: u64,
+    pub csr_dst: u64,
+    pub tile_meta: u64,
+    pub tile_off: u64,
+    pub num_tiles: u64,
+    pub expert_stride: u64,
+    pub cfg: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcMoeMxcodeDown {
+    pub partial_out: u64,
+    pub mid_data: u64,
+    pub mid_scales: u64,
+    pub experts_base: u64,
+    pub csr_dst: u64,
+    pub tile_meta: u64,
+    pub tile_off: u64,
+    pub num_tiles: u64,
+    pub expert_stride: u64,
+    pub w2_off: u64,
+    pub cfg: u32,
+    pub _pad: u32,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2230,13 +2355,29 @@ mod tests {
         assert!(size_of::<PNcMbMtpCtrl>() <= 128);
         assert!(size_of::<PNcMoeRcoUp>() <= 128);
         assert!(size_of::<PNcMoeRcoDown>() <= 128);
+        assert!(size_of::<PNcMoeMxcodeUp>() <= 128);
+        assert!(size_of::<PNcMoeMxcodeDown>() <= 128);
+        assert_eq!(size_of::<PNcMoeMxcodeUp>(), 96);
+        assert_eq!(size_of::<PNcMoeMxcodeDown>(), 88);
         for qt in 1u8..=5u8 {
             assert_eq!(rco_qtype::expert_mat_bytes(qt) % 256, 0);
+            assert!(mxcode_cfg::is_valid(qt));
+            assert_eq!(mxcode_cfg::qblock_bytes(qt) % 16, 0);
+            assert_eq!(mxcode_cfg::expert_mat_bytes(qt) % 256, 0);
         }
+        assert_eq!(mxcode_cfg::expert_mat_bytes(mxcode_cfg::PRESCALE_128), 983_040);
+        assert_eq!(mxcode_cfg::expert_mat_bytes(mxcode_cfg::PRESCALE_64), 1_081_344);
+        assert_eq!(mxcode_cfg::expert_mat_bytes(mxcode_cfg::PRESCALE_32), 1_277_952);
+        assert_eq!(mxcode_cfg::expert_mat_bytes(mxcode_cfg::POSTSCALE_128), 887_808);
+        assert_eq!(mxcode_cfg::expert_mat_bytes(mxcode_cfg::POSTSCALE_64), 989_184);
         let mut h: NemoChonkHeader = unsafe { core::mem::zeroed() };
         h.flags = FLAG_RCO_EXPERTS;
         h._reserved[0] = 0; // valid Region A offset 0
         assert!(h.has_rco_experts());
+        assert!(!h.has_mxcode_experts());
+        h.flags = FLAG_MXCODE_EXPERTS;
+        assert!(h.has_mxcode_experts());
+        assert!(!h.has_rco_experts());
         assert!(size_of::<PNcLmHeadSample1I8>() <= 128);
         assert!(size_of::<PNcLmHeadScreen2I8>() <= 128);
         assert!(size_of::<PNcQuantXToQ2>() <= 128);
