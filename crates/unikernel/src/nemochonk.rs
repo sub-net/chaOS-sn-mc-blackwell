@@ -7907,16 +7907,9 @@ impl NemoChonkEngine {
         }
         // Default scaling across all 8 active slots (`B = L * D <= 16`):
         // - L in 1..=2 -> depth=4 (B=4..8, `mb_verify_body`)
-        // - L in 3..=4 -> depth=3 (B=9..12, `mb_verify16_body`, 2 batched MTP draft steps)
+        // - L in 3..=4 -> depth=2 default (B=6..8, `mb_verify_body`; explicit `depth_req=3` runs `mb_verify16_body`)
         // - L in 5..=8 -> depth=2 (B=10..16, `mb_verify16_body`, 1 batched MTP draft step)
-        // Explicit `depth_req in 2..=4` allows graceful downgrade near `max_tokens`.
-        let default_d: usize = if l_cnt <= 2 {
-            4
-        } else if l_cnt <= 4 {
-            3
-        } else {
-            2
-        };
+        let default_d: usize = if l_cnt <= 2 { 4 } else { 2 };
         let depth: usize = if depth_req == 0 {
             default_d
         } else if (2..=4).contains(&depth_req) && l_cnt * depth_req <= NC_MAX_VERIFY_BATCH {

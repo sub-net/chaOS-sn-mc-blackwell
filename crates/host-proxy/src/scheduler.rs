@@ -365,17 +365,18 @@ fn nc_update_after_mtp(
 
 /// Choose multi-slot NemoChonk MTP speculative depth `D in 2..=4` such that `L * D <= 16`:
 /// - `L in 1..=2`: up to `D = 4` (`B = 4..8`, `mb_verify_body`)
-/// - `L in 3..=4`: up to `D = 3` (`B = 9..12`, `mb_verify16_body`, CoPrune-enabled)
-/// - `L in 5..=8`: `D = 2` (`B = 10..16`, `mb_verify16_body`, CoPrune-enabled)
+/// - `L in 3..=4`: `D = 2` by default (`B = 6..8`, `mb_verify_body` — avoids `mbver12` `+32%` step cost),
+///   or up to `D = 3` (`B = 9..12`, `mb_verify16_body`) when `allow_d3` (`CHAOS_NC_MB_D3=1`) is set
+/// - `L in 5..=8`: `D = 2` (`B = 10..16`, `mb_verify16_body`, CoPrune/AcceptMoE-enabled)
 /// Gracefully downgrades to `D = 2..3` when any lane approaches `max_tokens` or `slot_max_seq`.
 #[inline]
-fn nc_mb_spec_depth(l_cnt: usize, min_rem_head: usize) -> Option<usize> {
+fn nc_mb_spec_depth(l_cnt: usize, min_rem_head: usize, allow_d3: bool) -> Option<usize> {
     if !(1..=MAX_BATCH_SLOTS).contains(&l_cnt) || min_rem_head < 2 {
         return None;
     }
     let hw_cap = if l_cnt <= 2 {
         4
-    } else if l_cnt <= 4 {
+    } else if l_cnt <= 4 && allow_d3 {
         3
     } else {
         2
@@ -773,6 +774,7 @@ struct Scheduler {
     use_dflash2: bool,
     nc_df_verify_b: u32,
     nc_tree8_enabled: bool,
+    nc_mb_d3_enabled: bool,
     q4_tree_size: usize,
     q4_tree_min_prob: f32,
     q4_tree_stage2: bool,
@@ -859,6 +861,9 @@ impl Scheduler {
         let nc_tree8_enabled = std::env::var("CHAOS_NC_TREE8")
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
             .unwrap_or(false);
+        let nc_mb_d3_enabled = std::env::var("CHAOS_NC_MB_D3")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(false);
         let mut free_slots = [false; MAX_BATCH_SLOTS];
         for s in free_slots.iter_mut().take(max_slots) {
             *s = true;
@@ -883,6 +888,7 @@ impl Scheduler {
             use_dflash2,
             nc_df_verify_b,
             nc_tree8_enabled,
+            nc_mb_d3_enabled,
             q4_tree_size,
             q4_tree_min_prob,
             q4_tree_stage2,
@@ -1945,8 +1951,8 @@ impl Scheduler {
 
         // NemoChonk multi-slot single-submit MTP speculative decoding (`1 <= L <= 8`, slots 0..7):
         // - L in 1..=2: depth=4 (B=4..8 verify, keeps lone surviving aux slots & prefill-interleaved solo at spec4!)
-        // - L in 3..=4: depth=3 (B=9..12 verify via CoPrune-enabled `mb_verify16_body`, 2 batched MTP draft steps)
-        // - L in 5..=8: depth=2 (B=10..16 verify via CoPrune-enabled `mb_verify16_body`, 1 batched MTP draft step)
+        // - L in 3..=4: depth=2 default (B=6..8 via fast `mb_verify_body`; opt-in `CHAOS_NC_MB_D3=1` for D=3 `B=9..12`)
+        // - L in 5..=8: depth=2 (B=10..16 verify via CoPrune/AcceptMoE-enabled `mb_verify16_body`, 1 batched MTP draft step)
         if self.model.engine_kind() == inference::ipc::EngineKind::NemoChonk
             && (1..=MAX_BATCH_SLOTS).contains(&selected.len())
             && selected.iter().all(|&idx| (self.active[idx].slot_id as usize) < MAX_BATCH_SLOTS)
@@ -1962,7 +1968,7 @@ impl Scheduler {
                 })
                 .min()
                 .unwrap_or(0);
-            if let Some(depth) = nc_mb_spec_depth(selected.len(), min_rem_head)
+            if let Some(depth) = nc_mb_spec_depth(selected.len(), min_rem_head, self.nc_mb_d3_enabled)
                 && let Ok((lane_results, dt_ns)) = self.client.step_nc_mb_spec4(&lanes, depth)
             {
                 if self.acceptmoe.is_active() {
@@ -2358,20 +2364,24 @@ mod tests {
 
     #[test]
     fn nc_mb_spec_depth_scales_conc1_to_8_within_verify_budget() {
-        assert_eq!(nc_mb_spec_depth(0, 100), None);
-        assert_eq!(nc_mb_spec_depth(9, 100), None);
-        assert_eq!(nc_mb_spec_depth(4, 1), None);
+        assert_eq!(nc_mb_spec_depth(0, 100, false), None);
+        assert_eq!(nc_mb_spec_depth(9, 100, false), None);
+        assert_eq!(nc_mb_spec_depth(4, 1, false), None);
 
-        // Full budget: L=1..2 -> D=4, L=3..4 -> D=3 (B=9..12), L=5..8 -> D=2 (B=10..16).
-        let expected = [(1, 4), (2, 4), (3, 3), (4, 3), (5, 2), (6, 2), (7, 2), (8, 2)];
-        for (l_cnt, d_exp) in expected {
-            let d = nc_mb_spec_depth(l_cnt, 100).unwrap();
-            assert_eq!(d, d_exp, "unexpected depth for L={l_cnt}");
+        // Default: L=1..2 -> D=4 (mbver8), L=3..4 -> D=2 (fast mbver8), L=5..8 -> D=2 (mbver16).
+        let expected_def = [(1, 4), (2, 4), (3, 2), (4, 2), (5, 2), (6, 2), (7, 2), (8, 2)];
+        for (l_cnt, d_exp) in expected_def {
+            let d = nc_mb_spec_depth(l_cnt, 100, false).unwrap();
+            assert_eq!(d, d_exp, "unexpected default depth for L={l_cnt}");
             assert!(l_cnt * d <= inference::nemochonk::NC_MAX_VERIFY_BATCH);
         }
+        // Opt-in CHAOS_NC_MB_D3=1: L=3..4 -> D=3 (B=9..12, mbver16).
+        assert_eq!(nc_mb_spec_depth(3, 100, true), Some(3));
+        assert_eq!(nc_mb_spec_depth(4, 100, true), Some(3));
+        assert_eq!(nc_mb_spec_depth(5, 100, true), Some(2));
         // Graceful downgrade near max_tokens avoids dropping all lanes to depth=1.
-        assert_eq!(nc_mb_spec_depth(2, 3), Some(3));
-        assert_eq!(nc_mb_spec_depth(4, 2), Some(2));
+        assert_eq!(nc_mb_spec_depth(2, 3, false), Some(3));
+        assert_eq!(nc_mb_spec_depth(4, 2, true), Some(2));
         // Verify scalar layout invariant for dynamic CoPrune anchor mask.
         assert_eq!(
             inference::nemochonk::scratch::SCALAR_MB_ANCHOR_MASK,
