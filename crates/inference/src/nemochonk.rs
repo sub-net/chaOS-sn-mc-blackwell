@@ -53,7 +53,7 @@ pub mod rco_qtype {
 }
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
-pub const KERNEL_VERSION: u32 = 40;
+pub const KERNEL_VERSION: u32 = 41;
 pub const NUM_KERNELS: usize = 126;
 
 pub const HIDDEN_SIZE: usize = 3072;
@@ -1282,7 +1282,12 @@ pub struct PNcMbGdpConvSilu {
 pub struct PNcMbGdpRecur {
     pub y: u64,
     pub qkvgbd: u64,
-    pub state_s_base: u64,
+    pub conv_q_w: u64,
+    pub conv_k_w: u64,
+    pub conv_v_w: u64,
+    pub a_log: u64,
+    pub dt_bias: u64,
+    pub state_base: u64,
     pub slot_stride: u64,
     pub slot_ids_ptr: u64,
     pub batch_ptr: u64,
@@ -1687,9 +1692,14 @@ pub struct PNcMbGdpConvSiluSnap {
 pub struct PNcMbGdpRecurSnap {
     pub y: u64,
     pub qkvgbd: u64,
-    pub state_s_base: u64,
+    pub conv_q_w: u64,
+    pub conv_k_w: u64,
+    pub conv_v_w: u64,
+    pub a_log: u64,
+    pub dt_bias: u64,
+    pub state_base: u64,
     pub slot_stride: u64,
-    pub snap_s_base: u64,
+    pub snap_base: u64,
     pub snap_stride: u64,
     pub slot_ids_ptr: u64,
     pub batch_ptr: u64,
@@ -2137,6 +2147,9 @@ mod tests {
         assert!(size_of::<PNcBootDampMask>() <= 128);
         assert!(size_of::<PNcTreeCommitAux>() <= 128);
         assert!(size_of::<PNcPenUpdate>() <= 128);
+        assert_eq!(GDP_STATE_S_OFF, 202_752);
+        assert_eq!(size_of::<PNcMbGdpRecur>(), 88);
+        assert_eq!(size_of::<PNcMbGdpRecurSnap>(), 104);
         assert!(size_of::<PNcMbGdpCommitFactors>() <= 128);
         assert!(size_of::<PNcMbMtpCtrl>() <= 128);
         assert!(size_of::<PNcMoeRcoUp>() <= 128);
