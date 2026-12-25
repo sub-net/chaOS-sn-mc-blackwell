@@ -2887,26 +2887,223 @@ extern "C" __global__ void k_nc_moe_group_tiles(
     __shared__ float s_util[512];
     __shared__ float s_tok_sum[16];
     __shared__ float s_tok_kept[16];
+    __shared__ float s_tok_w2_all[16];
+    __shared__ float s_tok_w2_kept[16];
+    __shared__ float s_tok_alpha[16];
+    __shared__ uint32_t s_depth_cnt[16];
+    __shared__ uint32_t s_tok_kept_cnt[16];
+    __shared__ float s_res_u[160];
+    __shared__ uint32_t s_res_e[160];
     __shared__ float s_warp_u[16];
+    __shared__ float s_warp_ul[16];
     __shared__ uint32_t s_warp_e[16];
     __shared__ uint32_t s_warp_c[16];
     __shared__ uint32_t s_warp_p[16];
     __shared__ uint32_t s_tot_p;
+    __shared__ uint32_t s_ner;
+    __shared__ uint32_t s_res_m;
 
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
-    const uint32_t B = *batch_ptr;
+    const uint32_t B = nc_ld_u32_coh(batch_ptr);
     const uint32_t n_pairs = B * (uint32_t)NC_TOPK;
 
     const uint32_t cp_cfg = (top_weights != nullptr && coprune_cfg_ptr != nullptr && B >= 2u && B <= 16u)
-        ? (*coprune_cfg_ptr) : 0u;
+        ? nc_ld_u32_coh(coprune_cfg_ptr) : 0u;
+    const bool use_acceptmoe = (cp_cfg & 0x01000000u) != 0u;
     const uint32_t k_min = cp_cfg & 0xFFu;
-    if (k_min >= 1u && k_min < (uint32_t)NC_TOPK) {
+    if (use_acceptmoe) {
+        // AcceptMoE (arXiv:2608.02989) + L2 energy-preserving RScale/K2Norm (arXiv:2611.36514):
+        // Commitment-weighted expert utility + residual entropy effective rank n_er = ceil(exp(H(U_R)))
+        // self-sizing eligible set S = A U Top_{n_er}(U_R) across solo (B=2..8) and multi-batch (B<=16).
+        const float beta = (float)(cp_cfg & 0xFFu) * 0.01f;
+        const uint32_t p_q8 = (cp_cfg >> 8) & 0xFFu;
+        const float p_step = (p_q8 >= 20u && p_q8 <= 99u) ? ((float)p_q8 * 0.01f) : 0.72f;
+        const uint32_t use_anc = (cp_cfg >> 16) & 1u;
+        const uint32_t k_floor = (cp_cfg >> 17) & 0x7Fu;
+        const uint32_t eff_anchor_mask = (anchor_mask == 0xFFFFFFFFu)
+            ? nc_ld_u32_coh(coprune_cfg_ptr + 2)
+            : anchor_mask;
+        const float* opt_p = reinterpret_cast<const float*>(coprune_cfg_ptr + 3);
+
+        s_core[tid] = 0u;
+        s_util[tid] = 0.0f;
+        if (tid < 16u) {
+            s_tok_sum[tid] = 0.0f;
+            s_tok_kept[tid] = 0.0f;
+            s_tok_w2_all[tid] = 0.0f;
+            s_tok_w2_kept[tid] = 0.0f;
+            s_tok_alpha[tid] = 0.0f;
+            s_depth_cnt[tid] = 0u;
+            s_tok_kept_cnt[tid] = 0u;
+        }
+        __syncthreads();
+
+        // 1. Per-token draft depth d_t from eff_anchor_mask and depth multiplicity N_d
+        uint32_t my_dt = 0u;
+        if (tid < B) {
+            const uint32_t m_le = eff_anchor_mask & ((2u << tid) - 1u);
+            const uint32_t anc_t = (m_le != 0u) ? (31u - (uint32_t)__clz(m_le)) : 0u;
+            my_dt = tid - anc_t;
+            atomicAdd(&s_depth_cnt[my_dt], 1u);
+        }
+        __syncthreads();
+        if (tid < B) {
+            const float inv_sqrt_n = rsqrtf((float)s_depth_cnt[my_dt]);
+            float alpha = inv_sqrt_n;
+            if (my_dt > 0u) {
+                const float opt_pd = (my_dt < 8u) ? nc_ld_f32_coh(opt_p + my_dt) : 0.0f;
+                const float p_d = (opt_pd > 0.0f)
+                    ? opt_pd
+                    : __expf((float)my_dt * __logf(p_step));
+                alpha = __expf(beta * __logf(fmaxf(p_d, 1.0e-4f))) * inv_sqrt_n;
+            }
+            s_tok_alpha[tid] = alpha;
+        }
+        __syncthreads();
+
+        // 2. Per-token gate totals, anchor core set A, and residual utility U_R
+        uint32_t my_t = 0u;
+        uint32_t my_e = 0xFFFFFFFFu;
+        float my_w = 0.0f;
+        bool my_is_anc = false;
+        if (tid < n_pairs) {
+            my_t = (uint32_t)(((uint64_t)tid * 0xCCCCCCCDULL) >> 35);
+            const uint32_t my_k = tid - my_t * 10u;
+            my_e = top_ids[tid];
+            my_w = top_weights[tid];
+            if (my_e < 512u && my_w > 0.0f) {
+                atomicAdd(&s_tok_sum[my_t], my_w);
+                atomicAdd(&s_tok_w2_all[my_t], my_w * my_w);
+                my_is_anc = (use_anc != 0u) && (((eff_anchor_mask >> my_t) & 1u) != 0u);
+                if (my_is_anc || my_k < k_floor) {
+                    s_core[my_e] = 1u;
+                }
+            }
+        }
+        __syncthreads();
+
+        if (tid < n_pairs && my_e < 512u && my_w > 0.0f && s_core[my_e] == 0u) {
+            const float r_te = my_w / (s_tok_sum[my_t] + 1.0e-20f);
+            atomicAdd(&s_util[my_e], s_tok_alpha[my_t] * r_te);
+        }
+        __syncthreads();
+
+        // 3. Single-pass residual entropy effective rank n_er = ceil(exp(log(Z) - (1/Z)*sum(u*log(u))))
+        //    and parallel compaction of all M <= 160 non-zero residual experts into s_res_u/s_res_e.
+        const float u_e = (s_core[tid] == 0u) ? fmaxf(s_util[tid], 0.0f) : 0.0f;
+        const bool is_res_act = (u_e > 0.0f);
+        const float ulog_e = is_res_act ? (u_e * __logf(u_e)) : 0.0f;
+        const uint32_t anc_bit = (s_core[tid] != 0u) ? 1u : 0u;
+
+        float wu = nc_warp_sum(u_e);
+        float wul = nc_warp_sum(ulog_e);
+        const uint32_t res_mask = __ballot_sync(0xffffffffu, is_res_act);
+        const uint32_t w_res_cnt = (uint32_t)__popc(res_mask);
+        const uint32_t w_res_off = (uint32_t)__popc(res_mask & ((1u << lane) - 1u));
+        const uint32_t w_anc_cnt = (uint32_t)__popc(__ballot_sync(0xffffffffu, anc_bit != 0u));
+
+        if (lane == 0u) {
+            s_warp_u[warp] = wu;
+            s_warp_ul[warp] = wul;
+            s_warp_c[warp] = w_res_cnt;
+            s_warp_e[warp] = w_anc_cnt;
+        }
+        __syncthreads();
+
+        if (warp == 0u) {
+            float z_v = (lane < 16u) ? s_warp_u[lane] : 0.0f;
+            float ul_v = (lane < 16u) ? s_warp_ul[lane] : 0.0f;
+            uint32_t rc_v = (lane < 16u) ? s_warp_c[lane] : 0u;
+            uint32_t ac_v = (lane < 16u) ? s_warp_e[lane] : 0u;
+            uint32_t rc_scan = rc_v;
+#pragma unroll
+            for (int d = 1; d < 16; d <<= 1) {
+                const uint32_t up = __shfl_up_sync(0xffffffffu, rc_scan, d);
+                if (lane >= (uint32_t)d) rc_scan += up;
+            }
+            if (lane < 16u) s_warp_c[lane] = rc_scan - rc_v;
+            const float z_tot = nc_warp_sum(z_v);
+            const float ul_tot = nc_warp_sum(ul_v);
+            const uint32_t tot_anc = (uint32_t)nc_warp_sum((float)ac_v);
+            const uint32_t tot_res = __shfl_sync(0xffffffffu, rc_scan, 15);
+            if (lane == 0u) {
+                s_res_m = (tot_res < 160u) ? tot_res : 160u;
+                uint32_t ner = 0u;
+                if (z_tot > 1.0e-20f && tot_res > 0u) {
+                    const float h = fmaxf(__logf(z_tot) - (ul_tot / z_tot), 0.0f);
+                    ner = (uint32_t)ceilf(__expf(h));
+                    if (tot_anc + ner < (uint32_t)NC_TOPK) {
+                        ner = (uint32_t)NC_TOPK - tot_anc;
+                    }
+                    if (ner > tot_res) ner = tot_res;
+                }
+                s_ner = ner;
+            }
+        }
+        __syncthreads();
+
+        if (is_res_act) {
+            const uint32_t idx = s_warp_c[warp] + w_res_off;
+            if (idx < 160u) {
+                s_res_u[idx] = u_e;
+                s_res_e[idx] = tid;
+            }
+        }
+        __syncthreads();
+
+        // 4. Exact O(1)-barrier parallel Top_{n_er}(U_R) selection over M <= 160 active residual experts
+        const uint32_t res_m = s_res_m;
+        const uint32_t ner = s_ner;
+        if (tid < res_m && ner > 0u) {
+            const float ru = s_res_u[tid];
+            const uint32_t re = s_res_e[tid];
+            uint32_t higher = 0u;
+            for (uint32_t j = 0u; j < res_m; ++j) {
+                const float uj = s_res_u[j];
+                if (uj > ru || (uj == ru && s_res_e[j] < re)) higher += 1u;
+            }
+            if (higher < ner) {
+                s_core[re] = 1u;
+            }
+        }
+        __syncthreads();
+
+        // 5. Empty-token safety guard: guarantee every token keeps >= 1 expert (rescue top-1 if needed)
+        if (tid < n_pairs && my_e < 512u && my_w > 0.0f && s_core[my_e] != 0u) {
+            atomicAdd(&s_tok_kept_cnt[my_t], 1u);
+        }
+        __syncthreads();
+        if (tid < B && s_tok_kept_cnt[tid] == 0u) {
+            const uint32_t e0 = top_ids[tid * (uint32_t)NC_TOPK];
+            if (e0 < 512u) s_core[e0] = 1u;
+        }
+        __syncthreads();
+
+        // 6. Mask pruned experts & apply exact L2 energy-preserving RScale/K2Norm (anchor tokens bit-exact!)
+        if (tid < n_pairs) {
+            if (my_e < 512u && my_w > 0.0f && s_core[my_e] != 0u) {
+                atomicAdd(&s_tok_kept[my_t], my_w);
+                atomicAdd(&s_tok_w2_kept[my_t], my_w * my_w);
+            } else {
+                top_ids[tid] = 0xFFFFFFFFu;
+                top_weights[tid] = 0.0f;
+                my_e = 0xFFFFFFFFu;
+            }
+        }
+        __syncthreads();
+        if (tid < n_pairs && my_e < 512u && my_w > 0.0f && !my_is_anc) {
+            const float w2k = s_tok_w2_kept[my_t];
+            const float rscale = (w2k > 1.0e-20f) ? sqrtf(s_tok_w2_all[my_t] / w2k) : 1.0f;
+            top_weights[tid] = my_w * rscale;
+        }
+        __syncthreads();
+    } else if (k_min >= 1u && k_min < (uint32_t)NC_TOPK) {
         const uint32_t resid_budget = (cp_cfg >> 8) & 0xFFu;
         const uint32_t use_anc = (cp_cfg >> 16) & 1u;
         const uint32_t eff_anchor_mask = (anchor_mask == 0xFFFFFFFFu)
-            ? coprune_cfg_ptr[2]
+            ? nc_ld_u32_coh(coprune_cfg_ptr + 2)
             : anchor_mask;
         s_core[tid] = 0u;
         s_util[tid] = 0.0f;

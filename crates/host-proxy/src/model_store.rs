@@ -913,6 +913,7 @@ pub struct ShmClient {
     pf_cap: usize,
     guest_engine: Option<EngineKind>,
     guest_model_loaded: bool,
+    nc_coprune_cfg: u32,
 }
 
 // SAFETY: Synchronized externally (owned by the GPU scheduler thread in `serve`).
@@ -970,6 +971,7 @@ impl ShmClient {
             pf_cap: 0,
             guest_engine: None,
             guest_model_loaded: false,
+            nc_coprune_cfg: 0,
         })
     }
 
@@ -2486,12 +2488,34 @@ impl ShmClient {
         Ok((results, gpu_ns))
     }
 
-    /// Configure NemoChonk LuckySpec CoPrune (`0` = exact K=10; `k_min | (resid<<8) | (use_anc<<16)`).
-    pub fn set_coprune_cfg(&mut self, cfg: u32) -> Result<(), String> {
+    /// Return the last CoPrune / AcceptMoE config installed on the Ring-0 NemoChonk engine.
+    #[inline]
+    pub fn nc_coprune_cfg(&self) -> u32 {
+        self.nc_coprune_cfg
+    }
+
+    /// Configure NemoChonk LuckySpec CoPrune or AcceptMoE (`0` = exact K=10), optionally
+    /// uploading 8 per-depth commitment probabilities (`SCALAR_ACCEPT_PROB[0..8]`).
+    pub fn set_coprune_cfg_with_probs(
+        &mut self,
+        cfg: u32,
+        accept_probs: Option<&[f32; 8]>,
+    ) -> Result<(), String> {
         let mut dp = PayloadWriter::new();
         dp.u32(cfg).u32(inference::ipc::STEP_MODE_SET_COPRUNE);
+        if let Some(probs) = accept_probs {
+            for &p in probs {
+                dp.f32(p);
+            }
+        }
         let _ = self.rpc(MsgType::TokenStep, dp.as_slice(), Duration::from_secs(5))?;
+        self.nc_coprune_cfg = cfg;
         Ok(())
+    }
+
+    /// Configure NemoChonk LuckySpec CoPrune (`0` = exact K=10; `k_min | (resid<<8) | (use_anc<<16)`).
+    pub fn set_coprune_cfg(&mut self, cfg: u32) -> Result<(), String> {
+        self.set_coprune_cfg_with_probs(cfg, None)
     }
 
     /// Configure NemoChonk lossless FR-Spec Q2 draft vocab shortlist (`draft_tiles <= 8192`).

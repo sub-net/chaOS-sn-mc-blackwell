@@ -723,9 +723,10 @@ impl ActiveEngine {
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
         cfg: u32,
+        accept_probs: Option<&[u8; 32]>,
     ) -> Result<(), ExecError> {
         match self {
-            Self::NemoChonk(e) => e.set_coprune_cfg(bar0, bar1, cfg),
+            Self::NemoChonk(e) => e.set_coprune_cfg(bar0, bar1, cfg, accept_probs),
             Self::Qwen4(_) | Self::Glimmer(_) => Err(ExecError::MissingStaticInfo),
         }
     }

@@ -96,6 +96,7 @@ struct ActiveJob {
     df_ema_acc: f32,
     nc_spec_depth: u32,
     nc_host_suffix_cooldown: u8,
+    nc_last_acc: u8,
     nc_spec_ema: f32,
     solo_pos_acc: [f32; 7],
     solo_pos_obs: [u32; 7],
@@ -364,17 +365,18 @@ fn nc_update_after_mtp(
 
 /// Choose multi-slot NemoChonk MTP speculative depth `D in 2..=4` such that `L * D <= 16`:
 /// - `L in 1..=2`: up to `D = 4` (`B = 4..8`, `mb_verify_body`)
-/// - `L in 3..=4`: up to `D = 3` (`B = 9..12`, `mb_verify16_body`, CoPrune-enabled)
-/// - `L in 5..=8`: `D = 2` (`B = 10..16`, `mb_verify16_body`, CoPrune-enabled)
+/// - `L in 3..=4`: `D = 2` by default (`B = 6..8`, `mb_verify_body` — avoids `mbver12` `+32%` step cost),
+///   or up to `D = 3` (`B = 9..12`, `mb_verify16_body`) when `allow_d3` (`CHAOS_NC_MB_D3=1`) is set
+/// - `L in 5..=8`: `D = 2` (`B = 10..16`, `mb_verify16_body`, CoPrune/AcceptMoE-enabled)
 /// Gracefully downgrades to `D = 2..3` when any lane approaches `max_tokens` or `slot_max_seq`.
 #[inline]
-fn nc_mb_spec_depth(l_cnt: usize, min_rem_head: usize) -> Option<usize> {
+fn nc_mb_spec_depth(l_cnt: usize, min_rem_head: usize, allow_d3: bool) -> Option<usize> {
     if !(1..=MAX_BATCH_SLOTS).contains(&l_cnt) || min_rem_head < 2 {
         return None;
     }
     let hw_cap = if l_cnt <= 2 {
         4
-    } else if l_cnt <= 4 {
+    } else if l_cnt <= 4 && allow_d3 {
         3
     } else {
         2
@@ -672,6 +674,95 @@ impl CurveKTracker {
     }
 }
 
+/// Online per-depth commitment probability EMA (`p_d[1..8]`) for AcceptMoE (`arxiv:2608.02989`).
+/// Tracks right-censored conditional acceptance `cond_acc[0..7]` across solo and multi-batch
+/// NemoChonk speculative rounds, and emits an updated `SCALAR_ACCEPT_PROB` table at most once
+/// every `PUSH_INTERVAL_ROUNDS` (64) steps when `max_d |p_d - last_pushed[d]| > PUSH_MIN_DELTA`.
+struct AcceptMoETracker {
+    cfg: u32,
+    cond_acc: [f32; 7],
+    last_pushed: [f32; 8],
+    rounds_since_push: u32,
+}
+
+impl AcceptMoETracker {
+    const PUSH_INTERVAL_ROUNDS: u32 = 64;
+    const PUSH_MIN_DELTA: f32 = 0.03;
+
+    fn new(cfg: u32) -> Self {
+        let p_q8 = (cfg >> 8) & 0xFF;
+        let p_step = if (20..=99).contains(&p_q8) {
+            (p_q8 as f32) * 0.01
+        } else {
+            0.72
+        };
+        let mut last_pushed = [1.0f32; 8];
+        let mut surv = 1.0f32;
+        for slot in last_pushed.iter_mut().skip(1) {
+            surv = (surv * p_step).clamp(0.02, 0.99);
+            *slot = surv;
+        }
+        Self {
+            cfg,
+            cond_acc: [p_step; 7],
+            last_pushed,
+            rounds_since_push: 0,
+        }
+    }
+
+    #[inline]
+    fn is_active(&self) -> bool {
+        (self.cfg & inference::nemochonk::COPRUNE_ACCEPTMOE_FLAG) != 0
+    }
+
+    #[inline]
+    fn current_probs(&self) -> [f32; 8] {
+        let mut out = [1.0f32; 8];
+        let mut surv = 1.0f32;
+        for d in 1..8 {
+            surv = (surv * self.cond_acc[d - 1]).clamp(0.02, 0.99);
+            out[d] = surv;
+        }
+        out
+    }
+
+    /// Update right-censored per-position acceptance from one GPU step (`1..=8` lanes at `verify_depth`)
+    /// and return `Some(probs)` when a periodic `SCALAR_ACCEPT_PROB` refresh should be pushed.
+    fn observe_batch(&mut self, verify_depth: usize, accepted_per_lane: &[usize]) -> Option<[f32; 8]> {
+        if !self.is_active() || verify_depth < 2 || accepted_per_lane.is_empty() {
+            return None;
+        }
+        let n_drafts = verify_depth.saturating_sub(1).min(7);
+        for &acc in accepted_per_lane {
+            for j in 0..n_drafts {
+                let obs = if j + 1 < acc {
+                    1.0f32
+                } else if j + 1 == acc {
+                    0.0f32
+                } else {
+                    break; // right-censored
+                };
+                self.cond_acc[j] = (0.94 * self.cond_acc[j] + 0.06 * obs).clamp(0.05, 0.99);
+            }
+        }
+        self.rounds_since_push = self.rounds_since_push.saturating_add(1);
+        if self.rounds_since_push < Self::PUSH_INTERVAL_ROUNDS {
+            return None;
+        }
+        self.rounds_since_push = 0;
+        let cur = self.current_probs();
+        let max_delta = (1..8)
+            .map(|d| (cur[d] - self.last_pushed[d]).abs())
+            .fold(0.0f32, f32::max);
+        if max_delta > Self::PUSH_MIN_DELTA {
+            self.last_pushed = cur;
+            Some(cur)
+        } else {
+            None
+        }
+    }
+}
+
 struct Scheduler {
     model: Arc<MappedModel>,
     client: ShmClient,
@@ -683,6 +774,7 @@ struct Scheduler {
     use_dflash2: bool,
     nc_df_verify_b: u32,
     nc_tree8_enabled: bool,
+    nc_mb_d3_enabled: bool,
     q4_tree_size: usize,
     q4_tree_min_prob: f32,
     q4_tree_stage2: bool,
@@ -692,6 +784,7 @@ struct Scheduler {
     adaptive_df2: bool,
     df2_cost_us: [f32; 8],
     curvek_mb: CurveKTracker,
+    acceptmoe: AcceptMoETracker,
     host_draft_enabled: bool,
     free_slots: [bool; MAX_BATCH_SLOTS],
     waiting: VecDeque<ChatJob>,
@@ -768,6 +861,9 @@ impl Scheduler {
         let nc_tree8_enabled = std::env::var("CHAOS_NC_TREE8")
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
             .unwrap_or(true);
+        let nc_mb_d3_enabled = std::env::var("CHAOS_NC_MB_D3")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(false);
         let mut free_slots = [false; MAX_BATCH_SLOTS];
         for s in free_slots.iter_mut().take(max_slots) {
             *s = true;
@@ -776,6 +872,11 @@ impl Scheduler {
         for (k, c) in DF2_STEP_COSTS.iter().enumerate() {
             df2_cost_us[k] = 6600.0 * c;
         }
+        let acceptmoe = AcceptMoETracker::new(if model.engine_kind() == EngineKind::NemoChonk {
+            client.nc_coprune_cfg()
+        } else {
+            0
+        });
         Self {
             model,
             client,
@@ -787,6 +888,7 @@ impl Scheduler {
             use_dflash2,
             nc_df_verify_b,
             nc_tree8_enabled,
+            nc_mb_d3_enabled,
             q4_tree_size,
             q4_tree_min_prob,
             q4_tree_stage2,
@@ -796,6 +898,7 @@ impl Scheduler {
             adaptive_df2,
             df2_cost_us,
             curvek_mb: CurveKTracker::new(),
+            acceptmoe,
             host_draft_enabled,
             free_slots,
             waiting: VecDeque::new(),
@@ -1042,6 +1145,7 @@ impl Scheduler {
                     df_ema_acc: 8.0,
                     nc_spec_depth: 4,
                     nc_host_suffix_cooldown: 0,
+                    nc_last_acc: 0,
                     nc_spec_ema: 3.0,
                     solo_pos_acc: [0.5; 7],
                     solo_pos_obs: [0; 7],
@@ -1120,6 +1224,7 @@ impl Scheduler {
             df_ema_acc: 8.0,
             nc_spec_depth: 4,
             nc_host_suffix_cooldown: 0,
+            nc_last_acc: 0,
             nc_spec_ema: 3.0,
             solo_pos_acc: [0.5; 7],
             solo_pos_obs: [0; 7],
@@ -1150,15 +1255,24 @@ impl Scheduler {
                 let max_emit_16 = rem.min(16).min(seq_headroom);
                 let mut host_buf = [0u32; 15];
                 let max_host_k = max_emit_16.saturating_sub(1).min(15);
+                let is_nc = self.model.engine_kind() == inference::ipc::EngineKind::NemoChonk;
                 let (mut host_k, host_src) = if self.host_draft_enabled && max_host_k >= 2 {
-                    aj.drafter.propose_after(&[last_tok], max_host_k, &mut host_buf)
+                    // DraftBridge (arxiv:2612.23924) lossless retrieval synergy: once the prior
+                    // verified round confirmed >= 3 tokens and suffix cooldown is clear, relax
+                    // single-occurrence exact-match floor from 8 -> 5 to catch code-edit/repair
+                    // continuations 3 tokens earlier (still 100% lossless via target verify).
+                    if is_nc && aj.nc_last_acc >= 3 && aj.nc_host_suffix_cooldown == 0 {
+                        aj.drafter.propose_after_with_min_single(&[last_tok], max_host_k, 5, &mut host_buf)
+                    } else {
+                        aj.drafter.propose_after(&[last_tok], max_host_k, &mut host_buf)
+                    }
                 } else {
                     (0, DraftSource::None)
                 };
                 // GaaD merge (arxiv:2611.28349) for NemoChonk: extend a forced grammar prefix
                 // with suffix/numeric continuation, or append a forced grammar suffix after a
                 // suffix/numeric match before target verify.
-                if self.model.engine_kind() == inference::ipc::EngineKind::NemoChonk
+                if is_nc
                     && self.host_draft_enabled
                     && host_k > 0
                     && host_k < max_host_k
@@ -1186,7 +1300,6 @@ impl Scheduler {
                         }
                     }
                 }
-                let is_nc = self.model.engine_kind() == inference::ipc::EngineKind::NemoChonk;
                 let is_gl = self.model.engine_kind() == inference::ipc::EngineKind::Glimmer
                     && self.spec_draft_len > 0;
                 // DFlash-2 (block_size=16) averages 8-10 tok/step on code/math/tools; only
@@ -1475,6 +1588,7 @@ impl Scheduler {
                             self.metrics.host_draft_rounds_total.fetch_add(1, Ordering::Relaxed);
                             self.metrics.host_draft_accepted_total.fetch_add(n_toks as u64, Ordering::Relaxed);
                             if is_nc {
+                                aj.nc_last_acc = n_toks.min(255) as u8;
                                 nc_update_after_host_pld(
                                     &mut aj.nc_spec_depth,
                                     &mut aj.nc_spec_ema,
@@ -1484,6 +1598,7 @@ impl Scheduler {
                                 );
                             }
                         } else if nc_used_depth > 0 {
+                            aj.nc_last_acc = n_toks.min(255) as u8;
                             nc_update_after_mtp(
                                 &mut aj.nc_spec_depth,
                                 &mut aj.nc_spec_ema,
@@ -1491,6 +1606,14 @@ impl Scheduler {
                                 nc_used_depth,
                                 n_toks as u32,
                             );
+                            if nc_used_depth != 108
+                                && let Some(probs) =
+                                    self.acceptmoe.observe_batch(nc_used_depth as usize, &[n_toks])
+                            {
+                                let _ = self
+                                    .client
+                                    .set_coprune_cfg_with_probs(self.acceptmoe.cfg, Some(&probs));
+                            }
                         } else {
                             aj.df_ema_acc = 0.6 * aj.df_ema_acc + 0.4 * (n_toks as f32);
                             if df2_verify_batch >= 2 {
@@ -1828,8 +1951,8 @@ impl Scheduler {
 
         // NemoChonk multi-slot single-submit MTP speculative decoding (`1 <= L <= 8`, slots 0..7):
         // - L in 1..=2: depth=4 (B=4..8 verify, keeps lone surviving aux slots & prefill-interleaved solo at spec4!)
-        // - L in 3..=4: depth=3 (B=9..12 verify via CoPrune-enabled `mb_verify16_body`, 2 batched MTP draft steps)
-        // - L in 5..=8: depth=2 (B=10..16 verify via CoPrune-enabled `mb_verify16_body`, 1 batched MTP draft step)
+        // - L in 3..=4: depth=2 default (B=6..8 via fast `mb_verify_body`; opt-in `CHAOS_NC_MB_D3=1` for D=3 `B=9..12`)
+        // - L in 5..=8: depth=2 (B=10..16 verify via CoPrune/AcceptMoE-enabled `mb_verify16_body`, 1 batched MTP draft step)
         if self.model.engine_kind() == inference::ipc::EngineKind::NemoChonk
             && (1..=MAX_BATCH_SLOTS).contains(&selected.len())
             && selected.iter().all(|&idx| (self.active[idx].slot_id as usize) < MAX_BATCH_SLOTS)
@@ -1845,9 +1968,22 @@ impl Scheduler {
                 })
                 .min()
                 .unwrap_or(0);
-            if let Some(depth) = nc_mb_spec_depth(selected.len(), min_rem_head)
+            if let Some(depth) = nc_mb_spec_depth(selected.len(), min_rem_head, self.nc_mb_d3_enabled)
                 && let Ok((lane_results, dt_ns)) = self.client.step_nc_mb_spec4(&lanes, depth)
             {
+                if self.acceptmoe.is_active() {
+                    let mut acc_lens = [0usize; MAX_BATCH_SLOTS];
+                    for (bi, (toks, _, _)) in lane_results.iter().enumerate() {
+                        acc_lens[bi] = toks.len();
+                    }
+                    if let Some(probs) =
+                        self.acceptmoe.observe_batch(depth, &acc_lens[..lane_results.len()])
+                    {
+                        let _ = self
+                            .client
+                            .set_coprune_cfg_with_probs(self.acceptmoe.cfg, Some(&probs));
+                    }
+                }
                 let per_lane_ns = dt_ns / (selected.len() as u64).max(1);
                 let mut outcomes = vec![None; self.active.len()];
                 for (bi, &idx) in selected.iter().enumerate() {
@@ -2228,20 +2364,24 @@ mod tests {
 
     #[test]
     fn nc_mb_spec_depth_scales_conc1_to_8_within_verify_budget() {
-        assert_eq!(nc_mb_spec_depth(0, 100), None);
-        assert_eq!(nc_mb_spec_depth(9, 100), None);
-        assert_eq!(nc_mb_spec_depth(4, 1), None);
+        assert_eq!(nc_mb_spec_depth(0, 100, false), None);
+        assert_eq!(nc_mb_spec_depth(9, 100, false), None);
+        assert_eq!(nc_mb_spec_depth(4, 1, false), None);
 
-        // Full budget: L=1..2 -> D=4, L=3..4 -> D=3 (B=9..12), L=5..8 -> D=2 (B=10..16).
-        let expected = [(1, 4), (2, 4), (3, 3), (4, 3), (5, 2), (6, 2), (7, 2), (8, 2)];
-        for (l_cnt, d_exp) in expected {
-            let d = nc_mb_spec_depth(l_cnt, 100).unwrap();
-            assert_eq!(d, d_exp, "unexpected depth for L={l_cnt}");
+        // Default: L=1..2 -> D=4 (mbver8), L=3..4 -> D=2 (fast mbver8), L=5..8 -> D=2 (mbver16).
+        let expected_def = [(1, 4), (2, 4), (3, 2), (4, 2), (5, 2), (6, 2), (7, 2), (8, 2)];
+        for (l_cnt, d_exp) in expected_def {
+            let d = nc_mb_spec_depth(l_cnt, 100, false).unwrap();
+            assert_eq!(d, d_exp, "unexpected default depth for L={l_cnt}");
             assert!(l_cnt * d <= inference::nemochonk::NC_MAX_VERIFY_BATCH);
         }
+        // Opt-in CHAOS_NC_MB_D3=1: L=3..4 -> D=3 (B=9..12, mbver16).
+        assert_eq!(nc_mb_spec_depth(3, 100, true), Some(3));
+        assert_eq!(nc_mb_spec_depth(4, 100, true), Some(3));
+        assert_eq!(nc_mb_spec_depth(5, 100, true), Some(2));
         // Graceful downgrade near max_tokens avoids dropping all lanes to depth=1.
-        assert_eq!(nc_mb_spec_depth(2, 3), Some(3));
-        assert_eq!(nc_mb_spec_depth(4, 2), Some(2));
+        assert_eq!(nc_mb_spec_depth(2, 3, false), Some(3));
+        assert_eq!(nc_mb_spec_depth(4, 2, true), Some(2));
         // Verify scalar layout invariant for dynamic CoPrune anchor mask.
         assert_eq!(
             inference::nemochonk::scratch::SCALAR_MB_ANCHOR_MASK,
@@ -2251,5 +2391,60 @@ mod tests {
             inference::nemochonk::scratch::SCALAR_MB_ANCHOR_MASK + 4
                 <= inference::nemochonk::scratch::SCALAR_SAMP_CFG
         );
+    }
+
+    #[test]
+    fn acceptmoe_online_tracker_pushes_periodically_on_drift_and_stays_monotonic() {
+        // Inactive when bit 24 is clear (exact / legacy k5r0).
+        let mut off = AcceptMoETracker::new(5);
+        assert!(!off.is_active());
+        for _ in 0..128 {
+            assert!(off.observe_batch(8, &[8]).is_none());
+        }
+
+        // Active on AcceptMoE default (p_step = 0.72): no push before 64 rounds.
+        let mut tr = AcceptMoETracker::new(inference::nemochonk::COPRUNE_ACCEPTMOE_DEFAULT);
+        assert!(tr.is_active());
+        for _ in 0..63 {
+            assert!(tr.observe_batch(8, &[8]).is_none());
+        }
+        // High-acceptance code workload (acc=8 on depth=8) shifts p_d upward > 0.03 -> pushes on round 64!
+        let pushed = tr.observe_batch(8, &[8]).expect("expected push after 64 high-acc rounds");
+        assert_eq!(pushed[0], 1.0);
+        assert!(pushed[1] > 0.85, "expected elevated p_1 on code, got {}", pushed[1]);
+        for d in 1..8 {
+            assert!(pushed[d] <= pushed[d - 1] + 1e-6);
+            assert!(pushed[d] >= 0.02);
+        }
+
+        // Low-acceptance German workload (acc=1..2) shifts p_d downward -> pushes again after 64 rounds.
+        let mut pushed_low = None;
+        for _ in 0..64 {
+            if let Some(p) = tr.observe_batch(4, &[1, 2, 1, 2]) {
+                pushed_low = Some(p);
+            }
+        }
+        let pl = pushed_low.expect("expected push after 64 low-acc rounds");
+        assert!(pl[1] < pushed[1] - 0.15, "expected lower p_1 on German, got {}", pl[1]);
+    }
+
+    #[test]
+    fn draftbridge_min_single_override_catches_5tok_code_edit_without_mutating_default() {
+        let mut d = SuffixDrafter::new(3, 64, 512, None);
+        d.set_consensus(8);
+        // Single 5-token match [10, 11, 12, 13, 14] -> [20, 21, 22, 23]
+        d.append(&[10, 11, 12, 13, 14, 20, 21, 22, 23, 99, 10, 11, 12, 13]);
+        let mut out = [0u32; 8];
+        // Default cons_single=8 rejects 5-token single match.
+        let (k_def, _) = d.propose_after(&[14], 4, &mut out);
+        assert_eq!(k_def, 0);
+        // DraftBridge single_min=5 catches the 5-token continuation cleanly.
+        let (k_db, src_db) = d.propose_after_with_min_single(&[14], 4, 5, &mut out);
+        assert_eq!(src_db, DraftSource::Suffix);
+        assert_eq!(k_db, 4);
+        assert_eq!(&out[..4], &[20, 21, 22, 23]);
+        // Default cons_single=8 is restored immediately after the call.
+        let (k_after, _) = d.propose_after(&[14], 4, &mut out);
+        assert_eq!(k_after, 0);
     }
 }

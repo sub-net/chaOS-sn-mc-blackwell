@@ -787,6 +787,23 @@ impl SuffixDrafter {
         self.tokens.truncate(orig_len);
         res
     }
+
+    /// Temporarily override `cons_single` for one `propose_after` query (`DraftBridge`,
+    /// arxiv:2612.23924: unlocks 5..7-token unique exact-match continuations once recent
+    /// neural/PLD acceptance confirms a copy/edit streak, 100% lossless via target verify).
+    pub fn propose_after_with_min_single(
+        &mut self,
+        extra: &[u32],
+        max_k: usize,
+        single_min: usize,
+        out: &mut [u32],
+    ) -> (usize, DraftSource) {
+        let prev = self.cons_single;
+        self.cons_single = single_min;
+        let res = self.propose_after(extra, max_k, out);
+        self.cons_single = prev;
+        res
+    }
 }
 
 #[cfg(test)]

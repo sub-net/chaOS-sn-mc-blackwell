@@ -674,7 +674,15 @@ fn main() -> ExitCode {
             if model.engine_kind() == inference::ipc::EngineKind::NemoChonk {
                 let coprune_cfg = parse_nc_coprune_env();
                 if let Err(e) = client.set_coprune_cfg(coprune_cfg) {
-                    eprintln!("[nc] set_coprune_cfg(0x{coprune_cfg:06x}) warning: {e}");
+                    eprintln!("[nc] set_coprune_cfg(0x{coprune_cfg:08x}) warning: {e}");
+                } else if (coprune_cfg & inference::nemochonk::COPRUNE_ACCEPTMOE_FLAG) != 0 {
+                    eprintln!(
+                        "[nc] AcceptMoE CoPrune active: cfg=0x{coprune_cfg:08x} (beta={:.2} p_step={:.2} anchor={} k_floor={})",
+                        (coprune_cfg & 0xFF) as f32 * 0.01,
+                        ((coprune_cfg >> 8) & 0xFF) as f32 * 0.01,
+                        (coprune_cfg >> 16) & 1,
+                        (coprune_cfg >> 17) & 0x7F,
+                    );
                 } else if coprune_cfg != 0 {
                     eprintln!(
                         "[nc] LuckySpec CoPrune active: cfg=0x{coprune_cfg:06x} (k_min={} resid={} anchor={})",
@@ -773,10 +781,14 @@ fn main() -> ExitCode {
 }
 
 fn parse_nc_coprune_env() -> u32 {
-    let raw = match std::env::var("CHAOS_NC_COPRUNE") {
-        Ok(v) => v.trim().to_ascii_lowercase(),
-        Err(_) => return 0,
-    };
+    match std::env::var("CHAOS_NC_COPRUNE") {
+        Ok(v) => parse_nc_coprune_str(&v),
+        Err(_) => 0,
+    }
+}
+
+fn parse_nc_coprune_str(input: &str) -> u32 {
+    let raw = input.trim().to_ascii_lowercase();
     if raw.is_empty() || matches!(raw.as_str(), "0" | "off" | "false" | "exact") {
         return 0;
     }
@@ -787,6 +799,44 @@ fn parse_nc_coprune_env() -> u32 {
     }
     if let Ok(v) = raw.parse::<u32>() {
         return v;
+    }
+    // AcceptMoE (arXiv:2608.02989) syntax:
+    //   "accept" | "accept:0.75" | "accept:b0.5:p0.72:a1:k0" | "accept:a0"
+    if raw == "accept" || raw == "acceptmoe" || raw.starts_with("accept:") || raw.starts_with("acceptmoe:") {
+        let mut beta_pct: u32 = 50;
+        let mut p_step_pct: u32 = 72;
+        let mut use_anc: bool = true;
+        let mut k_floor: u32 = 0;
+        if let Some((_, rest)) = raw.split_once(':') {
+            for part in rest.split([':', ',']).filter(|s| !s.is_empty()) {
+                if let Some(v) = part.strip_prefix('b') {
+                    if let Ok(f) = v.parse::<f32>() {
+                        if f.is_finite() {
+                            beta_pct = (f.clamp(0.0, 2.0) * 100.0).round() as u32;
+                        }
+                    }
+                } else if let Some(v) = part.strip_prefix('p') {
+                    if let Ok(f) = v.parse::<f32>() {
+                        if f.is_finite() {
+                            p_step_pct = (f.clamp(0.20, 0.99) * 100.0).round() as u32;
+                        }
+                    }
+                } else if let Some(v) = part.strip_prefix('a') {
+                    if let Ok(n) = v.parse::<u32>() {
+                        use_anc = n != 0;
+                    }
+                } else if let Some(v) = part.strip_prefix('k') {
+                    if let Ok(n) = v.parse::<u32>() {
+                        k_floor = n.min(9);
+                    }
+                } else if let Ok(f) = part.parse::<f32>() {
+                    if f.is_finite() {
+                        beta_pct = (f.clamp(0.0, 2.0) * 100.0).round() as u32;
+                    }
+                }
+            }
+        }
+        return inference::nemochonk::encode_acceptmoe_cfg(beta_pct, p_step_pct, use_anc, k_floor);
     }
     // Shorthand like "k6r2a1", "k5r0a1", "k5r0", "k4r2"
     let mut k_min = 0u32;
@@ -881,4 +931,65 @@ fn build_nc_frspec_perm(tokenizer: &tokenizer::Tokenizer, vocab_size: usize) -> 
     }
     debug_assert_eq!(perm.len(), vocab_size);
     perm
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inference::nemochonk::{COPRUNE_ACCEPTMOE_DEFAULT, COPRUNE_ACCEPTMOE_FLAG, encode_acceptmoe_cfg};
+
+    #[test]
+    fn parse_nc_coprune_supports_legacy_and_acceptmoe_modes() {
+        assert_eq!(parse_nc_coprune_str("off"), 0);
+        assert_eq!(parse_nc_coprune_str("exact"), 0);
+        assert_eq!(parse_nc_coprune_str("k5r0"), 5);
+        assert_eq!(parse_nc_coprune_str("k5r0a1"), 5 | (1 << 16));
+        assert_eq!(parse_nc_coprune_str("k6r2a1"), 6 | (2 << 8) | (1 << 16));
+
+        assert_eq!(parse_nc_coprune_str("accept"), COPRUNE_ACCEPTMOE_DEFAULT);
+        assert_eq!(
+            parse_nc_coprune_str("accept:0.75"),
+            encode_acceptmoe_cfg(75, 72, true, 0)
+        );
+        assert_eq!(
+            parse_nc_coprune_str("accept:b0.65:p0.80:a0:k2"),
+            encode_acceptmoe_cfg(65, 80, false, 2)
+        );
+        // Legacy modes must keep bit 24 clear so existing behavior is bit-identical.
+        assert_eq!(parse_nc_coprune_str("k5r0") & COPRUNE_ACCEPTMOE_FLAG, 0);
+        assert_ne!(parse_nc_coprune_str("accept") & COPRUNE_ACCEPTMOE_FLAG, 0);
+    }
+
+    #[test]
+    fn acceptmoe_depth_derivation_and_base2_effective_rank_match_spec() {
+        // Verify bit-manipulation depth extraction across solo B=8, L=4 D=3 (0x0249), L=8 D=2 (0x5555).
+        let depth_of = |mask: u32, t: u32| -> u32 {
+            let m_le = mask & ((2u32 << t) - 1u32);
+            let anc = if m_le != 0 { 31 - m_le.leading_zeros() } else { 0 };
+            t - anc
+        };
+        for t in 0..8u32 {
+            assert_eq!(depth_of(0x0001, t), t);
+        }
+        for t in 0..12u32 {
+            assert_eq!(depth_of(0x0249, t), t % 3);
+        }
+        for t in 0..16u32 {
+            assert_eq!(depth_of(0x5555, t), t % 2);
+        }
+
+        // Verify base-2 entropy identity `2^(log2(Z) - (1/Z)*sum(u*log2(u))) == exp(-sum(q*ln(q)))`.
+        let u = [0.60f32, 0.25, 0.10, 0.05];
+        let z: f32 = u.iter().sum();
+        let h_nat: f32 = u.iter().map(|&x| { let q = x / z; -q * q.ln() }).sum();
+        let h2_fast: f32 = z.log2() - u.iter().map(|&x| x * x.log2()).sum::<f32>() / z;
+        assert!((h_nat.exp() - h2_fast.exp2()).abs() < 1e-5);
+        assert_eq!(h2_fast.exp2().ceil() as u32, 3);
+
+        // Uniform over K=8 residual experts gives exact effective rank == 8.
+        let unif = [0.125f32; 8];
+        let zu: f32 = unif.iter().sum();
+        let h2_u = zu.log2() - unif.iter().map(|&x| x * x.log2()).sum::<f32>() / zu;
+        assert!((h2_u.exp2() - 8.0).abs() < 1e-5);
+    }
 }
