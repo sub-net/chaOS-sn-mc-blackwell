@@ -2094,17 +2094,30 @@ mod tests {
         assert!(size_of::<PNcDsaIndexTopkFused>() <= 128);
         assert_eq!(size_of::<PNcDsaMqaGroupPf>(), 88);
         assert!(size_of::<PNcDsaMqaGroupPf>() <= 128);
-        // Verify Track #4 prefill DSA IDX_SCORES (256 MiB) sub-allocations fit with headroom:
-        // - Indexer: 4 MiB hist/cnt header + 1024 * 61440 * 4 B tie_buf = 244 MiB <= 256 MiB
+        // Verify prefill DSA IDX_SCORES (256 MiB) sub-allocations fit with headroom:
+        // - Indexer (1-Pass Prof-K): 4 MiB hist/cnt header + 1024 * 30,720 * 8 B u64 cand_buf = 244 MiB <= 256 MiB
         // - MQA union scratch: 512 pairs * 4096 * 4 B = 8 MiB <= 256 MiB
         let idx_scores_avail = scratch::ARENA_BYTES - scratch::IDX_SCORES;
         assert_eq!(idx_scores_avail, 256 * 1024 * 1024);
-        assert!(0x0040_0000u64 + (NC_MAX_BATCH as u64) * 61_440 * 4 <= idx_scores_avail);
+        assert!(0x0040_0000u64 + (NC_MAX_BATCH as u64) * 30_720 * 8 <= idx_scores_avail);
         assert!(((NC_MAX_BATCH / 2) as u64) * 4096 * 4 <= idx_scores_avail);
-        // Verify strict monotonicity of the 2-level (bin8, sub8) radix key across all 65,536 BF16 keys.
+        // Verify strict monotonicity of `nc_idx_bin8` and zero-false-negative invariant of `nc_idx_bin8_fprev`.
+        let score_key16 = |f: f32| -> u32 {
+            let u = f.to_bits();
+            let mut b = if (u & 0x7FFF_FFFF) > 0x7F80_0000 {
+                0x7FC0u32
+            } else {
+                let l = (u >> 16) & 1;
+                ((u.wrapping_add(0x7FFF + l)) >> 16) & 0xFFFF
+            };
+            if (b & 0x7FFF) == 0 {
+                b = 0;
+            }
+            b ^ if (b & 0x8000) != 0 { 0xFFFF } else { 0x8000 }
+        };
         let idx_bin8 = |k: u32| -> u32 {
-            if k >= 0xB400 {
-                if k < 0xCC00 { 36 + ((k - 0xB400) >> 5) } else { 228 + ((k - 0xCC00) >> 9) }
+            if k >= 0xBA80 {
+                if k < 0xC780 { 36 + ((k - 0xBA80) >> 4) } else { 244 + ((k - 0xC780) >> 11) }
             } else if k > 0x8000 {
                 35
             } else if k == 0x8000 {
@@ -2117,34 +2130,38 @@ mod tests {
                 0
             }
         };
-        let idx_sub8 = |k: u32| -> u32 {
-            if (0xB400..0xCC00).contains(&k) {
-                k & 31
-            } else if (0x3800..0x4800).contains(&k) {
-                k & 127
-            } else if k == 0x8000 {
-                0
-            } else if k >= 0xCC00 {
-                ((k - 0xCC00) >> 1) & 0xFF
-            } else if k > 0x8000 {
-                (k - 0x8000) >> 6
-            } else if k >= 0x4800 {
-                (k - 0x4800) >> 6
-            } else {
-                k >> 6
+        let idx_bin8_fprev = |bin: u32| -> f32 {
+            if bin == 0 {
+                return f32::NEG_INFINITY;
             }
+            if bin == 34 {
+                return f32::from_bits(0x8001_0000);
+            }
+            let k_min = if bin >= 244 {
+                0xC780 + ((bin - 244) << 11)
+            } else if bin >= 36 {
+                0xBA80 + ((bin - 36) << 4)
+            } else if bin == 35 {
+                0x8001
+            } else if bin == 33 {
+                0x4800
+            } else {
+                0x3800 + ((bin - 1) << 7)
+            };
+            let k_prev = k_min - 1;
+            let bf16 = k_prev ^ if (k_prev & 0x8000) != 0 { 0x8000 } else { 0xFFFF };
+            f32::from_bits(bf16 << 16)
         };
-        let mut prev_key = 0u32;
+        let mut prev_bin = 0u32;
         for k in 0u32..=0xFFFF {
             let b = idx_bin8(k);
-            let s = idx_sub8(k);
-            assert!(b < 256 && s < 256);
-            let combined = (b << 8) | s;
-            assert!(combined >= prev_key, "non-monotonic radix key at k={k:#x}");
-            if (0xB401..0xCC00).contains(&k) || (0x3801..0x4800).contains(&k) {
-                assert!(combined > prev_key, "lost precision in active range at k={k:#x}");
-            }
-            prev_key = combined;
+            assert!(b < 256);
+            assert!(b >= prev_bin, "non-monotonic bin8 at k={k:#x}");
+            prev_bin = b;
+        }
+        for bin in 1u32..=251 {
+            let fp = idx_bin8_fprev(bin);
+            assert!(idx_bin8(score_key16(fp)) < bin, "fprev mapped >= bin={bin}");
         }
         assert!(size_of::<PNcGdpCommitFactors>() <= 128);
         assert!(size_of::<PNcBootAceGsp>() <= 128);

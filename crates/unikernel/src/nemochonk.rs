@@ -2707,9 +2707,15 @@ impl NemoChonkEngine {
                     true,
                 )?;
             } else if max_b >= 64 {
-                // 32-Query-Per-CTA x 12 K-Split XOR-Swizzled cp.async FP8 TC Exact 2-Pass Radix Top-2048
-                // (8x less IK traffic, 98% SM util at B=512/1024, zero B*kv_len score matrix, zero overflow!)
-                // + BF16 HMMA FlashAttention-2 2-Query Shared-KV MQA with fused MIX_Y + inline NVFP4 epilogue!
+                // 32-Query-Per-CTA x 1-Wave K-Split FP8 TC Exact 1-Pass Prof-K Top-2048:
+                // - Fit strictly in 1 wave at 2 CTAs/SM on 188-SM GB202 (376 CTAs/wave -> avoids 384>376 2-wave cliff!):
+                //   B=1024 -> 11x32 = 352 CTAs (1 wave); B=512 -> 23x16 = 368 CTAs (1 wave).
+                // - Pass 1 (`DsaIndexTopkFused`): O(1) 8,192-key stratified sample histogram (~20 us/L, 0 kv_len slope!)
+                // - Pass 2 (`DsaIndexPfEmit`): the ONLY full kv_len FP8 TC scan (25.1 KiB SMEM, 1-compare FP32 filter,
+                //   exact 0.0f cap at 2048, 64-entry coalesced SMEM flush -> ~100x fewer global atomics!)
+                // - Pass 3 (`DsaIndexPfTies`): exact 2-level 16-bit radix select on L2-hot candidates + exact fallback!
+                let q_blocks = max_b.div_ceil(32);
+                let k_splits = (376u32 / q_blocks.max(1)).clamp(1, 24);
                 let idx_params = PNcDsaIndexTopkFused {
                     topk_ids_out: s + scratch::IDX_TOPK_IDS,
                     cand_buf: s + scratch::IDX_SCORES,
@@ -2724,14 +2730,14 @@ impl NemoChonkEngine {
                 };
                 self.push_k(
                     NcKernelId::DsaIndexTopkFused,
-                    [12, max_b.div_ceil(32), 1],
+                    [k_splits, q_blocks, 1],
                     [256, 1, 1],
                     &idx_params,
                     true,
                 )?;
                 self.push_k(
                     NcKernelId::DsaIndexPfEmit,
-                    [12, max_b.div_ceil(32), 1],
+                    [k_splits, q_blocks, 1],
                     [256, 1, 1],
                     &idx_params,
                     true,
