@@ -10534,11 +10534,12 @@ extern "C" __global__ void __launch_bounds__(64, 6) k_nc_nvfp4_gemm_n16(
 }
 
 // ---------------------------------------------------------------------------
-// [95] k_nc_moe_mxfp4_up_tc_m8: Coalesced 128B/L2::256B Low-Batch (sub <= 8) MXFP4 MoE Up TC!
+// [95] k_nc_moe_mxfp4_up_tc_m8: Coalesced 128B/L2::128B Low-Batch (sub <= 8) MXFP4 MoE Up TC!
 //      grid=(64, max_tiles), block=128 (4 warps x 16 rows = 64 rows/CTA), BK=256 (3 steps for K=768!).
-//      19,648 B smem -> 3 CTAs/SM, 128B/row L2::256B evict_first weights (zero 64B over-fetch!).
+//      Single-buffered register-prefetched a/sa/sb + double-buffered cp.async b:
+//      10,816 B smem -> 6 CTAs/SM (24 warps/SM, 1,128 CTAs/wave -> 2x MLP on GDDR7!).
 // ---------------------------------------------------------------------------
-extern "C" __global__ void __launch_bounds__(128, 3) k_nc_moe_mxfp4_up_tc_m8(
+extern "C" __global__ void __launch_bounds__(128, 6) k_nc_moe_mxfp4_up_tc_m8(
     uint8_t* __restrict__ out_data,
     uint8_t* __restrict__ out_scales,
     const uint8_t* __restrict__ x_data,
@@ -10557,10 +10558,10 @@ extern "C" __global__ void __launch_bounds__(128, 3) k_nc_moe_mxfp4_up_tc_m8(
 
     __shared__ union {
         struct {
-            uint8_t a[2][64][128]; // 16,384 B
-            uint8_t b[2][8][128];  //  2,048 B
-            uint32_t sa[2][64][2]; //  1,024 B
-            uint32_t sb[2][8][2];  //    128 B
+            uint8_t a[64][128];    //  8,192 B (register-prefetched -> single-buffered!)
+            uint8_t b[2][8][128];  //  2,048 B (double-buffered cp.async!)
+            uint32_t sa[64][2];    //    512 B
+            uint32_t sb[8][2];     //     64 B (Total: 10,816 B -> 6+ CTAs/SM!)
         } mma;
         float epi[8][68];          //  2,176 B
     } smem;
@@ -10601,8 +10602,7 @@ extern "C" __global__ void __launch_bounds__(128, 3) k_nc_moe_mxfp4_up_tc_m8(
     const uint32_t b_row = lane & 7u;
     const uint32_t b_c16_hi = (lane & 8u) ? 1u : 0u;
     const uint32_t b_sw = b_row & 7u;
-    const uint32_t ar0 = warp * 16u + group;
-    const uint32_t ar1 = ar0 + 8u;
+    const uint32_t ar = warp * 16u + group + ((t4 & 1u) << 3);
 
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
 
@@ -10639,12 +10639,12 @@ extern "C" __global__ void __launch_bounds__(128, 3) k_nc_moe_mxfp4_up_tc_m8(
             if (r < sub) sb = nc_ld_u32_coh(x_scales + (size_t)s_tok[r] * (NC_LATENT / 32) + (h << 2));
         }
         issue_b(0u, 0u);
-        *reinterpret_cast<uint4*>(&smem.mma.a[0][br0][sw_a0]) = w0;
-        *reinterpret_cast<uint4*>(&smem.mma.a[0][br1][sw_a1]) = w1;
-        *reinterpret_cast<uint4*>(&smem.mma.a[0][br2][sw_a2]) = w2;
-        *reinterpret_cast<uint4*>(&smem.mma.a[0][br3][sw_a3]) = w3;
-        smem.mma.sa[0][sr][sc] = s0;
-        if (tid < 16u) smem.mma.sb[0][tid >> 1][tid & 1u] = sb;
+        *reinterpret_cast<uint4*>(&smem.mma.a[br0][sw_a0]) = w0;
+        *reinterpret_cast<uint4*>(&smem.mma.a[br1][sw_a1]) = w1;
+        *reinterpret_cast<uint4*>(&smem.mma.a[br2][sw_a2]) = w2;
+        *reinterpret_cast<uint4*>(&smem.mma.a[br3][sw_a3]) = w3;
+        smem.mma.sa[sr][sc] = s0;
+        if (tid < 16u) smem.mma.sb[tid >> 1][tid & 1u] = sb;
         nc_cp_async_wait_group<0>();
         __syncthreads();
     }
@@ -10676,29 +10676,30 @@ extern "C" __global__ void __launch_bounds__(128, 3) k_nc_moe_mxfp4_up_tc_m8(
 
 #pragma unroll
         for (uint32_t kk = 0u; kk < 2u; ++kk) {
-            const uint32_t sfa = (t4 == 0u) ? smem.mma.sa[cur][ar0][kk] : ((t4 == 1u) ? smem.mma.sa[cur][ar1][kk] : 0x7F7F7F7Fu);
-            const uint32_t sfb = (t4 == 0u) ? smem.mma.sb[cur][group][kk] : 0x7F7F7F7Fu;
+            const uint32_t sfa = (t4 < 2u) ? smem.mma.sa[ar][kk] : 0x7F7F7F7Fu;
+            const uint32_t sfb = (t4 == 0u) ? smem.mma.sb[group][kk] : 0x7F7F7F7Fu;
             {
                 uint32_t a0, a1, a2, a3, b0, b1;
-                nc_ldmatrix_x4(a0, a1, a2, a3, nc_smem_u32addr(&smem.mma.a[cur][a_row][((kk * 4u + a_c16_hi) ^ a_sw) << 4]));
+                nc_ldmatrix_x4(a0, a1, a2, a3, nc_smem_u32addr(&smem.mma.a[a_row][((kk * 4u + a_c16_hi) ^ a_sw) << 4]));
                 nc_ldmatrix_x2(b0, b1, nc_smem_u32addr(&smem.mma.b[cur][b_row][((kk * 4u + b_c16_hi) ^ b_sw) << 4]));
                 nc_mma_m16n8k64_mxf4<0>(acc0, acc1, acc2, acc3, a0, a1, a2, a3, b0, b1, sfa, sfb);
             }
             {
                 uint32_t a0, a1, a2, a3, b0, b1;
-                nc_ldmatrix_x4(a0, a1, a2, a3, nc_smem_u32addr(&smem.mma.a[cur][a_row][((kk * 4u + 2u + a_c16_hi) ^ a_sw) << 4]));
+                nc_ldmatrix_x4(a0, a1, a2, a3, nc_smem_u32addr(&smem.mma.a[a_row][((kk * 4u + 2u + a_c16_hi) ^ a_sw) << 4]));
                 nc_ldmatrix_x2(b0, b1, nc_smem_u32addr(&smem.mma.b[cur][b_row][((kk * 4u + 2u + b_c16_hi) ^ b_sw) << 4]));
                 nc_mma_m16n8k64_mxf4<2>(acc0, acc1, acc2, acc3, a0, a1, a2, a3, b0, b1, sfa, sfb);
             }
         }
 
         if (has_next) {
-            *reinterpret_cast<uint4*>(&smem.mma.a[nxt][br0][sw_a0]) = w0;
-            *reinterpret_cast<uint4*>(&smem.mma.a[nxt][br1][sw_a1]) = w1;
-            *reinterpret_cast<uint4*>(&smem.mma.a[nxt][br2][sw_a2]) = w2;
-            *reinterpret_cast<uint4*>(&smem.mma.a[nxt][br3][sw_a3]) = w3;
-            smem.mma.sa[nxt][sr][sc] = s0;
-            if (tid < 16u) smem.mma.sb[nxt][tid >> 1][tid & 1u] = sb;
+            __syncthreads();
+            *reinterpret_cast<uint4*>(&smem.mma.a[br0][sw_a0]) = w0;
+            *reinterpret_cast<uint4*>(&smem.mma.a[br1][sw_a1]) = w1;
+            *reinterpret_cast<uint4*>(&smem.mma.a[br2][sw_a2]) = w2;
+            *reinterpret_cast<uint4*>(&smem.mma.a[br3][sw_a3]) = w3;
+            smem.mma.sa[sr][sc] = s0;
+            if (tid < 16u) smem.mma.sb[tid >> 1][tid & 1u] = sb;
             nc_cp_async_wait_group<0>();
             __syncthreads();
         }
@@ -10750,9 +10751,10 @@ extern "C" __global__ void __launch_bounds__(128, 3) k_nc_moe_mxfp4_up_tc_m8(
 // ---------------------------------------------------------------------------
 // [96] k_nc_moe_mxfp4_down_tc_m8: Coalesced 256B `L2::256B` Low-Batch (sub <= 8) MXFP4 MoE Down TC!
 //      grid=(24, max_tiles), block=64 (2 warps x 16 rows = 32 rows/CTA), BK=512 (8 steps vs 16!).
-//      21,792 B smem -> 3 CTAs/SM, 256B/row exact 1:1 L2::256B evict_first weights!
+//      Single-buffered register-prefetched sm_a/sa/sb + double-buffered cp.async sm_b:
+//      12,960 B smem -> 6 CTAs/SM (12 warps/SM, 1,128 CTAs/wave -> 1 single wave on ver4 & ver8!).
 // ---------------------------------------------------------------------------
-extern "C" __global__ void __launch_bounds__(64, 3) k_nc_moe_mxfp4_down_tc_m8(
+extern "C" __global__ void __launch_bounds__(64, 6) k_nc_moe_mxfp4_down_tc_m8(
     float* __restrict__ partial_out,
     const uint8_t* __restrict__ mid_data,
     const uint8_t* __restrict__ mid_scales,
@@ -10767,11 +10769,11 @@ extern "C" __global__ void __launch_bounds__(64, 3) k_nc_moe_mxfp4_down_tc_m8(
     const uint32_t ti = blockIdx.y;
     if (ti >= *num_tiles) return;
 
-    __shared__ __align__(16) uint8_t sm_a[2][32][256]; // 16,384 B
-    __shared__ __align__(16) uint8_t sm_b[2][8][256];  //  4,096 B
-    __shared__ uint32_t sm_sa[2][32][4];               //  1,024 B
-    __shared__ uint32_t sm_sb[2][8][4];                //    256 B
-    __shared__ uint32_t s_dst[8];                      //     32 B (Total: 21,792 B -> 3 CTAs/SM!)
+    __shared__ __align__(16) uint8_t sm_a[32][256];    //  8,192 B (register-prefetched -> single-buffered!)
+    __shared__ __align__(16) uint8_t sm_b[2][8][256];  //  4,096 B (double-buffered cp.async!)
+    __shared__ uint32_t sm_sa[32][4];                  //    512 B
+    __shared__ uint32_t sm_sb[8][4];                   //    128 B
+    __shared__ uint32_t s_dst[8];                      //     32 B (Total: 12,960 B -> 6+ CTAs/SM!)
 
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
@@ -10803,8 +10805,7 @@ extern "C" __global__ void __launch_bounds__(64, 3) k_nc_moe_mxfp4_down_tc_m8(
     const uint32_t b_row = lane & 7u;
     const uint32_t b_c16_hi = (lane & 8u) ? 1u : 0u;
     const uint32_t b_sw = b_row & 7u;
-    const uint32_t ar0 = warp * 16u + group;
-    const uint32_t ar1 = ar0 + 8u;
+    const uint32_t ar = warp * 16u + group + ((t4 & 1u) << 3);
 
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
 
@@ -10851,17 +10852,17 @@ extern "C" __global__ void __launch_bounds__(64, 3) k_nc_moe_mxfp4_down_tc_m8(
             if (r < sub) sb = nc_ld_u32_coh(mid_scales + (size_t)s_dst[r] * (NC_INTER / 32) + (h << 2));
         }
         issue_b(0u, 0u);
-        *reinterpret_cast<uint4*>(&sm_a[0][g4][sw_e]) = w0;
-        *reinterpret_cast<uint4*>(&sm_a[0][g4 + 4u][sw_o]) = w1;
-        *reinterpret_cast<uint4*>(&sm_a[0][g4 + 8u][sw_e]) = w2;
-        *reinterpret_cast<uint4*>(&sm_a[0][g4 + 12u][sw_o]) = w3;
-        *reinterpret_cast<uint4*>(&sm_a[0][g4 + 16u][sw_e]) = w4;
-        *reinterpret_cast<uint4*>(&sm_a[0][g4 + 20u][sw_o]) = w5;
-        *reinterpret_cast<uint4*>(&sm_a[0][g4 + 24u][sw_e]) = w6;
-        *reinterpret_cast<uint4*>(&sm_a[0][g4 + 28u][sw_o]) = w7;
-        sm_sa[0][sr][sc] = s0;
-        sm_sa[0][sr + 16u][sc] = s1;
-        if (tid < 32u) sm_sb[0][tid >> 2][tid & 3u] = sb;
+        *reinterpret_cast<uint4*>(&sm_a[g4][sw_e]) = w0;
+        *reinterpret_cast<uint4*>(&sm_a[g4 + 4u][sw_o]) = w1;
+        *reinterpret_cast<uint4*>(&sm_a[g4 + 8u][sw_e]) = w2;
+        *reinterpret_cast<uint4*>(&sm_a[g4 + 12u][sw_o]) = w3;
+        *reinterpret_cast<uint4*>(&sm_a[g4 + 16u][sw_e]) = w4;
+        *reinterpret_cast<uint4*>(&sm_a[g4 + 20u][sw_o]) = w5;
+        *reinterpret_cast<uint4*>(&sm_a[g4 + 24u][sw_e]) = w6;
+        *reinterpret_cast<uint4*>(&sm_a[g4 + 28u][sw_o]) = w7;
+        sm_sa[sr][sc] = s0;
+        sm_sa[sr + 16u][sc] = s1;
+        if (tid < 32u) sm_sb[tid >> 2][tid & 3u] = sb;
         nc_cp_async_wait_group<0>();
         __syncthreads();
     }
@@ -10899,34 +10900,35 @@ extern "C" __global__ void __launch_bounds__(64, 3) k_nc_moe_mxfp4_down_tc_m8(
 
 #pragma unroll
         for (uint32_t kk = 0u; kk < 4u; ++kk) {
-            const uint32_t sfa = (t4 == 0u) ? sm_sa[cur][ar0][kk] : ((t4 == 1u) ? sm_sa[cur][ar1][kk] : 0x7F7F7F7Fu);
-            const uint32_t sfb = (t4 == 0u) ? sm_sb[cur][group][kk] : 0x7F7F7F7Fu;
+            const uint32_t sfa = (t4 < 2u) ? sm_sa[ar][kk] : 0x7F7F7F7Fu;
+            const uint32_t sfb = (t4 == 0u) ? sm_sb[group][kk] : 0x7F7F7F7Fu;
             {
                 uint32_t a0, a1, a2, a3, b0, b1;
-                nc_ldmatrix_x4(a0, a1, a2, a3, nc_smem_u32addr(&sm_a[cur][a_row][((kk * 4u + a_c16_hi) ^ a_sw) << 4]));
+                nc_ldmatrix_x4(a0, a1, a2, a3, nc_smem_u32addr(&sm_a[a_row][((kk * 4u + a_c16_hi) ^ a_sw) << 4]));
                 nc_ldmatrix_x2(b0, b1, nc_smem_u32addr(&sm_b[cur][b_row][((kk * 4u + b_c16_hi) ^ b_sw) << 4]));
                 nc_mma_m16n8k64_mxf4<0>(acc0, acc1, acc2, acc3, a0, a1, a2, a3, b0, b1, sfa, sfb);
             }
             {
                 uint32_t a0, a1, a2, a3, b0, b1;
-                nc_ldmatrix_x4(a0, a1, a2, a3, nc_smem_u32addr(&sm_a[cur][a_row][((kk * 4u + 2u + a_c16_hi) ^ a_sw) << 4]));
+                nc_ldmatrix_x4(a0, a1, a2, a3, nc_smem_u32addr(&sm_a[a_row][((kk * 4u + 2u + a_c16_hi) ^ a_sw) << 4]));
                 nc_ldmatrix_x2(b0, b1, nc_smem_u32addr(&sm_b[cur][b_row][((kk * 4u + 2u + b_c16_hi) ^ b_sw) << 4]));
                 nc_mma_m16n8k64_mxf4<2>(acc0, acc1, acc2, acc3, a0, a1, a2, a3, b0, b1, sfa, sfb);
             }
         }
 
         if (has_next) {
-            *reinterpret_cast<uint4*>(&sm_a[nxt][g4][sw_e]) = w0;
-            *reinterpret_cast<uint4*>(&sm_a[nxt][g4 + 4u][sw_o]) = w1;
-            *reinterpret_cast<uint4*>(&sm_a[nxt][g4 + 8u][sw_e]) = w2;
-            *reinterpret_cast<uint4*>(&sm_a[nxt][g4 + 12u][sw_o]) = w3;
-            *reinterpret_cast<uint4*>(&sm_a[nxt][g4 + 16u][sw_e]) = w4;
-            *reinterpret_cast<uint4*>(&sm_a[nxt][g4 + 20u][sw_o]) = w5;
-            *reinterpret_cast<uint4*>(&sm_a[nxt][g4 + 24u][sw_e]) = w6;
-            *reinterpret_cast<uint4*>(&sm_a[nxt][g4 + 28u][sw_o]) = w7;
-            sm_sa[nxt][sr][sc] = s0;
-            sm_sa[nxt][sr + 16u][sc] = s1;
-            if (tid < 32u) sm_sb[nxt][tid >> 2][tid & 3u] = sb;
+            __syncthreads();
+            *reinterpret_cast<uint4*>(&sm_a[g4][sw_e]) = w0;
+            *reinterpret_cast<uint4*>(&sm_a[g4 + 4u][sw_o]) = w1;
+            *reinterpret_cast<uint4*>(&sm_a[g4 + 8u][sw_e]) = w2;
+            *reinterpret_cast<uint4*>(&sm_a[g4 + 12u][sw_o]) = w3;
+            *reinterpret_cast<uint4*>(&sm_a[g4 + 16u][sw_e]) = w4;
+            *reinterpret_cast<uint4*>(&sm_a[g4 + 20u][sw_o]) = w5;
+            *reinterpret_cast<uint4*>(&sm_a[g4 + 24u][sw_e]) = w6;
+            *reinterpret_cast<uint4*>(&sm_a[g4 + 28u][sw_o]) = w7;
+            sm_sa[sr][sc] = s0;
+            sm_sa[sr + 16u][sc] = s1;
+            if (tid < 32u) sm_sb[tid >> 2][tid & 3u] = sb;
             nc_cp_async_wait_group<0>();
             __syncthreads();
         }
