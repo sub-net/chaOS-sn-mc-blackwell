@@ -1634,17 +1634,18 @@ impl Scheduler {
             }
         }
 
-        // NemoChonk multi-slot depth-4 MTP speculative decoding (`L == 2`, any 2 of 4 Windowed-MTP slots 0..3):
-        // live silicon A/B proved L=2 depth=4 (528.8 agg / 264.4 per-user + ZE) beats mb2, while
-        // c=3..8 stay on non-spec mb3..mb8 (771+ agg at c=4, 1,195+ agg at c=8; avoids 512E MoE B=16 expert explosion).
+        // NemoChonk multi-slot single-submit MTP speculative decoding (`2 <= L <= 4`, slots 0..3):
+        // - L == 2: depth=4 (B=8 verify, 3 batched B=2 MTP draft steps)
+        // - L in 3..=4: depth=2 (B=6..8 verify, 1 batched B=L MTP draft step — reuses mbver8 with 0 expert explosion!)
+        let mb_nc_min_d = if selected.len() == 2 { 4usize } else { 2usize };
         let can_mb_nc_spec = self.model.engine_kind() == inference::ipc::EngineKind::NemoChonk
-            && selected.len() == 2
+            && (2..=4).contains(&selected.len())
             && selected.iter().all(|&idx| {
                 let aj = &self.active[idx];
                 let rem = aj.job.max_tokens.saturating_sub(aj.comp_tokens) as usize;
                 let cur_len = aj.job.prompt_tokens.len() + (aj.comp_tokens as usize);
                 let head = aj.slot_max_seq.saturating_sub(cur_len + 1);
-                aj.slot_id < 4 && rem >= 4 && head >= 4
+                aj.slot_id < 4 && rem >= mb_nc_min_d && head >= mb_nc_min_d
             });
         if can_mb_nc_spec {
             if let Ok((lane_results, dt_ns)) = self.client.step_nc_mb_spec4(&lanes) {

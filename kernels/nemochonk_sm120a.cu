@@ -4229,13 +4229,14 @@ extern "C" __global__ void k_nc_gdp_conv_silu_snap(
 }
 
 // ---------------------------------------------------------------------------
-// [40] k_nc_gdp_recur_snap: grid=(8, 24), block=256
-//      Twig + TreeWY snapshot-free rank-3 factor verification (supports linear chains AND
-//      free-top2 branched trees via 4-register branch checkpoint with 0 B extra DRAM/SMEM!).
+// [40] k_nc_gdp_recur_snap: grid=(8, 24), block=256 (192 CTAs on 188 SMs = 1 CTA/SM!)
+//      Twig + Arbitrary 8-Node TreeWY snapshot-free rank-3 factor verification:
+//      stores exact fp32 parent state checkpoints in SMEM (`sm_s[7][8][128] = 28,672 B`)
+//      with 0 B extra DRAM and 0% occupancy loss!
 // ---------------------------------------------------------------------------
 static constexpr size_t NC_GDP_FACTOR_HEAD_BYTES = 2320u; // z[3][64] (768B) + k[3][128] (1536B) + g (4B) + 12B pad
 
-extern "C" __global__ void __launch_bounds__(256, 4) k_nc_gdp_recur_snap(
+extern "C" __global__ void __launch_bounds__(256, 2) k_nc_gdp_recur_snap(
     float* __restrict__ y,
     const float* qkvgbd,
     float* __restrict__ state_s,
@@ -4250,6 +4251,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) k_nc_gdp_recur_snap(
     __shared__ float sm_v[3][8];
     __shared__ float sm_beta[3];
     __shared__ float sm_g;
+    __shared__ float sm_s[7][8][128]; // 28,672 B -> arbitrary 8-node tree checkpoints!
 
     const int h = (int)blockIdx.y;
     const int vc_base = (int)(blockIdx.x * 8u);
@@ -4259,22 +4261,24 @@ extern "C" __global__ void __launch_bounds__(256, 4) k_nc_gdp_recur_snap(
     const int vc = vc_base + warp;
     const uint32_t B = *batch_ptr;
 
-    int32_t branch_par = -1;
-    if (tree_parent_ptr != nullptr && B >= 3u && B <= 8u) {
-        const int32_t p_last = tree_parent_ptr[B - 1u];
-        if (p_last >= 0 && p_last < (int32_t)(B - 2u)) branch_par = p_last;
-    }
-
     const size_t row_off = ((size_t)h * 64 + vc) * 128;
     const float* s_row = state_s + row_off;
-    float s[4], s_br[4];
+    float s[4];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) { s[i] = s_row[lane + i * 32]; s_br[i] = s[i]; }
+    for (int i = 0; i < 4; ++i) s[i] = s_row[lane + i * 32];
 
     for (uint32_t r = 0; r < B; ++r) {
-        if (branch_par >= 0 && r == B - 1u) {
+        if (tree_parent_ptr != nullptr && r > 0u && r < 8u) {
+            const int32_t par = tree_parent_ptr[r];
+            if (par != (int32_t)r - 1) {
+                if (par < 0) {
 #pragma unroll
-            for (int i = 0; i < 4; ++i) s[i] = s_br[i];
+                    for (int i = 0; i < 4; ++i) s[i] = s_row[lane + i * 32];
+                } else if (par < 7) {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) s[i] = sm_s[par][warp][lane + i * 32];
+                }
+            }
         }
         const float* row = qkvgbd + (size_t)r * NC_GDP_QKVGBD;
         if (tid < 128) {
@@ -4326,9 +4330,9 @@ extern "C" __global__ void __launch_bounds__(256, 4) k_nc_gdp_recur_snap(
 #pragma unroll
             for (int i = 0; i < 4; ++i) s[i] = fmaf(delta, kv[i], s[i]);
         }
-        if (branch_par >= 0 && (int32_t)r == branch_par) {
+        if (tree_parent_ptr != nullptr && r < 7u) {
 #pragma unroll
-            for (int i = 0; i < 4; ++i) s_br[i] = s[i];
+            for (int i = 0; i < 4; ++i) sm_s[r][warp][lane + i * 32] = s[i];
         }
 
         float out_v = 0.0f;
@@ -5857,10 +5861,10 @@ extern "C" __global__ void __launch_bounds__(256, 4) k_nc_nvfp4_matvec(
 
 // ---------------------------------------------------------------------------
 // [58] k_nc_nvfp4_gemm_n32: Coalesced 128B/L2::128B `OMMA.SF.16864.UE4M3` low-batch GEMM!
-//      Tile: BM=16, BN=32, BK=256 (128B/row cp.async.cg, 13,824 B smem -> 5 CTAs/SM = 940-CTA capacity!).
-//      Eliminates wave-2 tails & weight register pressure on GDP w_qkvgbd (576 CTAs) & Dense ffn_w1 (384 CTAs)!
+//      Tile: BM=16, BN=32, BK=256 (128B/row evict_first, 13,824 B smem -> 4 CTAs/SM = 752-CTA capacity!).
+//      Eliminates wave-2 tails on GDP w_qkvgbd (576 CTAs -> 1 wave) & Dense ffn_w1 (384 CTAs -> 1 wave)!
 // ---------------------------------------------------------------------------
-extern "C" __global__ void __launch_bounds__(128, 5) k_nc_nvfp4_gemm_n32(
+extern "C" __global__ void __launch_bounds__(128, 4) k_nc_nvfp4_gemm_n32(
     float* __restrict__ out,
     const uint8_t* __restrict__ x_data,
     const uint8_t* __restrict__ x_scales,
@@ -5887,7 +5891,7 @@ extern "C" __global__ void __launch_bounds__(128, 5) k_nc_nvfp4_gemm_n32(
     __shared__ __align__(16) uint8_t sm_a[2][16][128]; //  4,096 B
     __shared__ __align__(16) uint8_t sm_b[2][32][128]; //  8,192 B
     __shared__ uint32_t sm_sa[2][16][4];               //    512 B
-    __shared__ uint32_t sm_sb[2][32][4];               //  1,024 B (Total: 13,824 B -> 5 CTAs/SM!)
+    __shared__ uint32_t sm_sb[2][32][4];               //  1,024 B (Total: 13,824 B -> 4 CTAs/SM!)
 
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
@@ -5903,8 +5907,8 @@ extern "C" __global__ void __launch_bounds__(128, 5) k_nc_nvfp4_gemm_n32(
     const uint32_t gn0 = n0 + br0, gn1 = n0 + br1;
     const bool vn0 = (gn0 < n_out), vn1 = (gn1 < n_out);
 
-    const uint8_t* w_p0 = w_data + (size_t)(vn0 ? gn0 : 0u) * k_half;
-    const uint8_t* w_p1 = w_data + (size_t)(vn1 ? gn1 : 0u) * k_half;
+    const uint4* w_v4_0 = reinterpret_cast<const uint4*>(w_data + (size_t)(vn0 ? gn0 : 0u) * k_half);
+    const uint4* w_v4_1 = reinterpret_cast<const uint4*>(w_data + (size_t)(vn1 ? gn1 : 0u) * k_half);
 
     const uint32_t sr = tid >> 2; // 0..31
     const uint32_t sc = tid & 3u; // 0..3
@@ -5922,20 +5926,23 @@ extern "C" __global__ void __launch_bounds__(128, 5) k_nc_nvfp4_gemm_n32(
 
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
 
-    auto issue_stage = [&](uint32_t stg, uint32_t it) {
+    auto issue_a = [&](uint32_t stg, uint32_t it) {
         const uint32_t k_byte = (it << 7) + (c8 << 4);
         const bool p0 = (br0 < m_cnt);
         nc_cp_async_ca_16(nc_smem_u32addr(&sm_a[stg][br0][sw_b]),
                           x_data + (size_t)(p0 ? br0 : 0u) * k_half + k_byte, p0);
-        nc_cp_async_cg_16(nc_smem_u32addr(&sm_b[stg][br0][sw_b]), w_p0 + k_byte, vn0);
-        nc_cp_async_cg_16(nc_smem_u32addr(&sm_b[stg][br1][sw_b]), w_p1 + k_byte, vn1);
         nc_cp_async_commit();
     };
 
     {
-        issue_stage(0u, 0u);
+        const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+        uint4 w0 = vn0 ? nc_ld_v4_evict128(w_v4_0 + c8, evict_pol) : z;
+        uint4 w1 = vn1 ? nc_ld_v4_evict128(w_v4_1 + c8, evict_pol) : z;
         uint32_t sa = (sr < m_cnt) ? nc_ld_u32_coh(x_scales + (size_t)sr * k_sc + (sc << 2)) : 0u;
         uint32_t s0 = vs0 ? nc_ld_u32_evict(ws_p0 + (sc << 2), evict_pol) : 0u;
+        issue_a(0u, 0u);
+        *reinterpret_cast<uint4*>(&sm_b[0][br0][sw_b]) = w0;
+        *reinterpret_cast<uint4*>(&sm_b[0][br1][sw_b]) = w1;
         if (sr < 16u) sm_sa[0][sr][sc] = nc_clean_ue4m3(sa);
         sm_sb[0][sr][sc] = nc_clean_ue4m3(s0);
         nc_cp_async_wait_group<0>();
@@ -5948,11 +5955,15 @@ extern "C" __global__ void __launch_bounds__(128, 5) k_nc_nvfp4_gemm_n32(
         const uint32_t nxt = cur ^ 1u;
         const bool has_next = (it + 1u) < n_iters;
 
+        uint4 w0 = make_uint4(0u, 0u, 0u, 0u), w1 = w0;
         uint32_t sa = 0u, s0 = 0u;
         if (has_next) {
             const uint32_t it_n = it + 1u;
+            const uint32_t v4_off = (it_n << 3) + c8;
             const uint32_t sc_off = (it_n << 4) + (sc << 2);
-            issue_stage(nxt, it_n);
+            issue_a(nxt, it_n);
+            if (vn0) w0 = nc_ld_v4_evict128(w_v4_0 + v4_off, evict_pol);
+            if (vn1) w1 = nc_ld_v4_evict128(w_v4_1 + v4_off, evict_pol);
             if (sr < m_cnt) sa = nc_ld_u32_coh(x_scales + (size_t)sr * k_sc + sc_off);
             if (vs0) s0 = nc_ld_u32_evict(ws_p0 + sc_off, evict_pol);
         }
@@ -5970,6 +5981,8 @@ extern "C" __global__ void __launch_bounds__(128, 5) k_nc_nvfp4_gemm_n32(
         }
 
         if (has_next) {
+            *reinterpret_cast<uint4*>(&sm_b[nxt][br0][sw_b]) = w0;
+            *reinterpret_cast<uint4*>(&sm_b[nxt][br1][sw_b]) = w1;
             if (sr < 16u) sm_sa[nxt][sr][sc] = nc_clean_ue4m3(sa);
             sm_sb[nxt][sr][sc] = nc_clean_ue4m3(s0);
             nc_cp_async_wait_group<0>();
@@ -6307,29 +6320,56 @@ extern "C" __global__ void k_nc_mtp_step_ctrl(
                     best_w = w;
                 }
             }
-            // TreeWY + LumoTree (arXiv:2608.20961, 2609.23900): provably-optimal free top-2
-            // branch replacement in the final slot (`last = target_depth - 1`) with 0 extra MTP calls!
-            const uint32_t last = target_depth - 1u;
-            const uint32_t max_s = (last < 3u) ? last : 3u;
-            uint32_t best_alt_tok = 0u;
-            uint32_t best_alt_par = 0u;
-            float best_alt_gain = 0.0f;
-            for (uint32_t s = 0u; s < max_s; ++s) {
-                const uint32_t at = alt_toks[s];
-                const float ag = alt_gains[s];
-                if (at != draft_ids[s + 1u] && ag > best_alt_gain) {
-                    best_alt_gain = ag;
-                    best_alt_tok = at;
-                    best_alt_par = s;
+            // Multi-Leaf Free TreeWY + LumoTree (arXiv:2608.20961, 2609.23900):
+            // greedily place up to 2 (depth>=6) or 1 (depth<=4) free top-2 alt branches
+            // with 0 extra MTP passes, using arbitrary 8-node SMEM checkpoints in GdpRecurSnap!
+            const uint32_t start_pos = *reinterpret_cast<const uint32_t*>(scalars_base + 0u);
+            uint32_t* slot_pos = reinterpret_cast<uint32_t*>(scalars_base + 172u);
+            const uint32_t max_br = (target_depth >= 6u) ? 2u : 1u;
+            uint32_t used_mask = 0u;
+            uint32_t main_len = best_w;
+            uint32_t eff_w = best_w;
+            for (uint32_t br = 0u; br < max_br; ++br) {
+                const uint32_t max_s = (main_len < 4u) ? main_len : 4u;
+                uint32_t best_alt_tok = 0u;
+                uint32_t best_alt_par = 0u;
+                float best_alt_gain = 0.0f;
+                for (uint32_t s = 0u; s < max_s; ++s) {
+                    if ((used_mask & (1u << s)) != 0u) continue;
+                    const uint32_t at = alt_toks[s];
+                    const float ag = alt_gains[s];
+                    if (at != draft_ids[s + 1u] && ag > best_alt_gain) {
+                        best_alt_gain = ag;
+                        best_alt_tok = at;
+                        best_alt_par = s;
+                    }
+                }
+                if (best_alt_gain <= 0.0f) break;
+                if (eff_w < target_depth && best_alt_gain > step_pen) {
+                    const uint32_t slot = eff_w;
+                    eff_w += 1u;
+                    used_mask |= (1u << best_alt_par);
+                    draft_ids[slot] = best_alt_tok;
+                    tree_parent[slot] = (int32_t)best_alt_par;
+                    tree_anc_mask[slot] = ((1u << (best_alt_par + 1u)) - 1u) | (1u << slot);
+                    slot_pos[slot] = start_pos + (best_alt_par + 1u);
+                } else if (eff_w == target_depth && main_len >= 3u) {
+                    const uint32_t slot = main_len - 1u;
+                    if (best_alt_par < slot && best_alt_gain > prefix_p[slot - 1u]) {
+                        main_len -= 1u;
+                        used_mask |= (1u << best_alt_par);
+                        draft_ids[slot] = best_alt_tok;
+                        tree_parent[slot] = (int32_t)best_alt_par;
+                        tree_anc_mask[slot] = ((1u << (best_alt_par + 1u)) - 1u) | (1u << slot);
+                        slot_pos[slot] = start_pos + (best_alt_par + 1u);
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
                 }
             }
-            if ((best_w == target_depth && best_alt_gain > prefix_p[last - 1u])
-                || (best_w == last && best_alt_gain > step_pen)) {
-                best_w = target_depth;
-                draft_ids[last] = best_alt_tok;
-                tree_parent[last] = (int32_t)best_alt_par;
-                tree_anc_mask[last] = ((1u << (best_alt_par + 1u)) - 1u) | (1u << last);
-            }
+            best_w = eff_w;
         }
         *exec_depth_ptr = best_w;
         *batch_ptr = best_w;
@@ -8566,18 +8606,20 @@ extern "C" __global__ void k_nc_mb_gdp_conv_silu_snap(
 ) {
     nc_pdl_wait();
     const uint32_t lane_idx = blockIdx.y;
-    const uint32_t L = (*batch_ptr) >> 2;
+    const uint32_t B = *batch_ptr;
+    const uint32_t D = (B >= 4u && slot_ids_ptr[0] == slot_ids_ptr[2]) ? 4u : 2u;
+    const uint32_t L = B / D;
     if (lane_idx >= L) return;
     const int head = (int)(blockIdx.x * 4u + (threadIdx.x >> 5));
     const int lane = (int)(threadIdx.x & 31u);
     if (head >= 168) return;
 
-    const uint32_t sid = slot_ids_ptr[lane_idx * 4u];
+    const uint32_t sid = slot_ids_ptr[lane_idx * D];
     const uint8_t* st = state_base + (uint64_t)sid * slot_stride;
 
     // Read-only on `state_base` (Twig snapshot-free): r==0 reads slot state, r>0 reads snap[row_idx-1].
-    for (uint32_t r = 0u; r < 4u; ++r) {
-        const uint32_t row_idx = lane_idx * 4u + r;
+    for (uint32_t r = 0u; r < D; ++r) {
+        const uint32_t row_idx = lane_idx * D + r;
         const uint8_t* src_st = (r == 0u) ? st : (snap_base + (uint64_t)(row_idx - 1u) * snap_stride);
         uint8_t* sp = snap_base + (uint64_t)row_idx * snap_stride;
         float* row = qkvgbd + (size_t)row_idx * NC_GDP_QKVGBD;
@@ -8616,7 +8658,9 @@ extern "C" __global__ void __launch_bounds__(256, 4) k_nc_mb_gdp_recur_snap(
 ) {
     nc_pdl_wait();
     const uint32_t lane_idx = blockIdx.z;
-    const uint32_t L = (*batch_ptr) >> 2;
+    const uint32_t B = *batch_ptr;
+    const uint32_t D = (B >= 4u && slot_ids_ptr[0] == slot_ids_ptr[2]) ? 4u : 2u;
+    const uint32_t L = B / D;
     if (lane_idx >= L) return;
 
     __shared__ float sm_q[128];
@@ -8632,15 +8676,15 @@ extern "C" __global__ void __launch_bounds__(256, 4) k_nc_mb_gdp_recur_snap(
     const int lane = tid & 31;
     const int vc = vc_base + warp;
 
-    const uint32_t sid = slot_ids_ptr[lane_idx * 4u];
+    const uint32_t sid = slot_ids_ptr[lane_idx * D];
     const size_t row_off = ((size_t)h * 64 + vc) * 128;
     const float* s_row = reinterpret_cast<const float*>(state_s_base + (uint64_t)sid * slot_stride) + row_off;
     float s[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) s[i] = s_row[lane + i * 32];
 
-    for (uint32_t r = 0u; r < 4u; ++r) {
-        const uint32_t row_idx = lane_idx * 4u + r;
+    for (uint32_t r = 0u; r < D; ++r) {
+        const uint32_t row_idx = lane_idx * D + r;
         const float* row = qkvgbd + (size_t)row_idx * NC_GDP_QKVGBD;
         if (tid < 128) {
             sm_q[tid] = nc_ld_f32_cg(row + h * 128 + tid);
@@ -10169,7 +10213,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) k_nc_wide_write_read_norm(
 //      Tile: BM=16, BN=16, BK=256 (128B/row = exact cache line + L2::256B evict_first, 9,216 B -> 6 CTAs/SM!)
 //      Works for all K % 256 == 0 (768, 1536, 3072, 4096, 12288); fills all 188 SMs on N=3072/4096/4608/768!
 // ---------------------------------------------------------------------------
-extern "C" __global__ void __launch_bounds__(64, 8) k_nc_nvfp4_gemm_n16(
+extern "C" __global__ void __launch_bounds__(64, 6) k_nc_nvfp4_gemm_n16(
     float* __restrict__ out,
     const uint8_t* __restrict__ x_data,
     const uint8_t* __restrict__ x_scales,
@@ -10196,7 +10240,7 @@ extern "C" __global__ void __launch_bounds__(64, 8) k_nc_nvfp4_gemm_n16(
     __shared__ __align__(16) uint8_t sm_a[2][16][128]; // 4,096 B
     __shared__ __align__(16) uint8_t sm_b[2][16][128]; // 4,096 B
     __shared__ uint32_t sm_sa[2][16][4];               //   512 B
-    __shared__ uint32_t sm_sb[2][16][4];               //   512 B (Total: 9,216 B -> 8 CTAs/SM!)
+    __shared__ uint32_t sm_sb[2][16][4];               //   512 B (Total: 9,216 B -> 6 CTAs/SM!)
 
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
@@ -10212,8 +10256,8 @@ extern "C" __global__ void __launch_bounds__(64, 8) k_nc_nvfp4_gemm_n16(
     const uint32_t gn0 = n0 + br0, gn1 = n0 + br1;
     const bool vn0 = (gn0 < n_out), vn1 = (gn1 < n_out);
 
-    const uint8_t* w_p0 = w_data + (size_t)(vn0 ? gn0 : 0u) * k_half;
-    const uint8_t* w_p1 = w_data + (size_t)(vn1 ? gn1 : 0u) * k_half;
+    const uint4* w_v4_0 = reinterpret_cast<const uint4*>(w_data + (size_t)(vn0 ? gn0 : 0u) * k_half);
+    const uint4* w_v4_1 = reinterpret_cast<const uint4*>(w_data + (size_t)(vn1 ? gn1 : 0u) * k_half);
 
     const uint32_t sr = tid >> 2; // 0..15
     const uint32_t sc = tid & 3u; // 0..3
@@ -10231,7 +10275,7 @@ extern "C" __global__ void __launch_bounds__(64, 8) k_nc_nvfp4_gemm_n16(
 
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
 
-    auto issue_stage = [&](uint32_t stg, uint32_t it) {
+    auto issue_a = [&](uint32_t stg, uint32_t it) {
         const uint32_t k_byte = (it << 7) + (c8 << 4);
         const bool p0 = (br0 < m_cnt);
         const bool p1 = (br1 < m_cnt);
@@ -10239,15 +10283,18 @@ extern "C" __global__ void __launch_bounds__(64, 8) k_nc_nvfp4_gemm_n16(
                           x_data + (size_t)(p0 ? br0 : 0u) * k_half + k_byte, p0);
         nc_cp_async_ca_16(nc_smem_u32addr(&sm_a[stg][br1][sw_b]),
                           x_data + (size_t)(p1 ? br1 : 0u) * k_half + k_byte, p1);
-        nc_cp_async_cg_16(nc_smem_u32addr(&sm_b[stg][br0][sw_b]), w_p0 + k_byte, vn0);
-        nc_cp_async_cg_16(nc_smem_u32addr(&sm_b[stg][br1][sw_b]), w_p1 + k_byte, vn1);
         nc_cp_async_commit();
     };
 
     {
-        issue_stage(0u, 0u);
+        const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+        uint4 w0 = vn0 ? nc_ld_v4_evict128(w_v4_0 + c8, evict_pol) : z;
+        uint4 w1 = vn1 ? nc_ld_v4_evict128(w_v4_1 + c8, evict_pol) : z;
         uint32_t sa = (sr < m_cnt) ? nc_ld_u32_coh(x_scales + (size_t)sr * k_sc + (sc << 2)) : 0u;
         uint32_t s0 = vs0 ? nc_ld_u32_evict(ws_p0 + (sc << 2), evict_pol) : 0u;
+        issue_a(0u, 0u);
+        *reinterpret_cast<uint4*>(&sm_b[0][br0][sw_b]) = w0;
+        *reinterpret_cast<uint4*>(&sm_b[0][br1][sw_b]) = w1;
         sm_sa[0][sr][sc] = nc_clean_ue4m3(sa);
         sm_sb[0][sr][sc] = nc_clean_ue4m3(s0);
         nc_cp_async_wait_group<0>();
@@ -10260,11 +10307,15 @@ extern "C" __global__ void __launch_bounds__(64, 8) k_nc_nvfp4_gemm_n16(
         const uint32_t nxt = cur ^ 1u;
         const bool has_next = (it + 1u) < n_iters;
 
+        uint4 w0 = make_uint4(0u, 0u, 0u, 0u), w1 = w0;
         uint32_t sa = 0u, s0 = 0u;
         if (has_next) {
             const uint32_t it_n = it + 1u;
+            const uint32_t v4_off = (it_n << 3) + c8;
             const uint32_t sc_off = (it_n << 4) + (sc << 2);
-            issue_stage(nxt, it_n);
+            issue_a(nxt, it_n);
+            if (vn0) w0 = nc_ld_v4_evict128(w_v4_0 + v4_off, evict_pol);
+            if (vn1) w1 = nc_ld_v4_evict128(w_v4_1 + v4_off, evict_pol);
             if (sr < m_cnt) sa = nc_ld_u32_coh(x_scales + (size_t)sr * k_sc + sc_off);
             if (vs0) s0 = nc_ld_u32_evict(ws_p0 + sc_off, evict_pol);
         }
@@ -10282,6 +10333,8 @@ extern "C" __global__ void __launch_bounds__(64, 8) k_nc_nvfp4_gemm_n16(
         }
 
         if (has_next) {
+            *reinterpret_cast<uint4*>(&sm_b[nxt][br0][sw_b]) = w0;
+            *reinterpret_cast<uint4*>(&sm_b[nxt][br1][sw_b]) = w1;
             sm_sa[nxt][sr][sc] = nc_clean_ue4m3(sa);
             sm_sb[nxt][sr][sc] = nc_clean_ue4m3(s0);
             nc_cp_async_wait_group<0>();
@@ -10304,11 +10357,11 @@ extern "C" __global__ void __launch_bounds__(64, 8) k_nc_nvfp4_gemm_n16(
 }
 
 // ---------------------------------------------------------------------------
-// [95] k_nc_moe_mxfp4_up_tc_m8: Coalesced 128B cp.async.cg Low-Batch (sub <= 8) MXFP4 MoE Up TC!
+// [95] k_nc_moe_mxfp4_up_tc_m8: Coalesced 128B/L2::256B Low-Batch (sub <= 8) MXFP4 MoE Up TC!
 //      grid=(64, max_tiles), block=128 (4 warps x 16 rows = 64 rows/CTA), BK=256 (3 steps for K=768!).
-//      19,648 B smem -> 4 CTAs/SM (752 CTAs/wave!), zero weight-reg pressure via cp.async.cg.L2::128B!
+//      19,648 B smem -> 3 CTAs/SM, 128B/row L2::256B evict_first weights (zero 64B over-fetch!).
 // ---------------------------------------------------------------------------
-extern "C" __global__ void __launch_bounds__(128, 4) k_nc_moe_mxfp4_up_tc_m8(
+extern "C" __global__ void __launch_bounds__(128, 3) k_nc_moe_mxfp4_up_tc_m8(
     uint8_t* __restrict__ out_data,
     uint8_t* __restrict__ out_scales,
     const uint8_t* __restrict__ x_data,
@@ -10358,7 +10411,10 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_nc_moe_mxfp4_up_tc_m8(
     const uint32_t g16 = tid >> 3; // 0..15
     const uint32_t c8 = tid & 7u;  // 0..7 (8 consecutive threads = 128 B/row!)
     const uint32_t br0 = g16, br1 = g16 + 16u, br2 = g16 + 32u, br3 = g16 + 48u;
-    const uint32_t sw_a = (c8 ^ (g16 & 7u)) << 4;
+    const uint32_t sw_a0 = (c8 ^ (br0 & 7u)) << 4;
+    const uint32_t sw_a1 = (c8 ^ (br1 & 7u)) << 4;
+    const uint32_t sw_a2 = (c8 ^ (br2 & 7u)) << 4;
+    const uint32_t sw_a3 = (c8 ^ (br3 & 7u)) << 4;
     const uint32_t sr = tid >> 1; // 0..63
     const uint32_t sc = tid & 1u; // 0..1
 
@@ -10376,18 +10432,13 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_nc_moe_mxfp4_up_tc_m8(
     const uint8_t* eb = experts_base + (uint64_t)eid * NC_EXPERT_STRIDE;
     const uint8_t* w1_d = eb + NC_EXPERT_W1_DATA_OFF;
     const uint8_t* w1_s = eb + NC_EXPERT_W1_SCALE_OFF;
-    const uint8_t* w_p0 = w1_d + (size_t)(n0 + br0) * (NC_LATENT / 2);
-    const uint8_t* w_p1 = w1_d + (size_t)(n0 + br1) * (NC_LATENT / 2);
-    const uint8_t* w_p2 = w1_d + (size_t)(n0 + br2) * (NC_LATENT / 2);
-    const uint8_t* w_p3 = w1_d + (size_t)(n0 + br3) * (NC_LATENT / 2);
+    const uint4* w_v4_0 = reinterpret_cast<const uint4*>(w1_d + (size_t)(n0 + br0) * (NC_LATENT / 2));
+    const uint4* w_v4_1 = reinterpret_cast<const uint4*>(w1_d + (size_t)(n0 + br1) * (NC_LATENT / 2));
+    const uint4* w_v4_2 = reinterpret_cast<const uint4*>(w1_d + (size_t)(n0 + br2) * (NC_LATENT / 2));
+    const uint4* w_v4_3 = reinterpret_cast<const uint4*>(w1_d + (size_t)(n0 + br3) * (NC_LATENT / 2));
     const uint8_t* ws_p = w1_s + (size_t)(n0 + sr) * (NC_LATENT / 32);
 
-    auto issue_stage = [&](uint32_t stg, uint32_t it) {
-        const uint32_t k_byte = (it << 7) + (c8 << 4);
-        nc_cp_async_cg_16(nc_smem_u32addr(&smem.mma.a[stg][br0][sw_a]), w_p0 + k_byte, true);
-        nc_cp_async_cg_16(nc_smem_u32addr(&smem.mma.a[stg][br1][sw_a]), w_p1 + k_byte, true);
-        nc_cp_async_cg_16(nc_smem_u32addr(&smem.mma.a[stg][br2][sw_a]), w_p2 + k_byte, true);
-        nc_cp_async_cg_16(nc_smem_u32addr(&smem.mma.a[stg][br3][sw_a]), w_p3 + k_byte, true);
+    auto issue_b = [&](uint32_t stg, uint32_t it) {
         if (tid < 64u) {
             const uint32_t r = tid >> 3;   // 0..7
             const uint32_t c = tid & 7u;   // 0..7
@@ -10399,7 +10450,10 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_nc_moe_mxfp4_up_tc_m8(
     };
 
     {
-        issue_stage(0u, 0u);
+        uint4 w0 = nc_ld_v4_evict128(w_v4_0 + c8, evict_pol);
+        uint4 w1 = nc_ld_v4_evict128(w_v4_1 + c8, evict_pol);
+        uint4 w2 = nc_ld_v4_evict128(w_v4_2 + c8, evict_pol);
+        uint4 w3 = nc_ld_v4_evict128(w_v4_3 + c8, evict_pol);
         uint32_t s0 = nc_ld_u32_evict(ws_p + (sc << 2), evict_pol);
         uint32_t sb = 0x7F7F7F7Fu;
         if (tid < 16u) {
@@ -10407,6 +10461,11 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_nc_moe_mxfp4_up_tc_m8(
             const uint32_t h = tid & 1u;
             if (r < sub) sb = nc_ld_u32_coh(x_scales + (size_t)s_tok[r] * (NC_LATENT / 32) + (h << 2));
         }
+        issue_b(0u, 0u);
+        *reinterpret_cast<uint4*>(&smem.mma.a[0][br0][sw_a0]) = w0;
+        *reinterpret_cast<uint4*>(&smem.mma.a[0][br1][sw_a1]) = w1;
+        *reinterpret_cast<uint4*>(&smem.mma.a[0][br2][sw_a2]) = w2;
+        *reinterpret_cast<uint4*>(&smem.mma.a[0][br3][sw_a3]) = w3;
         smem.mma.sa[0][sr][sc] = s0;
         if (tid < 16u) smem.mma.sb[0][tid >> 1][tid & 1u] = sb;
         nc_cp_async_wait_group<0>();
@@ -10420,10 +10479,16 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_nc_moe_mxfp4_up_tc_m8(
         const uint32_t nxt = cur ^ 1u;
         const bool has_next = (it + 1u) < (uint32_t)(NC_LATENT / 256);
 
+        uint4 w0, w1, w2, w3;
         uint32_t s0 = 0u, sb = 0x7F7F7F7Fu;
         if (has_next) {
             const uint32_t it_n = it + 1u;
-            issue_stage(nxt, it_n);
+            const uint32_t v4_off = (it_n << 3) + c8;
+            issue_b(nxt, it_n);
+            w0 = nc_ld_v4_evict128(w_v4_0 + v4_off, evict_pol);
+            w1 = nc_ld_v4_evict128(w_v4_1 + v4_off, evict_pol);
+            w2 = nc_ld_v4_evict128(w_v4_2 + v4_off, evict_pol);
+            w3 = nc_ld_v4_evict128(w_v4_3 + v4_off, evict_pol);
             s0 = nc_ld_u32_evict(ws_p + (it_n << 3) + (sc << 2), evict_pol);
             if (tid < 16u) {
                 const uint32_t r = tid >> 1;
@@ -10451,6 +10516,10 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_nc_moe_mxfp4_up_tc_m8(
         }
 
         if (has_next) {
+            *reinterpret_cast<uint4*>(&smem.mma.a[nxt][br0][sw_a0]) = w0;
+            *reinterpret_cast<uint4*>(&smem.mma.a[nxt][br1][sw_a1]) = w1;
+            *reinterpret_cast<uint4*>(&smem.mma.a[nxt][br2][sw_a2]) = w2;
+            *reinterpret_cast<uint4*>(&smem.mma.a[nxt][br3][sw_a3]) = w3;
             smem.mma.sa[nxt][sr][sc] = s0;
             if (tid < 16u) smem.mma.sb[nxt][tid >> 1][tid & 1u] = sb;
             nc_cp_async_wait_group<0>();
@@ -10502,11 +10571,11 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_nc_moe_mxfp4_up_tc_m8(
 }
 
 // ---------------------------------------------------------------------------
-// [96] k_nc_moe_mxfp4_down_tc_m8: Single-Wave 6-CTA/SM BK=256 cp.async.cg MXFP4 MoE Down TC!
-//      grid=(24, max_tiles), block=64 (2 warps x 16 rows = 32 rows/CTA), BK=256 (16 steps for K=4096!).
-//      10,912 B smem -> 6 CTAs/SM (1,128 CTAs/wave = 1 wave up to 47 active experts!, 2x warp occupancy!).
+// [96] k_nc_moe_mxfp4_down_tc_m8: Coalesced 256B `L2::256B` Low-Batch (sub <= 8) MXFP4 MoE Down TC!
+//      grid=(24, max_tiles), block=64 (2 warps x 16 rows = 32 rows/CTA), BK=512 (8 steps vs 16!).
+//      21,792 B smem -> 3 CTAs/SM, 256B/row exact 1:1 L2::256B evict_first weights!
 // ---------------------------------------------------------------------------
-extern "C" __global__ void __launch_bounds__(64, 6) k_nc_moe_mxfp4_down_tc_m8(
+extern "C" __global__ void __launch_bounds__(64, 3) k_nc_moe_mxfp4_down_tc_m8(
     float* __restrict__ partial_out,
     const uint8_t* __restrict__ mid_data,
     const uint8_t* __restrict__ mid_scales,
@@ -10521,11 +10590,11 @@ extern "C" __global__ void __launch_bounds__(64, 6) k_nc_moe_mxfp4_down_tc_m8(
     const uint32_t ti = blockIdx.y;
     if (ti >= *num_tiles) return;
 
-    __shared__ __align__(16) uint8_t sm_a[2][32][128]; //  8,192 B
-    __shared__ __align__(16) uint8_t sm_b[2][8][128];  //  2,048 B
-    __shared__ uint32_t sm_sa[2][32][2];               //    512 B
-    __shared__ uint32_t sm_sb[2][8][2];                //    128 B
-    __shared__ uint32_t s_dst[8];                      //     32 B (Total: 10,912 B -> 6 CTAs/SM!)
+    __shared__ __align__(16) uint8_t sm_a[2][32][256]; // 16,384 B
+    __shared__ __align__(16) uint8_t sm_b[2][8][256];  //  4,096 B
+    __shared__ uint32_t sm_sa[2][32][4];               //  1,024 B
+    __shared__ uint32_t sm_sb[2][8][4];                //    256 B
+    __shared__ uint32_t s_dst[8];                      //     32 B (Total: 21,792 B -> 3 CTAs/SM!)
 
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
@@ -10544,11 +10613,12 @@ extern "C" __global__ void __launch_bounds__(64, 6) k_nc_moe_mxfp4_down_tc_m8(
     }
     __syncthreads();
 
-    const uint32_t g8 = tid >> 3;  // 0..7
-    const uint32_t c8 = tid & 7u;  // 0..7 (8 consecutive threads = 128 B/row exact L2::128B!)
-    const uint32_t sw = (c8 ^ g8) << 4;
-    const uint32_t sr = tid >> 1;  // 0..31
-    const uint32_t sc = tid & 1u;  // 0..1
+    const uint32_t g4 = tid >> 4;  // 0..3
+    const uint32_t c16 = tid & 15u; // 0..15 (16 consecutive threads = 256 B/row exact 1:1 L2::256B!)
+    const uint32_t sw_e = (c16 ^ g4) << 4;
+    const uint32_t sw_o = (c16 ^ (g4 + 4u)) << 4;
+    const uint32_t sr = tid >> 2; // 0..15
+    const uint32_t sc = tid & 3u; // 0..3
 
     const uint32_t a_row = warp * 16u + ((lane & 8u) ? 8u : 0u) + (lane & 7u);
     const uint32_t a_c16_hi = (lane & 16u) ? 1u : 0u;
@@ -10564,61 +10634,94 @@ extern "C" __global__ void __launch_bounds__(64, 6) k_nc_moe_mxfp4_down_tc_m8(
     const uint8_t* eb = experts_base + (uint64_t)eid * NC_EXPERT_STRIDE;
     const uint8_t* w2_d = eb + NC_EXPERT_W2_DATA_OFF;
     const uint8_t* w2_s = eb + NC_EXPERT_W2_SCALE_OFF;
-    const uint8_t* w_p0 = w2_d + (size_t)(n0 + g8) * (NC_INTER / 2);
-    const uint8_t* w_p1 = w2_d + (size_t)(n0 + g8 + 8u) * (NC_INTER / 2);
-    const uint8_t* w_p2 = w2_d + (size_t)(n0 + g8 + 16u) * (NC_INTER / 2);
-    const uint8_t* w_p3 = w2_d + (size_t)(n0 + g8 + 24u) * (NC_INTER / 2);
-    const uint8_t* ws_p = w2_s + (size_t)(n0 + sr) * (NC_INTER / 32);
+    const uint4* w_v4_0 = reinterpret_cast<const uint4*>(w2_d + (size_t)(n0 + g4) * (NC_INTER / 2));
+    const uint4* w_v4_1 = reinterpret_cast<const uint4*>(w2_d + (size_t)(n0 + g4 + 4u) * (NC_INTER / 2));
+    const uint4* w_v4_2 = reinterpret_cast<const uint4*>(w2_d + (size_t)(n0 + g4 + 8u) * (NC_INTER / 2));
+    const uint4* w_v4_3 = reinterpret_cast<const uint4*>(w2_d + (size_t)(n0 + g4 + 12u) * (NC_INTER / 2));
+    const uint4* w_v4_4 = reinterpret_cast<const uint4*>(w2_d + (size_t)(n0 + g4 + 16u) * (NC_INTER / 2));
+    const uint4* w_v4_5 = reinterpret_cast<const uint4*>(w2_d + (size_t)(n0 + g4 + 20u) * (NC_INTER / 2));
+    const uint4* w_v4_6 = reinterpret_cast<const uint4*>(w2_d + (size_t)(n0 + g4 + 24u) * (NC_INTER / 2));
+    const uint4* w_v4_7 = reinterpret_cast<const uint4*>(w2_d + (size_t)(n0 + g4 + 28u) * (NC_INTER / 2));
+    const uint8_t* ws_p0 = w2_s + (size_t)(n0 + sr) * (NC_INTER / 32);
+    const uint8_t* ws_p1 = w2_s + (size_t)(n0 + sr + 16u) * (NC_INTER / 32);
 
-    auto issue_stage = [&](uint32_t stg, uint32_t it) {
-        const uint32_t k_byte = (it << 7) + (c8 << 4);
-        nc_cp_async_cg_16(nc_smem_u32addr(&sm_a[stg][g8][sw]), w_p0 + k_byte, true);
-        nc_cp_async_cg_16(nc_smem_u32addr(&sm_a[stg][g8 + 8u][sw]), w_p1 + k_byte, true);
-        nc_cp_async_cg_16(nc_smem_u32addr(&sm_a[stg][g8 + 16u][sw]), w_p2 + k_byte, true);
-        nc_cp_async_cg_16(nc_smem_u32addr(&sm_a[stg][g8 + 24u][sw]), w_p3 + k_byte, true);
-        const bool p0 = (g8 < sub);
-        nc_cp_async_ca_16(nc_smem_u32addr(&sm_b[stg][g8][sw]),
-                          mid_data + (size_t)(p0 ? s_dst[g8] : 0u) * (NC_INTER / 2) + k_byte, p0);
+    auto issue_b = [&](uint32_t stg, uint32_t it) {
+        const uint32_t k_byte = (it << 8) + (c16 << 4);
+        const bool p0 = (g4 < sub);
+        const bool p1 = ((g4 + 4u) < sub);
+        nc_cp_async_ca_16(nc_smem_u32addr(&sm_b[stg][g4][sw_e]),
+                          mid_data + (size_t)(p0 ? s_dst[g4] : 0u) * (NC_INTER / 2) + k_byte, p0);
+        nc_cp_async_ca_16(nc_smem_u32addr(&sm_b[stg][g4 + 4u][sw_o]),
+                          mid_data + (size_t)(p1 ? s_dst[g4 + 4u] : 0u) * (NC_INTER / 2) + k_byte, p1);
         nc_cp_async_commit();
     };
 
     {
-        issue_stage(0u, 0u);
-        uint32_t s0 = nc_ld_u32_evict(ws_p + (sc << 2), evict_pol);
+        uint4 w0 = nc_ld_v4_evict(w_v4_0 + c16, evict_pol);
+        uint4 w1 = nc_ld_v4_evict(w_v4_1 + c16, evict_pol);
+        uint4 w2 = nc_ld_v4_evict(w_v4_2 + c16, evict_pol);
+        uint4 w3 = nc_ld_v4_evict(w_v4_3 + c16, evict_pol);
+        uint4 w4 = nc_ld_v4_evict(w_v4_4 + c16, evict_pol);
+        uint4 w5 = nc_ld_v4_evict(w_v4_5 + c16, evict_pol);
+        uint4 w6 = nc_ld_v4_evict(w_v4_6 + c16, evict_pol);
+        uint4 w7 = nc_ld_v4_evict(w_v4_7 + c16, evict_pol);
+        uint32_t s0 = nc_ld_u32_evict(ws_p0 + (sc << 2), evict_pol);
+        uint32_t s1 = nc_ld_u32_evict(ws_p1 + (sc << 2), evict_pol);
         uint32_t sb = 0x7F7F7F7Fu;
-        if (tid < 16u) {
-            const uint32_t r = tid >> 1;
-            const uint32_t h = tid & 1u;
+        if (tid < 32u) {
+            const uint32_t r = tid >> 2;
+            const uint32_t h = tid & 3u;
             if (r < sub) sb = nc_ld_u32_coh(mid_scales + (size_t)s_dst[r] * (NC_INTER / 32) + (h << 2));
         }
+        issue_b(0u, 0u);
+        *reinterpret_cast<uint4*>(&sm_a[0][g4][sw_e]) = w0;
+        *reinterpret_cast<uint4*>(&sm_a[0][g4 + 4u][sw_o]) = w1;
+        *reinterpret_cast<uint4*>(&sm_a[0][g4 + 8u][sw_e]) = w2;
+        *reinterpret_cast<uint4*>(&sm_a[0][g4 + 12u][sw_o]) = w3;
+        *reinterpret_cast<uint4*>(&sm_a[0][g4 + 16u][sw_e]) = w4;
+        *reinterpret_cast<uint4*>(&sm_a[0][g4 + 20u][sw_o]) = w5;
+        *reinterpret_cast<uint4*>(&sm_a[0][g4 + 24u][sw_e]) = w6;
+        *reinterpret_cast<uint4*>(&sm_a[0][g4 + 28u][sw_o]) = w7;
         sm_sa[0][sr][sc] = s0;
-        if (tid < 16u) sm_sb[0][tid >> 1][tid & 1u] = sb;
+        sm_sa[0][sr + 16u][sc] = s1;
+        if (tid < 32u) sm_sb[0][tid >> 2][tid & 3u] = sb;
         nc_cp_async_wait_group<0>();
         __syncthreads();
     }
 
-    // K = 4096 -> 16 iterations of BK = 256
+    // K = 4096 -> 8 iterations of BK = 512
 #pragma unroll 1
-    for (uint32_t it = 0u; it < (uint32_t)(NC_INTER / 256); ++it) {
+    for (uint32_t it = 0u; it < (uint32_t)(NC_INTER / 512); ++it) {
         const uint32_t cur = it & 1u;
         const uint32_t nxt = cur ^ 1u;
-        const bool has_next = (it + 1u) < (uint32_t)(NC_INTER / 256);
+        const bool has_next = (it + 1u) < (uint32_t)(NC_INTER / 512);
 
-        uint32_t s0 = 0u, sb = 0x7F7F7F7Fu;
+        uint4 w0, w1, w2, w3, w4, w5, w6, w7;
+        uint32_t s0 = 0u, s1 = 0u, sb = 0x7F7F7F7Fu;
         if (has_next) {
             const uint32_t it_n = it + 1u;
-            const uint32_t sc_off = (it_n << 3) + (sc << 2);
-            issue_stage(nxt, it_n);
-            s0 = nc_ld_u32_evict(ws_p + sc_off, evict_pol);
-            if (tid < 16u) {
-                const uint32_t r = tid >> 1;
-                const uint32_t h = tid & 1u;
-                if (r < sub) sb = nc_ld_u32_coh(mid_scales + (size_t)s_dst[r] * (NC_INTER / 32) + (it_n << 3) + (h << 2));
+            const uint32_t v4_off = (it_n << 4) + c16;
+            const uint32_t sc_off = (it_n << 4) + (sc << 2);
+            issue_b(nxt, it_n);
+            w0 = nc_ld_v4_evict(w_v4_0 + v4_off, evict_pol);
+            w1 = nc_ld_v4_evict(w_v4_1 + v4_off, evict_pol);
+            w2 = nc_ld_v4_evict(w_v4_2 + v4_off, evict_pol);
+            w3 = nc_ld_v4_evict(w_v4_3 + v4_off, evict_pol);
+            w4 = nc_ld_v4_evict(w_v4_4 + v4_off, evict_pol);
+            w5 = nc_ld_v4_evict(w_v4_5 + v4_off, evict_pol);
+            w6 = nc_ld_v4_evict(w_v4_6 + v4_off, evict_pol);
+            w7 = nc_ld_v4_evict(w_v4_7 + v4_off, evict_pol);
+            s0 = nc_ld_u32_evict(ws_p0 + sc_off, evict_pol);
+            s1 = nc_ld_u32_evict(ws_p1 + sc_off, evict_pol);
+            if (tid < 32u) {
+                const uint32_t r = tid >> 2;
+                const uint32_t h = tid & 3u;
+                if (r < sub) sb = nc_ld_u32_coh(mid_scales + (size_t)s_dst[r] * (NC_INTER / 32) + (it_n << 4) + (h << 2));
             }
         }
 
 #pragma unroll
-        for (uint32_t kk = 0u; kk < 2u; ++kk) {
+        for (uint32_t kk = 0u; kk < 4u; ++kk) {
             const uint32_t sfa = (t4 == 0u) ? sm_sa[cur][ar0][kk] : ((t4 == 1u) ? sm_sa[cur][ar1][kk] : 0x7F7F7F7Fu);
             const uint32_t sfb = (t4 == 0u) ? sm_sb[cur][group][kk] : 0x7F7F7F7Fu;
             {
@@ -10636,8 +10739,17 @@ extern "C" __global__ void __launch_bounds__(64, 6) k_nc_moe_mxfp4_down_tc_m8(
         }
 
         if (has_next) {
+            *reinterpret_cast<uint4*>(&sm_a[nxt][g4][sw_e]) = w0;
+            *reinterpret_cast<uint4*>(&sm_a[nxt][g4 + 4u][sw_o]) = w1;
+            *reinterpret_cast<uint4*>(&sm_a[nxt][g4 + 8u][sw_e]) = w2;
+            *reinterpret_cast<uint4*>(&sm_a[nxt][g4 + 12u][sw_o]) = w3;
+            *reinterpret_cast<uint4*>(&sm_a[nxt][g4 + 16u][sw_e]) = w4;
+            *reinterpret_cast<uint4*>(&sm_a[nxt][g4 + 20u][sw_o]) = w5;
+            *reinterpret_cast<uint4*>(&sm_a[nxt][g4 + 24u][sw_e]) = w6;
+            *reinterpret_cast<uint4*>(&sm_a[nxt][g4 + 28u][sw_o]) = w7;
             sm_sa[nxt][sr][sc] = s0;
-            if (tid < 16u) sm_sb[nxt][tid >> 1][tid & 1u] = sb;
+            sm_sa[nxt][sr + 16u][sc] = s1;
+            if (tid < 32u) sm_sb[nxt][tid >> 2][tid & 3u] = sb;
             nc_cp_async_wait_group<0>();
             __syncthreads();
         }
@@ -12042,42 +12154,47 @@ extern "C" __global__ void __launch_bounds__(256, 4) k_nc_tree_commit_aux(
     nc_pdl_wait();
     const uint32_t accept = *accept_ptr;
     if (accept <= 1u || accept > 8u) return;
-    const uint32_t dst_i = accept - 1u;
-    const uint32_t src_i = win_path_ptr[dst_i];
-    if (src_i == dst_i || src_i >= 8u) return; // Linear chain or Branch A won -> no-op!
 
     const uint32_t tid = threadIdx.x;
     const uint32_t start_pos = *pos_ptr;
-    const uint32_t src_pos = start_pos + src_i;
-    const uint32_t dst_pos = start_pos + dst_i;
 
-    // 1. Move single winning leaf row in all 8 DSA layers (`KV` 528B = 33 uint4, `IK` 128B = 8 uint4, `IK_SC` 4B)
-    for (uint32_t l = 0u; l < 8u; ++l) {
-        uint8_t* lb = dsa_slot0_base + (uint64_t)l * dsa_layer_stride;
-        if (tid < 33u) {
-            const uint4* skv = reinterpret_cast<const uint4*>(lb + (size_t)src_pos * NC_DSA_KV_ROW_BYTES);
-            uint4* dkv = reinterpret_cast<uint4*>(lb + (size_t)dst_pos * NC_DSA_KV_ROW_BYTES);
-            dkv[tid] = skv[tid];
-        } else if (tid < 41u) {
-            const uint32_t k = tid - 33u;
-            const uint4* sik = reinterpret_cast<const uint4*>(lb + dsa_layer_kv_bytes + (size_t)src_pos * 128u);
-            uint4* dik = reinterpret_cast<uint4*>(lb + dsa_layer_kv_bytes + (size_t)dst_pos * 128u);
-            dik[k] = sik[k];
-        } else if (tid == 41u) {
-            float* sc = reinterpret_cast<float*>(lb + dsa_layer_kv_bytes + dsa_layer_ik_bytes);
-            sc[dst_pos] = sc[src_pos];
+    // Compact every non-identity node along winning path in topological ascending order (`src_i >= dst_i`).
+    // Returns immediately with zero writes on linear chains (`src_i == dst_i` for all `dst_i`).
+    for (uint32_t dst_i = 1u; dst_i < accept; ++dst_i) {
+        const uint32_t src_i = win_path_ptr[dst_i];
+        if (src_i == dst_i || src_i >= 8u) continue;
+        const uint32_t src_pos = start_pos + src_i;
+        const uint32_t dst_pos = start_pos + dst_i;
+
+        // 1. Move winning row in all 8 DSA layers (`KV` 528B = 33 uint4, `IK` 128B = 8 uint4, `IK_SC` 4B)
+        for (uint32_t l = 0u; l < 8u; ++l) {
+            uint8_t* lb = dsa_slot0_base + (uint64_t)l * dsa_layer_stride;
+            if (tid < 33u) {
+                const uint4* skv = reinterpret_cast<const uint4*>(lb + (size_t)src_pos * NC_DSA_KV_ROW_BYTES);
+                uint4* dkv = reinterpret_cast<uint4*>(lb + (size_t)dst_pos * NC_DSA_KV_ROW_BYTES);
+                dkv[tid] = skv[tid];
+            } else if (tid < 41u) {
+                const uint32_t k = tid - 33u;
+                const uint4* sik = reinterpret_cast<const uint4*>(lb + dsa_layer_kv_bytes + (size_t)src_pos * 128u);
+                uint4* dik = reinterpret_cast<uint4*>(lb + dsa_layer_kv_bytes + (size_t)dst_pos * 128u);
+                dik[k] = sik[k];
+            } else if (tid == 41u) {
+                float* sc = reinterpret_cast<float*>(lb + dsa_layer_kv_bytes + dsa_layer_ik_bytes);
+                sc[dst_pos] = sc[src_pos];
+            }
         }
+
+        // 2. Move EMBED_BF16[src_i] -> EMBED_BF16[dst_i] (6,144 B = 384 uint4)
+        const uint4* se = reinterpret_cast<const uint4*>(embed_bf16 + (size_t)src_i * 6144u);
+        uint4* de = reinterpret_cast<uint4*>(embed_bf16 + (size_t)dst_i * 6144u);
+        for (uint32_t i = tid; i < 384u; i += 256u) de[i] = se[i];
+
+        // 3. Move H_RAW_BUF[src_i] -> H_RAW_BUF[dst_i] (12,288 B = 768 uint4)
+        const uint4* sh = reinterpret_cast<const uint4*>(h_raw_buf + (size_t)src_i * 12288u);
+        uint4* dh = reinterpret_cast<uint4*>(h_raw_buf + (size_t)dst_i * 12288u);
+        for (uint32_t i = tid; i < 768u; i += 256u) dh[i] = sh[i];
+        __syncthreads();
     }
-
-    // 2. Move EMBED_BF16[src_i] -> EMBED_BF16[dst_i] (6,144 B = 384 uint4)
-    const uint4* se = reinterpret_cast<const uint4*>(embed_bf16 + (size_t)src_i * 6144u);
-    uint4* de = reinterpret_cast<uint4*>(embed_bf16 + (size_t)dst_i * 6144u);
-    for (uint32_t i = tid; i < 384u; i += 256u) de[i] = se[i];
-
-    // 3. Move H_RAW_BUF[src_i] -> H_RAW_BUF[dst_i] (12,288 B = 768 uint4)
-    const uint4* sh = reinterpret_cast<const uint4*>(h_raw_buf + (size_t)src_i * 12288u);
-    uint4* dh = reinterpret_cast<uint4*>(h_raw_buf + (size_t)dst_i * 12288u);
-    for (uint32_t i = tid; i < 768u; i += 256u) dh[i] = sh[i];
 }
 
 // ---------------------------------------------------------------------------
@@ -12231,23 +12348,24 @@ extern "C" __global__ void __launch_bounds__(256, 4) k_nc_dsa_topk2048_ties(
 
 // ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
-// [109] k_nc_mb_gdp_commit_factors: 1-Launch 2-Lane x 32-Layer Twig GDP Commit!
-//       Eliminates 201.3 MiB snapshot writes + 63.4 MiB DMA rollback per conc=2 step!
-//       grid=(8, 24, 64), block=256 (blockIdx.z = li * 32 + layer).
+// [109] k_nc_mb_gdp_commit_factors: 1-Launch L-Lane (L=2..4) x 32-Layer Twig GDP Commit!
+//       grid=(8, 24, 128), block=256 (blockIdx.z = li * 32 + layer).
 // ---------------------------------------------------------------------------
 struct NcMbMtpCtlBuf {
-    uint32_t sids[2];          // +0
-    uint32_t pos[2];           // +8
-    float    inv_temp[2];      // +16
-    uint64_t seed[2];          // +24
-    uint32_t anchors[2];       // +40
-    uint64_t h_slot_va[2];     // +48
-    uint32_t samp_cfg[2][8];   // +64
-    uint32_t drafts[2][3];     // +128 (written by GPU in mode=3)
-    uint32_t score_stride;     // +152
-    uint32_t max_seq_len;      // +156
-    uint32_t accepts[2];       // +160 (written by GPU in mode=7 for single-submit conc=2!)
-    uint32_t ver_toks[8];      // +168..200 (raw verify out_tok[0..8] copied by mode=7)
+    uint32_t sids[4];          // +0
+    uint32_t pos[4];           // +16
+    float    inv_temp[4];      // +32
+    uint64_t seed[4];          // +48
+    uint32_t anchors[4];       // +80
+    uint64_t h_slot_va[4];     // +96
+    uint32_t samp_cfg[4][8];   // +128
+    uint32_t drafts[4][3];     // +256 (written by GPU in mode=3)
+    uint32_t score_stride;     // +304
+    uint32_t max_seq_len;      // +308
+    uint32_t n_lanes;          // +312 (2, 3, or 4)
+    uint32_t depth;            // +316 (4 for L=2, 2 for L=3..4)
+    uint32_t accepts[4];       // +320 (written by GPU in mode=7)
+    uint32_t ver_toks[8];      // +336..368 (raw verify out_tok[0..L*depth] copied by mode=7)
 };
 
 extern "C" __global__ void __launch_bounds__(256, 4) k_nc_mb_gdp_commit_factors(
@@ -12262,8 +12380,10 @@ extern "C" __global__ void __launch_bounds__(256, 4) k_nc_mb_gdp_commit_factors(
     const uint32_t li = blockIdx.z >> 5;
     const uint32_t layer = blockIdx.z & 31u;
     const NcMbMtpCtlBuf* ctl = reinterpret_cast<const NcMbMtpCtlBuf*>(mb_ctl_base);
+    if (li >= ctl->n_lanes) return;
+    const uint32_t D = ctl->depth;
     const uint32_t accept = ctl->accepts[li];
-    if (accept == 0u || accept > 4u) return;
+    if (accept == 0u || accept > D) return;
 
     __shared__ float sm_k[3][128]; // 1,536 B
     __shared__ float sm_z[3][8];   //    96 B
@@ -12279,7 +12399,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) k_nc_mb_gdp_commit_factors(
 
     const uint32_t sid = ctl->sids[li];
     uint8_t* layer_st = state_base + (uint64_t)sid * slot_stride + (uint64_t)layer * layer_stride;
-    const uint32_t base_row = li * 4u;
+    const uint32_t base_row = li * D;
     const uint32_t last_row = base_row + (accept - 1u);
 
     // 1. Copy accepted conv_hist from winning leaf node (12,672 uint4s/layer -> <=1 uint4/thread!)
@@ -12363,14 +12483,16 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_mb_mtp_ctrl(
     constexpr uint32_t H_U4   = (NC_WIDTH * 4u) / 16u; // 768 (12,288 B)
 
     if ((mode & 8u) != 0u) {
+      const uint32_t L = ctl->n_lanes;
+      const uint32_t D = ctl->depth;
       if ((mode & 1u) == 0u) {
-        // mode 8: Batched 2-lane MTP draft prep for `step_d` (ZERO save/restore copies across steps!)
-        for (uint32_t li = 0u; li < 2u; ++li) {
+        // mode 8: Batched L-lane (L=2..4) MTP draft prep for `step_d` (ZERO save/restore copies!)
+        for (uint32_t li = 0u; li < L; ++li) {
             const uint32_t tok_raw = (step_d == 0u) ? ctl->anchors[li] : ctl->drafts[li][step_d - 1u];
             const uint32_t tok = (tok_raw < vocab_size) ? tok_raw : (vocab_size - 1u);
             const uint4* emb_src = reinterpret_cast<const uint4*>(embed_table + (size_t)tok * (NC_WIDTH * 2u));
             uint4* emb_mtp = reinterpret_cast<uint4*>(mtp_embed_in + (size_t)li * (NC_WIDTH * 2u));
-            uint4* emb_ver = reinterpret_cast<uint4*>(embed_bf16 + (size_t)(li * 4u + step_d) * (NC_WIDTH * 2u));
+            uint4* emb_ver = reinterpret_cast<uint4*>(embed_bf16 + (size_t)(li * D + step_d) * (NC_WIDTH * 2u));
             for (uint32_t i = tid; i < EMB_U4; i += 256u) {
                 const uint4 v = emb_src[i];
                 emb_mtp[i] = v;
@@ -12385,28 +12507,28 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_mb_mtp_ctrl(
             }
         }
         if (tid == 0u) {
-            *reinterpret_cast<uint32_t*>(scalars_base + 4u) = 2u;                 // SCALAR_BATCH
-            *reinterpret_cast<uint32_t*>(scalars_base + 88u) = 2u;                // SCALAR_SAMPLE_CNT
+            *reinterpret_cast<uint32_t*>(scalars_base + 4u) = L;                  // SCALAR_BATCH
+            *reinterpret_cast<uint32_t*>(scalars_base + 88u) = L;                 // SCALAR_SAMPLE_CNT
             *reinterpret_cast<uint32_t*>(scalars_base + 92u) = ctl->max_seq_len;  // SCALAR_SCORE_STRIDE
-            *reinterpret_cast<uint32_t*>(scalars_base + 104u) = (step_d == 0u) ? 5u : 4u; // SCALAR_MTP_MODE (B=2)
+            *reinterpret_cast<uint32_t*>(scalars_base + 104u) = (step_d == 0u) ? 5u : 4u; // SCALAR_MTP_MODE
             uint32_t* s_ids = reinterpret_cast<uint32_t*>(scalars_base + 108u);
             uint32_t* s_pos = reinterpret_cast<uint32_t*>(scalars_base + 172u);
-            s_ids[0] = ctl->sids[0];
-            s_ids[1] = ctl->sids[1];
-            s_pos[0] = (ctl->pos[0] - 1u) + step_d;
-            s_pos[1] = (ctl->pos[1] - 1u) + step_d;
+            for (uint32_t li = 0u; li < L; ++li) {
+                s_ids[li] = ctl->sids[li];
+                s_pos[li] = (ctl->pos[li] - 1u) + step_d;
+            }
         }
       } else {
-        // mode 9: Zero-copy scalar-only prep for shared 2-lane FR-Spec draft head (X_BUF[0..2] already in place!)
+        // mode 9: Zero-copy scalar-only prep for shared L-lane FR-Spec draft head (X_BUF[0..L] already in place!)
         if (tid == 0u) {
-            *reinterpret_cast<uint32_t*>(scalars_base + 4u) = 2u;                // SCALAR_BATCH
-            *reinterpret_cast<uint32_t*>(scalars_base + 88u) = 2u;               // SCALAR_SAMPLE_CNT
+            *reinterpret_cast<uint32_t*>(scalars_base + 4u) = L;                 // SCALAR_BATCH
+            *reinterpret_cast<uint32_t*>(scalars_base + 88u) = L;                // SCALAR_SAMPLE_CNT
             *reinterpret_cast<uint32_t*>(scalars_base + 92u) = ctl->max_seq_len; // SCALAR_SCORE_STRIDE
             uint32_t* s_pos = reinterpret_cast<uint32_t*>(scalars_base + 172u);
             float* s_inv = reinterpret_cast<float*>(scalars_base + 236u);
             uint64_t* s_seed = reinterpret_cast<uint64_t*>(scalars_base + 304u);
             uint32_t* s_cfg = reinterpret_cast<uint32_t*>(scalars_base + 1280u);
-            for (uint32_t li = 0u; li < 2u; ++li) {
+            for (uint32_t li = 0u; li < L; ++li) {
                 s_pos[li] = ctl->pos[li] + step_d;
                 s_inv[li] = ctl->inv_temp[li];
                 s_seed[li] = ctl->seed[li];
@@ -12418,15 +12540,17 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_mb_mtp_ctrl(
     }
 
     if ((mode & 4u) == 0u) {
+      const uint32_t L = ctl->n_lanes;
+      const uint32_t D = ctl->depth;
       if ((mode & 2u) == 0u) {
         if ((mode & 1u) == 0u) {
-          // mode 0: Prep draft step `step_d` for lane `lane_idx`
-          const uint32_t li = lane_idx & 1u;
+          // mode 0: Legacy single-lane prep (retained for fallback)
+          const uint32_t li = lane_idx & 3u;
           const uint32_t tok_raw = (step_d == 0u) ? ctl->anchors[li] : ctl->drafts[li][step_d - 1u];
           const uint32_t tok = (tok_raw < vocab_size) ? tok_raw : (vocab_size - 1u);
           const uint4* emb_src = reinterpret_cast<const uint4*>(embed_table + (size_t)tok * (NC_WIDTH * 2u));
           uint4* emb_mtp = reinterpret_cast<uint4*>(mtp_embed_in);
-          uint4* emb_ver = reinterpret_cast<uint4*>(embed_bf16 + (size_t)(li * 4u + step_d) * (NC_WIDTH * 2u));
+          uint4* emb_ver = reinterpret_cast<uint4*>(embed_bf16 + (size_t)(li * D + step_d) * (NC_WIDTH * 2u));
           for (uint32_t i = tid; i < EMB_U4; i += 256u) {
               const uint4 v = emb_src[i];
               emb_mtp[i] = v;
@@ -12444,19 +12568,19 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_mb_mtp_ctrl(
           if (tid == 0u) {
               const uint32_t sid = ctl->sids[li];
               const uint32_t mtp_pos = (ctl->pos[li] - 1u) + step_d;
-              *reinterpret_cast<uint32_t*>(scalars_base + 0u) = mtp_pos;           // SCALAR_POS
-              *reinterpret_cast<uint32_t*>(scalars_base + 4u) = 1u;                // SCALAR_BATCH
-              *reinterpret_cast<float*>(scalars_base + 8u) = ctl->inv_temp[li];    // SCALAR_INV_TEMP
-              *reinterpret_cast<uint64_t*>(scalars_base + 16u) = ctl->seed[li];    // SCALAR_SEED
-              *reinterpret_cast<uint32_t*>(scalars_base + 88u) = 1u;               // SCALAR_SAMPLE_CNT
-              *reinterpret_cast<uint32_t*>(scalars_base + 92u) = ctl->max_seq_len; // SCALAR_SCORE_STRIDE
-              *reinterpret_cast<uint32_t*>(scalars_base + 96u) = sid;              // SCALAR_ACTIVE_SLOT
-              *reinterpret_cast<uint32_t*>(scalars_base + 100u) = mtp_pos;         // SCALAR_MTP_POS
-              *reinterpret_cast<uint32_t*>(scalars_base + 104u) = (step_d == 0u) ? 1u : 0u; // SCALAR_MTP_MODE
+              *reinterpret_cast<uint32_t*>(scalars_base + 0u) = mtp_pos;
+              *reinterpret_cast<uint32_t*>(scalars_base + 4u) = 1u;
+              *reinterpret_cast<float*>(scalars_base + 8u) = ctl->inv_temp[li];
+              *reinterpret_cast<uint64_t*>(scalars_base + 16u) = ctl->seed[li];
+              *reinterpret_cast<uint32_t*>(scalars_base + 88u) = 1u;
+              *reinterpret_cast<uint32_t*>(scalars_base + 92u) = ctl->max_seq_len;
+              *reinterpret_cast<uint32_t*>(scalars_base + 96u) = sid;
+              *reinterpret_cast<uint32_t*>(scalars_base + 100u) = mtp_pos;
+              *reinterpret_cast<uint32_t*>(scalars_base + 104u) = (step_d == 0u) ? 1u : 0u;
           }
         } else {
           // mode 1: Save MTP_H_CUR -> h_cur_mb[li] and X_BUF -> x_mb[li]
-          const uint32_t li = lane_idx & 1u;
+          const uint32_t li = lane_idx & 3u;
           const uint4* hc_src = reinterpret_cast<const uint4*>(mtp_h_cur);
           uint4* hc_dst = reinterpret_cast<uint4*>(pf_stage_base + (size_t)li * 16384u);
           const uint4* xb_src = reinterpret_cast<const uint4*>(x_buf);
@@ -12468,21 +12592,21 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_mb_mtp_ctrl(
         }
       } else {
         if ((mode & 1u) == 0u) {
-          // mode 2: Prep shared 2-lane lm_head_sample_mb for draft step `step_d`
+          // mode 2: Legacy prep shared L-lane lm_head_sample_mb
           const uint4* xb_src = reinterpret_cast<const uint4*>(pf_stage_base + 0x10000u);
           uint4* xb_dst = reinterpret_cast<uint4*>(x_buf);
-          for (uint32_t i = tid; i < H_U4 * 2u; i += 256u) {
+          for (uint32_t i = tid; i < H_U4 * L; i += 256u) {
               xb_dst[i] = xb_src[i];
           }
           if (tid == 0u) {
-              *reinterpret_cast<uint32_t*>(scalars_base + 4u) = 2u;                // SCALAR_BATCH
-              *reinterpret_cast<uint32_t*>(scalars_base + 88u) = 2u;               // SCALAR_SAMPLE_CNT
-              *reinterpret_cast<uint32_t*>(scalars_base + 92u) = ctl->max_seq_len; // SCALAR_SCORE_STRIDE
+              *reinterpret_cast<uint32_t*>(scalars_base + 4u) = L;
+              *reinterpret_cast<uint32_t*>(scalars_base + 88u) = L;
+              *reinterpret_cast<uint32_t*>(scalars_base + 92u) = ctl->max_seq_len;
               uint32_t* s_pos = reinterpret_cast<uint32_t*>(scalars_base + 172u);
               float* s_inv = reinterpret_cast<float*>(scalars_base + 236u);
               uint64_t* s_seed = reinterpret_cast<uint64_t*>(scalars_base + 304u);
               uint32_t* s_cfg = reinterpret_cast<uint32_t*>(scalars_base + 1280u);
-              for (uint32_t li = 0u; li < 2u; ++li) {
+              for (uint32_t li = 0u; li < L; ++li) {
                   s_pos[li] = ctl->pos[li] + step_d;
                   s_inv[li] = ctl->inv_temp[li];
                   s_seed[li] = ctl->seed[li];
@@ -12490,39 +12614,38 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_mb_mtp_ctrl(
               }
           }
         } else {
-          // mode 3: Save drafted tokens; on final step (step_d == 2), stage final 2 embeddings + write mb_ver_scalars!
-          __shared__ uint32_t s_tok[2];
+          // mode 3: Save L drafted tokens; on final step (step_d + 2 == D), stage final L embeddings + write mb_ver_scalars!
+          __shared__ uint32_t s_tok[4];
           if (tid == 0u) {
               const uint32_t* out_tok = reinterpret_cast<const uint32_t*>(scalars_base + 24u);
-              const uint32_t t0 = out_tok[0] & 0x7FFFFFFFu;
-              const uint32_t t1 = out_tok[1] & 0x7FFFFFFFu;
-              ctl->drafts[0][step_d] = t0;
-              ctl->drafts[1][step_d] = t1;
-              s_tok[0] = (t0 < vocab_size) ? t0 : (vocab_size - 1u);
-              s_tok[1] = (t1 < vocab_size) ? t1 : (vocab_size - 1u);
+              for (uint32_t li = 0u; li < L; ++li) {
+                  const uint32_t t = out_tok[li] & 0x7FFFFFFFu;
+                  ctl->drafts[li][step_d] = t;
+                  s_tok[li] = (t < vocab_size) ? t : (vocab_size - 1u);
+              }
           }
           __syncthreads();
-          if (step_d == 2u) {
-              const uint4* e0_src = reinterpret_cast<const uint4*>(embed_table + (size_t)s_tok[0] * (NC_WIDTH * 2u));
-              const uint4* e1_src = reinterpret_cast<const uint4*>(embed_table + (size_t)s_tok[1] * (NC_WIDTH * 2u));
-              uint4* e0_dst = reinterpret_cast<uint4*>(embed_bf16 + 3u * (NC_WIDTH * 2u));
-              uint4* e1_dst = reinterpret_cast<uint4*>(embed_bf16 + 7u * (NC_WIDTH * 2u));
-              for (uint32_t i = tid; i < EMB_U4; i += 256u) {
-                  e0_dst[i] = e0_src[i];
-                  e1_dst[i] = e1_src[i];
+          if (step_d + 2u == D) {
+              for (uint32_t li = 0u; li < L; ++li) {
+                  const uint4* e_src = reinterpret_cast<const uint4*>(embed_table + (size_t)s_tok[li] * (NC_WIDTH * 2u));
+                  uint4* e_dst = reinterpret_cast<uint4*>(embed_bf16 + (size_t)(li * D + (D - 1u)) * (NC_WIDTH * 2u));
+                  for (uint32_t i = tid; i < EMB_U4; i += 256u) {
+                      e_dst[i] = e_src[i];
+                  }
               }
               if (tid == 0u) {
-                  *reinterpret_cast<uint32_t*>(scalars_base + 4u) = 8u;                 // SCALAR_BATCH
-                  *reinterpret_cast<uint32_t*>(scalars_base + 88u) = 8u;                // SCALAR_SAMPLE_CNT
+                  const uint32_t total_b = L * D;
+                  *reinterpret_cast<uint32_t*>(scalars_base + 4u) = total_b;            // SCALAR_BATCH
+                  *reinterpret_cast<uint32_t*>(scalars_base + 88u) = total_b;           // SCALAR_SAMPLE_CNT
                   *reinterpret_cast<uint32_t*>(scalars_base + 92u) = ctl->score_stride; // SCALAR_SCORE_STRIDE
                   uint32_t* s_ids = reinterpret_cast<uint32_t*>(scalars_base + 108u);
                   uint32_t* s_pos = reinterpret_cast<uint32_t*>(scalars_base + 172u);
                   float* s_inv = reinterpret_cast<float*>(scalars_base + 236u);
                   uint64_t* s_seed = reinterpret_cast<uint64_t*>(scalars_base + 304u);
                   uint32_t* s_cfg = reinterpret_cast<uint32_t*>(scalars_base + 1280u);
-                  for (uint32_t li = 0u; li < 2u; ++li) {
-                      for (uint32_t r = 0u; r < 4u; ++r) {
-                          const uint32_t row = li * 4u + r;
+                  for (uint32_t li = 0u; li < L; ++li) {
+                      for (uint32_t r = 0u; r < D; ++r) {
+                          const uint32_t row = li * D + r;
                           s_ids[row] = ctl->sids[li];
                           s_pos[row] = ctl->pos[li] + r;
                           s_inv[row] = ctl->inv_temp[li];
@@ -12535,84 +12658,74 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_mb_mtp_ctrl(
         }
       }
     } else {
+      const uint32_t L = ctl->n_lanes;
+      const uint32_t D = ctl->depth;
       if ((mode & 2u) == 0u) {
-        if ((mode & 1u) == 0u) {
-          // mode 4: Post-verify prep for lane 0 mtp_sync (H_RAW_BUF[0..acc0] & EMBED_BF16[0..acc0] already in place!)
-          const uint4* h_src = reinterpret_cast<const uint4*>(ctl->h_slot_va[0]);
-          uint4* h_dst = reinterpret_cast<uint4*>(mtp_h_last);
-          for (uint32_t i = tid; i < H_U4; i += 256u) {
-              h_dst[i] = h_src[i];
-          }
-          if (tid == 0u) {
-              const uint32_t mtp_pos = ctl->pos[0] - 1u;
-              *reinterpret_cast<uint32_t*>(scalars_base + 0u) = mtp_pos;           // SCALAR_POS
-              *reinterpret_cast<uint32_t*>(scalars_base + 4u) = ctl->accepts[0];   // SCALAR_BATCH
-              *reinterpret_cast<float*>(scalars_base + 8u) = 0.0f;                 // SCALAR_INV_TEMP
-              *reinterpret_cast<uint64_t*>(scalars_base + 16u) = 1ull;             // SCALAR_SEED
-              *reinterpret_cast<uint32_t*>(scalars_base + 88u) = 1u;               // SCALAR_SAMPLE_CNT
-              *reinterpret_cast<uint32_t*>(scalars_base + 92u) = ctl->max_seq_len; // SCALAR_SCORE_STRIDE
-              *reinterpret_cast<uint32_t*>(scalars_base + 96u) = ctl->sids[0];     // SCALAR_ACTIVE_SLOT
-              *reinterpret_cast<uint32_t*>(scalars_base + 100u) = mtp_pos;         // SCALAR_MTP_POS
-              *reinterpret_cast<uint32_t*>(scalars_base + 104u) = 2u;              // SCALAR_MTP_MODE
-          }
-        } else {
-          // mode 5: Save lane 0 h_slot_va[0] = H_RAW_BUF[acc0-1], then stage lane 1 into rows 0..acc1!
-          const uint32_t acc0 = ctl->accepts[0];
-          const uint32_t acc1 = ctl->accepts[1];
-          const uint4* h0_src = reinterpret_cast<const uint4*>(h_raw_buf + (size_t)(acc0 - 1u) * (NC_WIDTH * 4u));
-          uint4* h0_dst = reinterpret_cast<uint4*>(ctl->h_slot_va[0]);
-          const uint4* h1_prev = reinterpret_cast<const uint4*>(ctl->h_slot_va[1]);
-          uint4* h_last_dst = reinterpret_cast<uint4*>(mtp_h_last);
-          for (uint32_t i = tid; i < H_U4; i += 256u) {
-              h0_dst[i] = h0_src[i];
-              h_last_dst[i] = h1_prev[i];
-          }
-          __syncthreads();
-          // Copy lane 1 rows 4..4+acc1 -> 0..acc1 (non-overlapping since acc1 <= 4!)
-          const uint4* hr_src = reinterpret_cast<const uint4*>(h_raw_buf + 4u * (NC_WIDTH * 4u));
-          uint4* hr_dst = reinterpret_cast<uint4*>(h_raw_buf);
-          const uint32_t n_hr = acc1 * H_U4;
-          for (uint32_t i = tid; i < n_hr; i += 256u) {
-              hr_dst[i] = hr_src[i];
-          }
-          const uint4* em_src = reinterpret_cast<const uint4*>(embed_bf16 + 4u * (NC_WIDTH * 2u));
-          uint4* em_dst = reinterpret_cast<uint4*>(embed_bf16);
-          const uint32_t n_em = acc1 * EMB_U4;
-          for (uint32_t i = tid; i < n_em; i += 256u) {
-              em_dst[i] = em_src[i];
-          }
-          if (tid == 0u) {
-              const uint32_t mtp_pos = ctl->pos[1] - 1u;
-              *reinterpret_cast<uint32_t*>(scalars_base + 0u) = mtp_pos;           // SCALAR_POS
-              *reinterpret_cast<uint32_t*>(scalars_base + 4u) = acc1;              // SCALAR_BATCH
-              *reinterpret_cast<float*>(scalars_base + 8u) = 0.0f;                 // SCALAR_INV_TEMP
-              *reinterpret_cast<uint64_t*>(scalars_base + 16u) = 1ull;             // SCALAR_SEED
-              *reinterpret_cast<uint32_t*>(scalars_base + 88u) = 1u;               // SCALAR_SAMPLE_CNT
-              *reinterpret_cast<uint32_t*>(scalars_base + 92u) = ctl->max_seq_len; // SCALAR_SCORE_STRIDE
-              *reinterpret_cast<uint32_t*>(scalars_base + 96u) = ctl->sids[1];     // SCALAR_ACTIVE_SLOT
-              *reinterpret_cast<uint32_t*>(scalars_base + 100u) = mtp_pos;         // SCALAR_MTP_POS
-              *reinterpret_cast<uint32_t*>(scalars_base + 104u) = 2u;              // SCALAR_MTP_MODE
-          }
+        // mode 4 (generalized for lane_idx in 0..L-1):
+        // Save previous lane's h_slot_va (if lane_idx > 0), copy lane_idx's h_slot_va -> mtp_h_last,
+        // stage H_RAW_BUF & EMBED_BF16 rows [li*D .. li*D+acc_li] -> [0..acc_li], and arm mtp_sync_small!
+        const uint32_t li = lane_idx & 3u;
+        const uint32_t acc = ctl->accepts[li];
+        if (li > 0u) {
+            const uint32_t prev_acc = ctl->accepts[li - 1u];
+            const uint4* hp_src = reinterpret_cast<const uint4*>(h_raw_buf + (size_t)(prev_acc - 1u) * (NC_WIDTH * 4u));
+            uint4* hp_dst = reinterpret_cast<uint4*>(ctl->h_slot_va[li - 1u]);
+            for (uint32_t i = tid; i < H_U4; i += 256u) {
+                hp_dst[i] = hp_src[i];
+            }
+        }
+        const uint4* h_prev = reinterpret_cast<const uint4*>(ctl->h_slot_va[li]);
+        uint4* h_last_dst = reinterpret_cast<uint4*>(mtp_h_last);
+        for (uint32_t i = tid; i < H_U4; i += 256u) {
+            h_last_dst[i] = h_prev[i];
+        }
+        __syncthreads();
+        if (li > 0u) {
+            const uint4* hr_src = reinterpret_cast<const uint4*>(h_raw_buf + (size_t)(li * D) * (NC_WIDTH * 4u));
+            uint4* hr_dst = reinterpret_cast<uint4*>(h_raw_buf);
+            const uint32_t n_hr = acc * H_U4;
+            for (uint32_t i = tid; i < n_hr; i += 256u) {
+                hr_dst[i] = hr_src[i];
+            }
+            const uint4* em_src = reinterpret_cast<const uint4*>(embed_bf16 + (size_t)(li * D) * (NC_WIDTH * 2u));
+            uint4* em_dst = reinterpret_cast<uint4*>(embed_bf16);
+            const uint32_t n_em = acc * EMB_U4;
+            for (uint32_t i = tid; i < n_em; i += 256u) {
+                em_dst[i] = em_src[i];
+            }
+        }
+        if (tid == 0u) {
+            const uint32_t mtp_pos = ctl->pos[li] - 1u;
+            *reinterpret_cast<uint32_t*>(scalars_base + 0u) = mtp_pos;           // SCALAR_POS
+            *reinterpret_cast<uint32_t*>(scalars_base + 4u) = acc;               // SCALAR_BATCH
+            *reinterpret_cast<float*>(scalars_base + 8u) = 0.0f;                 // SCALAR_INV_TEMP
+            *reinterpret_cast<uint64_t*>(scalars_base + 16u) = 1ull;             // SCALAR_SEED
+            *reinterpret_cast<uint32_t*>(scalars_base + 88u) = 1u;               // SCALAR_SAMPLE_CNT
+            *reinterpret_cast<uint32_t*>(scalars_base + 92u) = ctl->max_seq_len; // SCALAR_SCORE_STRIDE
+            *reinterpret_cast<uint32_t*>(scalars_base + 96u) = ctl->sids[li];    // SCALAR_ACTIVE_SLOT
+            *reinterpret_cast<uint32_t*>(scalars_base + 100u) = mtp_pos;         // SCALAR_MTP_POS
+            *reinterpret_cast<uint32_t*>(scalars_base + 104u) = 2u;              // SCALAR_MTP_MODE
         }
       } else if ((mode & 1u) == 0u) {
-        // mode 6: Save lane 1 h_slot_va[1] = H_RAW_BUF[acc1-1]
-        const uint32_t acc1 = ctl->accepts[1];
-        const uint4* h1_src = reinterpret_cast<const uint4*>(h_raw_buf + (size_t)(acc1 - 1u) * (NC_WIDTH * 4u));
-        uint4* h1_dst = reinterpret_cast<uint4*>(ctl->h_slot_va[1]);
+        // mode 6: Save final lane (L-1)'s h_slot_va[L-1] = H_RAW_BUF[acc_{L-1}-1]
+        const uint32_t last_li = L - 1u;
+        const uint32_t acc = ctl->accepts[last_li];
+        const uint4* h_src = reinterpret_cast<const uint4*>(h_raw_buf + (size_t)(acc - 1u) * (NC_WIDTH * 4u));
+        uint4* h_dst = reinterpret_cast<uint4*>(ctl->h_slot_va[last_li]);
         for (uint32_t i = tid; i < H_U4; i += 256u) {
-            h1_dst[i] = h1_src[i];
+            h_dst[i] = h_src[i];
         }
       } else {
-        // mode 7: On-GPU 2-lane accept check (eliminates Submit 2 CPU-GPU round-trip in step_nc_mb_spec4!)
+        // mode 7: On-GPU L-lane accept check (eliminates mid-step host roundtrip for L=2..4!)
         if (tid == 0u) {
             const uint32_t* out_tok = reinterpret_cast<const uint32_t*>(scalars_base + 24u);
-            for (uint32_t li = 0u; li < 2u; ++li) {
+            for (uint32_t li = 0u; li < L; ++li) {
                 uint32_t acc = 1u;
-                for (uint32_t r = 0u; r < 4u; ++r) {
-                    const uint32_t raw = out_tok[li * 4u + r];
-                    ctl->ver_toks[li * 4u + r] = raw;
+                for (uint32_t r = 0u; r < D; ++r) {
+                    const uint32_t raw = out_tok[li * D + r];
+                    ctl->ver_toks[li * D + r] = raw;
                     const bool ok = ((raw & 0x80000000u) == 0u) && (raw < vocab_size);
-                    if (r + 1u == acc && r < 3u) {
+                    if (r + 1u == acc && r + 1u < D) {
                         if (ok && raw == ctl->drafts[li][r]) {
                             acc += 1u;
                         }

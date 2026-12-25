@@ -256,7 +256,7 @@ pub struct NemoChonkEngine {
     mb_mtp_head_save: [GraphSlice; 3],
     mb_mtp_accept_check: GraphSlice,
     mb_gdp_commit: GraphSlice,
-    mb_mtp_sync_prep: [GraphSlice; 2],
+    mb_mtp_sync_prep: [GraphSlice; 4],
     mb_mtp_sync_done: GraphSlice,
     df_commit_pf_slice: GraphSlice,
     df_commit_ver_slice: GraphSlice,
@@ -427,7 +427,7 @@ impl NemoChonkEngine {
             mb_mtp_head_save: [GraphSlice::default(); 3],
             mb_mtp_accept_check: GraphSlice::default(),
             mb_gdp_commit: GraphSlice::default(),
-            mb_mtp_sync_prep: [GraphSlice::default(); 2],
+            mb_mtp_sync_prep: [GraphSlice::default(); 4],
             mb_mtp_sync_done: GraphSlice::default(),
             df_commit_pf_slice: GraphSlice::default(),
             df_commit_ver_slice: GraphSlice::default(),
@@ -4427,7 +4427,7 @@ impl NemoChonkEngine {
         let w = self.weights_va;
         let s = self.scratch_va;
         let kv_base = self.mtp_dsa_va;
-        let max_b: u32 = 2;
+        let max_b: u32 = 4;
 
         let slice = self.begin_pdl_slice();
         self.push_k(
@@ -5601,20 +5601,24 @@ impl NemoChonkEngine {
                         },
                         true,
                     )?;
-                    self.push_k(
-                        NcKernelId::EmbedLookup,
-                        [3, 1, 1],
-                        [256, 1, 1],
-                        &PNcEmbedLookup {
-                            dst0: s + scratch::EMBED_BF16 + ((depth - 1) as u64) * eb,
-                            dst1: 0,
-                            embed_table: self.embed_va,
-                            tok_id_ptr: s + scratch::SCALAR_DRAFT_IDS + ((depth - 1) as u64) * 4,
-                            vocab_size: VOCAB_SIZE as u32,
-                            _pad: 0,
-                        },
-                        true,
-                    )?;
+                    // Re-gather EMBED_BF16[2..depth] in parallel so Multi-Leaf Free TreeWY
+                    // replacements on any slot >= 2 always have exact embeddings (< 1 us)!
+                    for r in 2..(depth as usize) {
+                        self.push_k(
+                            NcKernelId::EmbedLookup,
+                            [3, 1, 1],
+                            [256, 1, 1],
+                            &PNcEmbedLookup {
+                                dst0: s + scratch::EMBED_BF16 + (r as u64) * eb,
+                                dst1: 0,
+                                embed_table: self.embed_va,
+                                tok_id_ptr: s + scratch::SCALAR_DRAFT_IDS + (r as u64) * 4,
+                                vocab_size: VOCAB_SIZE as u32,
+                                _pad: 0,
+                            },
+                            r + 1 == (depth as usize),
+                        )?;
+                    }
                     self.mtp_prep_fin[di] = self.end_pdl_slice(spf)?;
 
                     let spc = self.begin_pdl_slice();
@@ -5793,7 +5797,7 @@ impl NemoChonkEngine {
                 let smc = self.begin_pdl_slice();
                 self.push_k(
                     NcKernelId::MbGdpCommitFactors,
-                    [8, 24, (NUM_GDP_LAYERS * 2) as u32],
+                    [8, 24, (NUM_GDP_LAYERS * 4) as u32],
                     [256, 1, 1],
                     &PNcMbGdpCommitFactors {
                         state_base: self.gdp_slots_va,
@@ -5806,13 +5810,13 @@ impl NemoChonkEngine {
                     true,
                 )?;
                 self.mb_gdp_commit = self.end_pdl_slice(smc)?;
-                for li in 0..2usize {
+                for li in 0..4usize {
                     let ssp = self.begin_pdl_slice();
                     self.push_k(
                         NcKernelId::MbMtpCtrl,
                         [1, 1, 1],
                         [256, 1, 1],
-                        &make_mb_ctl(4 + li as u32, 0, li as u32),
+                        &make_mb_ctl(4, 0, li as u32),
                         true,
                     )?;
                     self.mb_mtp_sync_prep[li] = self.end_pdl_slice(ssp)?;
@@ -5822,7 +5826,7 @@ impl NemoChonkEngine {
                     NcKernelId::MbMtpCtrl,
                     [1, 1, 1],
                     [256, 1, 1],
-                    &make_mb_ctl(6, 0, 1),
+                    &make_mb_ctl(6, 0, 0),
                     true,
                 )?;
                 self.mb_mtp_sync_done = self.end_pdl_slice(ssd)?;
@@ -6044,7 +6048,7 @@ impl NemoChonkEngine {
             )?;
             self.lm_head_sample_ver4 = self.end_pdl_slice(s_head_ver4)?;
 
-            // Shared 2-lane FR-Spec Q2 MTP draft head for `step_nc_mb_spec4` (`B=2`, tile-capped!)
+            // Shared L-lane (L=2..4) FR-Spec Q2 MTP draft head for `step_nc_mb_spec4` (tile-capped!)
             let s_head_mb_mtp = self.begin_pdl_slice();
             self.push_k(
                 NcKernelId::LmHeadScreen1Q2Multi,
@@ -6069,7 +6073,7 @@ impl NemoChonkEngine {
             )?;
             self.push_k(
                 NcKernelId::LmHeadScreen2I8,
-                [2, 1, 1],
+                [4, 1, 1],
                 [512, 1, 1],
                 &PNcLmHeadScreen2I8 {
                     out_toks_ptr: s + scratch::SCALAR_OUT_TOK,
@@ -6501,19 +6505,22 @@ impl NemoChonkEngine {
                         s8[idx] = self.rt.submit_slices_and_wait(bar0, bar1, &c8[..n8], 4_000_000_000)? / 1000;
                     }
                     self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_DRAFT_Q2_TILES, &8192u32.to_le_bytes())?;
-                    // Boot-profile batched 2-lane mb_mtp_draft_body vs 2x solo mtp_draft_body
+                    // Boot-profile batched 2-lane & 4-lane mb_mtp_draft_body vs 2x solo mtp_draft_body
                     self.write_mtp_scalars(bar0, bar1, 0, 0, 1, 1)?;
                     let solo_mtp_body = self.rt.submit_slices_and_wait(bar0, bar1, &[self.mtp_draft_body], 2_000_000_000)? / 1000;
                     self.write_mb_ver_scalars(bar0, bar1, &[0, 1], 1)?;
                     self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_MTP_MODE, &5u32.to_le_bytes())?;
-                    let mb_mtp_body = self.rt.submit_slices_and_wait(bar0, bar1, &[self.mb_mtp_draft_body], 2_000_000_000)? / 1000;
+                    let mb2_mtp_body = self.rt.submit_slices_and_wait(bar0, bar1, &[self.mb_mtp_draft_body], 2_000_000_000)? / 1000;
+                    self.write_mb_ver_scalars(bar0, bar1, &[0, 1, 2, 3], 1)?;
+                    self.rt.upload_vram_dma(bar0, bar1, self.scratch_va + scratch::SCALAR_MTP_MODE, &5u32.to_le_bytes())?;
+                    let mb4_mtp_body = self.rt.submit_slices_and_wait(bar0, bar1, &[self.mb_mtp_draft_body], 2_000_000_000)? / 1000;
                     kprintln!(
-                        "[nc]   frspec-profile (lossless): mtp_head[262k={} 128k={} 96k={} 64k={}]us | spec4[{}/{}/{}/{}]us | spec6[{}/{}/{}/{}]us | spec8[{}/{}/{}/{}]us | mtp_body[2x1={}us vs mb2={}us]",
+                        "[nc]   frspec-profile (lossless): mtp_head[262k={} 128k={} 96k={} 64k={}]us | spec4[{}/{}/{}/{}]us | spec6[{}/{}/{}/{}]us | spec8[{}/{}/{}/{}]us | mtp_body[2x1={}us mb2={}us mb4={}us]",
                         mh[0], mh[1], mh[2], mh[3],
                         s4[0], s4[1], s4[2], s4[3],
                         s6[0], s6[1], s6[2], s6[3],
                         s8[0], s8[1], s8[2], s8[3],
-                        solo_mtp_body * 2, mb_mtp_body
+                        solo_mtp_body * 2, mb2_mtp_body, mb4_mtp_body
                     );
                 }
             }
@@ -7571,22 +7578,26 @@ impl NemoChonkEngine {
             || !self.mtp_enabled
             || !self.embed_uploaded
             || self.embed_va == 0
-            || l_cnt != 2
-            || self.mb_mtp_prep[0][0].pb_bytes == 0
-            || anchors.len() < 2
+            || !(2..=4).contains(&l_cnt)
+            || self.mb_mtp_prep2[0].pb_bytes == 0
+            || anchors.len() < l_cnt
         {
             return Err(ExecError::MissingStaticInfo);
         }
+        // L=2 -> depth=4 (B=8 verify); L=3..4 -> depth=2 (B=6..8 verify, 1 single batched MTP draft step!)
+        let depth: usize = if l_cnt == 2 { 4 } else { 2 };
+        let mut max_raw_pos = 0u32;
         for &sid in lane_slots {
             let s = sid as usize;
             if s >= NC_MTP_SLOTS
                 || s >= self.num_active_slots
                 || !self.active_slots[s].mtp_synced
                 || self.active_slots[s].pos == 0
-                || self.active_slots[s].pos.saturating_add(4) > self.max_seq_len
+                || self.active_slots[s].pos.saturating_add(depth as u32) > self.max_seq_len
             {
                 return Err(ExecError::MissingStaticInfo);
             }
+            max_raw_pos = max_raw_pos.max(self.active_slots[s].pos);
         }
         let s = self.scratch_va;
         let head_ver8 = if self.num_active_slots >= 8 {
@@ -7595,39 +7606,35 @@ impl NemoChonkEngine {
             self.lm_head_sample_ver
         };
         let mb_ctl_va = s + scratch::PF_STAGE_BF16 + 0x7_0000;
-        let s0 = lane_slots[0];
-        let s1 = lane_slots[1];
-        let st0 = self.active_slots[s0 as usize];
-        let st1 = self.active_slots[s1 as usize];
 
-        let mut ctl = [0u8; 160];
-        ctl[0..4].copy_from_slice(&s0.to_le_bytes());
-        ctl[4..8].copy_from_slice(&s1.to_le_bytes());
-        ctl[8..12].copy_from_slice(&st0.pos.to_le_bytes());
-        ctl[12..16].copy_from_slice(&st1.pos.to_le_bytes());
-        ctl[16..20].copy_from_slice(&st0.inv_temp.to_le_bytes());
-        ctl[20..24].copy_from_slice(&st1.inv_temp.to_le_bytes());
-        ctl[24..32].copy_from_slice(&st0.rng_seed.to_le_bytes());
-        ctl[32..40].copy_from_slice(&st1.rng_seed.to_le_bytes());
-        ctl[40..44].copy_from_slice(&anchors[0].to_le_bytes());
-        ctl[44..48].copy_from_slice(&anchors[1].to_le_bytes());
-        ctl[48..56].copy_from_slice(&self.active_mtp_h_va(s0 as usize).to_le_bytes());
-        ctl[56..64].copy_from_slice(&self.active_mtp_h_va(s1 as usize).to_le_bytes());
-        ctl[64..96].copy_from_slice(&st0.encode_samp_cfg(self.pen_counts_va, s0 as usize));
-        ctl[96..128].copy_from_slice(&st1.encode_samp_cfg(self.pen_counts_va, s1 as usize));
-        let max_p = st0
-            .pos
-            .max(st1.pos)
-            .saturating_add(4)
+        // Pack 4-lane NcMbMtpCtlBuf header (+0..320)
+        let mut ctl = [0u8; 320];
+        for li in 0..l_cnt {
+            let sid = lane_slots[li];
+            let st = self.active_slots[sid as usize];
+            ctl[li * 4..li * 4 + 4].copy_from_slice(&sid.to_le_bytes());
+            ctl[16 + li * 4..20 + li * 4].copy_from_slice(&st.pos.to_le_bytes());
+            ctl[32 + li * 4..36 + li * 4].copy_from_slice(&st.inv_temp.to_le_bytes());
+            ctl[48 + li * 8..56 + li * 8].copy_from_slice(&st.rng_seed.to_le_bytes());
+            ctl[80 + li * 4..84 + li * 4].copy_from_slice(&anchors[li].to_le_bytes());
+            ctl[96 + li * 8..104 + li * 8]
+                .copy_from_slice(&self.active_mtp_h_va(sid as usize).to_le_bytes());
+            ctl[128 + li * 32..160 + li * 32]
+                .copy_from_slice(&st.encode_samp_cfg(self.pen_counts_va, sid as usize));
+        }
+        let max_p = max_raw_pos
+            .saturating_add(depth as u32)
             .next_multiple_of(64)
             .max(64)
             .min(self.max_seq_len);
-        ctl[152..156].copy_from_slice(&max_p.to_le_bytes());
-        ctl[156..160].copy_from_slice(&self.max_seq_len.to_le_bytes());
+        ctl[304..308].copy_from_slice(&max_p.to_le_bytes());
+        ctl[308..312].copy_from_slice(&self.max_seq_len.to_le_bytes());
+        ctl[312..316].copy_from_slice(&(l_cnt as u32).to_le_bytes());
+        ctl[316..320].copy_from_slice(&(depth as u32).to_le_bytes());
         self.rt.upload_vram_dma(bar0, bar1, mb_ctl_va, &ctl)?;
 
-        // Single-submit fused batched 2-lane depth-4 MTP + FR-Spec shared draft heads + verify
-        // + on-GPU accept check + Twig GDP commit + dual MTP KV sync (24 slices, 0 mid-step syncs/copies!)
+        // Single-submit fused batched L-lane (L=2 depth=4, L=3..4 depth=2) MTP + FR-Spec shared draft heads
+        // + mb_verify_body (B=6..8) + on-GPU accept check + Twig GDP commit + L-lane MTP KV sync!
         let head_mtp_mb = if self.lm_head_sample_mb_mtp.pb_bytes != 0 {
             self.lm_head_sample_mb_mtp
         } else {
@@ -7635,7 +7642,7 @@ impl NemoChonkEngine {
         };
         let mut chain = [GraphSlice::default(); 40];
         let mut n = 0usize;
-        for d in 0..3usize {
+        for d in 0..(depth - 1) {
             chain[n] = self.mb_mtp_prep2[d];
             chain[n + 1] = self.mb_mtp_draft_body;
             chain[n + 2] = self.mb_mtp_head_prep2[d];
@@ -7647,36 +7654,38 @@ impl NemoChonkEngine {
         chain[n + 1] = head_ver8;
         chain[n + 2] = self.mb_mtp_accept_check;
         chain[n + 3] = self.mb_gdp_commit;
-        chain[n + 4] = self.mb_mtp_sync_prep[0];
-        chain[n + 5] = self.mtp_sync_small;
-        chain[n + 6] = self.mb_mtp_sync_prep[1];
-        chain[n + 7] = self.mtp_sync_small;
-        chain[n + 8] = self.mb_mtp_sync_done;
-        n += 9;
+        n += 4;
+        for li in 0..l_cnt {
+            chain[n] = self.mb_mtp_sync_prep[li];
+            chain[n + 1] = self.mtp_sync_small;
+            n += 2;
+        }
+        chain[n] = self.mb_mtp_sync_done;
+        n += 1;
         let total_ns = self.rt.submit_slices_and_wait(bar0, bar1, &chain[..n], 4_000_000_000)?;
 
-        // Single 40-byte download: accepts[2] (+160) + raw ver_toks[8] (+168..200)
-        let mut raw_res = [0u8; 40];
-        self.rt.download_vram_dma(bar0, bar1, mb_ctl_va + 160, &mut raw_res)?;
+        // Single 48-byte download: accepts[4] (+320) + raw ver_toks[8] (+336..368)
+        let mut raw_res = [0u8; 48];
+        self.rt.download_vram_dma(bar0, bar1, mb_ctl_va + 320, &mut raw_res)?;
 
         let mut accepts = [0u8; 4];
-        let mut acc_u32 = [0u32; 2];
+        let mut acc_u32 = [0u32; 4];
         let mut out_toks = [0u32; 16];
-        for li in 0..2usize {
+        for li in 0..l_cnt {
             let sid = lane_slots[li] as usize;
             let acc = (u32::from_le_bytes(raw_res[li * 4..li * 4 + 4].try_into().unwrap()) as usize)
-                .clamp(1, 4);
+                .clamp(1, depth);
             accepts[li] = acc as u8;
             acc_u32[li] = acc as u32;
-            for r in 0..4usize {
-                let row = li * 4 + r;
-                let off = 8 + row * 4;
+            for r in 0..depth {
+                let src_row = li * depth + r;
+                let off = 16 + src_row * 4;
                 let v = u32::from_le_bytes(raw_res[off..off + 4].try_into().unwrap());
-                out_toks[row] = self.check_tok(sid, v);
+                out_toks[li * 4 + r] = self.check_tok(sid, v);
             }
         }
 
-        for li in 0..2usize {
+        for li in 0..l_cnt {
             let sid = lane_slots[li] as usize;
             let acc = acc_u32[li] as usize;
             self.active_slots[sid].pos = self.active_slots[sid].pos.saturating_add(acc as u32);
