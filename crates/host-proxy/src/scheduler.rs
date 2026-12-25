@@ -95,7 +95,7 @@ struct ActiveJob {
     comp_tokens: u32,
     df_ema_acc: f32,
     nc_spec_depth: u32,
-    nc_spec_full_streak: u8,
+    nc_host_suffix_cooldown: u8,
     nc_spec_ema: f32,
     solo_pos_acc: [f32; 7],
     solo_pos_obs: [u32; 7],
@@ -217,6 +217,7 @@ fn make_job_drafter(
     tool_templates: Vec<Vec<u32>>,
     max_tokens: u32,
     digit0: Option<u32>,
+    engine: EngineKind,
     enabled: bool,
 ) -> SuffixDrafter {
     let cap = if enabled {
@@ -229,10 +230,162 @@ fn make_job_drafter(
     if enabled {
         drafter.append(prompt_tokens);
         if !tool_templates.is_empty() {
+            if engine == EngineKind::NemoChonk {
+                drafter.set_grammar_single_triggers(&[
+                    crate::tokenizer::TEKKEN_TOOL_CALLS,
+                    crate::tokenizer::TEKKEN_ARGS,
+                ]);
+            }
             drafter.set_grammar_templates(tool_templates);
         }
     }
     drafter
+}
+
+/// Cost-aware arbitration between zero-draft host PLD (`step_nc_pld` / `verify_draft_tokens`)
+/// and NemoChonk's adaptive on-GPU MTP ladder (`spec3/4/6/8`). 100% lossless.
+#[inline]
+fn nc_should_use_host_pld(
+    host_k: usize,
+    host_src: DraftSource,
+    max_host_k: usize,
+    nc_spec_depth: u32,
+    nc_spec_ema: f32,
+    suffix_cooldown: u8,
+) -> bool {
+    if host_k < 2 || host_src == DraftSource::None {
+        return false;
+    }
+    match host_src {
+        DraftSource::Numeric | DraftSource::Grammar => {
+            host_k >= 4
+                || (host_k == 3 && nc_spec_ema < 5.0)
+                || (host_k == 2 && nc_spec_ema < 3.2)
+                || host_k == max_host_k
+        }
+        DraftSource::Suffix => {
+            if host_k >= 8 {
+                return true;
+            }
+            if suffix_cooldown > 0 {
+                return false;
+            }
+            host_k >= 4
+                || (host_k == 3 && nc_spec_depth <= 4 && nc_spec_ema < 3.5)
+                || host_k == max_host_k
+        }
+        DraftSource::None => false,
+    }
+}
+
+/// Route NemoChonk host drafts across the `step_nc_pld` (single-submit on-GPU embed, `k <= 7`,
+/// ~5.05 ms) vs `verify_draft_tokens` (3-submit host embed + `Gemm`, `k <= 15`, ~7.8 ms) cliff.
+/// Returns `Some(pld_k)` to use single-submit `step_nc_pld`, or `None` to use `verify_draft_tokens`.
+#[inline]
+fn nc_host_pld_rpc_len(host_k: usize) -> Option<usize> {
+    if host_k >= 12 {
+        None
+    } else {
+        Some(host_k.min(7))
+    }
+}
+
+/// Zero-cost host-hint promotion for NemoChonk's MTP depth ladder when MTP runs instead of PLD:
+/// a non-preempting suffix/grammar/numeric match signals a locally structured region.
+#[inline]
+fn nc_select_mtp_depth(
+    base_depth: u32,
+    max_d: u32,
+    ema: f32,
+    host_k: usize,
+    host_src: DraftSource,
+) -> u32 {
+    let mut depth = base_depth;
+    if host_k >= 2 && host_src != DraftSource::None {
+        if depth <= 3 {
+            depth = 4;
+        } else if depth == 4 && ema >= 2.8 {
+            depth = 6;
+        }
+    }
+    depth.min(max_d)
+}
+
+/// Update NemoChonk's adaptive MTP ladder after an on-GPU MTP speculative round.
+#[inline]
+fn nc_update_after_mtp(
+    nc_spec_depth: &mut u32,
+    nc_spec_ema: &mut f32,
+    suffix_cooldown: &mut u8,
+    used_depth: u32,
+    acc: u32,
+) {
+    *suffix_cooldown = suffix_cooldown.saturating_sub(1);
+    *nc_spec_ema = 0.65 * *nc_spec_ema + 0.35 * (acc as f32);
+    match used_depth {
+        3 => {
+            if acc >= 3 {
+                *nc_spec_depth = 4;
+            }
+        }
+        4 => {
+            if acc >= 4 {
+                *nc_spec_depth = 6;
+            } else if acc <= 1 && *nc_spec_ema < 1.65 {
+                *nc_spec_depth = 3;
+            }
+        }
+        6 => {
+            if acc >= 6 {
+                *nc_spec_depth = 8;
+            } else if acc <= 2 || (acc <= 3 && *nc_spec_ema < 3.0) {
+                *nc_spec_depth = 4;
+            }
+        }
+        108 => {
+            // 3-step 8-node Tree-MTP (max 4 tokens/step on A or B):
+            // promote to linear spec6 when confidence rises (`acc >= 4 && ema >= 3.0`)!
+            if acc >= 4 && *nc_spec_ema >= 3.0 {
+                *nc_spec_depth = 6;
+            } else {
+                *nc_spec_depth = 4;
+            }
+        }
+        _ => {
+            // Avoid sawtooth `8 -> 6 -> 8` on `acc == 6` while EMA is hot (`T(8)/T(6) ~= 1.09x`).
+            if acc <= 3 || (acc <= 4 && *nc_spec_ema < 4.5) {
+                *nc_spec_depth = 4;
+            } else if acc <= 5 || (acc <= 6 && *nc_spec_ema < 5.5) {
+                *nc_spec_depth = 6;
+            }
+        }
+    }
+}
+
+/// Update NemoChonk's suffix cooldown & MTP momentum after a host PLD/grammar/numeric round.
+#[inline]
+fn nc_update_after_host_pld(
+    nc_spec_depth: &mut u32,
+    nc_spec_ema: &mut f32,
+    suffix_cooldown: &mut u8,
+    host_src: DraftSource,
+    acc: u32,
+) {
+    if host_src == DraftSource::Suffix {
+        if acc <= 1 {
+            *suffix_cooldown = 3;
+        } else if acc >= 3 {
+            *suffix_cooldown = 0;
+        }
+    }
+    if acc >= 4 {
+        *nc_spec_ema = 0.65 * *nc_spec_ema + 0.35 * (acc.min(8) as f32);
+        if acc >= 6 && *nc_spec_depth < 6 {
+            *nc_spec_depth = 6;
+        } else if *nc_spec_depth < 4 {
+            *nc_spec_depth = 4;
+        }
+    }
 }
 
 /// Emit `PrefillDone` + the first sampled token and report whether the job should enter
@@ -855,6 +1008,7 @@ impl Scheduler {
                     std::mem::take(&mut job.tool_templates),
                     job.max_tokens,
                     self.digit0,
+                    self.model.engine_kind(),
                     self.host_draft_enabled,
                 );
                 self.active.push(ActiveJob {
@@ -867,7 +1021,7 @@ impl Scheduler {
                     comp_tokens: 1,
                     df_ema_acc: 8.0,
                     nc_spec_depth: 4,
-                    nc_spec_full_streak: 0,
+                    nc_host_suffix_cooldown: 0,
                     nc_spec_ema: 3.0,
                     solo_pos_acc: [0.5; 7],
                     solo_pos_obs: [0; 7],
@@ -925,6 +1079,7 @@ impl Scheduler {
             std::mem::take(&mut job.tool_templates),
             job.max_tokens,
             self.digit0,
+            self.model.engine_kind(),
             self.host_draft_enabled,
         );
         self.active.push(ActiveJob {
@@ -944,7 +1099,7 @@ impl Scheduler {
             comp_tokens: 0,
             df_ema_acc: 8.0,
             nc_spec_depth: 4,
-            nc_spec_full_streak: 0,
+            nc_host_suffix_cooldown: 0,
             nc_spec_ema: 3.0,
             solo_pos_acc: [0.5; 7],
             solo_pos_obs: [0; 7],
@@ -980,13 +1135,13 @@ impl Scheduler {
                 } else {
                     (0, DraftSource::None)
                 };
-                // GaaD merge (arxiv:2611.28349) for NemoChonk: if host grammar yields a forced
-                // prefix (JSON/tool/code syntax), extend it via suffix automaton before target verify.
+                // GaaD merge (arxiv:2611.28349) for NemoChonk: extend a forced grammar prefix
+                // with suffix/numeric continuation, or append a forced grammar suffix after a
+                // suffix/numeric match before target verify.
                 if self.model.engine_kind() == inference::ipc::EngineKind::NemoChonk
                     && self.host_draft_enabled
                     && host_k > 0
                     && host_k < max_host_k
-                    && matches!(host_src, DraftSource::Grammar)
                 {
                     let mut ctx = [0u32; 16];
                     ctx[0] = last_tok;
@@ -994,12 +1149,21 @@ impl Scheduler {
                     ctx[1..1 + n_g].copy_from_slice(&host_buf[..n_g]);
                     let ext_cap = (max_host_k - host_k).min(15 - n_g);
                     if ext_cap > 0 {
-                        let (ext_k, _) = aj.drafter.propose_after(
-                            &ctx[..1 + n_g],
-                            ext_cap,
-                            &mut host_buf[n_g..n_g + ext_cap],
-                        );
-                        host_k += ext_k;
+                        if matches!(host_src, DraftSource::Grammar) {
+                            let (ext_k, _) = aj.drafter.propose_after(
+                                &ctx[..1 + n_g],
+                                ext_cap,
+                                &mut host_buf[n_g..n_g + ext_cap],
+                            );
+                            host_k += ext_k;
+                        } else {
+                            let g_ext = aj.drafter.propose_grammar_after(
+                                &ctx[..1 + n_g],
+                                ext_cap,
+                                &mut host_buf[n_g..n_g + ext_cap],
+                            );
+                            host_k += g_ext;
+                        }
                     }
                 }
                 let is_nc = self.model.engine_kind() == inference::ipc::EngineKind::NemoChonk;
@@ -1011,8 +1175,17 @@ impl Scheduler {
                     host_k >= 12
                 } else if is_nc && self.nc_df_verify_b >= 2 {
                     false
+                } else if is_nc {
+                    nc_should_use_host_pld(
+                        host_k,
+                        host_src,
+                        max_host_k,
+                        aj.nc_spec_depth,
+                        aj.nc_spec_ema,
+                        aj.nc_host_suffix_cooldown,
+                    )
                 } else {
-                    host_k >= if is_nc { 3 } else { 4 }
+                    host_k >= 4
                         || (matches!(host_src, DraftSource::Numeric | DraftSource::Grammar)
                             && host_k >= 2)
                         || (host_k == max_emit_16.saturating_sub(1) && host_k >= 2)
@@ -1020,9 +1193,9 @@ impl Scheduler {
                 let mut df2_verify_batch = 0usize;
                 let mut nc_used_depth = 0u32;
                 let step_res = if use_host {
-                    if is_nc && host_k <= 7 {
+                    if is_nc && let Some(pld_k) = nc_host_pld_rpc_len(host_k) {
                         self.client
-                            .step_nc_pld(last_tok, &host_buf[..host_k])
+                            .step_nc_pld(last_tok, &host_buf[..pld_k])
                             .map(|(toks, dt_ns)| {
                                 let (mut p2, mut p1) = (aj.prev2, aj.prev1);
                                 let mut cur = last_tok;
@@ -1088,7 +1261,13 @@ impl Scheduler {
                             } else {
                                 3u32
                             };
-                            let depth = aj.nc_spec_depth.min(max_d);
+                            let depth = nc_select_mtp_depth(
+                                aj.nc_spec_depth,
+                                max_d,
+                                aj.nc_spec_ema,
+                                host_k,
+                                host_src,
+                            );
                             nc_used_depth = depth;
                             self.client.step_nc_spec(last_tok, depth).map(|(toks, dt_ns)| {
                                 let (mut p2, mut p1) = (aj.prev2, aj.prev1);
@@ -1126,7 +1305,13 @@ impl Scheduler {
                     {
                         108u32
                     } else {
-                        aj.nc_spec_depth.min(max_d)
+                        nc_select_mtp_depth(
+                            aj.nc_spec_depth,
+                            max_d,
+                            aj.nc_spec_ema,
+                            host_k,
+                            host_src,
+                        )
                     };
                     nc_used_depth = depth;
                     self.client.step_nc_spec(last_tok, depth).map(|(toks, dt_ns)| {
@@ -1269,59 +1454,23 @@ impl Scheduler {
                         if use_host {
                             self.metrics.host_draft_rounds_total.fetch_add(1, Ordering::Relaxed);
                             self.metrics.host_draft_accepted_total.fetch_add(n_toks as u64, Ordering::Relaxed);
-                        } else if nc_used_depth > 0 {
-                            let acc = n_toks as u32;
-                            aj.nc_spec_ema = 0.65 * aj.nc_spec_ema + 0.35 * (acc as f32);
-                            match nc_used_depth {
-                                3 => {
-                                    if acc >= 3 {
-                                        aj.nc_spec_depth = 4;
-                                        aj.nc_spec_full_streak = 0;
-                                    } else {
-                                        aj.nc_spec_full_streak = 0;
-                                    }
-                                }
-                                4 => {
-                                    if acc >= 4 {
-                                        aj.nc_spec_depth = 6;
-                                        aj.nc_spec_full_streak = 0;
-                                    } else {
-                                        aj.nc_spec_full_streak = 0;
-                                        if acc <= 1 && aj.nc_spec_ema < 1.65 {
-                                            aj.nc_spec_depth = 3;
-                                        }
-                                    }
-                                }
-                                6 => {
-                                    if acc >= 6 {
-                                        aj.nc_spec_depth = 8;
-                                        aj.nc_spec_full_streak = 0;
-                                    } else {
-                                        aj.nc_spec_full_streak = 0;
-                                        if acc <= 2 || (acc <= 3 && aj.nc_spec_ema < 3.0) {
-                                            aj.nc_spec_depth = 4;
-                                        }
-                                    }
-                                }
-                                108 => {
-                                    // 3-step 8-node Tree-MTP (max 4 tokens/step on A or B):
-                                    // promote to linear spec6 when confidence rises (`acc >= 4 && ema >= 3.0`)!
-                                    aj.nc_spec_full_streak = 0;
-                                    if acc >= 4 && aj.nc_spec_ema >= 3.0 {
-                                        aj.nc_spec_depth = 6;
-                                    } else {
-                                        aj.nc_spec_depth = 4;
-                                    }
-                                }
-                                _ => {
-                                    aj.nc_spec_full_streak = 0;
-                                    if acc <= 4 {
-                                        aj.nc_spec_depth = 4;
-                                    } else if acc <= 6 {
-                                        aj.nc_spec_depth = 6;
-                                    }
-                                }
+                            if is_nc {
+                                nc_update_after_host_pld(
+                                    &mut aj.nc_spec_depth,
+                                    &mut aj.nc_spec_ema,
+                                    &mut aj.nc_host_suffix_cooldown,
+                                    host_src,
+                                    n_toks as u32,
+                                );
                             }
+                        } else if nc_used_depth > 0 {
+                            nc_update_after_mtp(
+                                &mut aj.nc_spec_depth,
+                                &mut aj.nc_spec_ema,
+                                &mut aj.nc_host_suffix_cooldown,
+                                nc_used_depth,
+                                n_toks as u32,
+                            );
                         } else {
                             aj.df_ema_acc = 0.6 * aj.df_ema_acc + 0.4 * (n_toks as f32);
                             if df2_verify_batch >= 2 {
@@ -1996,5 +2145,57 @@ mod tests {
         }
         let k_high = ck.pick_k_blk(4, 8);
         assert!(k_high >= 6, "expected wide k_blk >= 6 for high-accept code, got {k_high}");
+    }
+
+    #[test]
+    fn nc_host_pld_arbitration_guards_hot_mtp_cooldown_and_verify_cliff() {
+        // Short grammar/suffix hints must NOT cap a hot spec8 MTP run (ema=6.2).
+        assert!(!nc_should_use_host_pld(2, DraftSource::Grammar, 15, 8, 6.2, 0));
+        assert!(!nc_should_use_host_pld(3, DraftSource::Suffix, 15, 6, 5.1, 0));
+        // Long host drafts (>=4) preempt MTP cleanly, and short grammar beats cold MTP.
+        assert!(nc_should_use_host_pld(4, DraftSource::Suffix, 15, 8, 6.2, 0));
+        assert!(nc_should_use_host_pld(2, DraftSource::Grammar, 15, 4, 2.5, 0));
+        // Cooldown suppresses short suffix thrashing after a 0-accept miss, but never blocks
+        // >=8-token exact copy bursts or deterministic grammar/numeric drafts.
+        assert!(!nc_should_use_host_pld(5, DraftSource::Suffix, 15, 4, 3.0, 2));
+        assert!(nc_should_use_host_pld(8, DraftSource::Suffix, 15, 4, 3.0, 2));
+        assert!(nc_should_use_host_pld(4, DraftSource::Numeric, 15, 4, 3.0, 2));
+        // Cost cliff: k=8..11 uses single-submit step_nc_pld(7); k>=12 uses verify_draft_tokens.
+        assert_eq!(nc_host_pld_rpc_len(6), Some(6));
+        assert_eq!(nc_host_pld_rpc_len(9), Some(7));
+        assert_eq!(nc_host_pld_rpc_len(11), Some(7));
+        assert_eq!(nc_host_pld_rpc_len(12), None);
+        assert_eq!(nc_host_pld_rpc_len(15), None);
+    }
+
+    #[test]
+    fn nc_mtp_ladder_promotes_on_host_hints_and_avoids_depth8_sawtooth() {
+        // Zero-cost host hint promotes cold spec3->4 and warm spec4->6 within max_d.
+        assert_eq!(nc_select_mtp_depth(3, 8, 2.0, 2, DraftSource::Suffix), 4);
+        assert_eq!(nc_select_mtp_depth(4, 8, 3.0, 3, DraftSource::Grammar), 6);
+        assert_eq!(nc_select_mtp_depth(4, 4, 3.0, 3, DraftSource::Grammar), 4);
+        assert_eq!(nc_select_mtp_depth(4, 8, 2.2, 2, DraftSource::Suffix), 4);
+
+        // Hot spec8 (ema=6.8) accepting 6 stays at 8 instead of oscillating down to 6.
+        let mut depth = 8u32;
+        let mut ema = 6.8f32;
+        let mut cd = 2u8;
+        nc_update_after_mtp(&mut depth, &mut ema, &mut cd, 8, 6);
+        assert_eq!(depth, 8);
+        assert_eq!(cd, 1);
+        // Sustained drop to acc=5 demotes cleanly to 6.
+        nc_update_after_mtp(&mut depth, &mut ema, &mut cd, 8, 5);
+        assert_eq!(depth, 6);
+
+        // Successful PLD burst warms cold MTP up to depth=6; 0-accept suffix sets cooldown.
+        let mut d2 = 3u32;
+        let mut e2 = 2.0f32;
+        let mut cd2 = 0u8;
+        nc_update_after_host_pld(&mut d2, &mut e2, &mut cd2, DraftSource::Suffix, 1);
+        assert_eq!(cd2, 3);
+        assert_eq!(d2, 3);
+        nc_update_after_host_pld(&mut d2, &mut e2, &mut cd2, DraftSource::Suffix, 8);
+        assert_eq!(cd2, 0);
+        assert_eq!(d2, 6);
     }
 }
