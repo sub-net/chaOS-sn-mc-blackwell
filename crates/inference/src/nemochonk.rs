@@ -54,7 +54,7 @@ pub mod rco_qtype {
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
 pub const KERNEL_VERSION: u32 = 40;
-pub const NUM_KERNELS: usize = 123;
+pub const NUM_KERNELS: usize = 124;
 
 pub const HIDDEN_SIZE: usize = 3072;
 pub const VOCAB_SIZE: usize = 262_144;
@@ -576,6 +576,7 @@ pub enum NcKernelId {
     MoeRcoDownM8Iq2Xxs = 120,
     MoeRcoUpPf = 121,
     MoeRcoDownPf = 122,
+    QuantXToQ2 = 123,
 }
 
 impl NcKernelId {
@@ -760,6 +761,11 @@ pub mod scratch {
     // Two-stage 2-bit LM head screening scratch (aliases dead MIX_QKVGBD during lm_head!)
     pub const SCREEN_CAND_VALS: u64 = MIX_QKVGBD;               // 192.5 KiB [16, 3008] f32
     pub const SCREEN_CAND_IDS: u64 = MIX_QKVGBD + 0x0004_0000;  // 192.5 KiB [16, 3008] u32
+    // Pre-quantized L1-resident INT8 activations for 1-wave low-SMEM `LmHeadScreen1Q2Multi` (B=1..16)
+    pub const SCREEN_Q2_XI: u64 = MIX_QKVGBD + 0x0008_0000;     //  48.0 KiB [96, 16, 8] i32
+    pub const SCREEN_Q2_XD: u64 = MIX_QKVGBD + 0x0008_C000;     //   6.0 KiB [96, 16] f32
+    pub const SCREEN_Q2_XS: u64 = MIX_QKVGBD + 0x0008_D800;     //   6.0 KiB [96, 16] f32
+    pub const SCREEN_Q2_BAD: u64 = MIX_QKVGBD + 0x0008_F000;    //   4.0 KiB [16] u32
 
     // Host prefill staging buffer (`6.0 MiB` for `1024 * 3072` BF16)
     pub const PF_STAGE_BF16: u64 = 0x16B8_0000;
@@ -1629,6 +1635,18 @@ pub struct PNcQuantI8ToQ2 {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct PNcQuantXToQ2 {
+    pub q2_xi: u64,
+    pub q2_xd: u64,
+    pub q2_xs: u64,
+    pub q2_bad: u64,
+    pub x_final: u64,
+    pub batch_ptr: u64,
+    pub sample_cnt_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct PNcLmHeadScreen2I8 {
     pub out_toks_ptr: u64,
     pub cand_vals: u64,
@@ -2076,6 +2094,12 @@ mod tests {
         assert!(h.has_rco_experts());
         assert!(size_of::<PNcLmHeadSample1I8>() <= 128);
         assert!(size_of::<PNcLmHeadScreen2I8>() <= 128);
+        assert!(size_of::<PNcQuantXToQ2>() <= 128);
+        assert!(scratch::SCREEN_CAND_VALS + (NC_MAX_SAMPLE_BATCH as u64) * (LM_HEAD_GRID as u64) * 4 * 4 <= scratch::SCREEN_CAND_IDS);
+        assert!(scratch::SCREEN_CAND_IDS + (NC_MAX_SAMPLE_BATCH as u64) * (LM_HEAD_GRID as u64) * 4 * 4 <= scratch::SCREEN_Q2_XI);
+        assert_eq!(scratch::SCREEN_Q2_XD - scratch::SCREEN_Q2_XI, 0xC000);
+        assert_eq!(scratch::SCREEN_Q2_XS - scratch::SCREEN_Q2_XI, 0xD800);
+        assert_eq!(scratch::SCREEN_Q2_BAD - scratch::SCREEN_Q2_XI, 0xF000);
         assert!(size_of::<PNcDfLmHeadTop32I8>() <= 128);
         assert!(size_of::<PNcDfSelectWalk>() <= 128);
         assert!(size_of::<PNcDsaIndexScoreBatch>() <= 128);

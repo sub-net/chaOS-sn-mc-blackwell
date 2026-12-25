@@ -285,6 +285,7 @@ NEMOCHONK_KERNEL_NAMES: list[str] = [
     "k_nc_moe_rco_down_m8_iq2xxs",
     "k_nc_moe_rco_up_pf",
     "k_nc_moe_rco_down_pf",
+    "k_nc_q2_quant_x",
 ]
 
 # Canonical Muse Glimmer 1.5 30B kernel order — MUST match `GlKernelId` in `crates/inference/src/glimmer.rs`.
