@@ -20,10 +20,41 @@ pub const FLAG_HAS_MTP: u32 = 1 << 0;
 pub const FLAG_I8_LM_HEAD: u32 = 1 << 1;
 pub const FLAG_NATIVE_MXFP8: u32 = 1 << 2;
 pub const FLAG_HAS_DFLASH2: u32 = 1 << 3;
+pub const FLAG_RCO_EXPERTS: u32 = 1 << 4;
+
+/// CHNC3RCO MoE routed-expert GGML quant type codes packed into `NemoChonkBlockOffsets._pad`
+/// (`(w1_qt as u32) | ((w2_qt as u32) << 8)`).
+pub mod rco_qtype {
+    pub const MXFP4: u8 = 0;
+    pub const IQ3_XXS: u8 = 1; //  98 B / 256
+    pub const IQ3_S: u8 = 2;   // 110 B / 256
+    pub const IQ2_S: u8 = 3;   //  82 B / 256
+    pub const IQ2_XS: u8 = 4;  //  74 B / 256
+    pub const IQ2_XXS: u8 = 5; //  66 B / 256
+
+    #[inline]
+    pub const fn bytes_per_256(qt: u8) -> u64 {
+        match qt {
+            IQ3_XXS => 98,
+            IQ3_S => 110,
+            IQ2_S => 82,
+            IQ2_XS => 74,
+            IQ2_XXS => 66,
+            _ => 0,
+        }
+    }
+
+    /// Exact byte size of one routed expert matrix (`w1 [4096, 768]` or `w2 [768, 4096]`,
+    /// both `384 * 32` QK_K=256 super-blocks, always 256-byte aligned).
+    #[inline]
+    pub const fn expert_mat_bytes(qt: u8) -> u64 {
+        12_288 * bytes_per_256(qt)
+    }
+}
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
-pub const KERNEL_VERSION: u32 = 37;
-pub const NUM_KERNELS: usize = 111;
+pub const KERNEL_VERSION: u32 = 38;
+pub const NUM_KERNELS: usize = 123;
 
 pub const HIDDEN_SIZE: usize = 3072;
 pub const VOCAB_SIZE: usize = 262_144;
@@ -306,6 +337,33 @@ impl Default for NemoChonkBlockOffsets {
     }
 }
 
+impl NemoChonkBlockOffsets {
+    #[inline]
+    pub const fn w1_rco_qtype(&self) -> u8 {
+        (self._pad & 0xFF) as u8
+    }
+
+    #[inline]
+    pub const fn w2_rco_qtype(&self) -> u8 {
+        ((self._pad >> 8) & 0xFF) as u8
+    }
+
+    #[inline]
+    pub const fn rco_w1_bytes(&self) -> u64 {
+        rco_qtype::expert_mat_bytes(self.w1_rco_qtype())
+    }
+
+    #[inline]
+    pub const fn rco_w2_bytes(&self) -> u64 {
+        rco_qtype::expert_mat_bytes(self.w2_rco_qtype())
+    }
+
+    #[inline]
+    pub const fn rco_expert_stride(&self) -> u64 {
+        self.rco_w1_bytes() + self.rco_w2_bytes()
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct NemoChonkHeader {
@@ -378,6 +436,16 @@ impl NemoChonkHeader {
     #[inline]
     pub const fn has_dflash2(&self) -> bool {
         (self.flags & FLAG_HAS_DFLASH2) != 0 && self.dflash2.enabled != 0 && self.dflash2.fc != 0
+    }
+
+    #[inline]
+    pub const fn has_rco_experts(&self) -> bool {
+        (self.flags & FLAG_RCO_EXPERTS) != 0 && self._reserved[0] != 0
+    }
+
+    #[inline]
+    pub const fn rco_tables_off(&self) -> u64 {
+        self._reserved[0]
     }
 }
 
@@ -496,9 +564,44 @@ pub enum NcKernelId {
     DsaTopk2048Ties = 108,
     MbGdpCommitFactors = 109,
     MbMtpCtrl = 110,
+    MoeRcoUpM8Iq3Xxs = 111,
+    MoeRcoUpM8Iq3S = 112,
+    MoeRcoUpM8Iq2S = 113,
+    MoeRcoUpM8Iq2Xs = 114,
+    MoeRcoUpM8Iq2Xxs = 115,
+    MoeRcoDownM8Iq3Xxs = 116,
+    MoeRcoDownM8Iq3S = 117,
+    MoeRcoDownM8Iq2S = 118,
+    MoeRcoDownM8Iq2Xs = 119,
+    MoeRcoDownM8Iq2Xxs = 120,
+    MoeRcoUpPf = 121,
+    MoeRcoDownPf = 122,
 }
 
 impl NcKernelId {
+    #[inline]
+    pub const fn moe_rco_up_m8(qt: u8) -> Option<Self> {
+        match qt {
+            rco_qtype::IQ3_XXS => Some(Self::MoeRcoUpM8Iq3Xxs),
+            rco_qtype::IQ3_S => Some(Self::MoeRcoUpM8Iq3S),
+            rco_qtype::IQ2_S => Some(Self::MoeRcoUpM8Iq2S),
+            rco_qtype::IQ2_XS => Some(Self::MoeRcoUpM8Iq2Xs),
+            rco_qtype::IQ2_XXS => Some(Self::MoeRcoUpM8Iq2Xxs),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn moe_rco_down_m8(qt: u8) -> Option<Self> {
+        match qt {
+            rco_qtype::IQ3_XXS => Some(Self::MoeRcoDownM8Iq3Xxs),
+            rco_qtype::IQ3_S => Some(Self::MoeRcoDownM8Iq3S),
+            rco_qtype::IQ2_S => Some(Self::MoeRcoDownM8Iq2S),
+            rco_qtype::IQ2_XS => Some(Self::MoeRcoDownM8Iq2Xs),
+            rco_qtype::IQ2_XXS => Some(Self::MoeRcoDownM8Iq2Xxs),
+            _ => None,
+        }
+    }
     /// True when this `sm_120a` shader executes `griddepcontrol.wait` (`ACQBULK`)
     /// before reading any producer-written VRAM buffer, making it safe to launch
     /// early via Blackwell QMD v5.0 Programmatic Dependent Launch (PDL).
@@ -1891,6 +1994,42 @@ pub struct PNcMbMtpCtrl {
     pub vocab_size: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcMoeRcoUp {
+    pub mid_bf16: u64,
+    pub x_in: u64,
+    pub experts_base: u64,
+    pub tables_fp16: u64,
+    pub csr_tok: u64,
+    pub csr_dst: u64,
+    pub tile_meta: u64,
+    pub tile_off: u64,
+    pub num_tiles: u64,
+    pub expert_stride: u64,
+    pub x_stride: u32,
+    pub x_col_off: u32,
+    pub qtype: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcMoeRcoDown {
+    pub partial_out: u64,
+    pub mid_bf16: u64,
+    pub experts_base: u64,
+    pub tables_fp16: u64,
+    pub csr_dst: u64,
+    pub tile_meta: u64,
+    pub tile_off: u64,
+    pub num_tiles: u64,
+    pub expert_stride: u64,
+    pub w2_off: u64,
+    pub qtype: u32,
+    pub _pad: u32,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1926,6 +2065,11 @@ mod tests {
         assert!(size_of::<PNcPenUpdate>() <= 128);
         assert!(size_of::<PNcMbGdpCommitFactors>() <= 128);
         assert!(size_of::<PNcMbMtpCtrl>() <= 128);
+        assert!(size_of::<PNcMoeRcoUp>() <= 128);
+        assert!(size_of::<PNcMoeRcoDown>() <= 128);
+        for qt in 1u8..=5u8 {
+            assert_eq!(rco_qtype::expert_mat_bytes(qt) % 256, 0);
+        }
         assert!(size_of::<PNcLmHeadSample1I8>() <= 128);
         assert!(size_of::<PNcLmHeadScreen2I8>() <= 128);
         assert!(size_of::<PNcDfLmHeadTop32I8>() <= 128);

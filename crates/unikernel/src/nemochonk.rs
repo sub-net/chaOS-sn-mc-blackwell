@@ -36,7 +36,7 @@ use inference::nemochonk::{
     PNcMbDsaTopk2048, PNcMbGdpCommitFactors, PNcMbGdpConvSilu, PNcMbGdpConvSiluSnap,
     PNcMbGdpRecur, PNcMbGdpRecurSnap,
     PNcMbMtpCtrl, PNcMoeGroupTiles, PNcMoeMixNormBatch, PNcMoeMxfp4Decode, PNcMoeMxfp4DownMulti,
-    PNcMoeMxfp4DownTc, PNcMoeMxfp4UpMulti, PNcMoeMxfp4UpTc, PNcMoeRouter, PNcMtpCheckAccept,
+    PNcMoeMxfp4DownTc, PNcMoeMxfp4UpMulti, PNcMoeMxfp4UpTc, PNcMoeRcoDown, PNcMoeRcoUp, PNcMoeRouter, PNcMtpCheckAccept,
     PNcMtpCombine, PNcMtpDsaMqaWin, PNcMtpDsaStoreWin,
     PNcMtpStepCtrl, PNcMxfp4Gemm, PNcMxfp4Matvec, PNcMxfp8Gemm, PNcMxfp8Matvec, PNcPenUpdate,
     PNcQuantBf16ToMxfp8, PNcQuantI8ToQ2, PNcQuantMxfp4, PNcQuantMxfp8, PNcQuantMxfp8ToNvfp4,
@@ -2960,34 +2960,85 @@ impl NemoChonkEngine {
                         false,
                         false,
                     )?;
-                    self.push_k(
-                        NcKernelId::MoeMxfp4UpDecode,
-                        [32, 10, 1],
-                        [256, 1, 1],
-                        &PNcMoeMxfp4Decode {
-                            out: s + scratch::MOE_MID_BF16,
-                            x: s + scratch::ROUTER_DOWN,
-                            experts_base: w + b.experts_off,
-                            top_ids: s + scratch::TOP_IDS,
-                            x_col_off: NUM_EXPERTS as u32,
-                            _pad: 0,
-                        },
-                        true,
-                    )?;
-                    self.push_k(
-                        NcKernelId::MoeMxfp4DownDecode,
-                        [48, 10, 1],
-                        [128, 1, 1],
-                        &PNcMoeMxfp4Decode {
-                            out: s + scratch::MOE_PARTIAL,
-                            x: s + scratch::MOE_MID_BF16,
-                            experts_base: w + b.experts_off,
-                            top_ids: s + scratch::TOP_IDS,
-                            x_col_off: 0,
-                            _pad: 0,
-                        },
-                        true,
-                    )?;
+                    if hdr.has_rco_experts() {
+                        let up_k = NcKernelId::moe_rco_up_m8(b.w1_rco_qtype())
+                            .ok_or(ExecError::MissingStaticInfo)?;
+                        let dn_k = NcKernelId::moe_rco_down_m8(b.w2_rco_qtype())
+                            .ok_or(ExecError::MissingStaticInfo)?;
+                        let exp_stride = b.rco_expert_stride();
+                        let tables_va = w + hdr.rco_tables_off();
+                        self.push_k(
+                            up_k,
+                            [32, 10, 1],
+                            [128, 1, 1],
+                            &PNcMoeRcoUp {
+                                mid_bf16: s + scratch::MOE_MID_BF16,
+                                x_in: s + scratch::ROUTER_DOWN,
+                                experts_base: w + b.experts_off,
+                                tables_fp16: tables_va,
+                                csr_tok: s + scratch::TOP_IDS,
+                                csr_dst: 0,
+                                tile_meta: 0,
+                                tile_off: 0,
+                                num_tiles: 0,
+                                expert_stride: exp_stride,
+                                x_stride: MOE_ROUTER_DOWN_DIM as u32,
+                                x_col_off: NUM_EXPERTS as u32,
+                                qtype: b.w1_rco_qtype() as u32,
+                                _pad: 0,
+                            },
+                            true,
+                        )?;
+                        self.push_k(
+                            dn_k,
+                            [24, 10, 1],
+                            [64, 1, 1],
+                            &PNcMoeRcoDown {
+                                partial_out: s + scratch::MOE_PARTIAL,
+                                mid_bf16: s + scratch::MOE_MID_BF16,
+                                experts_base: w + b.experts_off,
+                                tables_fp16: tables_va,
+                                csr_dst: s + scratch::TOP_IDS,
+                                tile_meta: 0,
+                                tile_off: 0,
+                                num_tiles: 0,
+                                expert_stride: exp_stride,
+                                w2_off: b.rco_w1_bytes(),
+                                qtype: b.w2_rco_qtype() as u32,
+                                _pad: 0,
+                            },
+                            true,
+                        )?;
+                    } else {
+                        self.push_k(
+                            NcKernelId::MoeMxfp4UpDecode,
+                            [32, 10, 1],
+                            [256, 1, 1],
+                            &PNcMoeMxfp4Decode {
+                                out: s + scratch::MOE_MID_BF16,
+                                x: s + scratch::ROUTER_DOWN,
+                                experts_base: w + b.experts_off,
+                                top_ids: s + scratch::TOP_IDS,
+                                x_col_off: NUM_EXPERTS as u32,
+                                _pad: 0,
+                            },
+                            true,
+                        )?;
+                        self.push_k(
+                            NcKernelId::MoeMxfp4DownDecode,
+                            [48, 10, 1],
+                            [128, 1, 1],
+                            &PNcMoeMxfp4Decode {
+                                out: s + scratch::MOE_PARTIAL,
+                                x: s + scratch::MOE_MID_BF16,
+                                experts_base: w + b.experts_off,
+                                top_ids: s + scratch::TOP_IDS,
+                                x_col_off: 0,
+                                _pad: 0,
+                            },
+                            true,
+                        )?;
+                    }
                     self.push_k(
                         NcKernelId::MoeMixNormBatch,
                         [max_b, 1, 1],
@@ -3111,22 +3162,24 @@ impl NemoChonkEngine {
                         },
                         false,
                     )?;
-                    self.push_k(
-                        NcKernelId::QuantMxfp4,
-                        [(EXPERT_LATENT as u32).div_ceil(128), max_b, 1],
-                        [128, 1, 1],
-                        &PNcQuantMxfp4 {
-                            out_data: s + scratch::MOE_X_MXFP4_DATA,
-                            out_scales: s + scratch::MOE_X_MXFP4_SCALES,
-                            x: s + scratch::ROUTER_DOWN,
-                            batch_ptr: s + scratch::SCALAR_BATCH,
-                            k_in: EXPERT_LATENT as u32,
-                            x_stride: MOE_ROUTER_DOWN_DIM as u32,
-                            x_col_off: NUM_EXPERTS as u32,
-                            _pad: 0,
-                        },
-                        false,
-                    )?;
+                    if !hdr.has_rco_experts() {
+                        self.push_k(
+                            NcKernelId::QuantMxfp4,
+                            [(EXPERT_LATENT as u32).div_ceil(128), max_b, 1],
+                            [128, 1, 1],
+                            &PNcQuantMxfp4 {
+                                out_data: s + scratch::MOE_X_MXFP4_DATA,
+                                out_scales: s + scratch::MOE_X_MXFP4_SCALES,
+                                x: s + scratch::ROUTER_DOWN,
+                                batch_ptr: s + scratch::SCALAR_BATCH,
+                                k_in: EXPERT_LATENT as u32,
+                                x_stride: MOE_ROUTER_DOWN_DIM as u32,
+                                x_col_off: NUM_EXPERTS as u32,
+                                _pad: 0,
+                            },
+                            false,
+                        )?;
+                    }
                     self.push_k(
                         NcKernelId::QuantNvfp4,
                         [(EXPERT_INTER as u32).div_ceil(128), max_b, 1],
@@ -3143,7 +3196,7 @@ impl NemoChonkEngine {
                         },
                         true,
                     )?;
-                    // Wave 3 (2-way parallel): shared ffn_w2(Nvfp4GemmN16) // MoeMxfp4UpTcM8!
+                    // Wave 3 (2-way parallel): shared ffn_w2(Nvfp4GemmN16) // MoeUp (RCO or MXFP4)!
                     self.push_nvfp4_linear_act(
                         lin_mode,
                         max_b,
@@ -3158,41 +3211,92 @@ impl NemoChonkEngine {
                         false,
                     )?;
                     let max_tiles: u32 = ((max_b * 10).min(NUM_EXPERTS as u32)) + (max_b * 10).div_ceil(32);
-                    self.push_k(
-                        NcKernelId::MoeMxfp4UpTcM8,
-                        [(EXPERT_INTER as u32) / 64, max_tiles, 1],
-                        [128, 1, 1],
-                        &PNcMoeMxfp4UpTc {
-                            out_data: s + scratch::MOE_MID_MXFP4,
-                            out_scales: s + scratch::MOE_MID_SCALES,
-                            x_data: s + scratch::MOE_X_MXFP4_DATA,
-                            x_scales: s + scratch::MOE_X_MXFP4_SCALES,
-                            experts_base: w + b.experts_off,
-                            csr_tok: s + scratch::CSR_TOK,
-                            csr_dst: s + scratch::CSR_DST,
-                            tile_meta: s + scratch::CSR_TILE_META,
-                            tile_off: s + scratch::CSR_TILE_OFF,
-                            num_tiles: s + scratch::CSR_NUM_TILES,
-                        },
-                        true,
-                    )?;
-                    // Wave 4: MoeMxfp4DownTcM8
-                    self.push_k(
-                        NcKernelId::MoeMxfp4DownTcM8,
-                        [(EXPERT_LATENT as u32) / 32, max_tiles, 1],
-                        [64, 1, 1],
-                        &PNcMoeMxfp4DownTc {
-                            partial_out: s + scratch::MOE_PARTIAL,
-                            mid_data: s + scratch::MOE_MID_MXFP4,
-                            mid_scales: s + scratch::MOE_MID_SCALES,
-                            experts_base: w + b.experts_off,
-                            csr_dst: s + scratch::CSR_DST,
-                            tile_meta: s + scratch::CSR_TILE_META,
-                            tile_off: s + scratch::CSR_TILE_OFF,
-                            num_tiles: s + scratch::CSR_NUM_TILES,
-                        },
-                        true,
-                    )?;
+                    if hdr.has_rco_experts() {
+                        let up_k = NcKernelId::moe_rco_up_m8(b.w1_rco_qtype())
+                            .ok_or(ExecError::MissingStaticInfo)?;
+                        let dn_k = NcKernelId::moe_rco_down_m8(b.w2_rco_qtype())
+                            .ok_or(ExecError::MissingStaticInfo)?;
+                        let exp_stride = b.rco_expert_stride();
+                        let tables_va = w + hdr.rco_tables_off();
+                        self.push_k(
+                            up_k,
+                            [32, max_tiles, 1],
+                            [128, 1, 1],
+                            &PNcMoeRcoUp {
+                                mid_bf16: s + scratch::MOE_MID_BF16,
+                                x_in: s + scratch::ROUTER_DOWN,
+                                experts_base: w + b.experts_off,
+                                tables_fp16: tables_va,
+                                csr_tok: s + scratch::CSR_TOK,
+                                csr_dst: s + scratch::CSR_DST,
+                                tile_meta: s + scratch::CSR_TILE_META,
+                                tile_off: s + scratch::CSR_TILE_OFF,
+                                num_tiles: s + scratch::CSR_NUM_TILES,
+                                expert_stride: exp_stride,
+                                x_stride: MOE_ROUTER_DOWN_DIM as u32,
+                                x_col_off: NUM_EXPERTS as u32,
+                                qtype: b.w1_rco_qtype() as u32,
+                                _pad: 0,
+                            },
+                            true,
+                        )?;
+                        self.push_k(
+                            dn_k,
+                            [24, max_tiles, 1],
+                            [64, 1, 1],
+                            &PNcMoeRcoDown {
+                                partial_out: s + scratch::MOE_PARTIAL,
+                                mid_bf16: s + scratch::MOE_MID_BF16,
+                                experts_base: w + b.experts_off,
+                                tables_fp16: tables_va,
+                                csr_dst: s + scratch::CSR_DST,
+                                tile_meta: s + scratch::CSR_TILE_META,
+                                tile_off: s + scratch::CSR_TILE_OFF,
+                                num_tiles: s + scratch::CSR_NUM_TILES,
+                                expert_stride: exp_stride,
+                                w2_off: b.rco_w1_bytes(),
+                                qtype: b.w2_rco_qtype() as u32,
+                                _pad: 0,
+                            },
+                            true,
+                        )?;
+                    } else {
+                        self.push_k(
+                            NcKernelId::MoeMxfp4UpTcM8,
+                            [(EXPERT_INTER as u32) / 64, max_tiles, 1],
+                            [128, 1, 1],
+                            &PNcMoeMxfp4UpTc {
+                                out_data: s + scratch::MOE_MID_MXFP4,
+                                out_scales: s + scratch::MOE_MID_SCALES,
+                                x_data: s + scratch::MOE_X_MXFP4_DATA,
+                                x_scales: s + scratch::MOE_X_MXFP4_SCALES,
+                                experts_base: w + b.experts_off,
+                                csr_tok: s + scratch::CSR_TOK,
+                                csr_dst: s + scratch::CSR_DST,
+                                tile_meta: s + scratch::CSR_TILE_META,
+                                tile_off: s + scratch::CSR_TILE_OFF,
+                                num_tiles: s + scratch::CSR_NUM_TILES,
+                            },
+                            true,
+                        )?;
+                        // Wave 4: MoeMxfp4DownTcM8
+                        self.push_k(
+                            NcKernelId::MoeMxfp4DownTcM8,
+                            [(EXPERT_LATENT as u32) / 32, max_tiles, 1],
+                            [64, 1, 1],
+                            &PNcMoeMxfp4DownTc {
+                                partial_out: s + scratch::MOE_PARTIAL,
+                                mid_data: s + scratch::MOE_MID_MXFP4,
+                                mid_scales: s + scratch::MOE_MID_SCALES,
+                                experts_base: w + b.experts_off,
+                                csr_dst: s + scratch::CSR_DST,
+                                tile_meta: s + scratch::CSR_TILE_META,
+                                tile_off: s + scratch::CSR_TILE_OFF,
+                                num_tiles: s + scratch::CSR_NUM_TILES,
+                            },
+                            true,
+                        )?;
+                    }
                     // Wave 5: MoeMixNormBatch with fused inline NVFP4 quant -> X_MXFP4 (-28 barriers!)
                     self.push_k(
                         NcKernelId::MoeMixNormBatch,
@@ -3290,22 +3394,24 @@ impl NemoChonkEngine {
                         },
                         false,
                     )?;
-                    self.push_k(
-                        NcKernelId::QuantMxfp4,
-                        [(EXPERT_LATENT as u32).div_ceil(128), max_b, 1],
-                        [128, 1, 1],
-                        &PNcQuantMxfp4 {
-                            out_data: s + scratch::MOE_X_MXFP4_DATA,
-                            out_scales: s + scratch::MOE_X_MXFP4_SCALES,
-                            x: s + scratch::NORMED_BUF,
-                            batch_ptr: s + scratch::SCALAR_BATCH,
-                            k_in: EXPERT_LATENT as u32,
-                            x_stride: EXPERT_LATENT as u32,
-                            x_col_off: 0,
-                            _pad: 0,
-                        },
-                        false,
-                    )?;
+                    if !hdr.has_rco_experts() {
+                        self.push_k(
+                            NcKernelId::QuantMxfp4,
+                            [(EXPERT_LATENT as u32).div_ceil(128), max_b, 1],
+                            [128, 1, 1],
+                            &PNcQuantMxfp4 {
+                                out_data: s + scratch::MOE_X_MXFP4_DATA,
+                                out_scales: s + scratch::MOE_X_MXFP4_SCALES,
+                                x: s + scratch::NORMED_BUF,
+                                batch_ptr: s + scratch::SCALAR_BATCH,
+                                k_in: EXPERT_LATENT as u32,
+                                x_stride: EXPERT_LATENT as u32,
+                                x_col_off: 0,
+                                _pad: 0,
+                            },
+                            false,
+                        )?;
+                    }
                     self.push_k(
                         NcKernelId::QuantNvfp4,
                         [(EXPERT_INTER as u32).div_ceil(128), max_b, 1],
@@ -3356,43 +3462,91 @@ impl NemoChonkEngine {
                         false,
                         true,
                     )?;
-                    // Wave 4: MoeMxfp4UpTc
+                    // Wave 4 & 5: MoE Up + Down (CHNC3RCO BF16 TC or MXFP4 TC)
                     let max_tiles: u32 = ((max_b * 10).min(NUM_EXPERTS as u32)) + (max_b * 10).div_ceil(32);
-                    self.push_k(
-                        NcKernelId::MoeMxfp4UpTc,
-                        [(EXPERT_INTER as u32) / 128, max_tiles, 1],
-                        [256, 1, 1],
-                        &PNcMoeMxfp4UpTc {
-                            out_data: s + scratch::MOE_MID_MXFP4,
-                            out_scales: s + scratch::MOE_MID_SCALES,
-                            x_data: s + scratch::MOE_X_MXFP4_DATA,
-                            x_scales: s + scratch::MOE_X_MXFP4_SCALES,
-                            experts_base: w + b.experts_off,
-                            csr_tok: s + scratch::CSR_TOK,
-                            csr_dst: s + scratch::CSR_DST,
-                            tile_meta: s + scratch::CSR_TILE_META,
-                            tile_off: s + scratch::CSR_TILE_OFF,
-                            num_tiles: s + scratch::CSR_NUM_TILES,
-                        },
-                        true,
-                    )?;
-                    // Wave 5: MoeMxfp4DownTc (BN=128)
-                    self.push_k(
-                        NcKernelId::MoeMxfp4DownTc,
-                        [(EXPERT_LATENT as u32) / 128, max_tiles, 1],
-                        [256, 1, 1],
-                        &PNcMoeMxfp4DownTc {
-                            partial_out: s + scratch::MOE_PARTIAL,
-                            mid_data: s + scratch::MOE_MID_MXFP4,
-                            mid_scales: s + scratch::MOE_MID_SCALES,
-                            experts_base: w + b.experts_off,
-                            csr_dst: s + scratch::CSR_DST,
-                            tile_meta: s + scratch::CSR_TILE_META,
-                            tile_off: s + scratch::CSR_TILE_OFF,
-                            num_tiles: s + scratch::CSR_NUM_TILES,
-                        },
-                        true,
-                    )?;
+                    if hdr.has_rco_experts() {
+                        let exp_stride = b.rco_expert_stride();
+                        let tables_va = w + hdr.rco_tables_off();
+                        // IDX_SCORES (256 MiB) is 100% dead during FFN/MoE -> holds [10240, 4096] BF16 (80 MiB)!
+                        self.push_k(
+                            NcKernelId::MoeRcoUpPf,
+                            [(EXPERT_INTER as u32) / 64, max_tiles, 1],
+                            [128, 1, 1],
+                            &PNcMoeRcoUp {
+                                mid_bf16: s + scratch::IDX_SCORES,
+                                x_in: s + scratch::NORMED_BUF,
+                                experts_base: w + b.experts_off,
+                                tables_fp16: tables_va,
+                                csr_tok: s + scratch::CSR_TOK,
+                                csr_dst: s + scratch::CSR_DST,
+                                tile_meta: s + scratch::CSR_TILE_META,
+                                tile_off: s + scratch::CSR_TILE_OFF,
+                                num_tiles: s + scratch::CSR_NUM_TILES,
+                                expert_stride: exp_stride,
+                                x_stride: EXPERT_LATENT as u32,
+                                x_col_off: 0,
+                                qtype: b.w1_rco_qtype() as u32,
+                                _pad: 0,
+                            },
+                            true,
+                        )?;
+                        self.push_k(
+                            NcKernelId::MoeRcoDownPf,
+                            [(EXPERT_LATENT as u32) / 64, max_tiles, 1],
+                            [128, 1, 1],
+                            &PNcMoeRcoDown {
+                                partial_out: s + scratch::MOE_PARTIAL,
+                                mid_bf16: s + scratch::IDX_SCORES,
+                                experts_base: w + b.experts_off,
+                                tables_fp16: tables_va,
+                                csr_dst: s + scratch::CSR_DST,
+                                tile_meta: s + scratch::CSR_TILE_META,
+                                tile_off: s + scratch::CSR_TILE_OFF,
+                                num_tiles: s + scratch::CSR_NUM_TILES,
+                                expert_stride: exp_stride,
+                                w2_off: b.rco_w1_bytes(),
+                                qtype: b.w2_rco_qtype() as u32,
+                                _pad: 0,
+                            },
+                            true,
+                        )?;
+                    } else {
+                        self.push_k(
+                            NcKernelId::MoeMxfp4UpTc,
+                            [(EXPERT_INTER as u32) / 128, max_tiles, 1],
+                            [256, 1, 1],
+                            &PNcMoeMxfp4UpTc {
+                                out_data: s + scratch::MOE_MID_MXFP4,
+                                out_scales: s + scratch::MOE_MID_SCALES,
+                                x_data: s + scratch::MOE_X_MXFP4_DATA,
+                                x_scales: s + scratch::MOE_X_MXFP4_SCALES,
+                                experts_base: w + b.experts_off,
+                                csr_tok: s + scratch::CSR_TOK,
+                                csr_dst: s + scratch::CSR_DST,
+                                tile_meta: s + scratch::CSR_TILE_META,
+                                tile_off: s + scratch::CSR_TILE_OFF,
+                                num_tiles: s + scratch::CSR_NUM_TILES,
+                            },
+                            true,
+                        )?;
+                        // Wave 5: MoeMxfp4DownTc (BN=128)
+                        self.push_k(
+                            NcKernelId::MoeMxfp4DownTc,
+                            [(EXPERT_LATENT as u32) / 128, max_tiles, 1],
+                            [256, 1, 1],
+                            &PNcMoeMxfp4DownTc {
+                                partial_out: s + scratch::MOE_PARTIAL,
+                                mid_data: s + scratch::MOE_MID_MXFP4,
+                                mid_scales: s + scratch::MOE_MID_SCALES,
+                                experts_base: w + b.experts_off,
+                                csr_dst: s + scratch::CSR_DST,
+                                tile_meta: s + scratch::CSR_TILE_META,
+                                tile_off: s + scratch::CSR_TILE_OFF,
+                                num_tiles: s + scratch::CSR_NUM_TILES,
+                            },
+                            true,
+                        )?;
+                    }
                     // Wave 6: MoeMixNormBatch with fused inline NVFP4 quant -> X_MXFP4 (-28 barriers!)
                     self.push_k(
                         NcKernelId::MoeMixNormBatch,
@@ -5195,7 +5349,7 @@ impl NemoChonkEngine {
             let mut moe_idx = 0usize;
             for bi in 0..NUM_BLOCKS {
                 let b = &hdr.blocks[bi];
-                if b.ffn_kind == FFN_MOE {
+                if b.ffn_kind == FFN_MOE && !hdr.has_rco_experts() {
                     let gsp_va = self.scratch_va + scratch::ACE_GSP_TABLE + (moe_idx as u64) * 2048;
                     self.block_ace_gsp[bi] = gsp_va;
                     moe_idx += 1;
@@ -5323,29 +5477,57 @@ impl NemoChonkEngine {
             }, true)?;
             let p_v4_gdp = self.end_pdl_slice(k2)?;
             let k3 = self.begin_pdl_slice();
-            self.push_k(NcKernelId::QuantMxfp4, [(EXPERT_LATENT as u32).div_ceil(128), 4, 1], [128, 1, 1], &PNcQuantMxfp4 {
-                out_data: s + scratch::X_MXFP4_DATA, out_scales: s + scratch::X_MXFP4_SCALES,
-                x: s + scratch::ROUTER_DOWN, batch_ptr: s + scratch::SCALAR_BATCH,
-                k_in: EXPERT_LATENT as u32, x_stride: MOE_ROUTER_DOWN_DIM as u32, x_col_off: NUM_EXPERTS as u32, _pad: 0,
-            }, true)?;
-            self.push_k(NcKernelId::MoeGroupTiles, [1, 1, 1], [512, 1, 1], &PNcMoeGroupTiles {
-                top_ids: s + scratch::TOP_IDS, csr_offsets: s + scratch::CSR_OFFSETS, csr_tok: s + scratch::CSR_TOK,
-                csr_dst: s + scratch::CSR_DST, tile_meta: s + scratch::CSR_TILE_META, tile_off: s + scratch::CSR_TILE_OFF,
-                num_tiles: s + scratch::CSR_NUM_TILES, batch_ptr: s + scratch::SCALAR_BATCH,
-                top_weights: 0, coprune_cfg_ptr: 0, anchor_mask: 0, _pad: 0,
-            }, true)?;
             let max_t4: u32 = 42;
-            self.push_k(NcKernelId::MoeMxfp4UpTcM8, [(EXPERT_INTER as u32) / 64, max_t4, 1], [128, 1, 1], &PNcMoeMxfp4UpTc {
-                out_data: s + scratch::MOE_MID_MXFP4, out_scales: s + scratch::MOE_MID_SCALES,
-                x_data: s + scratch::X_MXFP4_DATA, x_scales: s + scratch::X_MXFP4_SCALES,
-                experts_base: w + b_gm.experts_off, csr_tok: s + scratch::CSR_TOK, csr_dst: s + scratch::CSR_DST,
-                tile_meta: s + scratch::CSR_TILE_META, tile_off: s + scratch::CSR_TILE_OFF, num_tiles: s + scratch::CSR_NUM_TILES,
-            }, true)?;
-            self.push_k(NcKernelId::MoeMxfp4DownTcM8, [(EXPERT_LATENT as u32) / 32, max_t4, 1], [64, 1, 1], &PNcMoeMxfp4DownTc {
-                partial_out: s + scratch::MOE_PARTIAL, mid_data: s + scratch::MOE_MID_MXFP4, mid_scales: s + scratch::MOE_MID_SCALES,
-                experts_base: w + b_gm.experts_off, csr_dst: s + scratch::CSR_DST,
-                tile_meta: s + scratch::CSR_TILE_META, tile_off: s + scratch::CSR_TILE_OFF, num_tiles: s + scratch::CSR_NUM_TILES,
-            }, true)?;
+            if hdr.has_rco_experts() {
+                let up_k = NcKernelId::moe_rco_up_m8(b_gm.w1_rco_qtype()).unwrap_or(NcKernelId::MoeRcoUpM8Iq3Xxs);
+                let dn_k = NcKernelId::moe_rco_down_m8(b_gm.w2_rco_qtype()).unwrap_or(NcKernelId::MoeRcoDownM8Iq3Xxs);
+                self.push_k(NcKernelId::MoeGroupTiles, [1, 1, 1], [512, 1, 1], &PNcMoeGroupTiles {
+                    top_ids: s + scratch::TOP_IDS, csr_offsets: s + scratch::CSR_OFFSETS, csr_tok: s + scratch::CSR_TOK,
+                    csr_dst: s + scratch::CSR_DST, tile_meta: s + scratch::CSR_TILE_META, tile_off: s + scratch::CSR_TILE_OFF,
+                    num_tiles: s + scratch::CSR_NUM_TILES, batch_ptr: s + scratch::SCALAR_BATCH,
+                    top_weights: 0, coprune_cfg_ptr: 0, anchor_mask: 0, _pad: 0,
+                }, true)?;
+                self.push_k(up_k, [32, max_t4, 1], [128, 1, 1], &PNcMoeRcoUp {
+                    mid_bf16: s + scratch::MOE_MID_BF16, x_in: s + scratch::ROUTER_DOWN,
+                    experts_base: w + b_gm.experts_off, tables_fp16: w + hdr.rco_tables_off(),
+                    csr_tok: s + scratch::CSR_TOK, csr_dst: s + scratch::CSR_DST,
+                    tile_meta: s + scratch::CSR_TILE_META, tile_off: s + scratch::CSR_TILE_OFF,
+                    num_tiles: s + scratch::CSR_NUM_TILES, expert_stride: b_gm.rco_expert_stride(),
+                    x_stride: MOE_ROUTER_DOWN_DIM as u32, x_col_off: NUM_EXPERTS as u32,
+                    qtype: b_gm.w1_rco_qtype() as u32, _pad: 0,
+                }, true)?;
+                self.push_k(dn_k, [24, max_t4, 1], [64, 1, 1], &PNcMoeRcoDown {
+                    partial_out: s + scratch::MOE_PARTIAL, mid_bf16: s + scratch::MOE_MID_BF16,
+                    experts_base: w + b_gm.experts_off, tables_fp16: w + hdr.rco_tables_off(),
+                    csr_dst: s + scratch::CSR_DST, tile_meta: s + scratch::CSR_TILE_META,
+                    tile_off: s + scratch::CSR_TILE_OFF, num_tiles: s + scratch::CSR_NUM_TILES,
+                    expert_stride: b_gm.rco_expert_stride(), w2_off: b_gm.rco_w1_bytes(),
+                    qtype: b_gm.w2_rco_qtype() as u32, _pad: 0,
+                }, true)?;
+            } else {
+                self.push_k(NcKernelId::QuantMxfp4, [(EXPERT_LATENT as u32).div_ceil(128), 4, 1], [128, 1, 1], &PNcQuantMxfp4 {
+                    out_data: s + scratch::X_MXFP4_DATA, out_scales: s + scratch::X_MXFP4_SCALES,
+                    x: s + scratch::ROUTER_DOWN, batch_ptr: s + scratch::SCALAR_BATCH,
+                    k_in: EXPERT_LATENT as u32, x_stride: MOE_ROUTER_DOWN_DIM as u32, x_col_off: NUM_EXPERTS as u32, _pad: 0,
+                }, true)?;
+                self.push_k(NcKernelId::MoeGroupTiles, [1, 1, 1], [512, 1, 1], &PNcMoeGroupTiles {
+                    top_ids: s + scratch::TOP_IDS, csr_offsets: s + scratch::CSR_OFFSETS, csr_tok: s + scratch::CSR_TOK,
+                    csr_dst: s + scratch::CSR_DST, tile_meta: s + scratch::CSR_TILE_META, tile_off: s + scratch::CSR_TILE_OFF,
+                    num_tiles: s + scratch::CSR_NUM_TILES, batch_ptr: s + scratch::SCALAR_BATCH,
+                    top_weights: 0, coprune_cfg_ptr: 0, anchor_mask: 0, _pad: 0,
+                }, true)?;
+                self.push_k(NcKernelId::MoeMxfp4UpTcM8, [(EXPERT_INTER as u32) / 64, max_t4, 1], [128, 1, 1], &PNcMoeMxfp4UpTc {
+                    out_data: s + scratch::MOE_MID_MXFP4, out_scales: s + scratch::MOE_MID_SCALES,
+                    x_data: s + scratch::X_MXFP4_DATA, x_scales: s + scratch::X_MXFP4_SCALES,
+                    experts_base: w + b_gm.experts_off, csr_tok: s + scratch::CSR_TOK, csr_dst: s + scratch::CSR_DST,
+                    tile_meta: s + scratch::CSR_TILE_META, tile_off: s + scratch::CSR_TILE_OFF, num_tiles: s + scratch::CSR_NUM_TILES,
+                }, true)?;
+                self.push_k(NcKernelId::MoeMxfp4DownTcM8, [(EXPERT_LATENT as u32) / 32, max_t4, 1], [64, 1, 1], &PNcMoeMxfp4DownTc {
+                    partial_out: s + scratch::MOE_PARTIAL, mid_data: s + scratch::MOE_MID_MXFP4, mid_scales: s + scratch::MOE_MID_SCALES,
+                    experts_base: w + b_gm.experts_off, csr_dst: s + scratch::CSR_DST,
+                    tile_meta: s + scratch::CSR_TILE_META, tile_off: s + scratch::CSR_TILE_OFF, num_tiles: s + scratch::CSR_NUM_TILES,
+                }, true)?;
+            }
             let p_v4_moe_tc = self.end_pdl_slice(k3)?;
             let k4 = self.begin_pdl_slice();
             self.push_k(NcKernelId::MoeGroupTiles, [1, 1, 1], [512, 1, 1], &PNcMoeGroupTiles {
@@ -5354,19 +5536,21 @@ impl NemoChonkEngine {
                 num_tiles: s + scratch::CSR_NUM_TILES, batch_ptr: s + scratch::SCALAR_BATCH,
                 top_weights: 0, coprune_cfg_ptr: 0, anchor_mask: 0, _pad: 0,
             }, true)?;
-            self.push_k(NcKernelId::MoeMxfp4UpMulti, [16, max_t4, 1], [256, 1, 1], &PNcMoeMxfp4UpMulti {
-                mid_bf16: s + scratch::MOE_MID_BF16, x_in: s + scratch::ROUTER_DOWN,
-                experts_base: w + b_gm.experts_off, top_ids: s + scratch::TOP_IDS,
-                csr_tok: s + scratch::CSR_TOK, csr_dst: s + scratch::CSR_DST,
-                tile_meta: s + scratch::CSR_TILE_META, tile_off: s + scratch::CSR_TILE_OFF,
-                num_tiles: s + scratch::CSR_NUM_TILES, x_stride: MOE_ROUTER_DOWN_DIM as u32, x_col_off: NUM_EXPERTS as u32,
-            }, true)?;
-            self.push_k(NcKernelId::MoeMxfp4DownMulti, [12, max_t4, 1], [256, 1, 1], &PNcMoeMxfp4DownMulti {
-                partial_out: s + scratch::MOE_PARTIAL, mid_bf16: s + scratch::MOE_MID_BF16,
-                experts_base: w + b_gm.experts_off, top_ids: s + scratch::TOP_IDS,
-                csr_dst: s + scratch::CSR_DST, tile_meta: s + scratch::CSR_TILE_META,
-                tile_off: s + scratch::CSR_TILE_OFF, num_tiles: s + scratch::CSR_NUM_TILES,
-            }, true)?;
+            if !hdr.has_rco_experts() {
+                self.push_k(NcKernelId::MoeMxfp4UpMulti, [16, max_t4, 1], [256, 1, 1], &PNcMoeMxfp4UpMulti {
+                    mid_bf16: s + scratch::MOE_MID_BF16, x_in: s + scratch::ROUTER_DOWN,
+                    experts_base: w + b_gm.experts_off, top_ids: s + scratch::TOP_IDS,
+                    csr_tok: s + scratch::CSR_TOK, csr_dst: s + scratch::CSR_DST,
+                    tile_meta: s + scratch::CSR_TILE_META, tile_off: s + scratch::CSR_TILE_OFF,
+                    num_tiles: s + scratch::CSR_NUM_TILES, x_stride: MOE_ROUTER_DOWN_DIM as u32, x_col_off: NUM_EXPERTS as u32,
+                }, true)?;
+                self.push_k(NcKernelId::MoeMxfp4DownMulti, [12, max_t4, 1], [256, 1, 1], &PNcMoeMxfp4DownMulti {
+                    partial_out: s + scratch::MOE_PARTIAL, mid_bf16: s + scratch::MOE_MID_BF16,
+                    experts_base: w + b_gm.experts_off, top_ids: s + scratch::TOP_IDS,
+                    csr_dst: s + scratch::CSR_DST, tile_meta: s + scratch::CSR_TILE_META,
+                    tile_off: s + scratch::CSR_TILE_OFF, num_tiles: s + scratch::CSR_NUM_TILES,
+                }, true)?;
+            }
             let p_v4_moe_mu = self.end_pdl_slice(k4)?;
             let k5 = self.begin_pdl_slice();
             self.push_nvfp4_linear(LinearMode::Gemm, pf_b, s + scratch::MIX_QKVGBD, s + scratch::X_BUF, self.block_wq_nvfp4[bi_gdp_moe], GDP_QKV_GATE_DIM as u32, HIDDEN_SIZE as u32, GDP_QKVGBD_DIM as u32, true, true)?;
