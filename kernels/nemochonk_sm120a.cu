@@ -6005,8 +6005,10 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_nc_nvfp4_gemm_n32(
 }
 
 // ---------------------------------------------------------------------------
-// [59] k_nc_nvfp4_gemm: Native sm_120a `OMMA.SF.16864.UE4M3` Prefill GEMM
+// [59] k_nc_nvfp4_gemm: Native sm_120a `OMMA.SF.16864.UE4M3` Wide-N / Prefill GEMM
 //      Tile: BM=32, BN=64, BK=128 (2-stage cp.async + XOR-swizzle + ldmatrix.x4 + optional relu2).
+//      Fast-paths `B <= 16`: skips dead warps 2 & 3 (`m0 + wm >= B`) for `sm_a` cp.async,
+//      `ldmatrix`+`OMMA` K-steps, and epilogue, plus zero-div `num_m == 1` tile mapping!
 // ---------------------------------------------------------------------------
 extern "C" __global__ void __launch_bounds__(128, 4) k_nc_nvfp4_gemm(
     float* __restrict__ out,
@@ -6019,6 +6021,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_nc_nvfp4_gemm(
     uint32_t k_in_flags,
     uint32_t out_stride
 ) {
+    const uint64_t evict_pol = nc_l2_evict_first_policy();
     nc_pdl_wait();
     const uint32_t B = *batch_ptr;
     const uint32_t num_m = (B + 31u) >> 5;
@@ -6026,14 +6029,20 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_nc_nvfp4_gemm(
     const uint32_t flat = blockIdx.y * gridDim.x + blockIdx.x;
     if (flat >= num_m * num_n) return;
 
-    const uint32_t grp_m = 8u;
-    const uint32_t tiles_per_grp = grp_m * num_n;
-    const uint32_t grp_id = flat / tiles_per_grp;
-    const uint32_t m_start = grp_id * grp_m;
-    const uint32_t m_in_grp = (num_m - m_start < grp_m) ? (num_m - m_start) : grp_m;
-    const uint32_t rem = flat - grp_id * tiles_per_grp;
-    const uint32_t tile_n = rem / m_in_grp;
-    const uint32_t tile_m = m_start + (rem - tile_n * m_in_grp);
+    uint32_t tile_m, tile_n;
+    if (num_m == 1u) {
+        tile_m = 0u;
+        tile_n = flat;
+    } else {
+        const uint32_t grp_m = 8u;
+        const uint32_t tiles_per_grp = grp_m * num_n;
+        const uint32_t grp_id = flat / tiles_per_grp;
+        const uint32_t m_start = grp_id * grp_m;
+        const uint32_t m_in_grp = (num_m - m_start < grp_m) ? (num_m - m_start) : grp_m;
+        const uint32_t rem = flat - grp_id * tiles_per_grp;
+        tile_n = rem / m_in_grp;
+        tile_m = m_start + (rem - tile_n * m_in_grp);
+    }
     const uint32_t m0 = tile_m * 32u;
     const uint32_t n0 = tile_n * 64u;
     const bool apply_relu2 = (k_in_flags & 0x80000000u) != 0u;
@@ -6051,6 +6060,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_nc_nvfp4_gemm(
     const uint32_t t4 = lane & 3u;
     const uint32_t wm = (warp >> 1) * 16u;
     const uint32_t wn = (warp & 1u) * 32u;
+    const bool active_m = (m0 + wm) < B;
 
     const uint32_t a_row = wm + ((lane & 8u) ? 8u : 0u) + (lane & 7u);
     const uint32_t a_c16_hi = (lane & 16u) ? 1u : 0u;
@@ -6074,45 +6084,51 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_nc_nvfp4_gemm(
     const uint32_t n_iters = k_in >> 7;
     if (n_iters == 0u) return;
 
+    // Precompute loop-invariant GMEM base pointers & XOR-swizzled SMEM indices outside the K-loop
+    const uint32_t ra = tid >> 2;
+    const uint32_t c16 = tid & 3u;
+    const uint32_t gm_a = m0 + ra;
+    const bool pred_a = (gm_a < B);
+    const uint8_t* const x_base = x_data + (size_t)(pred_a ? gm_a : 0u) * k_half + (c16 << 4);
+    const uint32_t sm_a_col = (c16 ^ ((ra >> 1) & 3u)) << 4;
+
+    const uint32_t rb0 = ra;
+    const uint32_t rb1 = ra + 32u;
+    const uint32_t gn0 = n0 + rb0;
+    const uint32_t gn1 = n0 + rb1;
+    const bool pred_b0 = (gn0 < n_out);
+    const bool pred_b1 = (gn1 < n_out);
+    const uint8_t* const w_base0 = w_data + (size_t)(pred_b0 ? gn0 : 0u) * k_half + (c16 << 4);
+    const uint8_t* const w_base1 = w_data + (size_t)(pred_b1 ? gn1 : 0u) * k_half + (c16 << 4);
+    const uint32_t sm_b_col0 = (c16 ^ ((rb0 >> 1) & 3u)) << 4;
+    const uint32_t sm_b_col1 = (c16 ^ ((rb1 >> 1) & 3u)) << 4;
+
     auto issue_stage = [&](uint32_t stg, uint32_t k0) {
-        {
-            const uint32_t r = tid >> 2;
-            const uint32_t c16 = tid & 3u;
-            const uint32_t gm = m0 + r;
-            const bool pred = (gm < B);
-            const uint8_t* gptr = x_data + (size_t)(pred ? gm : 0u) * k_half + (k0 >> 1) + (c16 << 4);
-            nc_cp_async_ca_16(nc_smem_u32addr(&sm_a[stg][r][(c16 ^ ((r >> 1) & 3u)) << 4]), gptr, pred);
+        const uint32_t kh_off = k0 >> 1;
+        if (active_m) {
+            nc_cp_async_ca_16(nc_smem_u32addr(&sm_a[stg][ra][sm_a_col]), x_base + kh_off, pred_a);
         }
-#pragma unroll
-        for (uint32_t pass = 0u; pass < 2u; ++pass) {
-            const uint32_t idx = pass * 128u + tid;
-            const uint32_t r = idx >> 2;
-            const uint32_t c16 = idx & 3u;
-            const uint32_t gn = n0 + r;
-            const bool pred = (gn < n_out);
-            const uint8_t* gptr = w_data + (size_t)(pred ? gn : 0u) * k_half + (k0 >> 1) + (c16 << 4);
-            nc_cp_async_cg_16(nc_smem_u32addr(&sm_b[stg][r][(c16 ^ ((r >> 1) & 3u)) << 4]), gptr, pred);
-        }
+        nc_cp_async_cg_16(nc_smem_u32addr(&sm_b[stg][rb0][sm_b_col0]), w_base0 + kh_off, pred_b0);
+        nc_cp_async_cg_16(nc_smem_u32addr(&sm_b[stg][rb1][sm_b_col1]), w_base1 + kh_off, pred_b1);
         nc_cp_async_commit();
     };
 
-    const uint64_t evict_pol = nc_l2_evict_first_policy();
     const uint32_t sb_r = tid >> 1;
     const uint32_t sb_h = tid & 1u;
     const uint32_t sb_gn = n0 + sb_r;
+    const bool pred_sb = (sb_gn < n_out);
+    const uint8_t* const ws_base = w_scales + (size_t)(pred_sb ? sb_gn : 0u) * k_sc + sb_h * 4u;
     const uint32_t sa_r = tid >> 1;
     const uint32_t sa_h = tid & 1u;
     const uint32_t sa_gm = m0 + sa_r;
+    const bool pred_sa = (tid < 64u && sa_gm < B);
+    const uint8_t* const xs_base = x_scales + (size_t)(pred_sa ? sa_gm : 0u) * k_sc + sa_h * 4u;
 
     auto fetch_sb = [&](uint32_t k0) -> uint32_t {
-        return (sb_gn < n_out)
-            ? nc_ld_u32_evict(w_scales + (size_t)sb_gn * k_sc + (k0 >> 4) + sb_h * 4u, evict_pol)
-            : 0u;
+        return pred_sb ? nc_ld_u32_evict(ws_base + (k0 >> 4), evict_pol) : 0u;
     };
     auto fetch_sa = [&](uint32_t k0) -> uint32_t {
-        return (tid < 64u && sa_gm < B)
-            ? nc_ld_u32_coh(x_scales + (size_t)sa_gm * k_sc + (k0 >> 4) + sa_h * 4u)
-            : 0u;
+        return pred_sa ? nc_ld_u32_coh(xs_base + (k0 >> 4)) : 0u;
     };
 
     issue_stage(0u, 0u);
@@ -6135,21 +6151,23 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_nc_nvfp4_gemm(
             sa_nxt = fetch_sa(k_nxt);
         }
 
+        if (active_m) {
 #define NC_NVF4_GEMM_KSTEP(H_IDX, C16_LO) do {                                                                \
-            const uint32_t sfa = ((t4 & 1u) == 0u) ? sm_sa[cur][ar0][H_IDX] : sm_sa[cur][ar1][H_IDX];         \
-            uint32_t a0, a1, a2, a3, b0, b1, b2, b3;                                                          \
-            nc_ldmatrix_x4(a0, a1, a2, a3, nc_smem_u32addr(&sm_a[cur][a_row][(((C16_LO) + a_c16_hi) ^ a_sw) << 4])); \
-            nc_ldmatrix_x4(b0, b1, b2, b3, nc_smem_u32addr(&sm_b[cur][b_row0][(((C16_LO) + b_c16_hi) ^ b_sw) << 4])); \
-            nc_mma_m16n8k64_nvfp4(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a0, a1, a2, a3, b0, b1, sfa, sm_sb[cur][wn + group][H_IDX]); \
-            nc_mma_m16n8k64_nvfp4(acc[1][0], acc[1][1], acc[1][2], acc[1][3], a0, a1, a2, a3, b2, b3, sfa, sm_sb[cur][wn + 8u + group][H_IDX]); \
-            nc_ldmatrix_x4(b0, b1, b2, b3, nc_smem_u32addr(&sm_b[cur][b_row1][(((C16_LO) + b_c16_hi) ^ b_sw) << 4])); \
-            nc_mma_m16n8k64_nvfp4(acc[2][0], acc[2][1], acc[2][2], acc[2][3], a0, a1, a2, a3, b0, b1, sfa, sm_sb[cur][wn + 16u + group][H_IDX]); \
-            nc_mma_m16n8k64_nvfp4(acc[3][0], acc[3][1], acc[3][2], acc[3][3], a0, a1, a2, a3, b2, b3, sfa, sm_sb[cur][wn + 24u + group][H_IDX]); \
-        } while (0)
+                const uint32_t sfa = ((t4 & 1u) == 0u) ? sm_sa[cur][ar0][H_IDX] : sm_sa[cur][ar1][H_IDX];     \
+                uint32_t a0, a1, a2, a3, b0, b1, b2, b3;                                                      \
+                nc_ldmatrix_x4(a0, a1, a2, a3, nc_smem_u32addr(&sm_a[cur][a_row][(((C16_LO) + a_c16_hi) ^ a_sw) << 4])); \
+                nc_ldmatrix_x4(b0, b1, b2, b3, nc_smem_u32addr(&sm_b[cur][b_row0][(((C16_LO) + b_c16_hi) ^ b_sw) << 4])); \
+                nc_mma_m16n8k64_nvfp4(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a0, a1, a2, a3, b0, b1, sfa, sm_sb[cur][wn + group][H_IDX]); \
+                nc_mma_m16n8k64_nvfp4(acc[1][0], acc[1][1], acc[1][2], acc[1][3], a0, a1, a2, a3, b2, b3, sfa, sm_sb[cur][wn + 8u + group][H_IDX]); \
+                nc_ldmatrix_x4(b0, b1, b2, b3, nc_smem_u32addr(&sm_b[cur][b_row1][(((C16_LO) + b_c16_hi) ^ b_sw) << 4])); \
+                nc_mma_m16n8k64_nvfp4(acc[2][0], acc[2][1], acc[2][2], acc[2][3], a0, a1, a2, a3, b0, b1, sfa, sm_sb[cur][wn + 16u + group][H_IDX]); \
+                nc_mma_m16n8k64_nvfp4(acc[3][0], acc[3][1], acc[3][2], acc[3][3], a0, a1, a2, a3, b2, b3, sfa, sm_sb[cur][wn + 24u + group][H_IDX]); \
+            } while (0)
 
-        NC_NVF4_GEMM_KSTEP(0, 0u);
-        NC_NVF4_GEMM_KSTEP(1, 2u);
+            NC_NVF4_GEMM_KSTEP(0, 0u);
+            NC_NVF4_GEMM_KSTEP(1, 2u);
 #undef NC_NVF4_GEMM_KSTEP
+        }
 
         if (has_next) {
             sm_sb[nxt][sb_r][sb_h] = nc_clean_ue4m3(sb_nxt);
@@ -6159,6 +6177,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_nc_nvfp4_gemm(
         }
     }
 
+    if (!active_m) return;
     const uint32_t stride = (out_stride != 0u) ? out_stride : n_out;
     const uint32_t r0 = m0 + wm + group;
     const uint32_t r1 = r0 + 8u;

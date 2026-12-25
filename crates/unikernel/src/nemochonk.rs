@@ -946,34 +946,16 @@ impl NemoChonkEngine {
                 }
                 // Dispatch NVFP4 Tensor Core GEMM by batch/width regime:
                 // - `max_b <= 16 && n_out <= 4608`: `Nvfp4GemmN16` (BM=16, BN=16, 64T, 6 CTAs/SM -> 192..288 CTAs)
-                // - `max_b <= 16`: `Nvfp4GemmN32` (BM=16, BN=32, 128T, 4 CTAs/SM -> 576 CTAs on GDP wq, 1 wave!)
+                // - `max_b <= 16 && n_out > 4608`: `Nvfp4Gemm` (BM=32, BN=64, 128T, 4 CTAs/SM -> 288 CTAs on GDP wq,
+                //   192 CTAs on Dense w1; 2x fewer X reloads + cp.async.cg + no 12-SM tail -> 24 us vs 28 us N32!)
                 // - `max_b >= 512 && n_out >= 4096`: `Nvfp4GemmPf128` (BM=128, BN=128, 1.5x AI, 2x less weight traffic!)
                 // - `max_b > 32 && n_out >= 1536`: `Nvfp4GemmPf` (BM=64, BN=128, GROUP_M=8 L2-swizzled, 256T)
-                // - Otherwise (`pf512`/`pf1024` narrow `down_proj` `n_out=768`): `Nvfp4Gemm` (BM=32, BN=64 -> 192/384 CTAs)
+                // - Otherwise (`max_b <= 32` wide or `pf512`/`pf1024` narrow `down_proj` `n_out=768`): `Nvfp4Gemm`
                 if max_b <= 16 && n_out <= 4608 {
                     self.push_k(
                         NcKernelId::Nvfp4GemmN16,
                         [n_out.div_ceil(16), 1, 1],
                         [64, 1, 1],
-                        &PNcMxfp4Gemm {
-                            out,
-                            x_data: s + scratch::X_MXFP4_DATA,
-                            x_scales: s + scratch::X_MXFP4_SCALES,
-                            w_data: w_base,
-                            w_scales,
-                            batch_ptr: s + scratch::SCALAR_BATCH,
-                            n_out,
-                            k_in: k_in_flags,
-                            out_stride,
-                            _pad: 0,
-                        },
-                        wait_after,
-                    )
-                } else if max_b <= 16 {
-                    self.push_k(
-                        NcKernelId::Nvfp4GemmN32,
-                        [n_out.div_ceil(32), 1, 1],
-                        [128, 1, 1],
                         &PNcMxfp4Gemm {
                             out,
                             x_data: s + scratch::X_MXFP4_DATA,
@@ -2013,7 +1995,7 @@ impl NemoChonkEngine {
                 )?;
             } else if lin_mode == LinearMode::Multi4 {
                 // Multi4 (B<=8): X_MXFP4 is already ready from fused WideWriteReadNorm!
-                // Overlap 256T Bf16TailStrided (48/96 CTAs, 0.56 MiB weight L2-resident) behind Nvfp4GemmN32(wq)!
+                // Overlap 256T Bf16TailStrided (48/96 CTAs, 0.56 MiB weight L2-resident) behind Nvfp4Gemm(wq)!
                 self.push_k(
                     NcKernelId::Bf16TailStrided,
                     [(GDP_BETA_DECAY_DIM as u32).div_ceil(8), max_b, 1],
@@ -5452,13 +5434,50 @@ impl NemoChonkEngine {
             let b_gm = &hdr.blocks[bi_gdp_moe];
             let st_gm = self.gdp_slots_va + (b_gm.mixer_idx as u64) * GDP_LAYER_STATE_BYTES;
             let sn_gm = self.gdp_snap_va + (b_gm.mixer_idx as u64) * GDP_LAYER_STATE_BYTES;
-            // Sub-kernel micro-breakdown for ver4 (B=4) and pf128 (B=128) on bi_gdp_moe
+            // Sub-kernel micro-breakdown for ver4 (B=4) and pf128 (B=128) on bi_gdp_moe:
+            // Time `wq_m4` (now Nvfp4Gemm BN=64, 288 CTAs) BEFORE `wq_n32` (legacy Nvfp4GemmN32, 576 CTAs)
+            // so `wq_m4` has zero L2 warm-up advantage over `wq_n32`!
             let k0 = self.begin_pdl_slice();
             self.push_nvfp4_linear(LinearMode::Multi4, 4, s + scratch::MIX_QKVGBD, s + scratch::X_BUF, self.block_wq_nvfp4[bi_gdp_moe], GDP_QKV_GATE_DIM as u32, HIDDEN_SIZE as u32, GDP_QKVGBD_DIM as u32, true, true)?;
             let p_v4_wq_m4 = self.end_pdl_slice(k0)?;
             let k1 = self.begin_pdl_slice();
-            self.push_nvfp4_linear(LinearMode::Gemm, 32, s + scratch::MIX_QKVGBD, s + scratch::X_BUF, self.block_wq_nvfp4[bi_gdp_moe], GDP_QKV_GATE_DIM as u32, HIDDEN_SIZE as u32, GDP_QKVGBD_DIM as u32, true, true)?;
-            let p_v4_wq_gm = self.end_pdl_slice(k1)?;
+            self.push_k(
+                NcKernelId::QuantNvfp4,
+                [(HIDDEN_SIZE as u32).div_ceil(128), 4, 1],
+                [128, 1, 1],
+                &PNcQuantMxfp4 {
+                    out_data: s + scratch::X_MXFP4_DATA,
+                    out_scales: s + scratch::X_MXFP4_SCALES,
+                    x: s + scratch::X_BUF,
+                    batch_ptr: s + scratch::SCALAR_BATCH,
+                    k_in: HIDDEN_SIZE as u32,
+                    x_stride: HIDDEN_SIZE as u32,
+                    x_col_off: 0,
+                    _pad: 0,
+                },
+                true,
+            )?;
+            let wq_base = self.block_wq_nvfp4[bi_gdp_moe];
+            let wq_scales = wq_base + (GDP_QKV_GATE_DIM as u64) * ((HIDDEN_SIZE / 2) as u64);
+            self.push_k(
+                NcKernelId::Nvfp4GemmN32,
+                [(GDP_QKV_GATE_DIM as u32).div_ceil(32), 1, 1],
+                [128, 1, 1],
+                &PNcMxfp4Gemm {
+                    out: s + scratch::MIX_QKVGBD,
+                    x_data: s + scratch::X_MXFP4_DATA,
+                    x_scales: s + scratch::X_MXFP4_SCALES,
+                    w_data: wq_base,
+                    w_scales: wq_scales,
+                    batch_ptr: s + scratch::SCALAR_BATCH,
+                    n_out: GDP_QKV_GATE_DIM as u32,
+                    k_in: HIDDEN_SIZE as u32,
+                    out_stride: GDP_QKVGBD_DIM as u32,
+                    _pad: 0,
+                },
+                true,
+            )?;
+            let p_v4_wq_n32 = self.end_pdl_slice(k1)?;
             let k2 = self.begin_pdl_slice();
             self.push_k(NcKernelId::GdpConvSiluSnap, [42, 1, 1], [128, 1, 1], &PNcGdpConvSiluSnap {
                 qkvgbd: s + scratch::MIX_QKVGBD, conv_q_w: w + b_gm.q_conv1d, conv_k_w: w + b_gm.k_conv1d,
@@ -5585,7 +5604,7 @@ impl NemoChonkEngine {
             let v4_gm = self.rt.submit_slices_and_wait(bar0, bar1, &[p_v4_gm], 1_000_000_000)? / 1000;
             let v4_dm = self.rt.submit_slices_and_wait(bar0, bar1, &[p_v4_dm], 1_000_000_000)? / 1000;
             let v4_wq_m4 = self.rt.submit_slices_and_wait(bar0, bar1, &[p_v4_wq_m4], 1_000_000_000)? / 1000;
-            let v4_wq_gm = self.rt.submit_slices_and_wait(bar0, bar1, &[p_v4_wq_gm], 1_000_000_000)? / 1000;
+            let v4_wq_n32 = self.rt.submit_slices_and_wait(bar0, bar1, &[p_v4_wq_n32], 1_000_000_000)? / 1000;
             let v4_gdp = self.rt.submit_slices_and_wait(bar0, bar1, &[p_v4_gdp], 1_000_000_000)? / 1000;
             let v4_moe_tc = self.rt.submit_slices_and_wait(bar0, bar1, &[p_v4_moe_tc], 1_000_000_000)? / 1000;
             let v4_moe_mu = self.rt.submit_slices_and_wait(bar0, bar1, &[p_v4_moe_mu], 1_000_000_000)? / 1000;
@@ -5600,8 +5619,8 @@ impl NemoChonkEngine {
                 d1_gd, d1_gm, d1_dm, v4_gm, v4_dm, pf_b, pf_gm, pf_dm
             );
             kprintln!(
-                "[nc]   micro-profile (gdp+moe): ver4[wq_m4={}us wq_gemm={}us gdp={}us moe_tc={}us moe_multi={}us] | pf{}[wq={}us conv={}us recur={}us]",
-                v4_wq_m4, v4_wq_gm, v4_gdp, v4_moe_tc, v4_moe_mu, pf_b, pf_wq, pf_conv, pf_rec
+                "[nc]   micro-profile (gdp+moe): ver4[wq_m4={}us wq_n32={}us gdp={}us moe_tc={}us moe_multi={}us] | pf{}[wq={}us conv={}us recur={}us]",
+                v4_wq_m4, v4_wq_n32, v4_gdp, v4_moe_tc, v4_moe_mu, pf_b, pf_wq, pf_conv, pf_rec
             );
         }
 
