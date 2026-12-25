@@ -53,7 +53,7 @@ pub mod rco_qtype {
 }
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
-pub const KERNEL_VERSION: u32 = 39;
+pub const KERNEL_VERSION: u32 = 40;
 pub const NUM_KERNELS: usize = 123;
 
 pub const HIDDEN_SIZE: usize = 3072;
@@ -984,7 +984,12 @@ pub struct PNcGdpConvSilu {
 pub struct PNcGdpRecur {
     pub y: u64,
     pub qkvgbd: u64,
-    pub state_s: u64,
+    pub conv_q_w: u64,
+    pub conv_k_w: u64,
+    pub conv_v_w: u64,
+    pub a_log: u64,
+    pub dt_bias: u64,
+    pub state_base: u64,
     pub active_slot_ptr: u64,
     pub slot_stride: u64,
     pub batch_ptr: u64,
@@ -1401,8 +1406,13 @@ pub struct PNcGdpConvSiluSnap {
 pub struct PNcGdpRecurSnap {
     pub y: u64,
     pub qkvgbd: u64,
-    pub state_s: u64,
-    pub snap_s_base: u64,
+    pub conv_q_w: u64,
+    pub conv_k_w: u64,
+    pub conv_v_w: u64,
+    pub a_log: u64,
+    pub dt_bias: u64,
+    pub state_base: u64,
+    pub snap_base: u64,
     pub snap_stride: u64,
     pub batch_ptr: u64,
     pub tree_parent_ptr: u64, // 0 = linear chain, else i32[8] parent indices for TreeWY verify
@@ -2081,6 +2091,9 @@ mod tests {
         assert!(size_of::<PNcDsaIndexScoreBatch>() <= 128);
         assert!(size_of::<PNcDsaStoreFp8>() <= 128);
         assert!(size_of::<PNcDsaMqaSplitk>() <= 128);
+        assert_eq!(GDP_STATE_S_OFF, 202_752);
+        assert_eq!(size_of::<PNcGdpRecur>(), 88);
+        assert_eq!(size_of::<PNcGdpRecurSnap>(), 96);
         assert!(size_of::<PNcGdpConvSiluSnap>() <= 128);
         assert!(size_of::<PNcGdpRecurSnap>() <= 128);
         assert_eq!(GDP_PREFIX_LAYER_BYTES % 4096, 0);

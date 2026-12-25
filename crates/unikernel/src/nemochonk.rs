@@ -28,7 +28,7 @@ use inference::nemochonk::{
     PNcDfRmsNorm, PNcDfSelectWalk, PNcDfSwiglu, PNcDfTapCopy, PNcDfWindowGqa,
     PNcDsaIndexScoreBatch, PNcDsaIndexTopkFused, PNcDsaMqaGroupPf, PNcDsaMqaReduce,
     PNcDsaMqaSplitk, PNcDsaStoreFp8, PNcDsaTopk2048Batch,
-    PNcEmbedLookup, PNcGdpCommitFactors, PNcGdpConvSilu, PNcGdpConvSiluPar, PNcGdpConvSiluSnap,
+    PNcEmbedLookup, PNcGdpCommitFactors, PNcGdpConvSiluPar,
     PNcGdpGatedNorm,
     PNcGdpHistCommit, PNcGdpRecur, PNcGdpRecurSnap, PNcGdpRollback, PNcGdpStatePack,
     PNcGdpWyPrep, PNcGdpWyRecur, PNcInitWide, PNcLayerNorm, PNcLmHeadSample1I8,
@@ -2146,12 +2146,15 @@ impl NemoChonkEngine {
                     true,
                 )?;
             } else if snap_gdp {
+                // Fused split-dv Conv1D + SiLU + L2-norm + beta/g + TreeWY rank-3 Householder recurrence
+                // (1 launch instead of 2: eliminates 32 ConvSiluSnap launches, qkvgbd round-trips & redundant tap/hist loads!)
                 let snap_base = self.gdp_snap_va + (b.mixer_idx as u64) * GDP_LAYER_STATE_BYTES;
                 self.push_k(
-                    NcKernelId::GdpConvSiluSnap,
-                    [42, 1, 1],
-                    [128, 1, 1],
-                    &PNcGdpConvSiluSnap {
+                    NcKernelId::GdpRecurSnap,
+                    [8, 24, 1],
+                    [256, 1, 1],
+                    &PNcGdpRecurSnap {
+                        y: s + scratch::MIX_Y,
                         qkvgbd: s + scratch::MIX_QKVGBD,
                         conv_q_w: w + b.q_conv1d,
                         conv_k_w: w + b.k_conv1d,
@@ -2160,21 +2163,6 @@ impl NemoChonkEngine {
                         dt_bias: w + b.dt_bias,
                         state_base: st_base,
                         snap_base,
-                        snap_stride: GDP_TOTAL_STATE_BYTES,
-                        batch_ptr: s + scratch::SCALAR_BATCH,
-                        tree_parent_ptr: s + scratch::SCALAR_TREE_PARENT,
-                    },
-                    true,
-                )?;
-                self.push_k(
-                    NcKernelId::GdpRecurSnap,
-                    [8, 24, 1],
-                    [256, 1, 1],
-                    &PNcGdpRecurSnap {
-                        y: s + scratch::MIX_Y,
-                        qkvgbd: s + scratch::MIX_QKVGBD,
-                        state_s: st_base + GDP_STATE_S_OFF,
-                        snap_s_base: snap_base + GDP_STATE_S_OFF,
                         snap_stride: GDP_TOTAL_STATE_BYTES,
                         batch_ptr: s + scratch::SCALAR_BATCH,
                         tree_parent_ptr: s + scratch::SCALAR_TREE_PARENT,
@@ -2242,24 +2230,7 @@ impl NemoChonkEngine {
                     true,
                 )?;
             } else {
-                self.push_k(
-                    NcKernelId::GdpConvSilu,
-                    [42, 1, 1],
-                    [128, 1, 1],
-                    &PNcGdpConvSilu {
-                        qkvgbd: s + scratch::MIX_QKVGBD,
-                        conv_q_w: w + b.q_conv1d,
-                        conv_k_w: w + b.k_conv1d,
-                        conv_v_w: w + b.v_conv1d,
-                        a_log: w + b.a_log,
-                        dt_bias: w + b.dt_bias,
-                        state_base: st_base,
-                        active_slot_ptr: s + scratch::SCALAR_ACTIVE_SLOT,
-                        slot_stride: GDP_TOTAL_STATE_BYTES,
-                        batch_ptr: s + scratch::SCALAR_BATCH,
-                    },
-                    true,
-                )?;
+                // Fused split-dv Conv1D + SiLU + L2-norm + beta/g + float4 rank-3 Householder recurrence (-32 launches on dec1!)
                 self.push_k(
                     NcKernelId::GdpRecur,
                     [8, 24, 1],
@@ -2267,7 +2238,12 @@ impl NemoChonkEngine {
                     &PNcGdpRecur {
                         y: s + scratch::MIX_Y,
                         qkvgbd: s + scratch::MIX_QKVGBD,
-                        state_s: st_base + GDP_STATE_S_OFF,
+                        conv_q_w: w + b.q_conv1d,
+                        conv_k_w: w + b.k_conv1d,
+                        conv_v_w: w + b.v_conv1d,
+                        a_log: w + b.a_log,
+                        dt_bias: w + b.dt_bias,
+                        state_base: st_base,
                         active_slot_ptr: s + scratch::SCALAR_ACTIVE_SLOT,
                         slot_stride: GDP_TOTAL_STATE_BYTES,
                         batch_ptr: s + scratch::SCALAR_BATCH,
@@ -5460,16 +5436,12 @@ impl NemoChonkEngine {
             self.push_nvfp4_linear(LinearMode::Gemm, 32, s + scratch::MIX_QKVGBD, s + scratch::X_BUF, self.block_wq_nvfp4[bi_gdp_moe], GDP_QKV_GATE_DIM as u32, HIDDEN_SIZE as u32, GDP_QKVGBD_DIM as u32, true, true)?;
             let p_v4_wq_gm = self.end_pdl_slice(k1)?;
             let k2 = self.begin_pdl_slice();
-            self.push_k(NcKernelId::GdpConvSiluSnap, [42, 1, 1], [128, 1, 1], &PNcGdpConvSiluSnap {
-                qkvgbd: s + scratch::MIX_QKVGBD, conv_q_w: w + b_gm.q_conv1d, conv_k_w: w + b_gm.k_conv1d,
-                conv_v_w: w + b_gm.v_conv1d, a_log: w + b_gm.a_log, dt_bias: w + b_gm.dt_bias,
-                state_base: st_gm, snap_base: sn_gm, snap_stride: GDP_TOTAL_STATE_BYTES, batch_ptr: s + scratch::SCALAR_BATCH,
-                tree_parent_ptr: 0,
-            }, true)?;
             self.push_k(NcKernelId::GdpRecurSnap, [8, 24, 1], [256, 1, 1], &PNcGdpRecurSnap {
-                y: s + scratch::MIX_Y, qkvgbd: s + scratch::MIX_QKVGBD, state_s: st_gm + GDP_STATE_S_OFF,
-                snap_s_base: sn_gm + GDP_STATE_S_OFF, snap_stride: GDP_TOTAL_STATE_BYTES, batch_ptr: s + scratch::SCALAR_BATCH,
-                tree_parent_ptr: 0,
+                y: s + scratch::MIX_Y, qkvgbd: s + scratch::MIX_QKVGBD,
+                conv_q_w: w + b_gm.q_conv1d, conv_k_w: w + b_gm.k_conv1d, conv_v_w: w + b_gm.v_conv1d,
+                a_log: w + b_gm.a_log, dt_bias: w + b_gm.dt_bias,
+                state_base: st_gm, snap_base: sn_gm, snap_stride: GDP_TOTAL_STATE_BYTES,
+                batch_ptr: s + scratch::SCALAR_BATCH, tree_parent_ptr: 0,
             }, true)?;
             self.push_k(NcKernelId::GdpGatedNorm, [24, 4, 1], [32, 1, 1], &PNcGdpGatedNorm {
                 y: s + scratch::MIX_Y, o_norm: w + b_gm.o_norm, batch_ptr: s + scratch::SCALAR_BATCH,
