@@ -717,6 +717,21 @@ impl ActiveEngine {
         }
     }
 
+    pub fn set_frspec_chunk(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        byte_off: u64,
+        data: &[u8],
+        draft_tiles: u32,
+        commit: u32,
+    ) -> Result<u64, ExecError> {
+        match self {
+            Self::NemoChonk(e) => e.set_frspec_chunk(bar0, bar1, byte_off, data, draft_tiles, commit),
+            Self::Qwen4(_) | Self::Glimmer(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
     pub fn stage_vis_patches(
         &mut self,
         bar0: &MmioRegion,

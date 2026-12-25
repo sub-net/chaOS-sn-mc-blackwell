@@ -1957,6 +1957,62 @@ fn ipc_poll_loop(
                                     Err(_) => send_error(shm, msg.seq, 60),
                                 }
                             }
+                            inference::ipc::STEP_MODE_SET_FRSPEC => {
+                                let len = arg0 as usize;
+                                let byte_off = if p.len() >= 16 {
+                                    u64::from_le_bytes(p[8..16].try_into().unwrap())
+                                } else {
+                                    0
+                                };
+                                let draft_tiles = if p.len() >= 20 {
+                                    u32::from_le_bytes(p[16..20].try_into().unwrap())
+                                } else {
+                                    8192
+                                };
+                                let commit = if p.len() >= 24 {
+                                    u32::from_le_bytes(p[20..24].try_into().unwrap())
+                                } else {
+                                    0
+                                };
+                                let bulk_opt = if len == 0 {
+                                    Some(&[][..])
+                                } else {
+                                    shm_bulk_slice(shm, len)
+                                };
+                                if let Some(bulk) = bulk_opt {
+                                    match eng.set_frspec_chunk(
+                                        bar0,
+                                        bar1.as_ref(),
+                                        byte_off,
+                                        bulk,
+                                        draft_tiles,
+                                        commit,
+                                    ) {
+                                        Ok(repack_ns) => {
+                                            if commit != 0 {
+                                                kprintln!(
+                                                    "[nc]   set_frspec: draft_tiles={} ({}K) commit={} repack={}us",
+                                                    draft_tiles,
+                                                    (draft_tiles * 32) / 1024,
+                                                    commit,
+                                                    repack_ns / 1000
+                                                );
+                                            }
+                                            push_reply(
+                                                shm,
+                                                Message::new(
+                                                    MsgType::ModelAck,
+                                                    msg.seq,
+                                                    &repack_ns.to_le_bytes(),
+                                                ),
+                                            );
+                                        }
+                                        Err(_) => send_error(shm, msg.seq, 61),
+                                    }
+                                } else {
+                                    send_error(shm, msg.seq, 62);
+                                }
+                            }
                             inference::ipc::STEP_MODE_VIS_STAGE => {
                                 let len = arg0 as usize;
                                 let byte_off = if p.len() >= 12 {

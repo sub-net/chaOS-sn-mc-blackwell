@@ -7738,7 +7738,9 @@ extern "C" __global__ void __launch_bounds__(192, 4) k_nc_quant_i8_to_q2(
     uint4* __restrict__ wq_out,
     uint32_t* __restrict__ sc_out,
     const int8_t* __restrict__ lm_head_i8,
-    const float* __restrict__ lm_head_scales
+    const float* __restrict__ lm_head_scales,
+    uint32_t* __restrict__ q2_perm,
+    uint32_t init_ident
 ) {
     const uint32_t tid = threadIdx.x;
     const uint32_t r_loc = nc_div48_small(tid); // 0..3
@@ -7746,8 +7748,12 @@ extern "C" __global__ void __launch_bounds__(192, 4) k_nc_quant_i8_to_q2(
     const uint32_t row_stride = gridDim.x * 4u;
 
     for (uint32_t row = blockIdx.x * 4u + r_loc; row < (uint32_t)NC_VOCAB; row += row_stride) {
-        const float rsc = lm_head_scales[row];
-        const int8_t* src = lm_head_i8 + (size_t)row * NC_WIDTH + (size_t)w4 * 64u;
+        if (init_ident != 0u && q2_perm != nullptr && w4 == 0u) {
+            q2_perm[row] = row;
+        }
+        const uint32_t src_row = (init_ident == 0u && q2_perm != nullptr) ? q2_perm[row] : row;
+        const float rsc = lm_head_scales[src_row];
+        const int8_t* src = lm_head_i8 + (size_t)src_row * NC_WIDTH + (size_t)w4 * 64u;
         uint32_t w0_lo = 0u, w1_lo = 0u, w0_hi = 0u, w1_hi = 0u;
         uint16_t hsc0 = 0u, hsc1 = 0u;
 #pragma unroll
@@ -7823,7 +7829,9 @@ extern "C" __global__ void __launch_bounds__(128, 6) k_nc_lm_head_screen1_q2(
     const float* __restrict__ inv_temp_ptr,
     const uint64_t* __restrict__ seed_ptr,
     const uint32_t* __restrict__ pos_ptr,
-    const uint32_t* __restrict__ samp_cfg_ptr
+    const uint32_t* __restrict__ samp_cfg_ptr,
+    const uint32_t* __restrict__ q2_perm,
+    const uint32_t* __restrict__ n_tiles_ptr
 ) {
     nc_pdl_wait();
     const uint32_t s_idx = blockIdx.y;
@@ -7903,8 +7911,10 @@ extern "C" __global__ void __launch_bounds__(128, 6) k_nc_lm_head_screen1_q2(
     };
 
     constexpr uint32_t NW = NC_Q2_NW4 / 4u; // 12
+    const uint32_t n_tiles_raw = (n_tiles_ptr != nullptr) ? *n_tiles_ptr : NC_Q2_TILES;
+    const uint32_t n_tiles = (n_tiles_raw > 0u && n_tiles_raw <= NC_Q2_TILES) ? n_tiles_raw : NC_Q2_TILES;
     uint32_t rbuf = 0u;
-    for (uint32_t tile = blockIdx.x; tile < NC_Q2_TILES; tile += gridDim.x, rbuf ^= 1u) {
+    for (uint32_t tile = blockIdx.x; tile < n_tiles; tile += gridDim.x, rbuf ^= 1u) {
         const size_t base = ((size_t)tile * NC_Q2_NW4 + warp * NW) * 32u + lane;
         float acc = 0.0f;
         uint4 w_cur = nc_ld_v4_evict(wq + base, pol);
@@ -7960,7 +7970,8 @@ extern "C" __global__ void __launch_bounds__(128, 6) k_nc_lm_head_screen1_q2(
         sm_red[rbuf][warp][lane] = acc;
         __syncthreads();
         if (warp == 0u) {
-            const uint32_t row = tile * 32u + lane;
+            const uint32_t slot = tile * 32u + lane;
+            const uint32_t row = (q2_perm != nullptr) ? q2_perm[slot] : slot;
             float v = sm_red[rbuf][0][lane] + sm_red[rbuf][1][lane] + sm_red[rbuf][2][lane] + sm_red[rbuf][3][lane];
             v = nc_apply_penalty(v, row, cfg_pen_ptr, cfg_pres, cfg_freq);
             if (inv_temp > 0.0f && !use_trunc) {
@@ -7976,7 +7987,8 @@ extern "C" __global__ void __launch_bounds__(128, 6) k_nc_lm_head_screen1_q2(
                     const uint32_t oi = __shfl_xor_sync(0xffffffffu, bi, o);
                     if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
                 }
-                if (lane == 0u) insert_top4(bv, tile * 32u + bi);
+                const uint32_t real_bi = __shfl_sync(0xffffffffu, row, (int)bi);
+                if (lane == 0u) insert_top4(bv, real_bi);
                 if (lane == bi) v = -1.0e30f;
             }
         }
@@ -8005,7 +8017,9 @@ extern "C" __global__ void __launch_bounds__(128, 3) k_nc_lm_head_screen1_q2_mul
     const float* __restrict__ inv_temp_arr,
     const uint64_t* __restrict__ seed_arr,
     const uint32_t* __restrict__ pos_arr,
-    const uint32_t* __restrict__ samp_cfg_ptr
+    const uint32_t* __restrict__ samp_cfg_ptr,
+    const uint32_t* __restrict__ q2_perm,
+    const uint32_t* __restrict__ n_tiles_ptr
 ) {
     nc_pdl_wait();
     const uint32_t s_base = blockIdx.y * 8u;
@@ -8125,7 +8139,9 @@ extern "C" __global__ void __launch_bounds__(128, 3) k_nc_lm_head_screen1_q2_mul
 
     const uint64_t pol = nc_l2_evict_first_policy();
     constexpr uint32_t NW = NC_Q2_NW4 / 4u; // 12
-    for (uint32_t tile = blockIdx.x; tile < NC_Q2_TILES; tile += gridDim.x) {
+    const uint32_t n_tiles_raw = (n_tiles_ptr != nullptr) ? *n_tiles_ptr : NC_Q2_TILES;
+    const uint32_t n_tiles = (n_tiles_raw > 0u && n_tiles_raw <= NC_Q2_TILES) ? n_tiles_raw : NC_Q2_TILES;
+    for (uint32_t tile = blockIdx.x; tile < n_tiles; tile += gridDim.x) {
         const size_t base = ((size_t)tile * NC_Q2_NW4 + warp * NW) * 32u + lane;
         float acc000 = 0.0f, acc001 = 0.0f, acc010 = 0.0f, acc011 = 0.0f;
         float acc100 = 0.0f, acc101 = 0.0f, acc110 = 0.0f, acc111 = 0.0f;
@@ -8219,7 +8235,8 @@ extern "C" __global__ void __launch_bounds__(128, 3) k_nc_lm_head_screen1_q2_mul
         sm_u.red[warp][2u * t + 1u][24u + r] = acc111;
         __syncthreads();
 
-        const uint32_t row = tile * 32u + lane;
+        const uint32_t slot = tile * 32u + lane;
+        const uint32_t row = (q2_perm != nullptr) ? q2_perm[slot] : slot;
         if (c0 < nc) {
             float v = sm_u.red[0][c0][lane] + sm_u.red[1][c0][lane]
                     + sm_u.red[2][c0][lane] + sm_u.red[3][c0][lane];
@@ -8235,7 +8252,8 @@ extern "C" __global__ void __launch_bounds__(128, 3) k_nc_lm_head_screen1_q2_mul
                     const uint32_t oi = __shfl_xor_sync(0xffffffffu, bi, o);
                     if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
                 }
-                if (lane == 0u) ins4(v0_0, v0_1, v0_2, v0_3, i0_0, i0_1, i0_2, i0_3, bv, tile * 32u + bi);
+                const uint32_t real_bi = __shfl_sync(0xffffffffu, row, (int)bi);
+                if (lane == 0u) ins4(v0_0, v0_1, v0_2, v0_3, i0_0, i0_1, i0_2, i0_3, bv, real_bi);
                 if (lane == bi) v = -1.0e30f;
             }
         }
@@ -8254,7 +8272,8 @@ extern "C" __global__ void __launch_bounds__(128, 3) k_nc_lm_head_screen1_q2_mul
                     const uint32_t oi = __shfl_xor_sync(0xffffffffu, bi, o);
                     if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
                 }
-                if (lane == 0u) ins4(v1_0, v1_1, v1_2, v1_3, i1_0, i1_1, i1_2, i1_3, bv, tile * 32u + bi);
+                const uint32_t real_bi = __shfl_sync(0xffffffffu, row, (int)bi);
+                if (lane == 0u) ins4(v1_0, v1_1, v1_2, v1_3, i1_0, i1_1, i1_2, i1_3, bv, real_bi);
                 if (lane == bi) v = -1.0e30f;
             }
         }
@@ -12317,8 +12336,8 @@ struct NcMbMtpCtlBuf {
     uint32_t drafts[2][3];     // +128 (written by GPU in mode=3)
     uint32_t score_stride;     // +152
     uint32_t max_seq_len;      // +156
-    uint32_t accepts[2];       // +160 (written by host before post-verify submit)
-    uint32_t _pad[2];          // +168
+    uint32_t accepts[2];       // +160 (written by GPU in mode=7 for single-submit conc=2!)
+    uint32_t ver_toks[8];      // +168..200 (raw verify out_tok[0..8] copied by mode=7)
 };
 
 extern "C" __global__ void __launch_bounds__(256, 4) k_nc_mb_gdp_commit_factors(
@@ -12610,13 +12629,32 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_mb_mtp_ctrl(
               *reinterpret_cast<uint32_t*>(scalars_base + 104u) = 2u;              // SCALAR_MTP_MODE
           }
         }
-      } else {
+      } else if ((mode & 1u) == 0u) {
         // mode 6: Save lane 1 h_slot_va[1] = H_RAW_BUF[acc1-1]
         const uint32_t acc1 = ctl->accepts[1];
         const uint4* h1_src = reinterpret_cast<const uint4*>(h_raw_buf + (size_t)(acc1 - 1u) * (NC_WIDTH * 4u));
         uint4* h1_dst = reinterpret_cast<uint4*>(ctl->h_slot_va[1]);
         for (uint32_t i = tid; i < H_U4; i += 256u) {
             h1_dst[i] = h1_src[i];
+        }
+      } else {
+        // mode 7: On-GPU 2-lane accept check (eliminates Submit 2 CPU-GPU round-trip in step_nc_mb_spec4!)
+        if (tid == 0u) {
+            const uint32_t* out_tok = reinterpret_cast<const uint32_t*>(scalars_base + 24u);
+            for (uint32_t li = 0u; li < 2u; ++li) {
+                uint32_t acc = 1u;
+                for (uint32_t r = 0u; r < 4u; ++r) {
+                    const uint32_t raw = out_tok[li * 4u + r];
+                    ctl->ver_toks[li * 4u + r] = raw;
+                    const bool ok = ((raw & 0x80000000u) == 0u) && (raw < vocab_size);
+                    if (r + 1u == acc && r < 3u) {
+                        if (ok && raw == ctl->drafts[li][r]) {
+                            acc += 1u;
+                        }
+                    }
+                }
+                ctl->accepts[li] = acc;
+            }
         }
       }
     }

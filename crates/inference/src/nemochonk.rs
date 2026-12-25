@@ -22,7 +22,7 @@ pub const FLAG_NATIVE_MXFP8: u32 = 1 << 2;
 pub const FLAG_HAS_DFLASH2: u32 = 1 << 3;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
-pub const KERNEL_VERSION: u32 = 32;
+pub const KERNEL_VERSION: u32 = 33;
 pub const NUM_KERNELS: usize = 111;
 
 pub const HIDDEN_SIZE: usize = 3072;
@@ -580,6 +580,7 @@ pub mod scratch {
     pub const SCALAR_WIN_PATH: u64 = SCALARS + 1136;      // u32[8]  (1136..1168: winning path node indices from CheckAccept)
     pub const SCALAR_MTP_POS_PLUS1: u64 = SCALARS + 1168; // u32     (1168..1172: mtp_pos + 1 for Zero Entropy Spec ZE)
     pub const SCALAR_COPRUNE_CFG: u64 = SCALARS + 1172;   // u32     (1172..1176: LuckySpec CoPrune cfg: k_min | resid<<8 | anc<<16; 0=exact)
+    pub const SCALAR_DRAFT_Q2_TILES: u64 = SCALARS + 1176;// u32     (1176..1180: FR-Spec Q2 draft tile cap <= 8192; 8192=full 262K)
     // Per-lane Ring-0 sampling & penalty config (16 x 32 B = 512 B: [top_p, min_p, top_k, pres_pen, freq_pen, pad, pen_ptr_lo, pen_ptr_hi])
     pub const SCALAR_SAMP_CFG: u64 = SCALARS + 1280;      // u32[16*8] (1280..1792 < 0x1000)
     pub const SCALAR_PEN_MODE: u64 = SCALARS + 1792;      // u32 (0=clear slot, 1=increment tokens)
@@ -1136,6 +1137,8 @@ pub struct PNcLmHeadSample1I8 {
     pub seed_arr: u64,     // u64[sample_cnt]
     pub pos_arr: u64,      // u32[sample_cnt] (base pos when sample_cnt==1; per-slot pos when >1)
     pub samp_cfg_ptr: u64, // u32[sample_cnt * 8] (0 to disable truncation/penalties)
+    pub q2_perm: u64,      // u32[VOCAB_SIZE] permutation (0 = identity)
+    pub n_tiles_ptr: u64,  // u32* tile cap (0 = full 8192 tiles = 262K exact)
 }
 
 #[repr(C)]
@@ -1516,6 +1519,9 @@ pub struct PNcQuantI8ToQ2 {
     pub sc_out: u64,
     pub lm_head_i8: u64,
     pub lm_head_scales: u64,
+    pub q2_perm: u64,      // u32[VOCAB_SIZE] permutation table
+    pub init_ident: u32,   // 1 = write identity perm & pack; 0 = pack using existing q2_perm
+    pub _pad: u32,
 }
 
 #[repr(C)]

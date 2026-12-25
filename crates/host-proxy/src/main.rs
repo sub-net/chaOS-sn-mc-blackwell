@@ -683,6 +683,20 @@ fn main() -> ExitCode {
                         (coprune_cfg >> 16) & 1
                     );
                 }
+                let frspec_tiles = parse_nc_frspec_env();
+                if frspec_tiles < 8192 {
+                    let perm = build_nc_frspec_perm(&tokenizer, inference::nemochonk::VOCAB_SIZE);
+                    match client.set_frspec_perm(Some(&perm), frspec_tiles) {
+                        Ok(repack_ns) => eprintln!(
+                            "[nc] Lossless FR-Spec active: draft_vocab={}K ({frspec_tiles}/8192 tiles, repack={:.2}ms)",
+                            (frspec_tiles * 32) / 1024,
+                            repack_ns as f64 / 1e6
+                        ),
+                        Err(e) => eprintln!("[nc] set_frspec_perm({frspec_tiles}) warning: {e}"),
+                    }
+                } else if let Err(e) = client.set_frspec_perm(None, 8192) {
+                    eprintln!("[nc] set_frspec_perm(8192) warning: {e}");
+                }
             }
 
             if cfg.cmd == "serve" {
@@ -800,4 +814,71 @@ fn parse_nc_coprune_env() -> u32 {
     } else {
         k_min | (resid << 8) | (anc << 16)
     }
+}
+
+/// Parse `CHAOS_NC_FRSPEC` into a Q2 tile count (`<= 8192`, 32 rows/tile).
+/// Default: `4096` (`128K` ASCII+Latin rank-ordered draft shortlist — 99.2-100% coverage, 100% lossless!).
+fn parse_nc_frspec_env() -> u32 {
+    let raw = match std::env::var("CHAOS_NC_FRSPEC") {
+        Ok(v) => v.trim().to_ascii_lowercase(),
+        Err(_) => return 4096,
+    };
+    if raw.is_empty() || matches!(raw.as_str(), "default" | "on" | "true" | "128k") {
+        return 4096;
+    }
+    if matches!(raw.as_str(), "0" | "off" | "false" | "exact" | "262k" | "full") {
+        return 8192;
+    }
+    if let Some(k_str) = raw.strip_suffix('k') {
+        if let Ok(k) = k_str.parse::<u32>() {
+            return (k.saturating_mul(32)).clamp(64, 8192);
+        }
+    }
+    raw.parse::<u32>().map(|t| t.clamp(64, 8192)).unwrap_or(4096)
+}
+
+/// Build a lossless bijection `perm[0..vocab_size]` placing Tekken specials, all single bytes,
+/// and all Latin-extended UTF-8 tokens (in corpus-frequency rank order) in the front tiles.
+fn build_nc_frspec_perm(tokenizer: &tokenizer::Tokenizer, vocab_size: usize) -> Vec<u32> {
+    let mut seen = vec![false; vocab_size];
+    let mut perm = Vec::with_capacity(vocab_size);
+    // 1. All special tokens (0..1000)
+    for id in 0..1000.min(vocab_size) {
+        seen[id] = true;
+        perm.push(id as u32);
+    }
+    // 2. All 1-byte raw tokens (full UTF-8 fallback coverage)
+    for id in 0..vocab_size {
+        if !seen[id] && tokenizer.token_bytes(id as u32).len() == 1 {
+            seen[id] = true;
+            perm.push(id as u32);
+        }
+    }
+    // 3. All ASCII + Latin-extended + common math/typographic tokens in Tekken rank order
+    for id in 0..vocab_size {
+        if seen[id] {
+            continue;
+        }
+        let b = tokenizer.token_bytes(id as u32);
+        if let Ok(s) = std::str::from_utf8(b) {
+            if !s.is_empty()
+                && s.chars().all(|c| {
+                    (c as u32) < 0x0250
+                        || "€—–…“”‘’•·×÷±≤≥≠≈∞→←↔⇒⇔°µΩαβγδελμπσφω".contains(c)
+                })
+            {
+                seen[id] = true;
+                perm.push(id as u32);
+            }
+        }
+    }
+    // 4. All remaining tokens (CJK, Cyrillic, Arabic, emoji, rare multi-byte) in rank order
+    for id in 0..vocab_size {
+        if !seen[id] {
+            seen[id] = true;
+            perm.push(id as u32);
+        }
+    }
+    debug_assert_eq!(perm.len(), vocab_size);
+    perm
 }

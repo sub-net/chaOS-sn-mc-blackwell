@@ -2468,6 +2468,49 @@ impl ShmClient {
         Ok(())
     }
 
+    /// Configure NemoChonk lossless FR-Spec Q2 draft vocab shortlist (`draft_tiles <= 8192`).
+    /// When `perm` is `Some`, uploads the 262K token bijection and repacks Q2 in-place (~8 ms).
+    pub fn set_frspec_perm(
+        &mut self,
+        perm: Option<&[u32]>,
+        draft_tiles: u32,
+    ) -> Result<u64, String> {
+        if let Some(ids) = perm {
+            let bytes = unsafe {
+                std::slice::from_raw_parts(ids.as_ptr() as *const u8, ids.len() * 4)
+            };
+            let total = bytes.len();
+            let mut off = 0usize;
+            let mut repack_ns = 0u64;
+            while off < total {
+                let chunk = (total - off).min(BULK_CHUNK_MAX);
+                let is_last = off + chunk == total;
+                self.bulk_mut(chunk).copy_from_slice(&bytes[off..off + chunk]);
+                let mut dp = PayloadWriter::new();
+                dp.u32(chunk as u32)
+                    .u32(inference::ipc::STEP_MODE_SET_FRSPEC)
+                    .u64(off as u64)
+                    .u32(draft_tiles)
+                    .u32(if is_last { 2 } else { 0 });
+                let resp = self.rpc(MsgType::TokenStep, dp.as_slice(), Duration::from_secs(15))?;
+                if is_last && resp.payload.len() >= 8 {
+                    repack_ns = u64::from_le_bytes(resp.payload[0..8].try_into().unwrap());
+                }
+                off += chunk;
+            }
+            Ok(repack_ns)
+        } else {
+            let mut dp = PayloadWriter::new();
+            dp.u32(0)
+                .u32(inference::ipc::STEP_MODE_SET_FRSPEC)
+                .u64(0)
+                .u32(draft_tiles)
+                .u32(1);
+            let _ = self.rpc(MsgType::TokenStep, dp.as_slice(), Duration::from_secs(5))?;
+            Ok(0)
+        }
+    }
+
     /// Multi-slot depth-4 MTP speculative decode (`2 <= L <= 4` slots in 1 RPC) for NemoChonk.
     /// Each lane tuple is `(slot_id, prev2, prev1, anchor_tok)`.
     #[allow(clippy::type_complexity)]
