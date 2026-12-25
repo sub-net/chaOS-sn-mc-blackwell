@@ -54,7 +54,7 @@ pub mod rco_qtype {
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
 pub const KERNEL_VERSION: u32 = 40;
-pub const NUM_KERNELS: usize = 124;
+pub const NUM_KERNELS: usize = 126;
 
 pub const HIDDEN_SIZE: usize = 3072;
 pub const VOCAB_SIZE: usize = 262_144;
@@ -577,6 +577,8 @@ pub enum NcKernelId {
     MoeRcoUpPf = 121,
     MoeRcoDownPf = 122,
     QuantXToQ2 = 123,
+    DsaIndexPfEmit = 124,
+    DsaIndexPfTies = 125,
 }
 
 impl NcKernelId {
@@ -1889,7 +1891,7 @@ pub struct PNcDsaIndexTopkFused {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct PNcDsaMqaGroupPf {
-    pub split_out: u64,
+    pub y_out: u64,
     pub qkv: u64,
     pub kv_layer_base: u64,
     pub active_slot_ptr: u64,
@@ -1898,8 +1900,8 @@ pub struct PNcDsaMqaGroupPf {
     pub union_scratch: u64,
     pub pos_ptr: u64,
     pub batch_ptr: u64,
-    pub n_splits: u32,
-    pub _pad: u32,
+    pub out_q_data: u64,
+    pub out_q_scales: u64,
 }
 
 #[repr(C)]
@@ -2074,7 +2076,60 @@ mod tests {
         assert!(size_of::<PNcMoeGroupTiles>() <= 128);
         assert!(size_of::<PNcMoeRouter>() <= 128);
         assert!(size_of::<PNcDsaIndexTopkFused>() <= 128);
+        assert_eq!(size_of::<PNcDsaMqaGroupPf>(), 88);
         assert!(size_of::<PNcDsaMqaGroupPf>() <= 128);
+        // Verify Track #4 prefill DSA IDX_SCORES (256 MiB) sub-allocations fit with headroom:
+        // - Indexer: 4 MiB hist/cnt header + 1024 * 61440 * 4 B tie_buf = 244 MiB <= 256 MiB
+        // - MQA union scratch: 512 pairs * 4096 * 4 B = 8 MiB <= 256 MiB
+        let idx_scores_avail = scratch::ARENA_BYTES - scratch::IDX_SCORES;
+        assert_eq!(idx_scores_avail, 256 * 1024 * 1024);
+        assert!(0x0040_0000u64 + (NC_MAX_BATCH as u64) * 61_440 * 4 <= idx_scores_avail);
+        assert!(((NC_MAX_BATCH / 2) as u64) * 4096 * 4 <= idx_scores_avail);
+        // Verify strict monotonicity of the 2-level (bin8, sub8) radix key across all 65,536 BF16 keys.
+        let idx_bin8 = |k: u32| -> u32 {
+            if k >= 0xB400 {
+                if k < 0xCC00 { 36 + ((k - 0xB400) >> 5) } else { 228 + ((k - 0xCC00) >> 9) }
+            } else if k > 0x8000 {
+                35
+            } else if k == 0x8000 {
+                34
+            } else if k >= 0x4800 {
+                33
+            } else if k >= 0x3800 {
+                1 + ((k - 0x3800) >> 7)
+            } else {
+                0
+            }
+        };
+        let idx_sub8 = |k: u32| -> u32 {
+            if (0xB400..0xCC00).contains(&k) {
+                k & 31
+            } else if (0x3800..0x4800).contains(&k) {
+                k & 127
+            } else if k == 0x8000 {
+                0
+            } else if k >= 0xCC00 {
+                ((k - 0xCC00) >> 1) & 0xFF
+            } else if k > 0x8000 {
+                (k - 0x8000) >> 6
+            } else if k >= 0x4800 {
+                (k - 0x4800) >> 6
+            } else {
+                k >> 6
+            }
+        };
+        let mut prev_key = 0u32;
+        for k in 0u32..=0xFFFF {
+            let b = idx_bin8(k);
+            let s = idx_sub8(k);
+            assert!(b < 256 && s < 256);
+            let combined = (b << 8) | s;
+            assert!(combined >= prev_key, "non-monotonic radix key at k={k:#x}");
+            if (0xB401..0xCC00).contains(&k) || (0x3801..0x4800).contains(&k) {
+                assert!(combined > prev_key, "lost precision in active range at k={k:#x}");
+            }
+            prev_key = combined;
+        }
         assert!(size_of::<PNcGdpCommitFactors>() <= 128);
         assert!(size_of::<PNcBootAceGsp>() <= 128);
         assert!(size_of::<PNcMtpDsaStoreWin>() <= 128);
