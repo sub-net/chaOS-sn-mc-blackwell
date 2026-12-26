@@ -89,7 +89,7 @@ pub struct ServerState {
     pub vision_enabled: bool,
     pub vision_backend: Option<VisionBackend>,
     pub vision_max_pixels: usize,
-    pub tokenizer: Tokenizer,
+    pub tokenizer: Arc<Tokenizer>,
     pub job_tx: mpsc::Sender<ChatJob>,
     pub shm: Arc<MappedShm>,
     pub metrics: Arc<ProxyMetrics>,

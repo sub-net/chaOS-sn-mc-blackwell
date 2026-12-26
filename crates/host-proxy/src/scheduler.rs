@@ -16,6 +16,7 @@ use crate::model_store::{
 };
 use crate::server::ProxyMetrics;
 use crate::suffix_drafter::{DraftSource, SuffixDrafter};
+use crate::tokenizer::{TEKKEN_ARGS, TEKKEN_TOOL_CALLS, Tokenizer};
 use crate::vision::PreprocessedImage;
 
 pub struct PendingVision {
@@ -85,6 +86,125 @@ impl FinishOutcome {
     }
 }
 
+/// Per-stream 1-bit DriftGuard+ span lock (`arXiv:2612.19204`) that holds exact verification
+/// inside active tool-call spans and LaTeX equation / `\boxed{...}` spans.
+#[derive(Clone, Debug, Default)]
+struct DriftGuardSpanTracker {
+    in_tool_call: bool,
+    in_display_math: bool,
+    in_paren_math: bool,
+    boxed_depth: u32,
+    tail: [u8; 24],
+    tail_len: usize,
+}
+
+impl DriftGuardSpanTracker {
+    #[inline]
+    fn is_locked(&self) -> bool {
+        self.in_tool_call || self.in_display_math || self.in_paren_math || self.boxed_depth > 0
+    }
+
+    fn observe_token(&mut self, tok: u32, bytes: &[u8]) {
+        if tok == TEKKEN_TOOL_CALLS || tok == TEKKEN_ARGS {
+            self.in_tool_call = true;
+            return;
+        }
+        for &b in bytes {
+            if self.tail_len == self.tail.len() {
+                self.tail.copy_within(1.., 0);
+                self.tail[self.tail.len() - 1] = b;
+            } else {
+                self.tail[self.tail_len] = b;
+                self.tail_len += 1;
+            }
+            let w = &self.tail[..self.tail_len];
+            if w.ends_with(b"[TOOL_CALLS]") || w.ends_with(b"<tool_call>") {
+                self.in_tool_call = true;
+            } else if w.ends_with(b"</tool_call>") {
+                self.in_tool_call = false;
+            } else if w.ends_with(b"$$") {
+                self.in_display_math = !self.in_display_math;
+                // Consume so `$$$` doesn't double-toggle on the next `$`
+                self.tail_len = 0;
+            } else if w.ends_with(b"\\(") || w.ends_with(b"\\[") {
+                self.in_paren_math = true;
+            } else if w.ends_with(b"\\)") || w.ends_with(b"\\]") {
+                self.in_paren_math = false;
+            } else if w.ends_with(b"\\boxed{") {
+                self.boxed_depth = self.boxed_depth.saturating_add(1);
+            } else if self.boxed_depth > 0 {
+                if b == b'{' {
+                    self.boxed_depth = self.boxed_depth.saturating_add(1);
+                } else if b == b'}' {
+                    self.boxed_depth = self.boxed_depth.saturating_sub(1);
+                }
+            }
+        }
+    }
+}
+
+/// AdaptiveSpec (`arXiv:2609.02897`) per-stream Rolling Acceptance Rate (EMA `alpha_ema = 0.3`,
+/// `d = 0.5`) and 5-step zero-accept circuit breaker for outer NemoChonk MTP ladder depth selection.
+#[derive(Clone, Copy, Debug)]
+struct AdaptiveSpecTracker {
+    rar: f32,
+    zero_streak: u8,
+}
+
+impl Default for AdaptiveSpecTracker {
+    fn default() -> Self {
+        Self {
+            rar: 0.65,
+            zero_streak: 0,
+        }
+    }
+}
+
+impl AdaptiveSpecTracker {
+    #[inline]
+    fn observe(&mut self, used_depth: u32, acc: u32) {
+        let eff_d = if used_depth == 108 { 4 } else { used_depth.max(2) };
+        self.rar = inference::nemochonk::adaptivespec_update_rar(self.rar, acc, eff_d);
+        if acc <= 1 {
+            self.zero_streak = self.zero_streak.saturating_add(1);
+        } else {
+            self.zero_streak = 0;
+        }
+    }
+
+    #[inline]
+    fn select_depth(
+        &self,
+        max_d: u32,
+        ema: f32,
+        host_k: usize,
+        host_src: DraftSource,
+    ) -> u32 {
+        // 5-step zero-accept circuit breaker: clamp immediately to minimum depth 3
+        if self.zero_streak >= 5 {
+            return 3u32.min(max_d);
+        }
+        let dcs = (self.rar / 0.5).clamp(0.0, 1.0);
+        let mut depth = if dcs >= 0.85 && ema >= 4.0 {
+            8
+        } else if dcs >= 0.65 && ema >= 2.6 {
+            6
+        } else if dcs >= 0.35 {
+            4
+        } else {
+            3
+        };
+        if host_k >= 2 && host_src != DraftSource::None {
+            if depth <= 3 {
+                depth = 4;
+            } else if depth == 4 && ema >= 2.6 {
+                depth = 6;
+            }
+        }
+        depth.min(max_d)
+    }
+}
+
 struct ActiveJob {
     slot_id: u32,
     slot_max_seq: usize,
@@ -98,6 +218,8 @@ struct ActiveJob {
     nc_host_suffix_cooldown: u8,
     nc_last_acc: u8,
     nc_spec_ema: f32,
+    dg_span: DriftGuardSpanTracker,
+    adaptive_spec: AdaptiveSpecTracker,
     solo_pos_acc: [f32; 7],
     solo_pos_obs: [u32; 7],
     committed_tokens: Vec<u32>,
@@ -765,6 +887,7 @@ impl AcceptMoETracker {
 
 struct Scheduler {
     model: Arc<MappedModel>,
+    tokenizer: Arc<Tokenizer>,
     client: ShmClient,
     digit0: Option<u32>,
     metrics: Arc<ProxyMetrics>,
@@ -775,6 +898,7 @@ struct Scheduler {
     nc_df_verify_b: u32,
     nc_tree8_enabled: bool,
     nc_mb_d3_enabled: bool,
+    nc_driftguard_cfg: inference::nemochonk::NcDriftGuardCfg,
     q4_tree_size: usize,
     q4_tree_min_prob: f32,
     q4_tree_stage2: bool,
@@ -799,6 +923,7 @@ struct Scheduler {
 impl Scheduler {
     fn new(
         model: Arc<MappedModel>,
+        tokenizer: Arc<Tokenizer>,
         client: ShmClient,
         digit0: Option<u32>,
         metrics: Arc<ProxyMetrics>,
@@ -877,8 +1002,14 @@ impl Scheduler {
         } else {
             0
         });
+        let nc_driftguard_cfg = if model.engine_kind() == EngineKind::NemoChonk {
+            client.nc_driftguard_cfg()
+        } else {
+            inference::nemochonk::NcDriftGuardCfg::OFF
+        };
         Self {
             model,
+            tokenizer,
             client,
             digit0,
             metrics,
@@ -889,6 +1020,7 @@ impl Scheduler {
             nc_df_verify_b,
             nc_tree8_enabled,
             nc_mb_d3_enabled,
+            nc_driftguard_cfg,
             q4_tree_size,
             q4_tree_min_prob,
             q4_tree_stage2,
@@ -1147,6 +1279,14 @@ impl Scheduler {
                     nc_host_suffix_cooldown: 0,
                     nc_last_acc: 0,
                     nc_spec_ema: 3.0,
+                    dg_span: {
+                        let mut tr = DriftGuardSpanTracker::default();
+                        if self.nc_driftguard_cfg.is_enabled() {
+                            tr.observe_token(pf.first_tok, self.tokenizer.token_bytes(pf.first_tok));
+                        }
+                        tr
+                    },
+                    adaptive_spec: AdaptiveSpecTracker::default(),
                     solo_pos_acc: [0.5; 7],
                     solo_pos_obs: [0; 7],
                     committed_tokens: committed,
@@ -1226,6 +1366,8 @@ impl Scheduler {
             nc_host_suffix_cooldown: 0,
             nc_last_acc: 0,
             nc_spec_ema: 3.0,
+            dg_span: DriftGuardSpanTracker::default(),
+            adaptive_spec: AdaptiveSpecTracker::default(),
             solo_pos_acc: [0.5; 7],
             solo_pos_obs: [0; 7],
             committed_tokens: committed,
@@ -1325,10 +1467,12 @@ impl Scheduler {
                 };
                 let mut df2_verify_batch = 0usize;
                 let mut nc_used_depth = 0u32;
+                let dg_span_locked =
+                    self.nc_driftguard_cfg.is_enabled() && aj.dg_span.is_locked();
                 let step_res = if use_host {
                     if is_nc && let Some(pld_k) = nc_host_pld_rpc_len(host_k) {
                         self.client
-                            .step_nc_pld(last_tok, &host_buf[..pld_k])
+                            .step_nc_pld(last_tok, &host_buf[..pld_k], dg_span_locked)
                             .map(|(toks, dt_ns)| {
                                 let (mut p2, mut p1) = (aj.prev2, aj.prev1);
                                 let mut cur = last_tok;
@@ -1394,15 +1538,26 @@ impl Scheduler {
                             } else {
                                 3u32
                             };
-                            let depth = nc_select_mtp_depth(
-                                aj.nc_spec_depth,
-                                max_d,
-                                aj.nc_spec_ema,
-                                host_k,
-                                host_src,
-                            );
+                            let depth = if self.nc_driftguard_cfg.is_adaptive_spec() {
+                                aj.adaptive_spec.select_depth(
+                                    max_d,
+                                    aj.nc_spec_ema,
+                                    host_k,
+                                    host_src,
+                                )
+                            } else {
+                                nc_select_mtp_depth(
+                                    aj.nc_spec_depth,
+                                    max_d,
+                                    aj.nc_spec_ema,
+                                    host_k,
+                                    host_src,
+                                )
+                            };
                             nc_used_depth = depth;
-                            self.client.step_nc_spec(last_tok, depth).map(|(toks, dt_ns)| {
+                            self.client
+                                .step_nc_spec(last_tok, depth, dg_span_locked)
+                                .map(|(toks, dt_ns)| {
                                 let (mut p2, mut p1) = (aj.prev2, aj.prev1);
                                 let mut cur = last_tok;
                                 for &t in &toks {
@@ -1437,6 +1592,13 @@ impl Scheduler {
                         && aj.nc_spec_ema < 3.0
                     {
                         108u32
+                    } else if self.nc_driftguard_cfg.is_adaptive_spec() {
+                        aj.adaptive_spec.select_depth(
+                            max_d,
+                            aj.nc_spec_ema,
+                            host_k,
+                            host_src,
+                        )
                     } else {
                         nc_select_mtp_depth(
                             aj.nc_spec_depth,
@@ -1447,7 +1609,9 @@ impl Scheduler {
                         )
                     };
                     nc_used_depth = depth;
-                    self.client.step_nc_spec(last_tok, depth).map(|(toks, dt_ns)| {
+                    self.client
+                        .step_nc_spec(last_tok, depth, dg_span_locked)
+                        .map(|(toks, dt_ns)| {
                         let (mut p2, mut p1) = (aj.prev2, aj.prev1);
                         let mut cur = last_tok;
                         for &t in &toks {
@@ -1606,6 +1770,9 @@ impl Scheduler {
                                 nc_used_depth,
                                 n_toks as u32,
                             );
+                            if self.nc_driftguard_cfg.is_adaptive_spec() {
+                                aj.adaptive_spec.observe(nc_used_depth, n_toks as u32);
+                            }
                             if nc_used_depth != 108
                                 && let Some(probs) =
                                     self.acceptmoe.observe_batch(nc_used_depth as usize, &[n_toks])
@@ -1620,6 +1787,11 @@ impl Scheduler {
                                 aj.observe_solo_curvek(df2_verify_batch, n_toks);
                             }
                         }
+                        if self.nc_driftguard_cfg.is_enabled() {
+                            for &t in &toks {
+                                aj.dg_span.observe_token(t, self.tokenizer.token_bytes(t));
+                            }
+                        }
                         aj.apply_spec_tokens(last_tok, &toks, np2, np1, dt_ns, self.host_draft_enabled)
                     }
                     Err(e) => {
@@ -1630,6 +1802,10 @@ impl Scheduler {
             } else {
                 match self.client.decode_one(&self.model, aj.prev2, aj.prev1, last_tok, eos_id) {
                     Ok((next_tok, dt_ns, np2, np1)) => {
+                        if self.nc_driftguard_cfg.is_enabled() {
+                            aj.dg_span
+                                .observe_token(next_tok, self.tokenizer.token_bytes(next_tok));
+                        }
                         aj.apply_single_token(last_tok, next_tok, np2, np1, dt_ns, self.host_draft_enabled)
                     }
                     Err(e) => {
@@ -1769,6 +1945,10 @@ impl Scheduler {
                                 &aj.job, aj.slot_max_seq, sampled, total_gpu_ns, cached_tokens, restore_ns,
                             ) {
                                 aj.comp_tokens = 1;
+                                if self.nc_driftguard_cfg.is_enabled() {
+                                    aj.dg_span
+                                        .observe_token(sampled, self.tokenizer.token_bytes(sampled));
+                                }
                                 aj.phase = SlotPhase::Decode { last_tok: sampled };
                             } else {
                                 remove_it = true;
@@ -1968,8 +2148,17 @@ impl Scheduler {
                 })
                 .min()
                 .unwrap_or(0);
+            let mut lane_span_mask = 0u32;
+            if self.nc_driftguard_cfg.is_enabled() {
+                for (bi, &idx) in selected.iter().enumerate() {
+                    if self.active[idx].dg_span.is_locked() {
+                        lane_span_mask |= 1u32 << bi;
+                    }
+                }
+            }
             if let Some(depth) = nc_mb_spec_depth(selected.len(), min_rem_head, self.nc_mb_d3_enabled)
-                && let Ok((lane_results, dt_ns)) = self.client.step_nc_mb_spec4(&lanes, depth)
+                && let Ok((lane_results, dt_ns)) =
+                    self.client.step_nc_mb_spec4(&lanes, depth, lane_span_mask)
             {
                 if self.acceptmoe.is_active() {
                     let mut acc_lens = [0usize; MAX_BATCH_SLOTS];
@@ -1989,6 +2178,13 @@ impl Scheduler {
                 for (bi, &idx) in selected.iter().enumerate() {
                     let (ref toks, np2, np1) = lane_results[bi];
                     let anchor_tok = lanes[bi].3;
+                    if self.nc_driftguard_cfg.is_enabled() {
+                        for &t in toks {
+                            self.active[idx]
+                                .dg_span
+                                .observe_token(t, self.tokenizer.token_bytes(t));
+                        }
+                    }
                     outcomes[idx] = self.active[idx].apply_spec_tokens(
                         anchor_tok, toks, np2, np1, per_lane_ns, self.host_draft_enabled,
                     );
@@ -2011,6 +2207,10 @@ impl Scheduler {
                     } else {
                         (aj.prev1, cur_tok)
                     };
+                    if self.nc_driftguard_cfg.is_enabled() {
+                        aj.dg_span
+                            .observe_token(out_toks[bi], self.tokenizer.token_bytes(out_toks[bi]));
+                    }
                     outcomes[idx] = aj.apply_single_token(
                         cur_tok, out_toks[bi], np2, np1, per_lane_ns, self.host_draft_enabled,
                     );
@@ -2080,6 +2280,7 @@ impl Scheduler {
 /// Spawn the single GPU scheduler thread that owns `ShmClient`.
 pub fn spawn_gpu_scheduler(
     model: Arc<MappedModel>,
+    tokenizer: Arc<Tokenizer>,
     client: ShmClient,
     digit0: Option<u32>,
     metrics: Arc<ProxyMetrics>,
@@ -2087,7 +2288,7 @@ pub fn spawn_gpu_scheduler(
     let (job_tx, job_rx) = mpsc::channel::<ChatJob>();
     metrics.scheduler_alive.store(true, Ordering::Release);
     let alive_metrics = Arc::clone(&metrics);
-    let scheduler = Scheduler::new(model, client, digit0, metrics);
+    let scheduler = Scheduler::new(model, tokenizer, client, digit0, metrics);
     std::thread::spawn(move || {
         struct AliveGuard(Arc<ProxyMetrics>);
         impl Drop for AliveGuard {
@@ -2446,5 +2647,67 @@ mod tests {
         // Default cons_single=8 is restored immediately after the call.
         let (k_after, _) = d.propose_after(&[14], 4, &mut out);
         assert_eq!(k_after, 0);
+    }
+
+    #[test]
+    fn driftguard_span_tracker_locks_tool_and_math_spans() {
+        let mut tr = DriftGuardSpanTracker::default();
+        assert!(!tr.is_locked());
+
+        tr.observe_token(1234, b"Hello world ");
+        assert!(!tr.is_locked());
+
+        // Display math `$$ ... $$`
+        tr.observe_token(2000, b"$$");
+        assert!(tr.is_locked());
+        tr.observe_token(2001, b"x + 1 = 2");
+        assert!(tr.is_locked());
+        tr.observe_token(2002, b"$$");
+        assert!(!tr.is_locked());
+
+        // Nested `\boxed{a + {b}}` across split tokens
+        tr.observe_token(2010, b"\\box");
+        assert!(!tr.is_locked());
+        tr.observe_token(2011, b"ed{");
+        assert!(tr.is_locked());
+        tr.observe_token(2012, b"\\frac{1}{2}");
+        assert!(tr.is_locked());
+        tr.observe_token(2013, b"}");
+        assert!(!tr.is_locked());
+
+        // Paren/bracket LaTeX math `\( ... \)`
+        tr.observe_token(2020, b"\\(");
+        assert!(tr.is_locked());
+        tr.observe_token(2021, b"\\)");
+        assert!(!tr.is_locked());
+
+        // Tekken tool-call special token locks until completion
+        tr.observe_token(TEKKEN_TOOL_CALLS, b"[TOOL_CALLS]");
+        assert!(tr.is_locked());
+    }
+
+    #[test]
+    fn adaptivespec_tracker_scales_depth_and_trips_5step_breaker() {
+        let mut tr = AdaptiveSpecTracker::default();
+        // High acceptance pushes depth to 8
+        for _ in 0..6 {
+            tr.observe(8, 8);
+        }
+        assert_eq!(tr.select_depth(8, 5.5, 0, DraftSource::None), 8);
+        assert_eq!(tr.select_depth(6, 5.5, 0, DraftSource::None), 6);
+
+        // 4 consecutive zero-accept rounds do not trip the 5-step breaker yet
+        for _ in 0..4 {
+            tr.observe(6, 1);
+        }
+        assert_eq!(tr.zero_streak, 4);
+        // 5th consecutive zero-accept round trips the circuit breaker -> clamps to 3
+        tr.observe(4, 1);
+        assert_eq!(tr.zero_streak, 5);
+        assert_eq!(tr.select_depth(8, 4.5, 4, DraftSource::Suffix), 3);
+
+        // A single accepted draft token resets the breaker
+        tr.observe(3, 2);
+        assert_eq!(tr.zero_streak, 0);
     }
 }

@@ -1769,7 +1769,8 @@ fn ipc_poll_loop(
                                 }
                             }
                             inference::ipc::STEP_MODE_NC_VERIFY_PLD => {
-                                let depth = (arg0 as usize).clamp(2, 8);
+                                let span_lock = (arg0 >> 31) & 1;
+                                let depth = ((arg0 & 0x7FFF_FFFF) as usize).clamp(2, 8);
                                 if p.len() < 8 + depth * 4 {
                                     send_error(shm, msg.seq, 56);
                                 } else {
@@ -1778,7 +1779,7 @@ fn ipc_poll_loop(
                                         let o = 8 + i * 4;
                                         dtoks[i] = u32::from_le_bytes(p[o..o + 4].try_into().unwrap());
                                     }
-                                    match eng.step_nc_pld(bar0, bar1.as_ref(), &dtoks[..depth]) {
+                                    match eng.step_nc_pld(bar0, bar1.as_ref(), &dtoks[..depth], span_lock) {
                                         Ok((accept, toks, gpu_ns)) => {
                                             let mut out = [0u8; 44];
                                             out[0..4].copy_from_slice(&accept.to_le_bytes());
@@ -1937,6 +1938,7 @@ fn ipc_poll_loop(
                             inference::ipc::STEP_MODE_NC_MB_SPEC4 => {
                                 let l_cnt = ((arg0 & 0xFF) as usize).min(inference::ipc::MAX_BATCH_SLOTS);
                                 let depth_req = ((arg0 >> 8) & 0xFF) as usize;
+                                let lane_span_mask = (arg0 >> 16) & 0xFF;
                                 if l_cnt >= 1 && p.len() >= 12 + l_cnt * 4 {
                                     let packed = u32::from_le_bytes(p[8..12].try_into().unwrap());
                                     let mut lane_slots = [0u32; inference::ipc::MAX_BATCH_SLOTS];
@@ -1952,6 +1954,7 @@ fn ipc_poll_loop(
                                         &lane_slots[..l_cnt],
                                         &anchors[..l_cnt],
                                         depth_req,
+                                        lane_span_mask,
                                     ) {
                                         Ok((accepts, toks, gpu_ns)) => {
                                             if let Some(bulk) = shm_bulk_slice_mut(shm, 128) {
@@ -1993,6 +1996,46 @@ fn ipc_poll_loop(
                                         );
                                     }
                                     Err(_) => send_error(shm, msg.seq, 60),
+                                }
+                            }
+                            inference::ipc::STEP_MODE_SET_DRIFTGUARD => {
+                                let mask_len = arg0 as usize;
+                                if p.len() < 48 {
+                                    send_error(shm, msg.seq, 63);
+                                } else {
+                                    let cfg_raw: [u8; 40] = p[8..48].try_into().unwrap();
+                                    let mask_opt = if mask_len == 0 {
+                                        Some(None)
+                                    } else {
+                                        shm_bulk_slice(shm, mask_len).map(Some)
+                                    };
+                                    if let Some(mask) = mask_opt {
+                                        match eng.set_driftguard_cfg(
+                                            bar0,
+                                            bar1.as_ref(),
+                                            &cfg_raw,
+                                            mask,
+                                        ) {
+                                            Ok(flags) => {
+                                                kprintln!(
+                                                    "[nc]   set_driftguard: flags=0x{:x} mask={}B",
+                                                    flags,
+                                                    mask_len
+                                                );
+                                                push_reply(
+                                                    shm,
+                                                    Message::new(
+                                                        MsgType::ModelAck,
+                                                        msg.seq,
+                                                        &flags.to_le_bytes(),
+                                                    ),
+                                                );
+                                            }
+                                            Err(_) => send_error(shm, msg.seq, 63),
+                                        }
+                                    } else {
+                                        send_error(shm, msg.seq, 64);
+                                    }
                                 }
                             }
                             inference::ipc::STEP_MODE_SET_FRSPEC => {

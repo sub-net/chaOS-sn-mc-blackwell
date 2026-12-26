@@ -44,6 +44,7 @@ pub const STEP_MODE_Q4_TREE_VERIFY: u32 = 36;
 pub const STEP_MODE_SET_COPRUNE: u32 = 37;
 pub const STEP_MODE_SET_FRSPEC: u32 = 38;
 pub const STEP_MODE_NC_VERIFY_PLD: u32 = 39;
+pub const STEP_MODE_SET_DRIFTGUARD: u32 = 40;
 
 /// Per-request sampling parameters carried over host<->guest IPC on session/slot reset & restore.
 #[derive(Debug, Clone, Copy, PartialEq)]

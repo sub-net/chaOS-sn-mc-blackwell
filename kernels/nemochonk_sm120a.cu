@@ -6737,6 +6737,74 @@ extern "C" __global__ void k_nc_embed_lookup(
 }
 
 // ---------------------------------------------------------------------------
+// DriftGuard (arXiv:2612.19204) + AdaptiveSpec (arXiv:2609.02897) GPU ABI
+// Lives in SCALARS + 1920..2640 (`0x0780..0x0A50 < 0x1000` ACE_GSP_TABLE).
+// ---------------------------------------------------------------------------
+struct NcDriftGuardCfg {
+    uint32_t flags;      // +0:  0=off, bit0=enabled, bit1=pivot_trunc, bit2=adaptive_spec
+    uint32_t r_max;      // +4:  max 1-indexed draft rank in top-64
+    uint32_t m_consec;   // +8:  max consecutive relaxed accepts
+    uint32_t _pad0;      // +12
+    float    tau_sharp;  // +16: Gate 2 sharpness threshold
+    float    alpha;      // +20: Gate 3 ratio threshold
+    float    p_min;      // +24: Gate 3 absolute prob floor
+    float    d_max;      // +28: Gate 5 leaky-integrator deficit cap D_max
+    float    gamma;      // +32: Gate 5 leaky-integrator decay factor
+    float    tau_piv;    // +36: PivotTrunc bonus delta_12 threshold (0 = off)
+    uint64_t mask_va;    // +40: GPU VA of 32 KiB protected-token bitmask (262,144 bits)
+    uint64_t _pad1;      // +48
+    uint64_t _pad2;      // +56
+};
+static_assert(sizeof(NcDriftGuardCfg) == 64, "NcDriftGuardCfg size mismatch");
+static_assert(__builtin_offsetof(NcDriftGuardCfg, mask_va) == 40, "NcDriftGuardCfg mask_va offset");
+
+struct NcDriftGuardProbe {
+    float    p_y;        // +0
+    float    p_d;        // +4
+    float    ratio;      // +8
+    float    deficit;    // +12
+    uint32_t rank_d;     // +16
+    uint32_t _pad;       // +20
+};
+static_assert(sizeof(NcDriftGuardProbe) == 24, "NcDriftGuardProbe size mismatch");
+
+__device__ __forceinline__ bool nc_dg_is_protected(uint64_t mask_va, uint32_t tok) {
+    if (mask_va == 0ull || tok >= 262144u) return true;
+    const uint32_t* mask_u32 = reinterpret_cast<const uint32_t*>(mask_va);
+    const uint32_t w = nc_ld_u32_coh(mask_u32 + (tok >> 5));
+    return ((w >> (tok & 31u)) & 1u) != 0u;
+}
+
+__device__ __forceinline__ bool nc_dg_eval_gates(
+    uint32_t r_max,
+    uint32_t m_consec,
+    float tau_sharp,
+    float alpha,
+    float p_min,
+    float d_max,
+    float gamma,
+    bool span_locked,
+    bool tgt_prot,
+    bool draft_prot,
+    const NcDriftGuardProbe& p,
+    float ledger,
+    uint32_t consec,
+    float& out_l_next
+) {
+    if (span_locked || tgt_prot || draft_prot) return false;
+    if (consec >= m_consec) return false;
+    if (!isfinite(p.p_y) || p.p_y >= tau_sharp) return false;
+    if (p.rank_d == 0u || p.rank_d > r_max) return false;
+    if (!isfinite(p.ratio) || p.ratio < alpha) return false;
+    if (!isfinite(p.p_d) || p.p_d < p_min) return false;
+    if (!isfinite(p.deficit) || p.deficit < 0.0f) return false;
+    const float l_next = fmaf(gamma, ledger, p.deficit);
+    if (l_next > d_max) return false;
+    out_l_next = l_next;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // [62] k_nc_mtp_step_ctrl: Chained N-step MTP control (1 warp, <0.5us)
 //      Saves OUT_TOK[0] -> DRAFT_IDS[step_idx+1] and either advances
 //      MTP_POS/MTP_MODE (target_depth == 0) or arms BATCH/SAMPLE_CNT=target_depth!
@@ -6767,9 +6835,19 @@ extern "C" __global__ void k_nc_mtp_step_ctrl(
     uint32_t* tree_anc_mask = reinterpret_cast<uint32_t*>(scalars_base + 1104u);
     uint32_t* mtp_pos_plus1_ptr = reinterpret_cast<uint32_t*>(scalars_base + 1168u);
 
+    const uint32_t dg_flags = nc_ld_u32_coh(scalars_base + 1920u);
+    const bool adapt_on = (dg_flags & 4u) != 0u;
+    const uint32_t sid = (*reinterpret_cast<const uint32_t*>(scalars_base + 96u)) & 7u;
+
     const uint32_t tok = out_tok[0] & 0x7FFFFFFFu;
     draft_ids[step_idx + 1u] = tok;
-    const float p1 = fminf(fmaxf(mtp_conf[0], 0.0f), 1.0f);
+    const float raw_p1 = fminf(fmaxf(mtp_conf[0], 0.0f), 1.0f);
+    // AdaptiveSpec (arXiv:2609.02897): DCS_t = min(1, p_draft(top1_t) * RAR_t / 0.5) when opt-in enabled.
+    float p1 = raw_p1;
+    if (adapt_on) {
+        const float rar = fmaxf(nc_ld_f32_coh(scalars_base + 2048u + sid * 4u), 0.25f);
+        p1 = fminf(1.0f, raw_p1 * rar * 2.0f);
+    }
     const float prev_p = (step_idx == 0u) ? 1.0f : prefix_p[step_idx - 1u];
     prefix_p[step_idx] = prev_p * p1;
     if (step_idx < 4u) {
@@ -6801,6 +6879,13 @@ extern "C" __global__ void k_nc_mtp_step_ctrl(
                 if (sc > best_score) {
                     best_score = sc;
                     best_w = w;
+                }
+            }
+            // AdaptiveSpec 5-step zero-accept circuit breaker: clamp verify window during hard spans.
+            if (adapt_on) {
+                const uint32_t z_streak = nc_ld_u32_coh(scalars_base + 2080u + sid * 4u);
+                if (z_streak >= 5u && best_w > 3u) {
+                    best_w = 3u;
                 }
             }
             // Multi-Leaf Free TreeWY + LumoTree (arXiv:2608.20961, 2609.23900):
@@ -6865,6 +6950,8 @@ extern "C" __global__ void k_nc_mtp_step_ctrl(
 //      Walks `tree_parent[0..eff_depth-1]` from root 0, compacts accepted `out_tok[0..accept-1]`
 //      and writes `win_path[0..accept-1]`, `SCALAR_ACCEPT`, `SCALAR_NEED_ROLLBACK`, and
 //      arms `mtp_sync_body` (`MTP_POS=POS-1`, `BATCH=accept`, `MODE=2`).
+//      When `SCALAR_DG_CFG.flags & 1` is set, applies DriftGuard (arXiv:2612.19204) 5-gate
+//      bounded-ledger relaxation + optional PivotTrunc + AdaptiveSpec RAR/breaker update.
 // ---------------------------------------------------------------------------
 extern "C" __global__ void k_nc_mtp_check_accept(
     uint8_t* __restrict__ scalars_base,
@@ -6873,6 +6960,9 @@ extern "C" __global__ void k_nc_mtp_check_accept(
 ) {
     nc_pdl_wait();
     (void)_pad;
+    __shared__ uint32_t s_comp_out[8];
+    __shared__ float    s_saved_L[8];
+    __shared__ uint32_t s_saved_c[8];
     if (threadIdx.x != 0u) return;
     const uint32_t start_pos = *reinterpret_cast<const uint32_t*>(scalars_base + 0u);
     uint32_t* out_tok = reinterpret_cast<uint32_t*>(scalars_base + 24u);
@@ -6882,28 +6972,145 @@ extern "C" __global__ void k_nc_mtp_check_accept(
     uint32_t* win_path = reinterpret_cast<uint32_t*>(scalars_base + 1136u);
     const uint32_t eff_depth = (raw_exec >= 2u && raw_exec <= target_depth) ? raw_exec : target_depth;
 
-    uint32_t comp_out[8];
+    const uint32_t dg_flags = nc_ld_u32_coh(scalars_base + 1920u);
+    const bool dg_on = (dg_flags & 1u) != 0u;
+
     uint32_t cur = 0u;
     win_path[0] = 0u;
-    comp_out[0] = out_tok[0];
+    s_comp_out[0] = out_tok[0];
     uint32_t accept = 1u;
 
-    while (accept < eff_depth) {
-        const uint32_t tgt = out_tok[cur] & 0x7FFFFFFFu;
-        uint32_t next_node = 0xFFFFFFFFu;
-        for (uint32_t c = cur + 1u; c < eff_depth; ++c) {
-            if (tree_parent[c] == (int32_t)cur && draft_ids[c] == tgt) {
-                next_node = c;
-                break;
+    if (!dg_on) {
+        // Fast exact path (0 overhead, 100% bit-identical when CHAOS_NC_DRIFTGUARD=off)
+        while (accept < eff_depth) {
+            const uint32_t tgt = out_tok[cur] & 0x7FFFFFFFu;
+            uint32_t next_node = 0xFFFFFFFFu;
+            for (uint32_t c = cur + 1u; c < eff_depth; ++c) {
+                if (tree_parent[c] == (int32_t)cur && draft_ids[c] == tgt) {
+                    next_node = c;
+                    break;
+                }
+            }
+            if (next_node == 0xFFFFFFFFu) break;
+            win_path[accept] = next_node;
+            s_comp_out[accept] = out_tok[next_node];
+            cur = next_node;
+            accept += 1u;
+        }
+    } else {
+        const uint32_t r_max = nc_ld_u32_coh(scalars_base + 1924u);
+        const uint32_t m_consec = nc_ld_u32_coh(scalars_base + 1928u);
+        const float tau_sharp = nc_ld_f32_coh(scalars_base + 1936u);
+        const float alpha = nc_ld_f32_coh(scalars_base + 1940u);
+        const float p_min = nc_ld_f32_coh(scalars_base + 1944u);
+        const float d_max = nc_ld_f32_coh(scalars_base + 1948u);
+        const float gamma = nc_ld_f32_coh(scalars_base + 1952u);
+        const float tau_piv = nc_ld_f32_coh(scalars_base + 1956u);
+        const uint64_t mask_va = nc_ld_u64_coh(scalars_base + 1960u);
+
+        const uint32_t sid = (*reinterpret_cast<const uint32_t*>(scalars_base + 96u)) & 7u;
+        float* dg_ledgers = reinterpret_cast<float*>(scalars_base + 1984u);
+        uint32_t* dg_consecs = reinterpret_cast<uint32_t*>(scalars_base + 2016u);
+        float* dg_rars = reinterpret_cast<float*>(scalars_base + 2048u);
+        uint32_t* dg_zstreaks = reinterpret_cast<uint32_t*>(scalars_base + 2080u);
+        const bool span_locked = (nc_ld_u32_coh(scalars_base + 2112u) & 1u) != 0u;
+        const NcDriftGuardProbe* dg_probes = reinterpret_cast<const NcDriftGuardProbe*>(scalars_base + 2192u);
+        const float* dg_delta12 = reinterpret_cast<const float*>(scalars_base + 2576u);
+
+        float L = dg_ledgers[sid];
+        uint32_t consec = dg_consecs[sid];
+        s_saved_L[0] = L;
+        s_saved_c[0] = consec;
+
+        while (accept < eff_depth) {
+            const uint32_t raw_tgt = out_tok[cur];
+            if ((raw_tgt & 0x80000000u) != 0u) break;
+            const uint32_t tgt = raw_tgt & 0x7FFFFFFFu;
+
+            // Step 1: Exact match always wins (lossless priority, c=0, L *= gamma)
+            uint32_t next_node = 0xFFFFFFFFu;
+            for (uint32_t c = cur + 1u; c < eff_depth; ++c) {
+                if (tree_parent[c] == (int32_t)cur && draft_ids[c] == tgt) {
+                    next_node = c;
+                    break;
+                }
+            }
+            if (next_node != 0xFFFFFFFFu) {
+                consec = 0u;
+                L *= gamma;
+                win_path[accept] = next_node;
+                s_comp_out[accept] = out_tok[next_node];
+                s_saved_L[accept] = L;
+                s_saved_c[accept] = consec;
+                cur = next_node;
+                accept += 1u;
+                continue;
+            }
+
+            // Step 2: Mismatch -> DriftGuard 5-gate bounded-ledger check
+            if (span_locked || consec >= m_consec || nc_dg_is_protected(mask_va, tgt)) break;
+            uint32_t best_c = 0xFFFFFFFFu;
+            float best_def = 1.0e30f;
+            float best_l_next = L;
+            for (uint32_t c = cur + 1u; c < eff_depth; ++c) {
+                if (tree_parent[c] != (int32_t)cur) continue;
+                const uint32_t d_tok = draft_ids[c];
+                const bool d_prot = nc_dg_is_protected(mask_va, d_tok);
+                const NcDriftGuardProbe pr = dg_probes[c];
+                float l_next = 0.0f;
+                if (nc_dg_eval_gates(
+                        r_max, m_consec, tau_sharp, alpha, p_min, d_max, gamma,
+                        false, false, d_prot, pr, L, consec, l_next)) {
+                    if (pr.deficit < best_def) {
+                        best_def = pr.deficit;
+                        best_c = c;
+                        best_l_next = l_next;
+                    }
+                }
+            }
+            if (best_c == 0xFFFFFFFFu) break;
+            // Relaxed accept: commit draft_ids[best_c] matching KV/GDP state of node best_c
+            s_comp_out[accept - 1u] = draft_ids[best_c];
+            L = best_l_next;
+            consec += 1u;
+            win_path[accept] = best_c;
+            s_comp_out[accept] = out_tok[best_c];
+            s_saved_L[accept] = L;
+            s_saved_c[accept] = consec;
+            cur = best_c;
+            accept += 1u;
+        }
+
+        // Optional DriftGuard+ PivotTrunc on pruned bonus row (a >= 1)
+        if ((dg_flags & 2u) != 0u && tau_piv > 0.0f && accept >= 2u) {
+            const uint32_t bnode = win_path[accept - 1u];
+            const uint32_t btok = s_comp_out[accept - 1u] & 0x7FFFFFFFu;
+            const float d12 = dg_delta12[bnode];
+            if (isfinite(d12) && d12 < tau_piv && (span_locked || nc_dg_is_protected(mask_va, btok))) {
+                accept -= 1u;
+                // Restore exact verifier output of the new final node (whose child is now dropped)
+                s_comp_out[accept - 1u] = out_tok[win_path[accept - 1u]];
+                L = s_saved_L[accept - 1u];
+                consec = s_saved_c[accept - 1u];
             }
         }
-        if (next_node == 0xFFFFFFFFu) break;
-        win_path[accept] = next_node;
-        comp_out[accept] = out_tok[next_node];
-        cur = next_node;
-        accept += 1u;
+
+        // Alg. 1 step 3: bonus token is always verifier's exact pick -> c=0, L *= gamma
+        consec = 0u;
+        L *= gamma;
+        dg_ledgers[sid] = L;
+        dg_consecs[sid] = consec;
+
+        // AdaptiveSpec (arXiv:2609.02897) online RAR EMA (alpha_ema=0.3) & 5-step zero-accept breaker
+        const float step_rate = (eff_depth > 1u)
+            ? ((float)(accept - 1u) / (float)(eff_depth - 1u))
+            : 0.0f;
+        const float old_rar = dg_rars[sid];
+        dg_rars[sid] = fminf(fmaxf(0.7f * old_rar + 0.3f * step_rate, 0.0f), 1.0f);
+        dg_zstreaks[sid] = (accept <= 1u) ? (dg_zstreaks[sid] + 1u) : 0u;
     }
-    for (uint32_t i = 0u; i < accept; ++i) out_tok[i] = comp_out[i];
+
+    for (uint32_t i = 0u; i < accept; ++i) out_tok[i] = s_comp_out[i];
     // Restore default linear chain descriptor so subsequent non-spec verify calls are always linear!
     int32_t* tree_parent_rw = reinterpret_cast<int32_t*>(scalars_base + 1072u);
     uint32_t* tree_anc_rw = reinterpret_cast<uint32_t*>(scalars_base + 1104u);
@@ -8973,7 +9180,9 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_nc_lm_head_screen1_q2_mul
     }
 }
 
-// [77] k_nc_lm_head_screen2_i8: Exact INT8 rescore of top-128 candidates, grid=(max_sample), block=512
+// [77] k_nc_lm_head_screen2_i8: Exact INT8 rescore of top-64 candidates, grid=(max_sample), block=512
+//      When `dg_mode != 0` and `SCALAR_DG_CFG.flags & 1` is set, emits zero-extra-read top-64
+//      DriftGuard probes (`SCALAR_DG_PROBES`) and `delta_12` (`SCALAR_DG_DELTA12`) on warp 0 (<0.15us).
 extern "C" __global__ void __launch_bounds__(512, 1) k_nc_lm_head_screen2_i8(
     uint32_t* __restrict__ out_toks_ptr,
     const float* cand_vals,
@@ -8986,9 +9195,12 @@ extern "C" __global__ void __launch_bounds__(512, 1) k_nc_lm_head_screen2_i8(
     const float* __restrict__ inv_temp_ptr,
     const uint64_t* __restrict__ seed_ptr,
     const uint32_t* __restrict__ pos_ptr,
-    const uint32_t* __restrict__ samp_cfg_ptr
+    const uint32_t* __restrict__ samp_cfg_ptr,
+    uint32_t dg_mode,
+    uint32_t _dg_pad
 ) {
     nc_pdl_wait();
+    (void)_dg_pad;
     const uint32_t s_idx = blockIdx.x;
     const uint32_t sample_cnt = *sample_cnt_ptr;
     if (s_idx >= sample_cnt) return;
@@ -9184,6 +9396,7 @@ extern "C" __global__ void __launch_bounds__(512, 1) k_nc_lm_head_screen2_i8(
         for (uint32_t i = lane; i < n_rescore; i += 32u) lsum += __expf(sm_exact_logits[i] - lm);
         lsum = nc_warp_sum(lsum);
 
+        uint32_t dg_keep = n_rescore;
         if (!use_trunc) {
             if (lane == 0u) {
                 float bv1 = -1.0e30f, bv2 = -1.0e30f;
@@ -9254,6 +9467,7 @@ extern "C" __global__ void __launch_bounds__(512, 1) k_nc_lm_head_screen2_i8(
                     if (cfg_top_p < 0.999999f && cum >= thresh) break;
                 }
                 if (keep == 0u) keep = 1u;
+                dg_keep = keep;
                 float bv1 = -1.0e30f, bv2 = -1.0e30f;
                 uint32_t bi1 = sm_sorted_row[0], bi2 = (k_eff > 1u) ? sm_sorted_row[1] : 0u;
                 float l1 = sm_ex_sc[0], l2 = (k_eff > 1u) ? sm_ex_sc[1] : -1.0e30f;
@@ -9274,6 +9488,145 @@ extern "C" __global__ void __launch_bounds__(512, 1) k_nc_lm_head_screen2_i8(
                 reinterpret_cast<float*>(base_out + 744u)[s_idx] = (lsum > 0.0f) ? (__expf(l1 - lm) * inv_lsum) : 1.0f;
                 reinterpret_cast<uint32_t*>(base_out + 888u)[s_idx] = bi2;
                 reinterpret_cast<float*>(base_out + 952u)[s_idx] = (keep > 1u && lsum > 0.0f) ? (__expf(l2 - lm) * inv_lsum) : 0.0f;
+            }
+            dg_keep = __shfl_sync(0xffffffffu, dg_keep, 0);
+        }
+
+        // Optional DriftGuard (arXiv:2612.19204) top-64 exact probe emission (0 overhead when off or dg_mode==0)
+        if (dg_mode != 0u) {
+            uint8_t* scalars_base = reinterpret_cast<uint8_t*>(out_toks_ptr) - 24u;
+            const uint32_t dg_flags = nc_ld_u32_coh(scalars_base + 1920u);
+            if ((dg_flags & 1u) != 0u) {
+                const float z_scale = (inv_temp > 0.0f) ? inv_temp : 1.0f;
+                float l_mode = lm;
+                float delta_12 = 100.0f;
+                float z_norm = lsum;
+                if (!use_trunc) {
+                    // Find exact mode index & runner-up logit across top-64 (32 lanes, <=2 iters)
+                    uint32_t m_idx = 0u;
+                    float m_val = -1.0e30f;
+                    for (uint32_t i = lane; i < n_rescore; i += 32u) {
+                        const float v = sm_exact_logits[i];
+                        if (v > m_val) { m_val = v; m_idx = i; }
+                    }
+#pragma unroll
+                    for (int o = 16; o > 0; o >>= 1) {
+                        const float ov = __shfl_xor_sync(0xffffffffu, m_val, o);
+                        const uint32_t oi = __shfl_xor_sync(0xffffffffu, m_idx, o);
+                        if (ov > m_val || (ov == m_val && oi < m_idx)) { m_val = ov; m_idx = oi; }
+                    }
+                    float l2_max = -1.0e30f;
+                    for (uint32_t i = lane; i < n_rescore; i += 32u) {
+                        if (i != m_idx) l2_max = fmaxf(l2_max, sm_exact_logits[i]);
+                    }
+                    l2_max = nc_warp_max(l2_max);
+                    l_mode = m_val;
+                    delta_12 = (n_rescore > 1u) ? ((m_val - l2_max) * z_scale) : 100.0f;
+                    if (inv_temp > 0.0f) {
+                        float zt = 0.0f;
+                        for (uint32_t i = lane; i < n_rescore; i += 32u) {
+                            zt += __expf((sm_exact_logits[i] - m_val) * inv_temp);
+                        }
+                        z_norm = nc_warp_sum(zt);
+                    }
+                } else {
+                    const uint32_t k_eff_dg = (cfg_top_k > 0u && cfg_top_k < n_rescore) ? cfg_top_k : n_rescore;
+                    l_mode = sm_ex_sc[0];
+                    delta_12 = (k_eff_dg > 1u) ? ((sm_ex_sc[0] - sm_ex_sc[1]) * inv_temp) : 100.0f;
+                    float zt = 0.0f;
+                    for (uint32_t i = lane; i < dg_keep; i += 32u) {
+                        zt += sm_weights[i];
+                    }
+                    z_norm = nc_warp_sum(zt);
+                }
+                const float p_mode = (z_norm > 0.0f) ? (1.0f / z_norm) : 1.0f;
+                if (lane == 0u) {
+                    reinterpret_cast<float*>(scalars_base + 2576u)[s_idx] = delta_12;
+                }
+
+                NcDriftGuardProbe* dg_probes = reinterpret_cast<NcDriftGuardProbe*>(scalars_base + 2192u);
+                const uint32_t* draft_ids = reinterpret_cast<const uint32_t*>(scalars_base + 432u);
+                const int32_t* tree_parent = reinterpret_cast<const int32_t*>(scalars_base + 1072u);
+                const uint32_t* mb_probe_tok = reinterpret_cast<const uint32_t*>(scalars_base + 2120u);
+
+                // Probe helper: evaluate one (probe_slot, dtok) pair across warp 0
+                auto emit_probe = [&](uint32_t probe_slot, uint32_t dtok) {
+                    uint32_t rank_d = 0xFFFFu;
+                    float ratio = 0.0f;
+                    float p_d = 0.0f;
+                    float deficit = 1.0e9f;
+                    if (!use_trunc) {
+                        uint32_t found = 0u;
+                        float l_hit = -1.0e30f;
+                        for (uint32_t i = lane; i < n_rescore; i += 32u) {
+                            if (sm_ex_row[i] == dtok) {
+                                found = 1u;
+                                l_hit = sm_exact_logits[i];
+                            }
+                        }
+                        const uint32_t fmask = __ballot_sync(0xffffffffu, found != 0u);
+                        if (fmask != 0u) {
+                            const int src_l = __ffs(fmask) - 1;
+                            const float l_d = __shfl_sync(0xffffffffu, l_hit, src_l);
+                            uint32_t better = 0u;
+                            for (uint32_t base = 0u; base < n_rescore; base += 32u) {
+                                const uint32_t i = base + lane;
+                                bool b = false;
+                                if (i < n_rescore) {
+                                    const float li = sm_exact_logits[i];
+                                    const uint32_t ri = sm_ex_row[i];
+                                    b = (li > l_d) || (li == l_d && ri < dtok);
+                                }
+                                better += (uint32_t)__popc(__ballot_sync(0xffffffffu, b));
+                            }
+                            rank_d = 1u + better;
+                            deficit = fmaxf(0.0f, (l_mode - l_d) * z_scale);
+                            ratio = __expf(-deficit);
+                            p_d = ratio * p_mode;
+                        }
+                    } else {
+                        uint32_t found = 0u;
+                        uint32_t f_idx = 0xFFFFu;
+                        for (uint32_t i = lane; i < dg_keep; i += 32u) {
+                            if (sm_sorted_row[i] == dtok) {
+                                found = 1u;
+                                f_idx = i;
+                            }
+                        }
+                        const uint32_t fmask = __ballot_sync(0xffffffffu, found != 0u);
+                        if (fmask != 0u) {
+                            const int src_l = __ffs(fmask) - 1;
+                            const uint32_t idx = __shfl_sync(0xffffffffu, f_idx, src_l);
+                            const float l_d = sm_ex_sc[idx];
+                            rank_d = idx + 1u;
+                            deficit = fmaxf(0.0f, (l_mode - l_d) * inv_temp);
+                            ratio = __expf(-deficit);
+                            p_d = (z_norm > 0.0f) ? (sm_weights[idx] / z_norm) : 0.0f;
+                        }
+                    }
+                    if (lane == 0u) {
+                        dg_probes[probe_slot].p_y = p_mode;
+                        dg_probes[probe_slot].p_d = p_d;
+                        dg_probes[probe_slot].ratio = ratio;
+                        dg_probes[probe_slot].deficit = deficit;
+                        dg_probes[probe_slot].rank_d = rank_d;
+                        dg_probes[probe_slot]._pad = 0u;
+                    }
+                };
+
+                if (dg_mode == 1u) {
+                    const uint32_t lim = (sample_cnt <= 8u) ? sample_cnt : 8u;
+                    for (uint32_t c = s_idx + 1u; c < lim; ++c) {
+                        if (tree_parent[c] == (int32_t)s_idx) {
+                            emit_probe(c, draft_ids[c] & 0x7FFFFFFFu);
+                        }
+                    }
+                } else {
+                    const uint32_t dtok = mb_probe_tok[s_idx];
+                    if (dtok != 0xFFFFFFFFu) {
+                        emit_probe(s_idx, dtok & 0x7FFFFFFFu);
+                    }
+                }
             }
         }
     }
@@ -13610,6 +13963,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_mb_mtp_ctrl(
                   float* s_inv = reinterpret_cast<float*>(scalars_base + 236u);
                   uint64_t* s_seed = reinterpret_cast<uint64_t*>(scalars_base + 304u);
                   uint32_t* s_cfg = reinterpret_cast<uint32_t*>(scalars_base + 1280u);
+                  uint32_t* mb_probe_tok = reinterpret_cast<uint32_t*>(scalars_base + 2120u);
                   for (uint32_t li = 0u; li < L; ++li) {
                       anc_mask |= (1u << (li * D));
                       for (uint32_t r = 0u; r < D; ++r) {
@@ -13619,6 +13973,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_mb_mtp_ctrl(
                           s_inv[row] = ctl->inv_temp[li];
                           s_seed[row] = ctl->seed[li];
                           for (uint32_t k = 0u; k < 8u; ++k) s_cfg[row * 8u + k] = ctl->samp_cfg[li][k];
+                          mb_probe_tok[row] = (r + 1u < D) ? ctl->drafts[li][r] : 0xFFFFFFFFu;
                       }
                   }
                   *reinterpret_cast<uint32_t*>(scalars_base + 1180u) = anc_mask;        // SCALAR_MB_ANCHOR_MASK
@@ -13685,22 +14040,112 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_mb_mtp_ctrl(
             h_dst[i] = h_src[i];
         }
       } else {
-        // mode 7: On-GPU L-lane accept check (eliminates mid-step host roundtrip for L=2..4!)
+        // mode 7: On-GPU L-lane accept check (eliminates mid-step host roundtrip for L=2..8!)
+        // When `SCALAR_DG_CFG.flags & 1` is set, applies per-slot DriftGuard 5-gate relaxation.
+        __shared__ float    s_mb_L[4];
+        __shared__ uint32_t s_mb_c[4];
         if (tid == 0u) {
             const uint32_t* out_tok = reinterpret_cast<const uint32_t*>(scalars_base + 24u);
-            for (uint32_t li = 0u; li < L; ++li) {
-                uint32_t acc = 1u;
-                for (uint32_t r = 0u; r < D; ++r) {
-                    const uint32_t raw = out_tok[li * D + r];
-                    ctl->ver_toks[li * D + r] = raw;
-                    const bool ok = ((raw & 0x80000000u) == 0u) && (raw < vocab_size);
-                    if (r + 1u == acc && r + 1u < D) {
-                        if (ok && raw == ctl->drafts[li][r]) {
-                            acc += 1u;
+            const uint32_t dg_flags = nc_ld_u32_coh(scalars_base + 1920u);
+            const bool dg_on = (dg_flags & 1u) != 0u;
+            if (!dg_on) {
+                for (uint32_t li = 0u; li < L; ++li) {
+                    uint32_t acc = 1u;
+                    for (uint32_t r = 0u; r < D; ++r) {
+                        const uint32_t raw = out_tok[li * D + r];
+                        ctl->ver_toks[li * D + r] = raw;
+                        const bool ok = ((raw & 0x80000000u) == 0u) && (raw < vocab_size);
+                        if (r + 1u == acc && r + 1u < D) {
+                            if (ok && raw == ctl->drafts[li][r]) {
+                                acc += 1u;
+                            }
                         }
                     }
+                    ctl->accepts[li] = acc;
                 }
-                ctl->accepts[li] = acc;
+            } else {
+                const uint32_t r_max = nc_ld_u32_coh(scalars_base + 1924u);
+                const uint32_t m_consec = nc_ld_u32_coh(scalars_base + 1928u);
+                const float tau_sharp = nc_ld_f32_coh(scalars_base + 1936u);
+                const float alpha = nc_ld_f32_coh(scalars_base + 1940u);
+                const float p_min = nc_ld_f32_coh(scalars_base + 1944u);
+                const float d_max = nc_ld_f32_coh(scalars_base + 1948u);
+                const float gamma = nc_ld_f32_coh(scalars_base + 1952u);
+                const float tau_piv = nc_ld_f32_coh(scalars_base + 1956u);
+                const uint64_t mask_va = nc_ld_u64_coh(scalars_base + 1960u);
+
+                float* dg_ledgers = reinterpret_cast<float*>(scalars_base + 1984u);
+                uint32_t* dg_consecs = reinterpret_cast<uint32_t*>(scalars_base + 2016u);
+                float* dg_rars = reinterpret_cast<float*>(scalars_base + 2048u);
+                uint32_t* dg_zstreaks = reinterpret_cast<uint32_t*>(scalars_base + 2080u);
+                const uint32_t span_mask = nc_ld_u32_coh(scalars_base + 2112u);
+                const NcDriftGuardProbe* dg_probes = reinterpret_cast<const NcDriftGuardProbe*>(scalars_base + 2192u);
+                const float* dg_delta12 = reinterpret_cast<const float*>(scalars_base + 2576u);
+
+                for (uint32_t li = 0u; li < L; ++li) {
+                    const uint32_t sid = ctl->sids[li] & 7u;
+                    const bool span_locked = ((span_mask >> li) & 1u) != 0u;
+                    float L_val = dg_ledgers[sid];
+                    uint32_t consec = dg_consecs[sid];
+                    s_mb_L[0] = L_val;
+                    s_mb_c[0] = consec;
+
+                    uint32_t acc = 1u;
+                    for (uint32_t r = 0u; r < D; ++r) {
+                        const uint32_t row = li * D + r;
+                        const uint32_t raw = out_tok[row];
+                        ctl->ver_toks[row] = raw;
+                        const bool ok = ((raw & 0x80000000u) == 0u) && (raw < vocab_size);
+                        if (r + 1u == acc && r + 1u < D && ok) {
+                            const uint32_t d_tok = ctl->drafts[li][r];
+                            if (raw == d_tok) {
+                                consec = 0u;
+                                L_val *= gamma;
+                                acc += 1u;
+                                s_mb_L[acc - 1u] = L_val;
+                                s_mb_c[acc - 1u] = consec;
+                            } else {
+                                const bool t_prot = nc_dg_is_protected(mask_va, raw);
+                                const bool d_prot = nc_dg_is_protected(mask_va, d_tok);
+                                const NcDriftGuardProbe pr = dg_probes[row];
+                                float l_next = 0.0f;
+                                if (nc_dg_eval_gates(
+                                        r_max, m_consec, tau_sharp, alpha, p_min, d_max, gamma,
+                                        span_locked, t_prot, d_prot, pr, L_val, consec, l_next)) {
+                                    ctl->ver_toks[row] = d_tok;
+                                    L_val = l_next;
+                                    consec += 1u;
+                                    acc += 1u;
+                                    s_mb_L[acc - 1u] = L_val;
+                                    s_mb_c[acc - 1u] = consec;
+                                }
+                            }
+                        }
+                    }
+
+                    // Optional DriftGuard+ PivotTrunc on pruned bonus row (acc >= 2)
+                    if ((dg_flags & 2u) != 0u && tau_piv > 0.0f && acc >= 2u) {
+                        const uint32_t brow = li * D + (acc - 1u);
+                        const uint32_t btok = ctl->ver_toks[brow] & 0x7FFFFFFFu;
+                        const float d12 = dg_delta12[brow];
+                        if (isfinite(d12) && d12 < tau_piv && (span_locked || nc_dg_is_protected(mask_va, btok))) {
+                            acc -= 1u;
+                            ctl->ver_toks[li * D + (acc - 1u)] = out_tok[li * D + (acc - 1u)];
+                            L_val = s_mb_L[acc - 1u];
+                            consec = s_mb_c[acc - 1u];
+                        }
+                    }
+
+                    // Bonus token decay (Alg. 1 step 3) + AdaptiveSpec RAR/breaker update
+                    consec = 0u;
+                    L_val *= gamma;
+                    dg_ledgers[sid] = L_val;
+                    dg_consecs[sid] = consec;
+                    const float step_rate = (D > 1u) ? ((float)(acc - 1u) / (float)(D - 1u)) : 0.0f;
+                    dg_rars[sid] = fminf(fmaxf(0.7f * dg_rars[sid] + 0.3f * step_rate, 0.0f), 1.0f);
+                    dg_zstreaks[sid] = (acc <= 1u) ? (dg_zstreaks[sid] + 1u) : 0u;
+                    ctl->accepts[li] = acc;
+                }
             }
         }
       }

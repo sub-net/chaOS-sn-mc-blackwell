@@ -659,10 +659,11 @@ impl ActiveEngine {
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
         draft_toks: &[u32],
+        span_lock: u32,
     ) -> Result<(u32, [u32; 8], u64), ExecError> {
         match self {
             Self::Qwen4(_) | Self::Glimmer(_) => Err(ExecError::MissingStaticInfo),
-            Self::NemoChonk(e) => e.step_nc_pld(bar0, bar1, draft_toks),
+            Self::NemoChonk(e) => e.step_nc_pld(bar0, bar1, draft_toks, span_lock),
         }
     }
 
@@ -711,10 +712,26 @@ impl ActiveEngine {
         lane_slots: &[u32],
         anchors: &[u32],
         depth_req: usize,
+        lane_span_mask: u32,
     ) -> Result<([u8; MAX_BATCH_SLOTS], [u32; 32], u64), ExecError> {
         match self {
             Self::Qwen4(_) | Self::Glimmer(_) => Err(ExecError::MissingStaticInfo),
-            Self::NemoChonk(e) => e.step_nc_mb_spec4(bar0, bar1, lane_slots, anchors, depth_req),
+            Self::NemoChonk(e) => {
+                e.step_nc_mb_spec4(bar0, bar1, lane_slots, anchors, depth_req, lane_span_mask)
+            }
+        }
+    }
+
+    pub fn set_driftguard_cfg(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        cfg_raw: &[u8; 40],
+        mask_opt: Option<&[u8]>,
+    ) -> Result<u32, ExecError> {
+        match self {
+            Self::NemoChonk(e) => e.set_driftguard_cfg(bar0, bar1, cfg_raw, mask_opt),
+            Self::Qwen4(_) | Self::Glimmer(_) => Err(ExecError::MissingStaticInfo),
         }
     }
 
