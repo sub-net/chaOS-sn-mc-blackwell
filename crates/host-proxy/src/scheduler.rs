@@ -1611,7 +1611,10 @@ impl Scheduler {
                                 (toks, dt_ns, p2, p1)
                             })
                         }
-                        Err(e) => Err(e),
+                        Err(_) => self
+                            .client
+                            .decode_one(&self.model, aj.prev2, aj.prev1, last_tok, eos_id)
+                            .map(|(tok, dt_ns, np2, np1)| (vec![tok], dt_ns, np2, np1)),
                     }
                 } else if self.model.engine_kind() == inference::ipc::EngineKind::NemoChonk
                     && rem >= 3

@@ -9423,7 +9423,6 @@ impl NemoChonkEngine {
             let s = sid as usize;
             if s >= NC_MTP_SLOTS
                 || s >= self.num_active_slots
-                || !self.active_slots[s].mtp_synced
                 || self.active_slots[s].pos == 0
                 || self.active_slots[s].pos.saturating_add(depth as u32) > self.max_seq_len
             {
@@ -9541,6 +9540,7 @@ impl NemoChonkEngine {
             let sid = lane_slots[li] as usize;
             let acc = acc_u32[li] as usize;
             self.active_slots[sid].pos = self.active_slots[sid].pos.saturating_add(acc as u32);
+            self.active_slots[sid].mtp_synced = true;
             self.active_slots[sid].df_synced = false;
             self.inc_pen_tokens(bar0, bar1, sid, &out_toks[li * 4..li * 4 + acc])?;
         }
@@ -9675,6 +9675,8 @@ impl NemoChonkEngine {
         self.rt
             .memset_vram_dma(bar0, bar1, gdp_va, GDP_TOTAL_STATE_BYTES, 0)?;
         if sid < NC_MTP_SLOTS && self.mtp_enabled {
+            self.rt
+                .memset_vram_dma(bar0, bar1, self.active_mtp_dsa_va(sid), MTP_WIN_SLOT_BYTES, 0)?;
             self.rt
                 .memset_vram_dma(bar0, bar1, self.active_mtp_h_va(sid), MTP_H_BYTES, 0)?;
             if sid == 0 {
@@ -10111,6 +10113,12 @@ impl NemoChonkEngine {
         let t0 = chaos::time::now_ns();
         self.exec_gdp_fp8_transfer(bar0, bar1, dst_gdp, slot.gdp_state_va, true)?;
         self.rt.copy_vram_dma_batch(bar0, bar1, &ops[..n_ops])?;
+        if self.mtp_enabled && aid < NC_MTP_SLOTS && !restore_mtp {
+            self.rt
+                .memset_vram_dma(bar0, bar1, self.active_mtp_dsa_va(aid), MTP_WIN_SLOT_BYTES, 0)?;
+            self.rt
+                .memset_vram_dma(bar0, bar1, self.active_mtp_h_va(aid), MTP_H_BYTES, 0)?;
+        }
         let dt = chaos::time::now_ns().saturating_sub(t0);
         self.active_slots[aid] = NcActiveSlot {
             pos: slot.saved_pos,
