@@ -2570,8 +2570,9 @@ impl ShmClient {
             STEP_MODE_NC_TEACHER_READ, STEP_MODE_NC_TEACHER_RUN, TEACHER_DSA_LAYERS,
             TEACHER_FLAG_GDP_S, TEACHER_FLAGS_ALL, TEACHER_GDP_LAYERS, TEACHER_HEADER_BYTES,
             TEACHER_MAGIC, TEACHER_MAX_ANCHORS, TEACHER_MAX_SEQ, TEACHER_MIN_SEQ,
-            TEACHER_NUM_SLOTS, TEACHER_SECTION_CLEANUP, TEACHER_SECTION_DSA_KV,
-            TEACHER_SECTION_GDP_S, TEACHER_TOP_K, TEACHER_VERSION,
+            TEACHER_NUM_SLOTS, TEACHER_SECTION_CLEANUP, TEACHER_SECTION_DF_TAPS,
+            TEACHER_SECTION_DSA_KV, TEACHER_SECTION_GDP_S, TEACHER_TOP_K, TEACHER_VERSION,
+            f32_to_bf16_rne,
         };
         use inference::nemochonk::DSA_KV_ROW_BYTES;
 
@@ -2648,9 +2649,9 @@ impl ShmClient {
         let run_res = self.rpc(MsgType::TokenStep, dp.as_slice(), Duration::from_secs(30));
         let build_res: Result<Vec<u8>, String> = (|| {
             let resp = run_res?;
-            if resp.payload.len() < 24 {
+            if resp.payload.len() < 28 {
                 return Err(format!(
-                    "short TeacherRun reply ({} B, expected 24 B)",
+                    "short TeacherRun reply ({} B, expected 28 B)",
                     resp.payload.len()
                 ));
             }
@@ -2659,12 +2660,21 @@ impl ShmClient {
             let gpu_ns = u64::from_le_bytes(resp.payload[8..16].try_into().unwrap());
             let dsa_bytes = u32::from_le_bytes(resp.payload[16..20].try_into().unwrap()) as usize;
             let gdp_bytes = u32::from_le_bytes(resp.payload[20..24].try_into().unwrap()) as usize;
+            let df_taps_f32_bytes =
+                u32::from_le_bytes(resp.payload[24..28].try_into().unwrap()) as usize;
+            if (df_taps_f32_bytes & 3) != 0 {
+                return Err(format!(
+                    "unaligned df_taps_f32_bytes ({df_taps_f32_bytes})"
+                ));
+            }
+            let df_taps_bf16_bytes = df_taps_f32_bytes / 2;
 
             let total_bytes = TEACHER_HEADER_BYTES
                 + m * 4
                 + inline_bytes
                 + dsa_bytes
-                + gdp_bytes;
+                + gdp_bytes
+                + df_taps_bf16_bytes;
             let mut out = Vec::with_capacity(total_bytes);
 
             // 64-byte CHNCFEAT v1 header
@@ -2729,6 +2739,36 @@ impl ShmClient {
                         return Err(format!("TeacherRead sec={sec} got {got} != {chunk}"));
                     }
                     out.extend_from_slice(self.bulk_slice(chunk));
+                    off += chunk;
+                }
+            }
+
+            // 4. Stream DF_TAPS [L, 5, 3072] F32 from VRAM and pack exact RNE BF16 [L, 5, 3072]
+            if df_taps_f32_bytes > 0 {
+                let max_f32_chunk = BULK_CHUNK_MAX & !3;
+                let mut off = 0usize;
+                while off < df_taps_f32_bytes {
+                    let chunk = (df_taps_f32_bytes - off).min(max_f32_chunk);
+                    let mut rp = PayloadWriter::new();
+                    rp.u32(TEACHER_SECTION_DF_TAPS)
+                        .u32(STEP_MODE_NC_TEACHER_READ)
+                        .u64(off as u64)
+                        .u32(chunk as u32);
+                    let rresp =
+                        self.rpc(MsgType::TokenStep, rp.as_slice(), Duration::from_secs(15))?;
+                    if rresp.payload.len() < 4 {
+                        return Err("short TeacherRead reply".to_string());
+                    }
+                    let got = u32::from_le_bytes(rresp.payload[0..4].try_into().unwrap()) as usize;
+                    if got != chunk {
+                        return Err(format!(
+                            "TeacherRead sec={TEACHER_SECTION_DF_TAPS} got {got} != {chunk}"
+                        ));
+                    }
+                    for raw in self.bulk_slice(chunk).chunks_exact(4) {
+                        let f = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                        out.extend_from_slice(&f32_to_bf16_rne(f).to_le_bytes());
+                    }
                     off += chunk;
                 }
             }

@@ -2103,8 +2103,9 @@ fn ipc_poll_loop(
                                                             gpu_ns,
                                                             dsa_bytes,
                                                             gdp_bytes,
+                                                            df_taps_bytes,
                                                         )) => {
-                                                            let mut out = [0u8; 24];
+                                                            let mut out = [0u8; 28];
                                                             out[0..4].copy_from_slice(
                                                                 &actual_flags.to_le_bytes(),
                                                             );
@@ -2119,6 +2120,9 @@ fn ipc_poll_loop(
                                                             );
                                                             out[20..24].copy_from_slice(
                                                                 &gdp_bytes.to_le_bytes(),
+                                                            );
+                                                            out[24..28].copy_from_slice(
+                                                                &df_taps_bytes.to_le_bytes(),
                                                             );
                                                             push_reply(
                                                                 shm,

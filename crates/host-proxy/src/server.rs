@@ -139,8 +139,8 @@ fn write_binary_response(stream: &mut TcpStream, status: &str, body: &[u8]) {
 
 fn handle_dash_teacher_dump(stream: &mut TcpStream, state: &ServerState, body: &[u8]) {
     use inference::ipc::{
-        EngineKind, TEACHER_FLAG_GDP_S, TEACHER_FLAGS_ALL, TEACHER_MAX_ANCHORS, TEACHER_MAX_SEQ,
-        TEACHER_MIN_SEQ, TEACHER_NUM_SLOTS,
+        EngineKind, TEACHER_FLAG_GDP_S, TEACHER_FLAGS_ALL, TEACHER_FLAGS_DEFAULT,
+        TEACHER_MAX_ANCHORS, TEACHER_MAX_SEQ, TEACHER_MIN_SEQ, TEACHER_NUM_SLOTS,
     };
 
     if state.model.engine_kind() != EngineKind::NemoChonk {
@@ -185,7 +185,7 @@ fn handle_dash_teacher_dump(stream: &mut TcpStream, state: &ServerState, body: &
         }
     };
     let flags = match val.get("flags") {
-        None | Some(Value::Null) => TEACHER_FLAGS_ALL,
+        None | Some(Value::Null) => TEACHER_FLAGS_DEFAULT,
         Some(v) => match v.as_u64().and_then(|x| u32::try_from(x).ok()) {
             Some(f) => f & TEACHER_FLAGS_ALL,
             None => {

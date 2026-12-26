@@ -756,7 +756,7 @@ impl ActiveEngine {
         anchors: &[u32],
         req_flags: u32,
         out_inline: &mut [u8],
-    ) -> Result<(u32, u32, u64, u32, u32), ExecError> {
+    ) -> Result<(u32, u32, u64, u32, u32, u32), ExecError> {
         match self {
             Self::NemoChonk(e) => {
                 e.exec_nc_teacher_run(bar0, bar1, seq_len, anchors, req_flags, out_inline)

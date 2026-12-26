@@ -551,13 +551,13 @@ def pack_dflash2(df_dir: Path, reg_a: RegionWriter) -> bytes:
 
 
 def upgrade_v2_with_dflash2(base_path: Path, df_dir: Path, out_path: Path) -> None:
-    """Fast NVMe upgrade: copy an existing CHNC4MX4 v2 Region A, append DFlash-2, copy Region B, write v3 header."""
+    """Fast NVMe upgrade: copy an existing CHNC4MX4 v2/v3 Region A, append DFlash-2, copy Region B, write v3 header."""
     t0 = time.monotonic()
     with base_path.open("rb") as src_f:
         raw_hdr = src_f.read(HEADER_PAD_SIZE)
         magic, ver, flags = struct.unpack_from("<8sII", raw_hdr, 0)
-        if magic != MODEL_MAGIC or ver != 2:
-            raise RuntimeError(f"Expected CHNC4MX4 v2 in {base_path}, got {magic!r} v{ver}")
+        if magic != MODEL_MAGIC or ver not in (2, 3):
+            raise RuntimeError(f"Expected CHNC4MX4 v2/v3 in {base_path}, got {magic!r} v{ver}")
         vram_file_off, vram_total_bytes, embed_file_off, embed_total_bytes = struct.unpack_from("<4Q", raw_hdr, 72)
         assert vram_file_off == HEADER_PAD_SIZE
 
@@ -595,12 +595,14 @@ def upgrade_v2_with_dflash2(base_path: Path, df_dir: Path, out_path: Path) -> No
                 out_f.write(buf)
                 rem -= len(buf)
 
-            # Patch header v2 -> v3 in-place (append 656 B NemoChonkDfHeader right after blocks[40])
+            # Patch header v2/v3 -> v3 in-place (append 656 B NemoChonkDfHeader right after blocks[40],
+            # preserving FLAG_MXCODE_EXPERTS, blocks[bi]._pad, and any trailing v3 header section).
             hdr_v2_len = 168 + 192 + NUM_BLOCKS * 320  # 13,160 B
             hdr_mut = bytearray(raw_hdr[:hdr_v2_len])
             struct.pack_into("<II", hdr_mut, 8, MODEL_VERSION, flags | FLAG_HAS_DFLASH2)
             struct.pack_into("<4Q", hdr_mut, 72, HEADER_PAD_SIZE, new_vram_total, new_embed_off, embed_total_bytes)
-            hdr_bytes = bytes(hdr_mut) + hdr_df
+            hdr_tail = raw_hdr[hdr_v2_len + DF_HEADER_BYTES:] if ver >= 3 else b""
+            hdr_bytes = bytes(hdr_mut) + hdr_df + hdr_tail
             assert len(hdr_bytes) <= HEADER_PAD_SIZE
             out_f.seek(0)
             out_f.write(hdr_bytes)
@@ -618,7 +620,7 @@ def upgrade_v2_with_dflash2(base_path: Path, df_dir: Path, out_path: Path) -> No
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--src", help="Directory with NemoChonk-Nano-95B safetensors + params.json")
-    ap.add_argument("--upgrade-from", help="Existing CHNC4MX4 v2 .chaosbin to fast-upgrade with --dflash2")
+    ap.add_argument("--upgrade-from", help="Existing CHNC4MX4 v2/v3 .chaosbin to fast-upgrade with --dflash2")
     ap.add_argument("--dflash2", help="Optional directory with NemoChonk-Nano-95B-A7B-DFlash2 safetensors + config.json")
     ap.add_argument("--out", required=True, help="Output .chaosbin path")
     args = ap.parse_args()

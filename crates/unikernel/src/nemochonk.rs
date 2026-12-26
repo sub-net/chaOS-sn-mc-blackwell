@@ -15,7 +15,8 @@ use inference::nemochonk::{
     DASH_FLAG_DFLY2_DSA, DASH_FLAG_GDP_READER, DASH_GDP_OUT_DIM, DENSE_INTER, DF_BLOCK_SIZE,
     DF_CONV_PROJ_DIM, DF_INTER, DF_KV_DIM, DF_NUM_DRAFTS, DF_NUM_LAYERS, DF_NUM_TAPS, DF_Q_DIM,
     DF_Q_HEADS, DF_QKV_DIM, DF_RING_LAYER_OFFS, DF_RING_SLOT_BYTES, DF_RMS_NORM_EPS, DF_SEL_RANK,
-    DRIFTGUARD_MASK_BYTES, DSA_IDX_KW_DIM, DSA_IK_ROW_BYTES, DSA_IK_SC_BYTES, DSA_KV_ROW_BYTES,
+    DF_TARGET_LAYERS, DRIFTGUARD_MASK_BYTES, DSA_IDX_KW_DIM, DSA_IK_ROW_BYTES, DSA_IK_SC_BYTES,
+    DSA_KV_ROW_BYTES,
     DSA_QKV_DIM, DSA_TOKEN_ALL_LAYERS_BYTES, DSA_TOPK, EXPERT_INTER, EXPERT_LATENT, FFN_DENSE,
     FFN_MOE, GDP_BETA_DECAY_DIM, GDP_LAYER_STATE_BYTES, GDP_PREFIX_TOTAL_BYTES, GDP_QKVGBD_DIM,
     GDP_QKV_GATE_DIM, GDP_STATE_S_OFF, GDP_TOTAL_STATE_BYTES, HIDDEN_SIZE, KERNEL_VERSION,
@@ -42,14 +43,16 @@ use inference::nemochonk::{
     PNcQuantXToQ2, PNcRmsNormDual, PNcTreeCommitAux, PNcVisActOrCast, PNcVisMha, PNcVisPatchMerge,
     PNcVisRmsNorm, PNcVisRope2d,
     PNcVisSwiglu, PNcWideReadNorm, PNcWideReadNormDual, PNcWideWrite, PNcWideWriteReadNorm,
-    VOCAB_SIZE, mxcode_cfg, nc_vis, parse_kernel_bundle, scratch,
+    TEACHER_DF_TAPS_SNAP_OFF, VOCAB_SIZE, mxcode_cfg, nc_vis, parse_kernel_bundle, scratch,
 };
 use inference::ipc::{
-    MAX_BATCH_SLOTS, SamplingParams, TEACHER_DSA_LAYERS, TEACHER_FLAG_DSA_KV, TEACHER_FLAG_GDP_S,
-    TEACHER_FLAG_MTP, TEACHER_FLAG_TOP64, TEACHER_FLAGS_ALL, TEACHER_GDP_ANCHOR_BYTES,
-    TEACHER_GDP_LAYERS, TEACHER_MAX_ANCHORS, TEACHER_MAX_SEQ, TEACHER_MIN_SEQ, TEACHER_NUM_SLOTS,
-    TEACHER_SECTION_CLEANUP, TEACHER_SECTION_DSA_KV, TEACHER_SECTION_GDP_S,
-    TEACHER_TOP64_IDS_ANCHOR_BYTES, TEACHER_TOP64_LOGITS_ANCHOR_BYTES,
+    MAX_BATCH_SLOTS, SamplingParams, TEACHER_DF_TAPS_ROW_F32_BYTES, TEACHER_DSA_LAYERS,
+    TEACHER_FLAG_DF_TAPS, TEACHER_FLAG_DSA_KV, TEACHER_FLAG_GDP_S, TEACHER_FLAG_MTP,
+    TEACHER_FLAG_TOP64, TEACHER_FLAGS_ALL, TEACHER_GDP_ANCHOR_BYTES, TEACHER_GDP_LAYERS,
+    TEACHER_MAX_ANCHORS, TEACHER_MAX_SEQ, TEACHER_MIN_SEQ, TEACHER_NUM_SLOTS,
+    TEACHER_SECTION_CLEANUP, TEACHER_SECTION_DF_TAPS, TEACHER_SECTION_DSA_KV,
+    TEACHER_SECTION_GDP_S, TEACHER_TOP64_IDS_ANCHOR_BYTES, TEACHER_TOP64_LOGITS_ANCHOR_BYTES,
+    f32_to_bf16_rne,
 };
 
 const DEFAULT_NC_MAX_SEQ: u32 = 262_144;
@@ -1989,22 +1992,47 @@ impl NemoChonkEngine {
         }
 
         // Capture DFlash-2 `block_readout` tap for completed target block `bi - 1` (`[0, 10, 19, 29]` -> `bi in [1, 11, 20, 30]`)
-        if capture_taps && self.df_enabled && bi > 0 {
-            for (slot_idx, &tl) in hdr.dflash2.target_layers.iter().enumerate() {
-                if tl + 1 == bi as u32 {
-                    self.push_k(
-                        NcKernelId::DfTapCopy,
-                        [3, max_b, 1],
-                        [256, 1, 1],
-                        &PNcDfTapCopy {
-                            taps_out: self.df_taps_va,
-                            x_in: s + scratch::X_BUF,
-                            batch_ptr: s + scratch::SCALAR_BATCH,
-                            tap_idx: slot_idx as u32,
-                            _pad: 0,
-                        },
-                        true,
-                    )?;
+        if capture_taps && bi > 0 {
+            if self.df_enabled {
+                for (slot_idx, &tl) in hdr.dflash2.target_layers.iter().enumerate() {
+                    if tl + 1 == bi as u32 {
+                        self.push_k(
+                            NcKernelId::DfTapCopy,
+                            [3, max_b, 1],
+                            [256, 1, 1],
+                            &PNcDfTapCopy {
+                                taps_out: self.df_taps_va,
+                                x_in: s + scratch::X_BUF,
+                                batch_ptr: s + scratch::SCALAR_BATCH,
+                                tap_idx: slot_idx as u32,
+                                _pad: 0,
+                            },
+                            true,
+                        )?;
+                    }
+                }
+            } else if self.gdp_snap_va != 0
+                && lin_mode == LinearMode::Gemm
+                && !multi_slot
+                && !snap_gdp
+            {
+                // Prefill-only zero-overhead teacher `DF_TAPS` capture (`SCALAR_TEACHER_DF_TAPS == 0` on 100% of normal serving!)
+                for (slot_idx, &tl) in DF_TARGET_LAYERS.iter().enumerate() {
+                    if tl + 1 == bi as u32 {
+                        self.push_k(
+                            NcKernelId::DfTapCopy,
+                            [3, max_b, 1],
+                            [256, 1, 1],
+                            &PNcDfTapCopy {
+                                taps_out: self.gdp_snap_va + TEACHER_DF_TAPS_SNAP_OFF,
+                                x_in: s + scratch::X_BUF,
+                                batch_ptr: s + scratch::SCALAR_TEACHER_DF_TAPS,
+                                tap_idx: slot_idx as u32,
+                                _pad: 0,
+                            },
+                            true,
+                        )?;
+                    }
                 }
             }
         }
@@ -3826,22 +3854,46 @@ impl NemoChonkEngine {
             )?;
         }
         // Final block_readout tap (`tl == 39` -> `h_final` in `X_BUF`, already written by block 39's fused FinalReadout!)
-        if capture_taps && self.df_enabled {
-            for (slot_idx, &tl) in hdr.dflash2.target_layers.iter().enumerate() {
-                if tl as usize == NUM_BLOCKS - 1 {
-                    self.push_k(
-                        NcKernelId::DfTapCopy,
-                        [3, max_b, 1],
-                        [256, 1, 1],
-                        &PNcDfTapCopy {
-                            taps_out: self.df_taps_va,
-                            x_in: s + scratch::X_BUF,
-                            batch_ptr: s + scratch::SCALAR_BATCH,
-                            tap_idx: slot_idx as u32,
-                            _pad: 0,
-                        },
-                        true,
-                    )?;
+        if capture_taps {
+            if self.df_enabled {
+                for (slot_idx, &tl) in hdr.dflash2.target_layers.iter().enumerate() {
+                    if tl as usize == NUM_BLOCKS - 1 {
+                        self.push_k(
+                            NcKernelId::DfTapCopy,
+                            [3, max_b, 1],
+                            [256, 1, 1],
+                            &PNcDfTapCopy {
+                                taps_out: self.df_taps_va,
+                                x_in: s + scratch::X_BUF,
+                                batch_ptr: s + scratch::SCALAR_BATCH,
+                                tap_idx: slot_idx as u32,
+                                _pad: 0,
+                            },
+                            true,
+                        )?;
+                    }
+                }
+            } else if self.gdp_snap_va != 0
+                && lin_mode == LinearMode::Gemm
+                && !multi_slot
+                && !snap_gdp
+            {
+                for (slot_idx, &tl) in DF_TARGET_LAYERS.iter().enumerate() {
+                    if tl as usize == NUM_BLOCKS - 1 {
+                        self.push_k(
+                            NcKernelId::DfTapCopy,
+                            [3, max_b, 1],
+                            [256, 1, 1],
+                            &PNcDfTapCopy {
+                                taps_out: self.gdp_snap_va + TEACHER_DF_TAPS_SNAP_OFF,
+                                x_in: s + scratch::X_BUF,
+                                batch_ptr: s + scratch::SCALAR_TEACHER_DF_TAPS,
+                                tap_idx: slot_idx as u32,
+                                _pad: 0,
+                            },
+                            true,
+                        )?;
+                    }
                 }
             }
         }
@@ -7538,6 +7590,7 @@ impl NemoChonkEngine {
         let dg_zero_lock = 0u32.to_le_bytes();
         let df_zeros = [0u8; 128];
         let teacher_mask_zero = 0u64.to_le_bytes();
+        let teacher_taps_zero = 0u32.to_le_bytes();
         self.rt.upload_vram_dma_batch(
             bar0,
             bar1,
@@ -7553,6 +7606,10 @@ impl NemoChonkEngine {
                 (
                     self.scratch_va + scratch::SCALAR_TEACHER_GDP_MASK,
                     &teacher_mask_zero,
+                ),
+                (
+                    self.scratch_va + scratch::SCALAR_TEACHER_DF_TAPS,
+                    &teacher_taps_zero,
                 ),
             ],
         )?;
@@ -10222,13 +10279,14 @@ impl NemoChonkEngine {
     }
 
     #[inline]
-    fn f32_to_bf16_rne(v: f32) -> u16 {
-        let bits = v.to_bits();
-        if (bits & 0x7FFF_FFFF) > 0x7F80_0000 {
-            return ((bits >> 16) | 0x0040) as u16;
+    fn teacher_df_taps_va(&self) -> u64 {
+        if self.df_enabled && self.df_taps_va != 0 {
+            self.df_taps_va
+        } else if self.gdp_snap_va != 0 {
+            self.gdp_snap_va + TEACHER_DF_TAPS_SNAP_OFF
+        } else {
+            0
         }
-        let lsb = (bits >> 16) & 1;
-        bits.wrapping_add(0x7FFF + lsb).wrapping_shr(16) as u16
     }
 
     /// Stage BF16 token embeddings `[seq_len, 3072]` into `EMBED_BF16` for prefill-speed teacher dumping.
@@ -10267,7 +10325,7 @@ impl NemoChonkEngine {
         anchors: &[u32],
         req_flags: u32,
         out_inline: &mut [u8],
-    ) -> Result<(u32, u32, u64, u32, u32), ExecError> {
+    ) -> Result<(u32, u32, u64, u32, u32, u32), ExecError> {
         let l = seq_len as usize;
         let m = anchors.len();
         let max_l = self.pf_max_batch.min(TEACHER_MAX_SEQ);
@@ -10287,6 +10345,9 @@ impl NemoChonkEngine {
         }
         if self.gdp_snap_va == 0 {
             actual_flags &= !TEACHER_FLAG_GDP_S;
+        }
+        if self.teacher_df_taps_va() == 0 {
+            actual_flags &= !TEACHER_FLAG_DF_TAPS;
         }
 
         let need_gdp = (actual_flags & TEACHER_FLAG_GDP_S) != 0;
@@ -10346,23 +10407,48 @@ impl NemoChonkEngine {
         // Clean transient slot 0 reset (never touches prefix cache slots!)
         self.reset_active_slot(bar0, bar1, 0, SamplingParams::default(), 1, 0)?;
 
-        // 1. Single full-sequence target prefill pass (`B = seq_len`) with optional chunk-16 GDP tap
-        self.rt.upload_vram_dma(
+        // 1. Single full-sequence target prefill pass (`B = seq_len`) with optional chunk-16 GDP & 5-block DF_TAPS taps
+        let df_taps_cnt: u32 = if (actual_flags & TEACHER_FLAG_DF_TAPS) != 0 && !self.df_enabled {
+            seq_len
+        } else {
+            0
+        };
+        let gdp_mask_bytes = gdp_mask.to_le_bytes();
+        let df_taps_cnt_bytes = df_taps_cnt.to_le_bytes();
+        self.rt.upload_vram_dma_batch(
             bar0,
             bar1,
-            self.scratch_va + scratch::SCALAR_TEACHER_GDP_MASK,
-            &gdp_mask.to_le_bytes(),
+            &[
+                (
+                    self.scratch_va + scratch::SCALAR_TEACHER_GDP_MASK,
+                    &gdp_mask_bytes,
+                ),
+                (
+                    self.scratch_va + scratch::SCALAR_TEACHER_DF_TAPS,
+                    &df_taps_cnt_bytes,
+                ),
+            ],
         )?;
         self.write_solo_scalars(bar0, bar1, 0, 0, seq_len)?;
         let pf_res = self
             .rt
             .submit_slices_and_wait(bar0, bar1, &[self.prefill_body], 4_000_000_000);
-        // Unconditionally clear SCALAR_TEACHER_GDP_MASK so normal serving ALWAYS sees 0!
-        let _ = self.rt.upload_vram_dma(
+        // Unconditionally clear teacher scalars so normal serving ALWAYS sees 0!
+        let zero_u64 = 0u64.to_le_bytes();
+        let zero_u32 = 0u32.to_le_bytes();
+        let _ = self.rt.upload_vram_dma_batch(
             bar0,
             bar1,
-            self.scratch_va + scratch::SCALAR_TEACHER_GDP_MASK,
-            &0u64.to_le_bytes(),
+            &[
+                (
+                    self.scratch_va + scratch::SCALAR_TEACHER_GDP_MASK,
+                    &zero_u64,
+                ),
+                (
+                    self.scratch_va + scratch::SCALAR_TEACHER_DF_TAPS,
+                    &zero_u32,
+                ),
+            ],
         );
         let mut total_gpu_ns = pf_res?;
         self.active_slots[0].pos = seq_len;
@@ -10467,7 +10553,7 @@ impl NemoChonkEngine {
                     ..hmtp_base + (mi + 1) * HIDDEN_SIZE * 2];
                 for i in 0..HIDDEN_SIZE {
                     let f = f32::from_le_bytes(h_f32_raw[i * 4..i * 4 + 4].try_into().unwrap());
-                    let b = Self::f32_to_bf16_rne(f);
+                    let b = f32_to_bf16_rne(f);
                     dst[i * 2..i * 2 + 2].copy_from_slice(&b.to_le_bytes());
                 }
             }
@@ -10487,16 +10573,22 @@ impl NemoChonkEngine {
         } else {
             0
         };
+        let df_taps_f32_bytes = if (actual_flags & TEACHER_FLAG_DF_TAPS) != 0 {
+            (l * TEACHER_DF_TAPS_ROW_F32_BYTES) as u32
+        } else {
+            0
+        };
         Ok((
             actual_flags,
             inline_bytes as u32,
             total_gpu_ns,
             dsa_total_bytes,
             gdp_total_bytes,
+            df_taps_f32_bytes,
         ))
     }
 
-    /// Stream VRAM teacher sections (`DSA_KV` / `GDP_S`) back to SHM in bounded chunks,
+    /// Stream VRAM teacher sections (`DSA_KV` / `GDP_S` / `DF_TAPS`) back to SHM in bounded chunks,
     /// or clean up transient slot 0 (`TEACHER_SECTION_CLEANUP`).
     pub fn step_nc_teacher_read(
         &mut self,
@@ -10572,6 +10664,32 @@ impl NemoChonkEngine {
                     bar0,
                     bar1,
                     self.gdp_snap_va + byte_offset,
+                    dst_buf,
+                )?;
+                Ok(dst_buf.len() as u32)
+            }
+            TEACHER_SECTION_DF_TAPS => {
+                let taps_va = self.teacher_df_taps_va();
+                if (self.teacher_dump_flags & TEACHER_FLAG_DF_TAPS) == 0
+                    || self.teacher_dump_seq_len == 0
+                    || taps_va == 0
+                    || dst_buf.is_empty()
+                {
+                    return Err(ExecError::MissingStaticInfo);
+                }
+                let total = (self.teacher_dump_seq_len as u64)
+                    * (TEACHER_DF_TAPS_ROW_F32_BYTES as u64);
+                let chunk_len = dst_buf.len() as u64;
+                if byte_offset
+                    .checked_add(chunk_len)
+                    .is_none_or(|e| e > total)
+                {
+                    return Err(ExecError::MissingStaticInfo);
+                }
+                self.rt.download_vram_dma(
+                    bar0,
+                    bar1,
+                    taps_va + byte_offset,
                     dst_buf,
                 )?;
                 Ok(dst_buf.len() as u32)

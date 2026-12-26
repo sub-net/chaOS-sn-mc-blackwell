@@ -212,6 +212,9 @@ pub const NC_MAX_VERIFY_BATCH: usize = 16;
 pub const DF_NUM_LAYERS: usize = 5;
 pub const DF_NUM_TAPS: usize = 5;
 pub const DF_TARGET_LAYERS: [u32; DF_NUM_TAPS] = [0, 10, 19, 29, 39];
+/// Byte offset inside `gdp_snap_va` (`484 MiB`) for non-DF teacher `DF_TAPS` (`[<=1024, 5, 3072]` F32 = `60 MiB`),
+/// cleanly past `GDP_S` teacher snapshots (`<= 16 * 1.125 MiB = 18 MiB`) with zero overlap.
+pub const TEACHER_DF_TAPS_SNAP_OFF: u64 = 32 * 1024 * 1024;
 pub const DF_BLOCK_SIZE: usize = 16;
 pub const DF_NUM_DRAFTS: usize = DF_BLOCK_SIZE - 1; // 15
 pub const DF_MASK_TOKEN_ID: u32 = 999;
@@ -1239,6 +1242,8 @@ pub mod scratch {
     pub const SCALAR_DG_DELTA12: u64 = SCALARS + 2576;    // f32[16] (2576..2640: top1-top2 margin per verify row)
     /// Prefill chunk-16 bitmask for `k_nc_gdp_wy_recur_tap` (`0` during 100% of normal serving; 2656..2664 < 0x1000).
     pub const SCALAR_TEACHER_GDP_MASK: u64 = SCALARS + 2656; // u64 (bit c = snapshot post-chunk-c GDP S)
+    /// Prefill teacher `DF_TAPS` capture count for `k_nc_df_tap_copy` (`0` during 100% of normal serving; 2664..2668 < 0x1000).
+    pub const SCALAR_TEACHER_DF_TAPS: u64 = SCALARS + 2664; // u32 (0 = off, seq_len = capture [L, 5, 3072] F32)
     // Calibration-free ACE Global Spectral Proxy table (`28 MoE layers x 512 experts x f32 = 56 KiB`)
     pub const ACE_GSP_TABLE: u64 = SCALARS + 0x1000;      // 0x1000..0xF000 < 0x10000
     // DAMP (arXiv:2608.27513) per-layer head precision map (`32 GDP layers x 24 heads x u8 = 768 B`: 0..5=FP16, 6..23=FP8)
@@ -2974,8 +2979,19 @@ mod tests {
         assert_eq!(scratch::SCALAR_DG_STATE, scratch::SCALAR_DG_CFG + 64);
         assert_eq!(scratch::SCALAR_DG_SPAN_LOCK, scratch::SCALAR_DG_STATE + 128);
         assert!(scratch::SCALAR_DG_DELTA12 + 64 <= scratch::SCALAR_TEACHER_GDP_MASK);
-        assert!(scratch::SCALAR_TEACHER_GDP_MASK + 8 <= scratch::ACE_GSP_TABLE);
+        assert!(scratch::SCALAR_TEACHER_GDP_MASK + 8 <= scratch::SCALAR_TEACHER_DF_TAPS);
+        assert!(scratch::SCALAR_TEACHER_DF_TAPS + 4 <= scratch::ACE_GSP_TABLE);
         assert_eq!(scratch::SCALAR_TEACHER_GDP_MASK % 8, 0);
+        assert_eq!(scratch::SCALAR_TEACHER_DF_TAPS % 4, 0);
+        assert!(
+            (crate::ipc::TEACHER_MAX_ANCHORS * crate::ipc::TEACHER_GDP_ANCHOR_BYTES) as u64
+                <= TEACHER_DF_TAPS_SNAP_OFF
+        );
+        assert!(
+            TEACHER_DF_TAPS_SNAP_OFF
+                + (crate::ipc::TEACHER_MAX_SEQ * crate::ipc::TEACHER_DF_TAPS_ROW_F32_BYTES) as u64
+                <= (NC_MAX_VERIFY_BATCH as u64) * GDP_TOTAL_STATE_BYTES
+        );
         assert!(scratch::TEACHER_TOP64_LOGITS + 4096 <= scratch::X_BUF);
     }
 

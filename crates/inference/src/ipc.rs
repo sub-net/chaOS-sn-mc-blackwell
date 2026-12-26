@@ -56,8 +56,10 @@ pub const TEACHER_FLAG_TOP64: u32 = 1 << 0;
 pub const TEACHER_FLAG_MTP: u32 = 1 << 1;
 pub const TEACHER_FLAG_DSA_KV: u32 = 1 << 2;
 pub const TEACHER_FLAG_GDP_S: u32 = 1 << 3;
-pub const TEACHER_FLAGS_ALL: u32 =
+pub const TEACHER_FLAG_DF_TAPS: u32 = 1 << 4;
+pub const TEACHER_FLAGS_DEFAULT: u32 =
     TEACHER_FLAG_TOP64 | TEACHER_FLAG_MTP | TEACHER_FLAG_DSA_KV | TEACHER_FLAG_GDP_S;
+pub const TEACHER_FLAGS_ALL: u32 = TEACHER_FLAGS_DEFAULT | TEACHER_FLAG_DF_TAPS;
 pub const TEACHER_MIN_SEQ: usize = 17;
 pub const TEACHER_MAX_SEQ: usize = 1024;
 pub const TEACHER_MAX_ANCHORS: usize = 16;
@@ -65,15 +67,32 @@ pub const TEACHER_NUM_SLOTS: usize = 15;
 pub const TEACHER_TOP_K: usize = 64;
 pub const TEACHER_DSA_LAYERS: [u8; 3] = [1, 4, 7];
 pub const TEACHER_GDP_LAYERS: [u8; 3] = [7, 18, 30];
+pub const TEACHER_DF_TAP_LAYERS: [u8; 5] = [0, 10, 19, 29, 39];
 pub const TEACHER_SECTION_DSA_KV: u32 = 0;
 pub const TEACHER_SECTION_GDP_S: u32 = 1;
-pub const TEACHER_SECTION_CLEANUP: u32 = 2;
+pub const TEACHER_SECTION_DF_TAPS: u32 = 2;
+pub const TEACHER_SECTION_CLEANUP: u32 = 3;
 /// `3 layers * 24 heads * 64 dv * 128 dk * 2 bytes (BF16) = 1,179,648 B` (`1.125 MiB` per anchor).
 pub const TEACHER_GDP_ANCHOR_BYTES: usize = 3 * 24 * 64 * 128 * 2;
+/// `5 tap blocks * 3072 hidden * 2 bytes (BF16) = 30,720 B` per token (`30.0 MiB` at `L=1024`).
+pub const TEACHER_DF_TAPS_ROW_BF16_BYTES: usize = 5 * 3072 * 2;
+/// `5 tap blocks * 3072 hidden * 4 bytes (FP32) = 61,440 B` per token (`60.0 MiB` at `L=1024` in VRAM).
+pub const TEACHER_DF_TAPS_ROW_F32_BYTES: usize = 5 * 3072 * 4;
 /// `15 slots * 64 * 4 B (u32 ids) = 3,840 B` per anchor.
 pub const TEACHER_TOP64_IDS_ANCHOR_BYTES: usize = TEACHER_NUM_SLOTS * TEACHER_TOP_K * 4;
 /// `15 slots * 64 * 2 B (f16 logits) = 1,920 B` per anchor.
 pub const TEACHER_TOP64_LOGITS_ANCHOR_BYTES: usize = TEACHER_NUM_SLOTS * TEACHER_TOP_K * 2;
+
+/// IEEE-754 round-to-nearest-even `f32 -> bf16` conversion (shared by unikernel & host-proxy).
+#[inline]
+pub fn f32_to_bf16_rne(v: f32) -> u16 {
+    let bits = v.to_bits();
+    if (bits & 0x7FFF_FFFF) > 0x7F80_0000 {
+        return ((bits >> 16) | 0x0040) as u16;
+    }
+    let lsb = (bits >> 16) & 1;
+    bits.wrapping_add(0x7FFF + lsb).wrapping_shr(16) as u16
+}
 
 /// Per-request sampling parameters carried over host<->guest IPC on session/slot reset & restore.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -200,5 +219,35 @@ impl EngineKind {
             Self::NemoChonk => "nemochonk_kernels.bin",
             Self::Glimmer => "glimmer_kernels.bin",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn teacher_df_taps_schema_and_bf16_rne() {
+        assert_eq!(TEACHER_FLAG_DF_TAPS, 0x10);
+        assert_eq!(TEACHER_FLAGS_DEFAULT, 0x0F);
+        assert_eq!(TEACHER_FLAGS_ALL, 0x1F);
+        assert_eq!(TEACHER_SECTION_DF_TAPS, 2);
+        assert_eq!(TEACHER_SECTION_CLEANUP, 3);
+        assert_eq!(TEACHER_DF_TAP_LAYERS, [0, 10, 19, 29, 39]);
+        assert_eq!(TEACHER_DF_TAPS_ROW_BF16_BYTES, 30_720);
+        assert_eq!(TEACHER_DF_TAPS_ROW_F32_BYTES, 61_440);
+
+        // Exact ties-to-even, signed zero, infinities, and quiet NaN preservation
+        assert_eq!(f32_to_bf16_rne(0.0), 0x0000);
+        assert_eq!(f32_to_bf16_rne(-0.0), 0x8000);
+        assert_eq!(f32_to_bf16_rne(1.0), 0x3F80);
+        assert_eq!(f32_to_bf16_rne(-1.0), 0xBF80);
+        assert_eq!(f32_to_bf16_rne(f32::INFINITY), 0x7F80);
+        assert_eq!(f32_to_bf16_rne(f32::NEG_INFINITY), 0xFF80);
+        assert_eq!(f32_to_bf16_rne(f32::from_bits(0x3F80_8000)), 0x3F80); // tie -> even (0)
+        assert_eq!(f32_to_bf16_rne(f32::from_bits(0x3F81_8000)), 0x3F82); // tie -> even (2)
+        assert_eq!(f32_to_bf16_rne(f32::from_bits(0x3F80_8001)), 0x3F81); // > half -> up
+        let qnan = f32_to_bf16_rne(f32::from_bits(0x7F80_0001));
+        assert_eq!(qnan & 0x7FC0, 0x7FC0);
     }
 }
