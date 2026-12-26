@@ -22,6 +22,7 @@ pub const FLAG_NATIVE_MXFP8: u32 = 1 << 2;
 pub const FLAG_HAS_DFLASH2: u32 = 1 << 3;
 pub const FLAG_RCO_EXPERTS: u32 = 1 << 4;
 pub const FLAG_MXCODE_EXPERTS: u32 = 1 << 5;
+pub const FLAG_HAS_DASH: u32 = 1 << 6;
 
 /// MXCode (arXiv:2611.00403) VQ-compressed OCP MXFP4 routed-expert configs packed into
 /// `NemoChonkBlockOffsets._pad` (`(w1_cfg as u32) | ((w2_cfg as u32) << 8)`) when
@@ -110,7 +111,7 @@ pub mod rco_qtype {
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
 pub const KERNEL_VERSION: u32 = 42;
-pub const NUM_KERNELS: usize = 132;
+pub const NUM_KERNELS: usize = 136;
 
 pub const HIDDEN_SIZE: usize = 3072;
 pub const VOCAB_SIZE: usize = 262_144;
@@ -244,6 +245,74 @@ pub const DF_RING_LAYER_OFFS: [u64; DF_NUM_LAYERS] = [
 ];
 pub const DF_RING_SLOT_BYTES: u64 =
     ((4 * DF_SWA_WINDOW + DF_GLOBAL_WINDOW) * DF_KV_ROW_BYTES) as u64; // 69,206,016 B
+
+// Embedded DASH + DMTP + DFly2 + SlimSpec hybrid drafter constants (`FLAG_HAS_DASH`).
+pub const DASH_MAX_LAYERS: usize = 5;
+pub const DASH_SLIM_RANK: usize = 384; // d / 8 = 3072 / 8 (SlimSpec arXiv:2605.10453)
+pub const DASH_DMTP_RANK: usize = 256; // DMTP T1 bottleneck (arXiv:2611.37561)
+pub const DASH_GDP_OUT_DIM: usize = GDP_V_HEADS * GDP_V_DIM; // 24 * 64 = 1,536
+pub const DASH_FLAG_DMTP: u32 = 1 << 0;
+pub const DASH_FLAG_GDP_READER: u32 = 1 << 1;
+pub const DASH_FLAG_DFLY2_DSA: u32 = 1 << 2;
+pub const DASH_FLAG_SLIMSPEC: u32 = 1 << 3;
+pub const DASH_FLAG_CARRYOVER: u32 = 1 << 4;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct NemoChonkDashLayerOffsets {
+    pub use_rope: u32,      // 1 for RoPE layers, 0 for NoPE final layer
+    pub gdp_layer_idx: u32, // Target GDP mixer index (0..31) or u32::MAX if unused
+    pub dsa_layer_idx: u32, // Target DSA mixer index (0..7) or u32::MAX if unused
+    pub _pad: u32,
+    pub in_norm: u64,        // FP32 [3072]
+    pub post_attn_norm: u64, // FP32 [3072]
+    pub q_norm: u64,         // FP32 [128]
+    pub k_norm: u64,         // FP32 [128]
+    pub w_qkv: u64,          // NVFP4 [5120, 3072] (data + UE4M3 scales)
+    pub w_o: u64,            // NVFP4 [3072, 3072]
+    pub dsa_k_up: u64,       // BF16 [1024, 256] (DFly2 target DSA K latent adapter)
+    pub dsa_v_up: u64,       // BF16 [1024, 256] (DFly2 target DSA V latent adapter)
+    pub gdp_in_norm: u64,    // FP32 [3072]
+    pub gdp_wq: u64,         // NVFP4 [3072, 3072]
+    pub gdp_o_norm: u64,     // FP32 [1536]
+    pub gdp_wo: u64,         // NVFP4 [3072, 1536]
+    pub w_gu: u64,           // NVFP4 [2*inter, 3072]
+    pub w_down: u64,         // NVFP4 [3072, inter]
+}
+
+impl Default for NemoChonkDashLayerOffsets {
+    fn default() -> Self {
+        unsafe { core::mem::zeroed() }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct NemoChonkDashHeader {
+    pub enabled: u32,
+    pub num_layers: u32,    // 1..=DASH_MAX_LAYERS (default 3 for compact3)
+    pub inter_size: u32,    // 4096 (compact3) or 12288 (warmstart-df2)
+    pub slim_rank: u32,     // 384 (d/8 SlimSpec)
+    pub dmtp_rank: u32,     // 256 (DMTP T1 bottleneck)
+    pub mask_token_id: u32, // 999
+    pub flags: u32,         // DASH_FLAG_* bitmask
+    pub _pad0: u32,
+    pub final_norm: u64,       // FP32 [3072]
+    pub dmtp_norm: u64,        // FP32 [3072]
+    pub dmtp_w_down: u64,      // NVFP4 [256, 3072]
+    pub dmtp_w_up: u64,        // NVFP4 [3072, 256]
+    pub carryover_marker: u64, // FP32 [3072]
+    pub slim_w_down: u64,      // NVFP4 [384, 3072]
+    pub slim_w_up: u64,        // NVFP4 [262144, 384] (54 MiB total!)
+    pub _pad1: u64,
+    pub layers: [NemoChonkDashLayerOffsets; DASH_MAX_LAYERS],
+}
+
+impl Default for NemoChonkDashHeader {
+    fn default() -> Self {
+        unsafe { core::mem::zeroed() }
+    }
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -477,6 +546,7 @@ pub struct NemoChonkHeader {
     pub mtp: NemoChonkMtpOffsets,
     pub blocks: [NemoChonkBlockOffsets; NUM_BLOCKS],
     pub dflash2: NemoChonkDfHeader,
+    pub dash: NemoChonkDashHeader,
 }
 
 impl NemoChonkHeader {
@@ -517,6 +587,38 @@ impl NemoChonkHeader {
     #[inline]
     pub const fn has_dflash2(&self) -> bool {
         (self.flags & FLAG_HAS_DFLASH2) != 0 && self.dflash2.enabled != 0 && self.dflash2.fc != 0
+    }
+
+    #[inline]
+    pub const fn has_dash(&self) -> bool {
+        (self.flags & FLAG_HAS_DASH) != 0
+            && self.dash.enabled != 0
+            && self.dash.num_layers > 0
+            && (self.dash.num_layers as usize) <= DASH_MAX_LAYERS
+            && self.dash.inter_size > 0
+            && (self.dash.inter_size % 16) == 0
+            && self.dash.final_norm != 0
+            && (self.dash.flags & DASH_FLAG_SLIMSPEC) != 0
+            && self.dash.slim_w_down != 0
+            && self.dash.slim_w_up != 0
+            && self.dash.slim_rank > 0
+            && self.dash.slim_rank <= (DASH_SLIM_RANK as u32)
+            && (self.dash.slim_rank % 16) == 0
+    }
+
+    #[inline]
+    pub const fn has_dash_dmtp(&self) -> bool {
+        self.has_dash()
+            && (self.dash.flags & DASH_FLAG_DMTP) != 0
+            && self.dash.dmtp_rank > 0
+            && (self.dash.dmtp_rank % 16) == 0
+            && self.dash.dmtp_w_down != 0
+            && self.dash.dmtp_w_up != 0
+    }
+
+    #[inline]
+    pub const fn has_dash_slimspec(&self) -> bool {
+        self.has_dash()
     }
 
     #[inline]
@@ -671,6 +773,10 @@ pub enum NcKernelId {
     MoeMxcodeDownTcM8 = 129,
     MoeMxcodeUpTc = 130,
     MoeMxcodeDownTc = 131,
+    DashDmtpInit = 132,
+    DashGdpRead = 133,
+    DashDfly2Attn = 134,
+    DashSlimLmHead = 135,
 }
 
 impl NcKernelId {
@@ -1088,6 +1194,8 @@ pub mod scratch {
     pub const SCALAR_DF_ACCEPT: u64 = SCALARS + 592;    // u32 (592..596: accepted count 1..=16)
     pub const SCALAR_DF_ROLLBACK: u64 = SCALARS + 596;  // u32 (596..600: snap_idx 0..15 or 0xFFFFFFFF)
     pub const SCALAR_DF_VERIFY_B: u64 = SCALARS + 600;  // u32 (600..604: active verify block size 2..=16)
+    pub const SCALAR_DF_SLOTS14: u64 = SCALARS + 604;   // u32 (604..608: constant 14 for DMTP T2..T15)
+    pub const SCALAR_DF_ONE: u64 = SCALARS + 608;       // u32 (608..612: constant 1 for DMTP single-row delta)
     pub const SCALAR_DF_ZEROS: u64 = SCALARS + 640;     // 128 B of all zeros (16 x u64) for greedy draft screen
     // HybridSpec / EVICT confidence-gated verification + ACE/RScale MoE control scalars (768..912)
     pub const SCALAR_MTP_CONF: u64 = SCALARS + 768;     // f32[16] (768..832: exact top-1 softmax prob from Screen2I8)
@@ -1235,6 +1343,12 @@ pub mod scratch {
     pub const DF_SEL_H: u64 = STREAMS + 0x0046_0000;          //  16 KiB [16, 256] FP32
     pub const DF_TOP32_VALS: u64 = STREAMS + 0x0047_0000;     //   4 KiB [16, 32] FP32
     pub const DF_TOP32_IDS: u64 = STREAMS + 0x0047_1000;      //   4 KiB [16, 32] u32
+    // DASH + DMTP + SlimSpec aliases (inside dead 36 MiB STREAMS, 0 B extra VRAM!)
+    pub const DF_DMTP_MID: u64 = STREAMS + 0x0048_0000;       //   4 KiB [1, 256] FP32
+    pub const DF_DMTP_DELTA: u64 = STREAMS + 0x0048_1000;     //  16 KiB [1, 3072] FP32
+    pub const DF_GDP_Q: u64 = STREAMS + 0x0049_0000;          // 192 KiB [16, 3072] FP32
+    pub const DF_GDP_O: u64 = STREAMS + 0x004C_0000;          //  96 KiB [16, 1536] FP32
+    pub const DF_SLIM_Z: u64 = STREAMS + 0x004E_0000;         //  32 KiB [16, 384] FP32
 }
 
 /// Pixtral 30-layer 1540px Ring-0 ViT (`vision_encoder` + `patch_merger` + `vision_language_adapter`)
@@ -2305,6 +2419,64 @@ pub struct PNcDfCheckAccept {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct PNcDashDmtpInit {
+    pub out_buf: u64,       // mode 0: DF_X [16, 3072]; mode 1: DF_DMTP_MID [256]; mode 2: DF_XN [16, 3072]; mode 3: DF_MLP_ACT [16, inter]
+    pub aux_in: u64,        // mode 0: embed_table BF16; mode 1: unused; mode 2: res_inout (DF_X); mode 3: DF_MLP_GU [16, 2*inter]
+    pub sub_or_delta: u64,  // mode 0: DF_DMTP_DELTA [3072] (0=skip); mode 2: sub_in (DF_SUB_OUT)
+    pub norm_or_ids: u64,   // mode 0: anchor_ptr; mode 2: norm_w (0=no norm)
+    pub t1_or_extra: u64,   // mode 0: t1_tok_ptr (SCALAR_OUT_TOK, 0=no T1)
+    pub draft_ids_out: u64, // mode 0: SCALAR_DF_DRAFT_IDS
+    pub param0: u32,        // mode 0: mask_token_id; mode 1: dmtp_rank; mode 2: dim (3072/1536); mode 3: inter_size
+    pub param1: u32,        // mode 0/2/3: block_size (16)
+    pub mode: u32,          // 0=DMTP dual-anchor init, 1=SiLU in-place, 2=residual add+RMSNorm, 3=var-inter SwiGLU
+    pub eps_bits: u32,      // f32::to_bits(DF_RMS_NORM_EPS)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcDashGdpRead {
+    pub o_out: u64,          // DF_GDP_O [16, 1536] FP32
+    pub q_in: u64,           // DF_GDP_Q [16, 3072] FP32
+    pub gdp_state_base: u64, // active_gdp_va(0) + layer_idx * GDP_LAYER_STATE_BYTES + GDP_STATE_S_OFF
+    pub active_slot_ptr: u64,
+    pub gdp_slot_stride: u64,
+    pub block_size: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcDashDfly2Attn {
+    pub attn_out: u64,       // DF_ATTN_OUT [16, 3072] FP32
+    pub q_rot: u64,          // DF_Q_ROT [16, 3072] FP32
+    pub k_blk: u64,          // DF_K_BLK [16, 1024] FP32
+    pub v_blk: u64,          // DF_V_BLK [16, 1024] FP32
+    pub dsa_kv_layer: u64,   // target dsa_slots_va + dsa_layer_idx * dsa_layer_stride (0=block-only)
+    pub topk_ids: u64,       // target IDX_TOPK_IDS [2048] u32
+    pub dsa_k_up: u64,       // BF16 [1024, 256]
+    pub dsa_v_up: u64,       // BF16 [1024, 256]
+    pub ctx_len_ptr: u64,    // SCALAR_DF_CTX_LEN
+    pub active_slot_ptr: u64,
+    pub dsa_slot_stride: u64,
+    pub block_size: u32,
+    pub topk_cap: u32,       // 2048
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcDashSlimLmHead {
+    pub vals_out: u64,      // SAMPLE_VALS [16, 752] f32
+    pub ids_out: u64,       // SAMPLE_IDS [16, 752] u32
+    pub z_in: u64,          // DF_SLIM_Z [num_slots, slim_rank] FP32
+    pub w_up_data: u64,     // NVFP4 [VOCAB_SIZE, slim_rank/2] u8
+    pub w_up_scales: u64,   // UE4M3 [VOCAB_SIZE, slim_rank/16] u8
+    pub num_slots_ptr: u64, // SCALAR_DF_SLOTS14 or SCALAR_DF_SLOTS15
+    pub slim_rank: u32,     // 384 (must be <= 512, divisible by 16)
+    pub vocab_size: u32,    // 262,144
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct PNcWideWriteReadNorm {
     pub streams: u64,
     pub write_logit: u64,
@@ -2574,6 +2746,37 @@ mod tests {
         assert_eq!(size_of::<NemoChonkMtpOffsets>(), 192);
         assert_eq!(size_of::<NemoChonkDfLayerOffsets>(), 112);
         assert_eq!(size_of::<NemoChonkDfHeader>(), 656);
+        assert_eq!(size_of::<NemoChonkDashLayerOffsets>(), 128);
+        assert_eq!(size_of::<NemoChonkDashHeader>(), 736);
+        assert!(size_of::<PNcDashDmtpInit>() <= 128);
+        assert!(size_of::<PNcDashGdpRead>() <= 128);
+        assert!(size_of::<PNcDashDfly2Attn>() <= 128);
+        assert!(size_of::<PNcDashSlimLmHead>() <= 128);
+        let mut h_dash: NemoChonkHeader = unsafe { core::mem::zeroed() };
+        h_dash.flags = FLAG_HAS_DASH;
+        h_dash.dash.enabled = 1;
+        h_dash.dash.num_layers = 3;
+        h_dash.dash.inter_size = 4096;
+        h_dash.dash.slim_rank = DASH_SLIM_RANK as u32;
+        h_dash.dash.dmtp_rank = DASH_DMTP_RANK as u32;
+        h_dash.dash.flags = DASH_FLAG_DMTP | DASH_FLAG_GDP_READER | DASH_FLAG_DFLY2_DSA | DASH_FLAG_SLIMSPEC;
+        h_dash.dash.final_norm = 256;
+        h_dash.dash.dmtp_w_down = 512;
+        h_dash.dash.dmtp_w_up = 768;
+        h_dash.dash.slim_w_down = 1024;
+        h_dash.dash.slim_w_up = 2048;
+        assert!(h_dash.has_dash());
+        assert!(h_dash.has_dash_dmtp());
+        assert!(h_dash.has_dash_slimspec());
+        // Invalid slim_rank (>384 or non-multiple of 16) or missing SlimSpec must be rejected
+        let mut h_bad = h_dash;
+        h_bad.dash.slim_rank = 512;
+        assert!(!h_bad.has_dash());
+        h_bad.dash.slim_rank = 380;
+        assert!(!h_bad.has_dash());
+        h_bad.dash.slim_rank = 384;
+        h_bad.dash.flags &= !DASH_FLAG_SLIMSPEC;
+        assert!(!h_bad.has_dash());
         assert!(size_of::<PNcWideWriteReadNorm>() <= 128);
         assert!(size_of::<PNcWideReadNormDual>() <= 128);
         assert!(size_of::<PNcMoeRouteAndGroup>() <= 128);
