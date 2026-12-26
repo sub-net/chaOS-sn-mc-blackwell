@@ -2752,6 +2752,8 @@ mod tests {
         assert!(size_of::<PNcDashGdpRead>() <= 128);
         assert!(size_of::<PNcDashDfly2Attn>() <= 128);
         assert!(size_of::<PNcDashSlimLmHead>() <= 128);
+        assert_eq!(size_of::<NemoChonkDashHeader>(), 736);
+        assert_eq!(core::mem::offset_of!(NemoChonkHeader, dash), 13_816);
         let mut h_dash: NemoChonkHeader = unsafe { core::mem::zeroed() };
         h_dash.flags = FLAG_HAS_DASH;
         h_dash.dash.enabled = 1;

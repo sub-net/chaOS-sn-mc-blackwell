@@ -17626,7 +17626,9 @@ extern "C" __global__ void __launch_bounds__(256, 4) k_nc_dash_dmtp_init(
             if (tid == 0u && draft_ids_out != nullptr) draft_ids_out[0] = tok;
         } else if (r == 1u && t1_or_extra != nullptr) {
             tok = nc_ld_u32_coh(t1_or_extra) & 0x7FFFFFFFu;
-            if (tid == 0u && draft_ids_out != nullptr) draft_ids_out[1] = tok;
+            if (tid == 0u && draft_ids_out != nullptr && (draft_ids_out + 1) != t1_or_extra) {
+                draft_ids_out[1] = tok;
+            }
         }
         const uint32_t safe_tok = (tok < (uint32_t)NC_VOCAB) ? tok : 0u;
         const uint2* src = reinterpret_cast<const uint2*>(
@@ -17731,7 +17733,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_nc_dash_gdp_read(
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
-    __shared__ float s_q[128];
+    __shared__ __align__(16) float s_q[128];
     __shared__ float s_ss[4];
 
     const float qv = q_in[(size_t)slot * 3072u + (size_t)head * 128u + tid];
@@ -17786,13 +17788,13 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_dash_dfly2_attn(
     const uint32_t lane = tid & 31u;
     const float inv_sqrt_hd = rsqrtf((float)NC_DF_HD);
 
-    __shared__ float s_q[128];
-    __shared__ float s_qlat[256];
-    __shared__ float s_blk_o[128];
+    __shared__ __align__(16) float s_q[128];
+    __shared__ __align__(16) float s_qlat[256];
+    __shared__ __align__(16) float s_blk_o[128];
+    __shared__ __align__(16) float s_w_vlat[8][256];
     __shared__ float s_blk_ml[2];
     __shared__ float s_w_m[8];
     __shared__ float s_w_l[8];
-    __shared__ float s_w_vlat[8][256];
 
     if (tid < 128u) {
         s_q[tid] = q_rot[(size_t)r * NC_DF_Q_DIM + (size_t)qh * NC_DF_HD + tid];
@@ -17962,7 +17964,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_nc_dash_slim_lm_head(
     const uint32_t r_eff = (slim_rank <= 384u) ? slim_rank : 384u;
     const uint32_t n_blk16 = r_eff >> 4; // 24 for r=384
 
-    __shared__ float s_z[15 * 384];
+    __shared__ __align__(16) float s_z[15 * 384];
     __shared__ float s_best_v[15][8];
     __shared__ uint32_t s_best_i[15][8];
 

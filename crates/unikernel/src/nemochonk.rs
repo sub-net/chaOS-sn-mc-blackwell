@@ -7101,7 +7101,7 @@ impl NemoChonkEngine {
         )?;
         self.lm_head_sample_mb = self.end_pdl_slice(s_head_mb)?;
 
-        if self.mtp_enabled || self.df_enabled {
+        if self.mtp_enabled || self.df_enabled || self.dash_enabled {
             let s_head_ver = self.begin_pdl_slice();
             self.push_k(
                 NcKernelId::QuantXToQ2,
@@ -7718,6 +7718,84 @@ impl NemoChonkEngine {
                     df_c / 1000,
                     df8 / 1000,
                     df16 / 1000
+                );
+            }
+            if self.dash_enabled && self.embed_va != 0 && self.embed_uploaded {
+                // Boot-profile DASH+DMTP+DFly2+SlimSpec draft, ver16, post, and fused B=8 / B=16 steps!
+                self.write_df_scalars(bar0, bar1, 1, 1, 16)?;
+                if self.dash_dmtp_enabled {
+                    self.rt.upload_vram_dma(
+                        bar0,
+                        bar1,
+                        self.scratch_va + scratch::SCALAR_DF_DRAFT_IDS + 4,
+                        &1u32.to_le_bytes(),
+                    )?;
+                }
+                let dash_dr = self.rt.submit_slices_and_wait(
+                    bar0,
+                    bar1,
+                    &[self.dash_draft_slice],
+                    2_000_000_000,
+                )?;
+                let v16 = self.rt.submit_slices_and_wait(
+                    bar0,
+                    bar1,
+                    &[self.verify_body, self.lm_head_sample_ver],
+                    2_000_000_000,
+                )?;
+                let dash_post = self.rt.submit_slices_and_wait(
+                    bar0,
+                    bar1,
+                    &[self.df_post_slice],
+                    2_000_000_000,
+                )?;
+                self.write_df_scalars(bar0, bar1, 1, 1, 8)?;
+                if self.dash_dmtp_enabled {
+                    self.rt.upload_vram_dma(
+                        bar0,
+                        bar1,
+                        self.scratch_va + scratch::SCALAR_DF_DRAFT_IDS + 4,
+                        &1u32.to_le_bytes(),
+                    )?;
+                }
+                let dash8 = self.rt.submit_slices_and_wait(
+                    bar0,
+                    bar1,
+                    &[
+                        self.dash_draft_slice,
+                        self.verify_body,
+                        self.lm_head_sample_ver,
+                        self.df_post_slice,
+                    ],
+                    4_000_000_000,
+                )?;
+                self.write_df_scalars(bar0, bar1, 1, 1, 16)?;
+                if self.dash_dmtp_enabled {
+                    self.rt.upload_vram_dma(
+                        bar0,
+                        bar1,
+                        self.scratch_va + scratch::SCALAR_DF_DRAFT_IDS + 4,
+                        &1u32.to_le_bytes(),
+                    )?;
+                }
+                let dash16 = self.rt.submit_slices_and_wait(
+                    bar0,
+                    bar1,
+                    &[
+                        self.dash_draft_slice,
+                        self.verify_body,
+                        self.lm_head_sample_ver,
+                        self.df_post_slice,
+                    ],
+                    4_000_000_000,
+                )?;
+                kprintln!(
+                    "[nc]   dash-profile: draft={}us | ver16={}us | post={}us | fused_b8={}us | fused_b16={}us",
+                    dash_dr / 1000,
+                    v16 / 1000,
+                    dash_post / 1000,
+                    dash8 / 1000,
+                    dash16 / 1000
                 );
             }
         }
@@ -8809,11 +8887,21 @@ impl NemoChonkEngine {
         df_ctl[0..4].copy_from_slice(&start_pos.to_le_bytes()); // SCALAR_DF_CTX_LEN
         df_ctl[4..8].copy_from_slice(&anchor_tok.to_le_bytes()); // SCALAR_DF_ANCHOR
         let vb_bytes = verify_b.to_le_bytes();
+        // Reset linear tree metadata so `verify_body` never inherits stale `tree8` masks!
+        let mut lin_tree = [0u8; 64];
+        for i in 0..8usize {
+            let par: i32 = if i == 0 { -1 } else { (i - 1) as i32 };
+            let anc: u32 = (1u32 << (i + 1)) - 1;
+            lin_tree[i * 4..i * 4 + 4].copy_from_slice(&par.to_le_bytes());
+            lin_tree[32 + i * 4..32 + i * 4 + 4].copy_from_slice(&anc.to_le_bytes());
+        }
         self.rt.upload_vram_dma_batch(
             bar0,
             bar1,
             &[
                 (self.scratch_va + scratch::SCALARS, &pkt),
+                (self.scratch_va + scratch::SCALAR_EXEC_DEPTH, &vb_bytes),
+                (self.scratch_va + scratch::SCALAR_TREE_PARENT, &lin_tree),
                 (self.scratch_va + scratch::SCALAR_DF_CTX_LEN, &df_ctl),
                 (self.scratch_va + scratch::SCALAR_DF_VERIFY_B, &vb_bytes),
                 (self.scratch_va + scratch::SCALAR_SAMP_CFG, &cfgs),
@@ -8939,7 +9027,7 @@ impl NemoChonkEngine {
         let mut sync_ns = 0u64;
         if run_dmtp {
             // Keep Windowed-MTP KV ring + active_mtp_h_va(0) synced across continuous DMTP rounds
-            self.write_mtp_scalars(bar0, bar1, 0, start_pos.saturating_sub(1), 2, accept)?;
+            self.write_mtp_scalars(bar0, bar1, 0, start_pos.saturating_sub(1), accept, 2)?;
             self.rt.upload_vram_dma(
                 bar0,
                 bar1,
