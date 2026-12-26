@@ -60,6 +60,18 @@ pub struct ChatJob {
     pub tx: mpsc::Sender<JobEvent>,
 }
 
+pub struct TeacherDumpJob {
+    pub tokens: Vec<u32>,
+    pub anchors: Vec<u32>,
+    pub flags: u32,
+    pub reply_tx: mpsc::Sender<Result<Vec<u8>, String>>,
+}
+
+pub enum SchedulerCmd {
+    Chat(ChatJob),
+    TeacherDump(TeacherDumpJob),
+}
+
 enum SlotPhase {
     Prefill {
         next_idx: usize,
@@ -912,6 +924,7 @@ struct Scheduler {
     host_draft_enabled: bool,
     free_slots: [bool; MAX_BATCH_SLOTS],
     waiting: VecDeque<ChatJob>,
+    pending_teacher: VecDeque<TeacherDumpJob>,
     active: Vec<ActiveJob>,
     rr_prefer_t1: bool,
     b0_decode_cooldown: u32,
@@ -1034,6 +1047,7 @@ impl Scheduler {
             host_draft_enabled,
             free_slots,
             waiting: VecDeque::new(),
+            pending_teacher: VecDeque::new(),
             active: Vec::with_capacity(max_slots),
             rr_prefer_t1: false,
             b0_decode_cooldown: 0,
@@ -1043,7 +1057,20 @@ impl Scheduler {
         }
     }
 
-    fn run(mut self, job_rx: mpsc::Receiver<ChatJob>) {
+    fn enqueue_cmd(&mut self, cmd: SchedulerCmd) {
+        match cmd {
+            SchedulerCmd::Chat(j) => {
+                if !j.cancelled.load(Ordering::Relaxed) {
+                    self.waiting.push_back(j);
+                }
+            }
+            SchedulerCmd::TeacherDump(tj) => {
+                self.pending_teacher.push_back(tj);
+            }
+        }
+    }
+
+    fn run(mut self, job_rx: mpsc::Receiver<SchedulerCmd>) {
         loop {
             // Drop any cancelled active jobs before scheduling the next GPU step.
             self.active.retain(|aj| {
@@ -1056,10 +1083,11 @@ impl Scheduler {
             });
             self.waiting.retain(|j| !j.cancelled.load(Ordering::Relaxed));
 
-            if self.active.is_empty() && self.waiting.is_empty() {
+            if self.active.is_empty() && self.waiting.is_empty() && self.pending_teacher.is_empty()
+            {
                 if self.client.host_cache_enabled() {
                     match job_rx.recv_timeout(Duration::from_secs(2)) {
-                        Ok(j) => self.waiting.push_back(j),
+                        Ok(cmd) => self.enqueue_cmd(cmd),
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             if self.client.maybe_park_one_idle_prefix() {
                                 self.sync_host_cache_metrics();
@@ -1070,18 +1098,33 @@ impl Scheduler {
                     }
                 } else {
                     match job_rx.recv() {
-                        Ok(j) => self.waiting.push_back(j),
+                        Ok(cmd) => self.enqueue_cmd(cmd),
                         Err(_) => break,
                     }
                 }
             }
-            while let Ok(j) = job_rx.try_recv() {
-                if !j.cancelled.load(Ordering::Relaxed) {
-                    self.waiting.push_back(j);
-                }
+            while let Ok(cmd) = job_rx.try_recv() {
+                self.enqueue_cmd(cmd);
             }
 
-            self.admit_waiting();
+            // Execute pending teacher dumps exclusively when no chat slots are active so
+            // transient slot 0 & `gdp_snap_va` never contend with live serving.
+            if self.active.is_empty()
+                && let Some(tj) = self.pending_teacher.pop_front()
+            {
+                let res = self.client.nc_teacher_dump(
+                    &self.model,
+                    &tj.tokens,
+                    &tj.anchors,
+                    tj.flags,
+                );
+                let _ = tj.reply_tx.send(res);
+                continue;
+            }
+
+            if self.pending_teacher.is_empty() {
+                self.admit_waiting();
+            }
             if self.active.is_empty() {
                 continue;
             }
@@ -2284,8 +2327,8 @@ pub fn spawn_gpu_scheduler(
     client: ShmClient,
     digit0: Option<u32>,
     metrics: Arc<ProxyMetrics>,
-) -> mpsc::Sender<ChatJob> {
-    let (job_tx, job_rx) = mpsc::channel::<ChatJob>();
+) -> mpsc::Sender<SchedulerCmd> {
+    let (job_tx, job_rx) = mpsc::channel::<SchedulerCmd>();
     metrics.scheduler_alive.store(true, Ordering::Release);
     let alive_metrics = Arc::clone(&metrics);
     let scheduler = Scheduler::new(model, tokenizer, client, digit0, metrics);

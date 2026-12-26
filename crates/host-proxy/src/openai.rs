@@ -1338,7 +1338,7 @@ pub(crate) fn handle_chat_completions(stream: &mut TcpStream, state: &ServerStat
 
     let _active_guard = ActiveRequestGuard::enter(&state.metrics.requests_active);
     state.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
-    if state.job_tx.send(job).is_err() {
+    if state.job_tx.send(crate::scheduler::SchedulerCmd::Chat(job)).is_err() {
         state.metrics.requests_errors_total.fetch_add(1, Ordering::Relaxed);
         write_error(stream, "503 Service Unavailable", "GPU scheduler unavailable");
         return;

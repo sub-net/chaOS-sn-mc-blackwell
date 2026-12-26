@@ -110,8 +110,8 @@ pub mod rco_qtype {
 }
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHNCKERN";
-pub const KERNEL_VERSION: u32 = 42;
-pub const NUM_KERNELS: usize = 136;
+pub const KERNEL_VERSION: u32 = 43;
+pub const NUM_KERNELS: usize = 138;
 
 pub const HIDDEN_SIZE: usize = 3072;
 pub const VOCAB_SIZE: usize = 262_144;
@@ -777,6 +777,8 @@ pub enum NcKernelId {
     DashGdpRead = 133,
     DashDfly2Attn = 134,
     DashSlimLmHead = 135,
+    LmHeadScreen2Top64 = 136,
+    GdpWyRecurTap = 137,
 }
 
 impl NcKernelId {
@@ -1235,6 +1237,8 @@ pub mod scratch {
     pub const SCALAR_DG_MB_PROBE_TOK: u64 = SCALARS + 2120; // u32[16] (2120..2184: MB child draft token per verify row)
     pub const SCALAR_DG_PROBES: u64 = SCALARS + 2192;     // 16 x 24 B = 384 B (`NcDriftGuardProbe[16]`, 2192..2576)
     pub const SCALAR_DG_DELTA12: u64 = SCALARS + 2576;    // f32[16] (2576..2640: top1-top2 margin per verify row)
+    /// Prefill chunk-16 bitmask for `k_nc_gdp_wy_recur_tap` (`0` during 100% of normal serving; 2656..2664 < 0x1000).
+    pub const SCALAR_TEACHER_GDP_MASK: u64 = SCALARS + 2656; // u64 (bit c = snapshot post-chunk-c GDP S)
     // Calibration-free ACE Global Spectral Proxy table (`28 MoE layers x 512 experts x f32 = 56 KiB`)
     pub const ACE_GSP_TABLE: u64 = SCALARS + 0x1000;      // 0x1000..0xF000 < 0x10000
     // DAMP (arXiv:2608.27513) per-layer head precision map (`32 GDP layers x 24 heads x u8 = 768 B`: 0..5=FP16, 6..23=FP8)
@@ -1349,6 +1353,9 @@ pub mod scratch {
     pub const DF_GDP_Q: u64 = STREAMS + 0x0049_0000;          // 192 KiB [16, 3072] FP32
     pub const DF_GDP_O: u64 = STREAMS + 0x004C_0000;          //  96 KiB [16, 1536] FP32
     pub const DF_SLIM_Z: u64 = STREAMS + 0x004E_0000;         //  32 KiB [16, 384] FP32
+    // Prefill-speed teacher top-64 exact INT8 logit staging (dead STREAMS during LM head, 0 B extra VRAM!)
+    pub const TEACHER_TOP64_IDS: u64 = STREAMS + 0x0050_0000;    //   4 KiB [15, 64] u32 (3,840 B)
+    pub const TEACHER_TOP64_LOGITS: u64 = STREAMS + 0x0050_1000; //   4 KiB [15, 64] u16 f16 (1,920 B)
 }
 
 /// Pixtral 30-layer 1540px Ring-0 ViT (`vision_encoder` + `patch_merger` + `vision_language_adapter`)
@@ -2477,6 +2484,35 @@ pub struct PNcDashSlimLmHead {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct PNcLmHeadScreen2Top64 {
+    pub out_ids_ptr: u64,    // TEACHER_TOP64_IDS [15, 64] u32
+    pub out_logits_f16: u64, // TEACHER_TOP64_LOGITS [15, 64] u16 (IEEE FP16)
+    pub cand_vals: u64,
+    pub cand_ids: u64,
+    pub x_final: u64,
+    pub lm_head_i8: u64,
+    pub lm_head_scales: u64,
+    pub batch_ptr: u64,
+    pub sample_cnt_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNcGdpWyRecurTap {
+    pub y: u64,
+    pub wy_buf: u64,
+    pub state_s: u64,
+    pub active_slot_ptr: u64,
+    pub slot_stride: u64,
+    pub batch_ptr: u64,
+    pub snap_out: u64,      // gdp_snap_va [<=16, 3, 24, 64, 128] BF16 (18 MiB <= 484 MiB!)
+    pub snap_mask_ptr: u64, // SCALAR_TEACHER_GDP_MASK (0 during 100% of normal serving!)
+    pub tap_layer_idx: u32, // 0, 1, or 2 for GDP layers [7, 18, 30]
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct PNcWideWriteReadNorm {
     pub streams: u64,
     pub write_logit: u64,
@@ -2752,6 +2788,10 @@ mod tests {
         assert!(size_of::<PNcDashGdpRead>() <= 128);
         assert!(size_of::<PNcDashDfly2Attn>() <= 128);
         assert!(size_of::<PNcDashSlimLmHead>() <= 128);
+        assert_eq!(size_of::<PNcLmHeadScreen2Top64>(), 72);
+        assert!(size_of::<PNcLmHeadScreen2Top64>() <= 128);
+        assert_eq!(size_of::<PNcGdpWyRecurTap>(), 72);
+        assert!(size_of::<PNcGdpWyRecurTap>() <= 128);
         assert_eq!(size_of::<NemoChonkDashHeader>(), 736);
         assert_eq!(core::mem::offset_of!(NemoChonkHeader, dash), 13_816);
         let mut h_dash: NemoChonkHeader = unsafe { core::mem::zeroed() };
@@ -2924,7 +2964,7 @@ mod tests {
         assert!(scratch::SCALAR_ACCEPT_PROB + 32 <= scratch::SCALAR_SAMP_CFG);
         assert_eq!(COPRUNE_ACCEPTMOE_DEFAULT, 0x0101_4832);
         // DriftGuard + AdaptiveSpec ABI & scratch layout invariants
-        assert_eq!(KERNEL_VERSION, 42);
+        assert_eq!(KERNEL_VERSION, 43);
         assert_eq!(size_of::<NcDriftGuardCfg>(), 64);
         assert_eq!(size_of::<NcDriftGuardProbe>(), 24);
         assert_eq!(size_of::<PNcLmHeadScreen2I8>(), 104);
@@ -2933,7 +2973,10 @@ mod tests {
         assert!(scratch::SCALAR_PEN_TOKS + 64 <= scratch::SCALAR_DG_CFG);
         assert_eq!(scratch::SCALAR_DG_STATE, scratch::SCALAR_DG_CFG + 64);
         assert_eq!(scratch::SCALAR_DG_SPAN_LOCK, scratch::SCALAR_DG_STATE + 128);
-        assert!(scratch::SCALAR_DG_DELTA12 + 64 <= scratch::ACE_GSP_TABLE);
+        assert!(scratch::SCALAR_DG_DELTA12 + 64 <= scratch::SCALAR_TEACHER_GDP_MASK);
+        assert!(scratch::SCALAR_TEACHER_GDP_MASK + 8 <= scratch::ACE_GSP_TABLE);
+        assert_eq!(scratch::SCALAR_TEACHER_GDP_MASK % 8, 0);
+        assert!(scratch::TEACHER_TOP64_LOGITS + 4096 <= scratch::X_BUF);
     }
 
     #[test]

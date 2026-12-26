@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use crate::MappedShm;
 use crate::model_store::MappedModel;
 use crate::openai::handle_chat_completions;
-use crate::scheduler::ChatJob;
+use crate::scheduler::{SchedulerCmd, TeacherDumpJob};
 pub use crate::scheduler::spawn_gpu_scheduler;
 use crate::tokenizer::Tokenizer;
 use crate::vision::VisionBackend;
@@ -90,7 +90,7 @@ pub struct ServerState {
     pub vision_backend: Option<VisionBackend>,
     pub vision_max_pixels: usize,
     pub tokenizer: Arc<Tokenizer>,
-    pub job_tx: mpsc::Sender<ChatJob>,
+    pub job_tx: mpsc::Sender<SchedulerCmd>,
     pub shm: Arc<MappedShm>,
     pub metrics: Arc<ProxyMetrics>,
 }
@@ -125,6 +125,157 @@ fn write_text_response(stream: &mut TcpStream, status: &str, content_type: &str,
     let _ = stream.write_all(hdr.as_bytes());
     let _ = stream.write_all(body.as_bytes());
     let _ = stream.flush();
+}
+
+fn write_binary_response(stream: &mut TcpStream, status: &str, body: &[u8]) {
+    let hdr = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(hdr.as_bytes());
+    let _ = stream.write_all(body);
+    let _ = stream.flush();
+}
+
+fn handle_dash_teacher_dump(stream: &mut TcpStream, state: &ServerState, body: &[u8]) {
+    use inference::ipc::{
+        EngineKind, TEACHER_FLAG_GDP_S, TEACHER_FLAGS_ALL, TEACHER_MAX_ANCHORS, TEACHER_MAX_SEQ,
+        TEACHER_MIN_SEQ, TEACHER_NUM_SLOTS,
+    };
+
+    if state.model.engine_kind() != EngineKind::NemoChonk {
+        write_error(
+            stream,
+            "400 Bad Request",
+            "dash_teacher_dump is only supported on NemoChonk engine",
+        );
+        return;
+    }
+    let Ok(val) = serde_json::from_slice::<Value>(body) else {
+        write_error(stream, "400 Bad Request", "invalid JSON body");
+        return;
+    };
+    let parse_u32_arr = |key: &str| -> Result<Vec<u32>, String> {
+        let arr = val
+            .get(key)
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| format!("missing or non-array field `{key}`"))?;
+        let mut out = Vec::with_capacity(arr.len());
+        for (i, item) in arr.iter().enumerate() {
+            let n = item
+                .as_u64()
+                .and_then(|x| u32::try_from(x).ok())
+                .ok_or_else(|| format!("`{key}[{i}]` must be a u32"))?;
+            out.push(n);
+        }
+        Ok(out)
+    };
+    let tokens = match parse_u32_arr("tokens") {
+        Ok(v) => v,
+        Err(msg) => {
+            write_error(stream, "400 Bad Request", &msg);
+            return;
+        }
+    };
+    let anchors = match parse_u32_arr("anchors") {
+        Ok(v) => v,
+        Err(msg) => {
+            write_error(stream, "400 Bad Request", &msg);
+            return;
+        }
+    };
+    let flags = match val.get("flags") {
+        None | Some(Value::Null) => TEACHER_FLAGS_ALL,
+        Some(v) => match v.as_u64().and_then(|x| u32::try_from(x).ok()) {
+            Some(f) => f & TEACHER_FLAGS_ALL,
+            None => {
+                write_error(stream, "400 Bad Request", "`flags` must be a u32");
+                return;
+            }
+        },
+    };
+
+    let l = tokens.len();
+    let m = anchors.len();
+    if !(TEACHER_MIN_SEQ..=TEACHER_MAX_SEQ).contains(&l) {
+        write_error(
+            stream,
+            "400 Bad Request",
+            &format!("tokens length {l} out of range [{TEACHER_MIN_SEQ}, {TEACHER_MAX_SEQ}]"),
+        );
+        return;
+    }
+    if m == 0 || m > TEACHER_MAX_ANCHORS {
+        write_error(
+            stream,
+            "400 Bad Request",
+            &format!("anchors length {m} out of range [1, {TEACHER_MAX_ANCHORS}]"),
+        );
+        return;
+    }
+    let vocab = state.model.vocab_size() as u32;
+    if let Some((i, &t)) = tokens.iter().enumerate().find(|&(_, &t)| t >= vocab) {
+        write_error(
+            stream,
+            "400 Bad Request",
+            &format!("tokens[{i}]={t} >= vocab_size={vocab}"),
+        );
+        return;
+    }
+    let need_gdp = (flags & TEACHER_FLAG_GDP_S) != 0;
+    let mut prev_a: Option<u32> = None;
+    for (i, &a) in anchors.iter().enumerate() {
+        if a == 0 || (a as usize) + TEACHER_NUM_SLOTS >= l {
+            write_error(
+                stream,
+                "400 Bad Request",
+                &format!(
+                    "anchors[{i}]={a} out of range [1, {}]",
+                    l.saturating_sub(TEACHER_NUM_SLOTS + 1)
+                ),
+            );
+            return;
+        }
+        if let Some(pa) = prev_a
+            && a <= pa
+        {
+            write_error(
+                stream,
+                "400 Bad Request",
+                &format!("anchors must be strictly increasing (anchors[{i}]={a} <= {pa})"),
+            );
+            return;
+        }
+        if need_gdp && (a < 16 || (a % 16) != 0) {
+            write_error(
+                stream,
+                "400 Bad Request",
+                &format!("anchors[{i}]={a} must be >= 16 and divisible by 16 when GDP_S flag (0x08) is set"),
+            );
+            return;
+        }
+        prev_a = Some(a);
+    }
+
+    let (reply_tx, reply_rx) = mpsc::channel();
+    if state
+        .job_tx
+        .send(SchedulerCmd::TeacherDump(TeacherDumpJob {
+            tokens,
+            anchors,
+            flags,
+            reply_tx,
+        }))
+        .is_err()
+    {
+        write_error(stream, "503 Service Unavailable", "GPU scheduler offline");
+        return;
+    }
+    match reply_rx.recv_timeout(Duration::from_secs(60)) {
+        Ok(Ok(blob)) => write_binary_response(stream, "200 OK", &blob),
+        Ok(Err(e)) => write_error(stream, "500 Internal Server Error", &e),
+        Err(_) => write_error(stream, "504 Gateway Timeout", "teacher dump timed out"),
+    }
 }
 
 fn format_prometheus_metrics(state: &ServerState) -> String {
@@ -424,6 +575,9 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
         }
         ("POST", "/v1/chat/completions") => {
             handle_chat_completions(&mut stream, state, &body);
+        }
+        ("POST", "/v1/internal/dash_teacher_dump") => {
+            handle_dash_teacher_dump(&mut stream, state, &body);
         }
         _ => {
             write_error(

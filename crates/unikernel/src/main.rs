@@ -2038,6 +2038,176 @@ fn ipc_poll_loop(
                                     }
                                 }
                             }
+                            inference::ipc::STEP_MODE_NC_TEACHER_RUN => {
+                                let seq_len = arg0;
+                                if p.len() < 16 {
+                                    send_error(shm, msg.seq, 65);
+                                } else {
+                                    let num_anchors =
+                                        u32::from_le_bytes(p[8..12].try_into().unwrap()) as usize;
+                                    let req_flags =
+                                        u32::from_le_bytes(p[12..16].try_into().unwrap());
+                                    let eb = eng.embed_bytes();
+                                    let emb_len = (seq_len as usize).checked_mul(eb);
+                                    let anc_len = num_anchors.checked_mul(4);
+                                    let in_len = emb_len.and_then(|e| anc_len.and_then(|a| e.checked_add(a)));
+                                    let max_inline = num_anchors.saturating_mul(
+                                        inference::ipc::TEACHER_TOP64_IDS_ANCHOR_BYTES
+                                            + inference::ipc::TEACHER_TOP64_LOGITS_ANCHOR_BYTES
+                                            + 4
+                                            + eb,
+                                    );
+                                    if num_anchors == 0
+                                        || num_anchors > inference::ipc::TEACHER_MAX_ANCHORS
+                                        || in_len.is_none()
+                                    {
+                                        send_error(shm, msg.seq, 65);
+                                    } else {
+                                        let emb_bytes_len = emb_len.unwrap();
+                                        let total_in_len = in_len.unwrap();
+                                        let mut anchors = [0u32; inference::ipc::TEACHER_MAX_ANCHORS];
+                                        let stage_res = if let Some(in_bulk) =
+                                            shm_bulk_slice(shm, total_in_len)
+                                        {
+                                            for mi in 0..num_anchors {
+                                                let o = emb_bytes_len + mi * 4;
+                                                anchors[mi] = u32::from_le_bytes(
+                                                    in_bulk[o..o + 4].try_into().unwrap(),
+                                                );
+                                            }
+                                            Some(eng.stage_nc_teacher_embeds(
+                                                bar0,
+                                                bar1.as_ref(),
+                                                &in_bulk[..emb_bytes_len],
+                                                seq_len,
+                                            ))
+                                        } else {
+                                            None
+                                        };
+                                        match stage_res {
+                                            Some(Ok(())) => {
+                                                if let Some(out_bulk) =
+                                                    shm_bulk_slice_mut(shm, max_inline)
+                                                {
+                                                    match eng.exec_nc_teacher_run(
+                                                        bar0,
+                                                        bar1.as_ref(),
+                                                        seq_len,
+                                                        &anchors[..num_anchors],
+                                                        req_flags,
+                                                        out_bulk,
+                                                    ) {
+                                                        Ok((
+                                                            actual_flags,
+                                                            inline_bytes,
+                                                            gpu_ns,
+                                                            dsa_bytes,
+                                                            gdp_bytes,
+                                                        )) => {
+                                                            let mut out = [0u8; 24];
+                                                            out[0..4].copy_from_slice(
+                                                                &actual_flags.to_le_bytes(),
+                                                            );
+                                                            out[4..8].copy_from_slice(
+                                                                &inline_bytes.to_le_bytes(),
+                                                            );
+                                                            out[8..16].copy_from_slice(
+                                                                &gpu_ns.to_le_bytes(),
+                                                            );
+                                                            out[16..20].copy_from_slice(
+                                                                &dsa_bytes.to_le_bytes(),
+                                                            );
+                                                            out[20..24].copy_from_slice(
+                                                                &gdp_bytes.to_le_bytes(),
+                                                            );
+                                                            push_reply(
+                                                                shm,
+                                                                Message::new(
+                                                                    MsgType::ModelAck,
+                                                                    msg.seq,
+                                                                    &out,
+                                                                ),
+                                                            );
+                                                        }
+                                                        Err(err) => {
+                                                            kprintln!(
+                                                                "[nc]   TeacherRun L={} M={} flags=0x{:x} failed: {:?}",
+                                                                seq_len,
+                                                                num_anchors,
+                                                                req_flags,
+                                                                err
+                                                            );
+                                                            send_error(shm, msg.seq, 66);
+                                                        }
+                                                    }
+                                                } else {
+                                                    send_error(shm, msg.seq, 67);
+                                                }
+                                            }
+                                            Some(Err(err)) => {
+                                                kprintln!(
+                                                    "[nc]   TeacherStage L={} failed: {:?}",
+                                                    seq_len,
+                                                    err
+                                                );
+                                                send_error(shm, msg.seq, 66);
+                                            }
+                                            None => send_error(shm, msg.seq, 67),
+                                        }
+                                    }
+                                }
+                            }
+                            inference::ipc::STEP_MODE_NC_TEACHER_READ => {
+                                let section = arg0;
+                                if p.len() < 20 {
+                                    send_error(shm, msg.seq, 68);
+                                } else {
+                                    let byte_off =
+                                        u64::from_le_bytes(p[8..16].try_into().unwrap());
+                                    let chunk_len =
+                                        u32::from_le_bytes(p[16..20].try_into().unwrap()) as usize;
+                                    let mut empty = [];
+                                    let dst_opt = if section
+                                        == inference::ipc::TEACHER_SECTION_CLEANUP
+                                    {
+                                        Some(&mut empty[..])
+                                    } else {
+                                        shm_bulk_slice_mut(shm, chunk_len)
+                                    };
+                                    if let Some(dst_buf) = dst_opt {
+                                        match eng.step_nc_teacher_read(
+                                            bar0,
+                                            bar1.as_ref(),
+                                            section,
+                                            byte_off,
+                                            dst_buf,
+                                        ) {
+                                            Ok(written) => {
+                                                push_reply(
+                                                    shm,
+                                                    Message::new(
+                                                        MsgType::ModelAck,
+                                                        msg.seq,
+                                                        &written.to_le_bytes(),
+                                                    ),
+                                                );
+                                            }
+                                            Err(err) => {
+                                                kprintln!(
+                                                    "[nc]   TeacherRead sec={} off={} len={} failed: {:?}",
+                                                    section,
+                                                    byte_off,
+                                                    chunk_len,
+                                                    err
+                                                );
+                                                send_error(shm, msg.seq, 69);
+                                            }
+                                        }
+                                    } else {
+                                        send_error(shm, msg.seq, 68);
+                                    }
+                                }
+                            }
                             inference::ipc::STEP_MODE_SET_FRSPEC => {
                                 let len = arg0 as usize;
                                 let byte_off = if p.len() >= 16 {

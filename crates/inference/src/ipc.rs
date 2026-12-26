@@ -45,6 +45,35 @@ pub const STEP_MODE_SET_COPRUNE: u32 = 37;
 pub const STEP_MODE_SET_FRSPEC: u32 = 38;
 pub const STEP_MODE_NC_VERIFY_PLD: u32 = 39;
 pub const STEP_MODE_SET_DRIFTGUARD: u32 = 40;
+pub const STEP_MODE_NC_TEACHER_RUN: u32 = 41;
+pub const STEP_MODE_NC_TEACHER_READ: u32 = 42;
+
+/// NemoChonk `CHNCFEAT` v1 teacher-dump binary schema constants (shared by unikernel & host-proxy).
+pub const TEACHER_MAGIC: [u8; 8] = *b"CHNCFEAT";
+pub const TEACHER_VERSION: u32 = 1;
+pub const TEACHER_HEADER_BYTES: usize = 64;
+pub const TEACHER_FLAG_TOP64: u32 = 1 << 0;
+pub const TEACHER_FLAG_MTP: u32 = 1 << 1;
+pub const TEACHER_FLAG_DSA_KV: u32 = 1 << 2;
+pub const TEACHER_FLAG_GDP_S: u32 = 1 << 3;
+pub const TEACHER_FLAGS_ALL: u32 =
+    TEACHER_FLAG_TOP64 | TEACHER_FLAG_MTP | TEACHER_FLAG_DSA_KV | TEACHER_FLAG_GDP_S;
+pub const TEACHER_MIN_SEQ: usize = 17;
+pub const TEACHER_MAX_SEQ: usize = 1024;
+pub const TEACHER_MAX_ANCHORS: usize = 16;
+pub const TEACHER_NUM_SLOTS: usize = 15;
+pub const TEACHER_TOP_K: usize = 64;
+pub const TEACHER_DSA_LAYERS: [u8; 3] = [1, 4, 7];
+pub const TEACHER_GDP_LAYERS: [u8; 3] = [7, 18, 30];
+pub const TEACHER_SECTION_DSA_KV: u32 = 0;
+pub const TEACHER_SECTION_GDP_S: u32 = 1;
+pub const TEACHER_SECTION_CLEANUP: u32 = 2;
+/// `3 layers * 24 heads * 64 dv * 128 dk * 2 bytes (BF16) = 1,179,648 B` (`1.125 MiB` per anchor).
+pub const TEACHER_GDP_ANCHOR_BYTES: usize = 3 * 24 * 64 * 128 * 2;
+/// `15 slots * 64 * 4 B (u32 ids) = 3,840 B` per anchor.
+pub const TEACHER_TOP64_IDS_ANCHOR_BYTES: usize = TEACHER_NUM_SLOTS * TEACHER_TOP_K * 4;
+/// `15 slots * 64 * 2 B (f16 logits) = 1,920 B` per anchor.
+pub const TEACHER_TOP64_LOGITS_ANCHOR_BYTES: usize = TEACHER_NUM_SLOTS * TEACHER_TOP_K * 2;
 
 /// Per-request sampling parameters carried over host<->guest IPC on session/slot reset & restore.
 #[derive(Debug, Clone, Copy, PartialEq)]

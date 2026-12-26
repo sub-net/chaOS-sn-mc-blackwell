@@ -590,6 +590,11 @@ impl MappedModel {
     }
 
     #[inline]
+    pub const fn vocab_size(&self) -> usize {
+        self.vocab_size
+    }
+
+    #[inline]
     pub const fn spec_draft_len(&self) -> usize {
         self.spec_draft_len
     }
@@ -2549,6 +2554,205 @@ impl ShmClient {
             cfg.flags
         };
         Ok(flags)
+    }
+
+    /// Execute one prefill-speed (`L <= 1024`) NemoChonk teacher feature + top-64 exact INT8 logit
+    /// dump on transient slot 0, returning a self-describing `CHNCFEAT` v1 binary payload.
+    /// Always cleans up slot 0 afterwards (never corrupts prefix cache or live serving).
+    pub fn nc_teacher_dump(
+        &mut self,
+        model: &MappedModel,
+        tokens: &[u32],
+        anchors: &[u32],
+        req_flags: u32,
+    ) -> Result<Vec<u8>, String> {
+        use inference::ipc::{
+            STEP_MODE_NC_TEACHER_READ, STEP_MODE_NC_TEACHER_RUN, TEACHER_DSA_LAYERS,
+            TEACHER_FLAG_GDP_S, TEACHER_FLAGS_ALL, TEACHER_GDP_LAYERS, TEACHER_HEADER_BYTES,
+            TEACHER_MAGIC, TEACHER_MAX_ANCHORS, TEACHER_MAX_SEQ, TEACHER_MIN_SEQ,
+            TEACHER_NUM_SLOTS, TEACHER_SECTION_CLEANUP, TEACHER_SECTION_DSA_KV,
+            TEACHER_SECTION_GDP_S, TEACHER_TOP_K, TEACHER_VERSION,
+        };
+        use inference::nemochonk::DSA_KV_ROW_BYTES;
+
+        if model.engine_kind() != EngineKind::NemoChonk {
+            return Err("dash_teacher_dump is only supported on NemoChonk engine".to_string());
+        }
+        let l = tokens.len();
+        let m = anchors.len();
+        if !(TEACHER_MIN_SEQ..=TEACHER_MAX_SEQ).contains(&l) {
+            return Err(format!(
+                "tokens length {l} out of range [{TEACHER_MIN_SEQ}, {TEACHER_MAX_SEQ}]"
+            ));
+        }
+        if m == 0 || m > TEACHER_MAX_ANCHORS {
+            return Err(format!(
+                "anchors length {m} out of range [1, {TEACHER_MAX_ANCHORS}]"
+            ));
+        }
+        let vocab = model.vocab_size() as u32;
+        for (i, &tok) in tokens.iter().enumerate() {
+            if tok >= vocab {
+                return Err(format!("tokens[{i}]={tok} >= vocab_size={vocab}"));
+            }
+        }
+        let flags = req_flags & TEACHER_FLAGS_ALL;
+        let need_gdp = (flags & TEACHER_FLAG_GDP_S) != 0;
+        let mut prev_a: Option<u32> = None;
+        for (i, &a) in anchors.iter().enumerate() {
+            if a == 0 || (a as usize) + TEACHER_NUM_SLOTS >= l {
+                return Err(format!(
+                    "anchors[{i}]={a} out of range [1, {}]",
+                    l.saturating_sub(TEACHER_NUM_SLOTS + 1)
+                ));
+            }
+            if let Some(pa) = prev_a
+                && a <= pa
+            {
+                return Err(format!(
+                    "anchors must be strictly increasing (anchors[{i}]={a} <= {pa})"
+                ));
+            }
+            if need_gdp && (a < 16 || (a % 16) != 0) {
+                return Err(format!(
+                    "anchors[{i}]={a} must be >= 16 and divisible by 16 when GDP_S flag (0x08) is set"
+                ));
+            }
+            prev_a = Some(a);
+        }
+
+        let eb = model.embed_bytes();
+        let emb_bytes = l * eb;
+        let in_bytes = emb_bytes + m * 4;
+        if BULK_OFFSET + in_bytes > self.len {
+            return Err(format!(
+                "teacher dump input ({in_bytes} B) exceeds SHM bulk window"
+            ));
+        }
+        {
+            let bulk = self.bulk_mut(in_bytes);
+            for (i, &tok) in tokens.iter().enumerate() {
+                model.fill_embed_only(tok, &mut bulk[i * eb..(i + 1) * eb]);
+            }
+            for (i, &a) in anchors.iter().enumerate() {
+                let o = emb_bytes + i * 4;
+                bulk[o..o + 4].copy_from_slice(&a.to_le_bytes());
+            }
+        }
+
+        let mut dp = PayloadWriter::new();
+        dp.u32(l as u32)
+            .u32(STEP_MODE_NC_TEACHER_RUN)
+            .u32(m as u32)
+            .u32(flags);
+        let run_res = self.rpc(MsgType::TokenStep, dp.as_slice(), Duration::from_secs(30));
+        let build_res: Result<Vec<u8>, String> = (|| {
+            let resp = run_res?;
+            if resp.payload.len() < 24 {
+                return Err(format!(
+                    "short TeacherRun reply ({} B, expected 24 B)",
+                    resp.payload.len()
+                ));
+            }
+            let actual_flags = u32::from_le_bytes(resp.payload[0..4].try_into().unwrap());
+            let inline_bytes = u32::from_le_bytes(resp.payload[4..8].try_into().unwrap()) as usize;
+            let gpu_ns = u64::from_le_bytes(resp.payload[8..16].try_into().unwrap());
+            let dsa_bytes = u32::from_le_bytes(resp.payload[16..20].try_into().unwrap()) as usize;
+            let gdp_bytes = u32::from_le_bytes(resp.payload[20..24].try_into().unwrap()) as usize;
+
+            let total_bytes = TEACHER_HEADER_BYTES
+                + m * 4
+                + inline_bytes
+                + dsa_bytes
+                + gdp_bytes;
+            let mut out = Vec::with_capacity(total_bytes);
+
+            // 64-byte CHNCFEAT v1 header
+            out.extend_from_slice(&TEACHER_MAGIC);
+            out.extend_from_slice(&TEACHER_VERSION.to_le_bytes());
+            out.extend_from_slice(&actual_flags.to_le_bytes());
+            out.extend_from_slice(&(l as u32).to_le_bytes());
+            out.extend_from_slice(&(m as u32).to_le_bytes());
+            out.extend_from_slice(&(model.hidden_size() as u32).to_le_bytes());
+            out.extend_from_slice(&(TEACHER_NUM_SLOTS as u32).to_le_bytes());
+            out.extend_from_slice(&(TEACHER_TOP_K as u32).to_le_bytes());
+            out.extend_from_slice(&[
+                TEACHER_DSA_LAYERS[0],
+                TEACHER_DSA_LAYERS[1],
+                TEACHER_DSA_LAYERS[2],
+                TEACHER_DSA_LAYERS.len() as u8,
+            ]);
+            out.extend_from_slice(&[
+                TEACHER_GDP_LAYERS[0],
+                TEACHER_GDP_LAYERS[1],
+                TEACHER_GDP_LAYERS[2],
+                TEACHER_GDP_LAYERS.len() as u8,
+            ]);
+            out.extend_from_slice(&(DSA_KV_ROW_BYTES as u32).to_le_bytes());
+            out.extend_from_slice(&gpu_ns.to_le_bytes());
+            out.extend_from_slice(&(total_bytes as u64).to_le_bytes());
+            debug_assert_eq!(out.len(), TEACHER_HEADER_BYTES);
+
+            // 1. Anchors [M] u32
+            for &a in anchors {
+                out.extend_from_slice(&a.to_le_bytes());
+            }
+
+            // 2. Inline sections (TOP64 + MTP) directly from SHM bulk reply
+            if inline_bytes > 0 {
+                if BULK_OFFSET + inline_bytes > self.len {
+                    return Err(format!("inline_bytes {inline_bytes} exceeds SHM bulk"));
+                }
+                out.extend_from_slice(self.bulk_slice(inline_bytes));
+            }
+
+            // 3. Stream DSA_KV & GDP_S sections in <= BULK_CHUNK_MAX chunks
+            for &(sec, sec_total) in &[
+                (TEACHER_SECTION_DSA_KV, dsa_bytes),
+                (TEACHER_SECTION_GDP_S, gdp_bytes),
+            ] {
+                let mut off = 0usize;
+                while off < sec_total {
+                    let chunk = (sec_total - off).min(BULK_CHUNK_MAX);
+                    let mut rp = PayloadWriter::new();
+                    rp.u32(sec)
+                        .u32(STEP_MODE_NC_TEACHER_READ)
+                        .u64(off as u64)
+                        .u32(chunk as u32);
+                    let rresp =
+                        self.rpc(MsgType::TokenStep, rp.as_slice(), Duration::from_secs(15))?;
+                    if rresp.payload.len() < 4 {
+                        return Err("short TeacherRead reply".to_string());
+                    }
+                    let got = u32::from_le_bytes(rresp.payload[0..4].try_into().unwrap()) as usize;
+                    if got != chunk {
+                        return Err(format!("TeacherRead sec={sec} got {got} != {chunk}"));
+                    }
+                    out.extend_from_slice(self.bulk_slice(chunk));
+                    off += chunk;
+                }
+            }
+
+            if out.len() != total_bytes {
+                return Err(format!(
+                    "CHNCFEAT size mismatch: built {} != header {}",
+                    out.len(),
+                    total_bytes
+                ));
+            }
+            Ok(out)
+        })();
+
+        // Always reset transient slot 0 so normal serving sees spotless state
+        let mut cp = PayloadWriter::new();
+        cp.u32(TEACHER_SECTION_CLEANUP)
+            .u32(STEP_MODE_NC_TEACHER_READ)
+            .u64(0)
+            .u32(0);
+        let _ = self.rpc(MsgType::TokenStep, cp.as_slice(), Duration::from_secs(5));
+        self.slot_pos[0] = 0;
+
+        build_res
     }
 
     /// Configure NemoChonk LuckySpec CoPrune or AcceptMoE (`0` = exact K=10), optionally

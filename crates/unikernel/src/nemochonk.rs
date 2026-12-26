@@ -30,7 +30,8 @@ use inference::nemochonk::{
     PNcDsaMqaGroupPf, PNcDsaMqaReduce, PNcDsaMqaSplitk, PNcDsaStoreFp8, PNcDsaTopk2048Batch,
     PNcEmbedLookup, PNcGdpCommitFactors, PNcGdpConvSiluPar, PNcGdpGatedNorm, PNcGdpHistCommit,
     PNcGdpRecur, PNcGdpRecurSnap, PNcGdpRollback, PNcGdpStatePack, PNcGdpWyPrep, PNcGdpWyRecur,
-    PNcInitWide, PNcLayerNorm, PNcLmHeadSample1I8, PNcLmHeadSample2, PNcLmHeadScreen2I8,
+    PNcGdpWyRecurTap, PNcInitWide, PNcLayerNorm, PNcLmHeadSample1I8, PNcLmHeadSample2,
+    PNcLmHeadScreen2I8, PNcLmHeadScreen2Top64,
     PNcMbDsaIndexScore, PNcMbDsaMqaSplitk, PNcMbDsaStoreFp8, PNcMbDsaTopk2048,
     PNcMbGdpCommitFactors, PNcMbGdpRecur, PNcMbGdpRecurSnap, PNcMbMtpCtrl, PNcMoeGroupTiles,
     PNcMoeMixNormBatch, PNcMoeMxcodeDown, PNcMoeMxcodeUp, PNcMoeMxfp4Decode, PNcMoeMxfp4DownMulti,
@@ -43,7 +44,13 @@ use inference::nemochonk::{
     PNcVisSwiglu, PNcWideReadNorm, PNcWideReadNormDual, PNcWideWrite, PNcWideWriteReadNorm,
     VOCAB_SIZE, mxcode_cfg, nc_vis, parse_kernel_bundle, scratch,
 };
-use inference::ipc::{MAX_BATCH_SLOTS, SamplingParams};
+use inference::ipc::{
+    MAX_BATCH_SLOTS, SamplingParams, TEACHER_DSA_LAYERS, TEACHER_FLAG_DSA_KV, TEACHER_FLAG_GDP_S,
+    TEACHER_FLAG_MTP, TEACHER_FLAG_TOP64, TEACHER_FLAGS_ALL, TEACHER_GDP_ANCHOR_BYTES,
+    TEACHER_GDP_LAYERS, TEACHER_MAX_ANCHORS, TEACHER_MAX_SEQ, TEACHER_MIN_SEQ, TEACHER_NUM_SLOTS,
+    TEACHER_SECTION_CLEANUP, TEACHER_SECTION_DSA_KV, TEACHER_SECTION_GDP_S,
+    TEACHER_TOP64_IDS_ANCHOR_BYTES, TEACHER_TOP64_LOGITS_ANCHOR_BYTES,
+};
 
 const DEFAULT_NC_MAX_SEQ: u32 = 262_144;
 const MAX_NC_MAX_SEQ: u32 = 1_048_576;
@@ -280,7 +287,11 @@ pub struct NemoChonkEngine {
     lm_head_sample_mb_ver8: GraphSlice,
     lm_head_sample_mb_ver16: GraphSlice,
     lm_head_sample_ver: GraphSlice,
+    lm_head_teacher_top64: GraphSlice,
     pen_update_slice: GraphSlice,
+    teacher_dump_seq_len: u32,
+    teacher_dump_anchors: u32,
+    teacher_dump_flags: u32,
     graph_ready: bool,
     pdl_active: bool,
     pdl_prev_slot: Option<usize>,
@@ -461,7 +472,11 @@ impl NemoChonkEngine {
             lm_head_sample_mb_ver8: GraphSlice::default(),
             lm_head_sample_mb_ver16: GraphSlice::default(),
             lm_head_sample_ver: GraphSlice::default(),
+            lm_head_teacher_top64: GraphSlice::default(),
             pen_update_slice: GraphSlice::default(),
+            teacher_dump_seq_len: 0,
+            teacher_dump_anchors: 0,
+            teacher_dump_flags: 0,
             graph_ready: false,
             pdl_active: false,
             pdl_prev_slot: None,
@@ -2208,20 +2223,48 @@ impl NemoChonkEngine {
                     },
                     true,
                 )?;
-                self.push_k(
-                    NcKernelId::GdpWyRecur,
-                    [4, 24, 1],
-                    [128, 1, 1],
-                    &PNcGdpWyRecur {
-                        y: s + scratch::MIX_Y,
-                        wy_buf: s + scratch::WY_SCRATCH,
-                        state_s: st_base + GDP_STATE_S_OFF,
-                        active_slot_ptr: s + scratch::SCALAR_ACTIVE_SLOT,
-                        slot_stride: GDP_TOTAL_STATE_BYTES,
-                        batch_ptr: s + scratch::SCALAR_BATCH,
-                    },
-                    true,
-                )?;
+                if let Some(tap_idx) = (self.gdp_snap_va != 0)
+                    .then(|| {
+                        TEACHER_GDP_LAYERS
+                            .iter()
+                            .position(|&l| l as u32 == b.mixer_idx)
+                    })
+                    .flatten()
+                {
+                    self.push_k(
+                        NcKernelId::GdpWyRecurTap,
+                        [4, 24, 1],
+                        [128, 1, 1],
+                        &PNcGdpWyRecurTap {
+                            y: s + scratch::MIX_Y,
+                            wy_buf: s + scratch::WY_SCRATCH,
+                            state_s: st_base + GDP_STATE_S_OFF,
+                            active_slot_ptr: s + scratch::SCALAR_ACTIVE_SLOT,
+                            slot_stride: GDP_TOTAL_STATE_BYTES,
+                            batch_ptr: s + scratch::SCALAR_BATCH,
+                            snap_out: self.gdp_snap_va,
+                            snap_mask_ptr: s + scratch::SCALAR_TEACHER_GDP_MASK,
+                            tap_layer_idx: tap_idx as u32,
+                            _pad: 0,
+                        },
+                        true,
+                    )?;
+                } else {
+                    self.push_k(
+                        NcKernelId::GdpWyRecur,
+                        [4, 24, 1],
+                        [128, 1, 1],
+                        &PNcGdpWyRecur {
+                            y: s + scratch::MIX_Y,
+                            wy_buf: s + scratch::WY_SCRATCH,
+                            state_s: st_base + GDP_STATE_S_OFF,
+                            active_slot_ptr: s + scratch::SCALAR_ACTIVE_SLOT,
+                            slot_stride: GDP_TOTAL_STATE_BYTES,
+                            batch_ptr: s + scratch::SCALAR_BATCH,
+                        },
+                        true,
+                    )?;
+                }
             } else {
                 // Fused split-dv Conv1D + SiLU + L2-norm + beta/g + float4 rank-3 Householder recurrence (-32 launches on dec1!)
                 self.push_k(
@@ -7405,6 +7448,64 @@ impl NemoChonkEngine {
                 true,
             )?;
             self.lm_head_sample_mtp = self.end_pdl_slice(s_head_mtp)?;
+
+            // Full-262K exact INT8 top-64 logit extraction slice for prefill-speed DASH teacher dumping
+            // (zero impact on serving LM heads; runs ONLY on /v1/internal/dash_teacher_dump).
+            let s_head_top64 = self.begin_pdl_slice();
+            self.push_k(
+                NcKernelId::QuantXToQ2,
+                [16, 1, 1],
+                [128, 1, 1],
+                &PNcQuantXToQ2 {
+                    q2_xi: s + scratch::SCREEN_Q2_XI,
+                    q2_xd: s + scratch::SCREEN_Q2_XD,
+                    q2_xs: s + scratch::SCREEN_Q2_XS,
+                    q2_bad: s + scratch::SCREEN_Q2_BAD,
+                    x_final: s + scratch::X_BUF,
+                    batch_ptr: s + scratch::SCALAR_BATCH,
+                    sample_cnt_ptr: s + scratch::SCALAR_SAMPLE_CNT,
+                },
+                true,
+            )?;
+            self.push_k(
+                NcKernelId::LmHeadScreen1Q2Multi,
+                [LM_HEAD_GRID, 1, 1],
+                [128, 1, 1],
+                &PNcLmHeadSample1I8 {
+                    vals_out: s + scratch::SCREEN_CAND_VALS,
+                    ids_out: s + scratch::SCREEN_CAND_IDS,
+                    x_final: s + scratch::SCREEN_Q2_XI,
+                    lm_head_i8: lm_head_q2,
+                    lm_head_scales: lm_head_q2_sc,
+                    batch_ptr: s + scratch::SCALAR_BATCH,
+                    sample_cnt_ptr: s + scratch::SCALAR_SAMPLE_CNT,
+                    inv_temp_arr: s + scratch::SCALAR_DF_ZEROS,
+                    seed_arr: s + scratch::SCALAR_DF_ZEROS,
+                    pos_arr: s + scratch::SCALAR_DF_ZEROS,
+                    samp_cfg_ptr: 0,
+                    q2_perm: lm_head_q2_perm,
+                    n_tiles_ptr: 0,
+                },
+                true,
+            )?;
+            self.push_k(
+                NcKernelId::LmHeadScreen2Top64,
+                [TEACHER_NUM_SLOTS as u32, 1, 1],
+                [512, 1, 1],
+                &PNcLmHeadScreen2Top64 {
+                    out_ids_ptr: s + scratch::TEACHER_TOP64_IDS,
+                    out_logits_f16: s + scratch::TEACHER_TOP64_LOGITS,
+                    cand_vals: s + scratch::SCREEN_CAND_VALS,
+                    cand_ids: s + scratch::SCREEN_CAND_IDS,
+                    x_final: s + scratch::X_BUF,
+                    lm_head_i8,
+                    lm_head_scales,
+                    batch_ptr: s + scratch::SCALAR_BATCH,
+                    sample_cnt_ptr: s + scratch::SCALAR_SAMPLE_CNT,
+                },
+                true,
+            )?;
+            self.lm_head_teacher_top64 = self.end_pdl_slice(s_head_top64)?;
         }
 
         // 5b. Per-slot GPU u8[VOCAB] penalty table maintenance slice (invoked only when penalty != 0)
@@ -7435,6 +7536,8 @@ impl NemoChonkEngine {
         let dg_cfg_off = NcDriftGuardCfg::OFF.to_gpu_bytes();
         let dg_init_state = Self::default_dg_state_bytes();
         let dg_zero_lock = 0u32.to_le_bytes();
+        let df_zeros = [0u8; 128];
+        let teacher_mask_zero = 0u64.to_le_bytes();
         self.rt.upload_vram_dma_batch(
             bar0,
             bar1,
@@ -7446,6 +7549,11 @@ impl NemoChonkEngine {
                 (self.scratch_va + scratch::SCALAR_DG_CFG, &dg_cfg_off),
                 (self.scratch_va + scratch::SCALAR_DG_STATE, &dg_init_state),
                 (self.scratch_va + scratch::SCALAR_DG_SPAN_LOCK, &dg_zero_lock),
+                (self.scratch_va + scratch::SCALAR_DF_ZEROS, &df_zeros),
+                (
+                    self.scratch_va + scratch::SCALAR_TEACHER_GDP_MASK,
+                    &teacher_mask_zero,
+                ),
             ],
         )?;
 
@@ -10111,6 +10219,365 @@ impl NemoChonkEngine {
         self.prefix_slots[idx].valid = false;
         self.prefix_slots[idx].saved_pos = 0;
         Ok(0)
+    }
+
+    #[inline]
+    fn f32_to_bf16_rne(v: f32) -> u16 {
+        let bits = v.to_bits();
+        if (bits & 0x7FFF_FFFF) > 0x7F80_0000 {
+            return ((bits >> 16) | 0x0040) as u16;
+        }
+        let lsb = (bits >> 16) & 1;
+        bits.wrapping_add(0x7FFF + lsb).wrapping_shr(16) as u16
+    }
+
+    /// Stage BF16 token embeddings `[seq_len, 3072]` into `EMBED_BF16` for prefill-speed teacher dumping.
+    pub fn stage_nc_teacher_embeds(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        embed_bytes: &[u8],
+        seq_len: u32,
+    ) -> Result<(), ExecError> {
+        let l = seq_len as usize;
+        let max_l = self.pf_max_batch.min(TEACHER_MAX_SEQ);
+        let eb = self.embed_bytes();
+        if !self.graph_ready
+            || l < TEACHER_MIN_SEQ
+            || l > max_l
+            || embed_bytes.len() < l.saturating_mul(eb)
+        {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        self.rt.upload_vram_dma(
+            bar0,
+            bar1,
+            self.scratch_va + scratch::EMBED_BF16,
+            &embed_bytes[..l * eb],
+        )
+    }
+
+    /// Execute one prefill-speed (`B = seq_len <= 1024`) teacher feature + top-64 exact INT8 logit
+    /// extraction pass on transient slot 0 (`CHNCFEAT` v1). Zero impact on normal serving or prefix cache.
+    pub fn exec_nc_teacher_run(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        seq_len: u32,
+        anchors: &[u32],
+        req_flags: u32,
+        out_inline: &mut [u8],
+    ) -> Result<(u32, u32, u64, u32, u32), ExecError> {
+        let l = seq_len as usize;
+        let m = anchors.len();
+        let max_l = self.pf_max_batch.min(TEACHER_MAX_SEQ);
+        if !self.graph_ready
+            || l < TEACHER_MIN_SEQ
+            || l > max_l
+            || m == 0
+            || m > TEACHER_MAX_ANCHORS
+            || self.lm_head_teacher_top64.pb_bytes == 0
+        {
+            return Err(ExecError::MissingStaticInfo);
+        }
+
+        let mut actual_flags = req_flags & TEACHER_FLAGS_ALL;
+        if !self.mtp_enabled {
+            actual_flags &= !TEACHER_FLAG_MTP;
+        }
+        if self.gdp_snap_va == 0 {
+            actual_flags &= !TEACHER_FLAG_GDP_S;
+        }
+
+        let need_gdp = (actual_flags & TEACHER_FLAG_GDP_S) != 0;
+        let mut prev_a: Option<u32> = None;
+        let mut gdp_mask: u64 = 0;
+        for &a in anchors {
+            if a == 0 || (a as usize) + TEACHER_NUM_SLOTS >= l {
+                return Err(ExecError::MissingStaticInfo);
+            }
+            if let Some(pa) = prev_a
+                && a <= pa
+            {
+                return Err(ExecError::MissingStaticInfo);
+            }
+            if need_gdp {
+                if a < 16 || (a % 16) != 0 {
+                    return Err(ExecError::MissingStaticInfo);
+                }
+                let chunk_idx = (a / 16) - 1;
+                if chunk_idx >= 63 {
+                    return Err(ExecError::MissingStaticInfo);
+                }
+                gdp_mask |= 1u64 << chunk_idx;
+            }
+            prev_a = Some(a);
+        }
+
+        let top64_ids_total = if (actual_flags & TEACHER_FLAG_TOP64) != 0 {
+            m * TEACHER_TOP64_IDS_ANCHOR_BYTES
+        } else {
+            0
+        };
+        let top64_log_total = if (actual_flags & TEACHER_FLAG_TOP64) != 0 {
+            m * TEACHER_TOP64_LOGITS_ANCHOR_BYTES
+        } else {
+            0
+        };
+        let t1_total = if (actual_flags & TEACHER_FLAG_MTP) != 0 {
+            m * 4
+        } else {
+            0
+        };
+        let hmtp_total = if (actual_flags & TEACHER_FLAG_MTP) != 0 {
+            m * HIDDEN_SIZE * 2
+        } else {
+            0
+        };
+        let inline_bytes = top64_ids_total + top64_log_total + t1_total + hmtp_total;
+        if out_inline.len() < inline_bytes {
+            return Err(ExecError::MissingStaticInfo);
+        }
+
+        self.teacher_dump_seq_len = 0;
+        self.teacher_dump_anchors = 0;
+        self.teacher_dump_flags = 0;
+
+        // Clean transient slot 0 reset (never touches prefix cache slots!)
+        self.reset_active_slot(bar0, bar1, 0, SamplingParams::default(), 1, 0)?;
+
+        // 1. Single full-sequence target prefill pass (`B = seq_len`) with optional chunk-16 GDP tap
+        self.rt.upload_vram_dma(
+            bar0,
+            bar1,
+            self.scratch_va + scratch::SCALAR_TEACHER_GDP_MASK,
+            &gdp_mask.to_le_bytes(),
+        )?;
+        self.write_solo_scalars(bar0, bar1, 0, 0, seq_len)?;
+        let pf_res = self
+            .rt
+            .submit_slices_and_wait(bar0, bar1, &[self.prefill_body], 4_000_000_000);
+        // Unconditionally clear SCALAR_TEACHER_GDP_MASK so normal serving ALWAYS sees 0!
+        let _ = self.rt.upload_vram_dma(
+            bar0,
+            bar1,
+            self.scratch_va + scratch::SCALAR_TEACHER_GDP_MASK,
+            &0u64.to_le_bytes(),
+        );
+        let mut total_gpu_ns = pf_res?;
+        self.active_slots[0].pos = seq_len;
+
+        // 2. Exact full-262K INT8 top-64 logits for all 15 draft positions `A ..= A+14` (predicting A+1 ..= A+15)
+        let ids_base = 0usize;
+        let log_base = ids_base + top64_ids_total;
+        if (actual_flags & TEACHER_FLAG_TOP64) != 0 {
+            let s = self.scratch_va;
+            let scnt_bytes = (TEACHER_NUM_SLOTS as u32).to_le_bytes();
+            for (mi, &a) in anchors.iter().enumerate() {
+                let batch_end = a + (TEACHER_NUM_SLOTS as u32);
+                self.rt.upload_vram_dma_batch(
+                    bar0,
+                    bar1,
+                    &[
+                        (s + scratch::SCALAR_BATCH, &batch_end.to_le_bytes()),
+                        (s + scratch::SCALAR_SAMPLE_CNT, &scnt_bytes),
+                    ],
+                )?;
+                total_gpu_ns = total_gpu_ns.saturating_add(self.rt.submit_slices_and_wait(
+                    bar0,
+                    bar1,
+                    &[self.lm_head_teacher_top64],
+                    2_000_000_000,
+                )?);
+                let id_off = ids_base + mi * TEACHER_TOP64_IDS_ANCHOR_BYTES;
+                let lg_off = log_base + mi * TEACHER_TOP64_LOGITS_ANCHOR_BYTES;
+                self.rt.download_vram_dma(
+                    bar0,
+                    bar1,
+                    s + scratch::TEACHER_TOP64_IDS,
+                    &mut out_inline[id_off..id_off + TEACHER_TOP64_IDS_ANCHOR_BYTES],
+                )?;
+                self.rt.download_vram_dma(
+                    bar0,
+                    bar1,
+                    s + scratch::TEACHER_TOP64_LOGITS,
+                    &mut out_inline[lg_off..lg_off + TEACHER_TOP64_LOGITS_ANCHOR_BYTES],
+                )?;
+                // Guard against non-finite Q2 screen sentinel (bit 31 on rank-0 id of any slot)
+                for slot in 0..TEACHER_NUM_SLOTS {
+                    let o = id_off + slot * 64 * 4;
+                    let top0 = u32::from_le_bytes(out_inline[o..o + 4].try_into().unwrap());
+                    if (top0 & 0x8000_0000) != 0 {
+                        return Err(ExecError::MissingStaticInfo);
+                    }
+                }
+            }
+        }
+
+        // 3. Frozen native 1-step Windowed-MTP at each anchor `A` (`mtp_pos = A - 1`) -> `t1_id` + `h_mtp` (`MTP_H_CUR`)
+        let t1_base = log_base + top64_log_total;
+        let hmtp_base = t1_base + t1_total;
+        if (actual_flags & TEACHER_FLAG_MTP) != 0 {
+            let s = self.scratch_va;
+            // Populate causal Windowed-MTP KV ring [0 .. L-2] ONCE (~1 ms, L <= 1024 < 2048 -> 0 wrap!)
+            self.write_mtp_scalars(bar0, bar1, 0, 0, seq_len - 1, 3)?;
+            total_gpu_ns = total_gpu_ns.saturating_add(self.rt.submit_slices_and_wait(
+                bar0,
+                bar1,
+                &[self.mtp_sync_body],
+                4_000_000_000,
+            )?);
+            let mut h_f32_raw = [0u8; HIDDEN_SIZE * 4];
+            let eb_u64 = (HIDDEN_SIZE * 2) as u64;
+            for (mi, &a) in anchors.iter().enumerate() {
+                let h_src = s + scratch::H_RAW_BUF + ((a - 1) as u64) * MTP_H_BYTES;
+                let e_src = s + scratch::EMBED_BF16 + (a as u64) * eb_u64;
+                self.rt.copy_vram_dma_batch(
+                    bar0,
+                    bar1,
+                    &[
+                        (s + scratch::MTP_H_LAST, h_src, MTP_H_BYTES),
+                        (s + scratch::MTP_EMBED_IN, e_src, eb_u64),
+                    ],
+                )?;
+                self.write_mtp_scalars(bar0, bar1, 0, a - 1, 1, 1)?;
+                total_gpu_ns = total_gpu_ns.saturating_add(self.rt.submit_slices_and_wait(
+                    bar0,
+                    bar1,
+                    &[self.mtp_draft_body, self.lm_head_sample_mtp],
+                    2_000_000_000,
+                )?);
+                let mut t1_raw = [0u8; 4];
+                self.rt.download_vram_dma(
+                    bar0,
+                    bar1,
+                    s + scratch::SCALAR_OUT_TOK,
+                    &mut t1_raw,
+                )?;
+                let t1 = u32::from_le_bytes(t1_raw) & 0x7FFF_FFFF;
+                out_inline[t1_base + mi * 4..t1_base + mi * 4 + 4]
+                    .copy_from_slice(&t1.to_le_bytes());
+                self.rt.download_vram_dma(
+                    bar0,
+                    bar1,
+                    s + scratch::MTP_H_CUR,
+                    &mut h_f32_raw,
+                )?;
+                let dst = &mut out_inline[hmtp_base + mi * HIDDEN_SIZE * 2
+                    ..hmtp_base + (mi + 1) * HIDDEN_SIZE * 2];
+                for i in 0..HIDDEN_SIZE {
+                    let f = f32::from_le_bytes(h_f32_raw[i * 4..i * 4 + 4].try_into().unwrap());
+                    let b = Self::f32_to_bf16_rne(f);
+                    dst[i * 2..i * 2 + 2].copy_from_slice(&b.to_le_bytes());
+                }
+            }
+        }
+
+        self.teacher_dump_seq_len = seq_len;
+        self.teacher_dump_anchors = m as u32;
+        self.teacher_dump_flags = actual_flags;
+
+        let dsa_total_bytes = if (actual_flags & TEACHER_FLAG_DSA_KV) != 0 {
+            (TEACHER_DSA_LAYERS.len() * l * DSA_KV_ROW_BYTES) as u32
+        } else {
+            0
+        };
+        let gdp_total_bytes = if (actual_flags & TEACHER_FLAG_GDP_S) != 0 {
+            (m * TEACHER_GDP_ANCHOR_BYTES) as u32
+        } else {
+            0
+        };
+        Ok((
+            actual_flags,
+            inline_bytes as u32,
+            total_gpu_ns,
+            dsa_total_bytes,
+            gdp_total_bytes,
+        ))
+    }
+
+    /// Stream VRAM teacher sections (`DSA_KV` / `GDP_S`) back to SHM in bounded chunks,
+    /// or clean up transient slot 0 (`TEACHER_SECTION_CLEANUP`).
+    pub fn step_nc_teacher_read(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        section: u32,
+        byte_offset: u64,
+        dst_buf: &mut [u8],
+    ) -> Result<u32, ExecError> {
+        if !self.graph_ready {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        match section {
+            TEACHER_SECTION_CLEANUP => {
+                self.teacher_dump_seq_len = 0;
+                self.teacher_dump_anchors = 0;
+                self.teacher_dump_flags = 0;
+                self.reset_active_slot(bar0, bar1, 0, SamplingParams::default(), 1, 0)?;
+                Ok(0)
+            }
+            TEACHER_SECTION_DSA_KV => {
+                if (self.teacher_dump_flags & TEACHER_FLAG_DSA_KV) == 0
+                    || self.teacher_dump_seq_len == 0
+                    || dst_buf.is_empty()
+                {
+                    return Err(ExecError::MissingStaticInfo);
+                }
+                let layer_bytes =
+                    (self.teacher_dump_seq_len as u64) * (DSA_KV_ROW_BYTES as u64);
+                let total = layer_bytes * (TEACHER_DSA_LAYERS.len() as u64);
+                let chunk_len = dst_buf.len() as u64;
+                if byte_offset
+                    .checked_add(chunk_len)
+                    .is_none_or(|e| e > total)
+                {
+                    return Err(ExecError::MissingStaticInfo);
+                }
+                let byte_end = byte_offset + chunk_len;
+                for (li, &dsa_layer) in TEACHER_DSA_LAYERS.iter().enumerate() {
+                    let cur_s = (li as u64) * layer_bytes;
+                    let cur_e = cur_s + layer_bytes;
+                    let ov_s = cur_s.max(byte_offset);
+                    let ov_e = cur_e.min(byte_end);
+                    if ov_s < ov_e {
+                        let lo = (ov_s - byte_offset) as usize;
+                        let hi = (ov_e - byte_offset) as usize;
+                        let va = self.dsa_slots_va
+                            + (dsa_layer as u64) * self.dsa_layer_stride
+                            + (ov_s - cur_s);
+                        self.rt.download_vram_dma(bar0, bar1, va, &mut dst_buf[lo..hi])?;
+                    }
+                }
+                Ok(dst_buf.len() as u32)
+            }
+            TEACHER_SECTION_GDP_S => {
+                if (self.teacher_dump_flags & TEACHER_FLAG_GDP_S) == 0
+                    || self.teacher_dump_anchors == 0
+                    || self.gdp_snap_va == 0
+                    || dst_buf.is_empty()
+                {
+                    return Err(ExecError::MissingStaticInfo);
+                }
+                let total =
+                    (self.teacher_dump_anchors as u64) * (TEACHER_GDP_ANCHOR_BYTES as u64);
+                let chunk_len = dst_buf.len() as u64;
+                if byte_offset
+                    .checked_add(chunk_len)
+                    .is_none_or(|e| e > total)
+                {
+                    return Err(ExecError::MissingStaticInfo);
+                }
+                self.rt.download_vram_dma(
+                    bar0,
+                    bar1,
+                    self.gdp_snap_va + byte_offset,
+                    dst_buf,
+                )?;
+                Ok(dst_buf.len() as u32)
+            }
+            _ => Err(ExecError::MissingStaticInfo),
+        }
     }
 
     pub fn shutdown(self, bar0: &MmioRegion, session: &mut chaos::gb202::gsp::GspSession) {

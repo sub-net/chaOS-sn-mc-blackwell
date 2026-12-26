@@ -735,6 +735,52 @@ impl ActiveEngine {
         }
     }
 
+    pub fn stage_nc_teacher_embeds(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        embed_bytes: &[u8],
+        seq_len: u32,
+    ) -> Result<(), ExecError> {
+        match self {
+            Self::NemoChonk(e) => e.stage_nc_teacher_embeds(bar0, bar1, embed_bytes, seq_len),
+            Self::Qwen4(_) | Self::Glimmer(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
+    pub fn exec_nc_teacher_run(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        seq_len: u32,
+        anchors: &[u32],
+        req_flags: u32,
+        out_inline: &mut [u8],
+    ) -> Result<(u32, u32, u64, u32, u32), ExecError> {
+        match self {
+            Self::NemoChonk(e) => {
+                e.exec_nc_teacher_run(bar0, bar1, seq_len, anchors, req_flags, out_inline)
+            }
+            Self::Qwen4(_) | Self::Glimmer(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
+    pub fn step_nc_teacher_read(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        section: u32,
+        byte_offset: u64,
+        dst_buf: &mut [u8],
+    ) -> Result<u32, ExecError> {
+        match self {
+            Self::NemoChonk(e) => {
+                e.step_nc_teacher_read(bar0, bar1, section, byte_offset, dst_buf)
+            }
+            Self::Qwen4(_) | Self::Glimmer(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
     pub fn set_coprune_cfg(
         &mut self,
         bar0: &MmioRegion,
