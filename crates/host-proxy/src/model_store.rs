@@ -1748,9 +1748,13 @@ impl ShmClient {
         {
             (anc_idx, true)
         } else {
-                // Pick first empty slot, or evict via three-tier quick demotion + depth-weighted score
-                // (arxiv:2609.28870 + arxiv:2612.00909).
-                let idx = pick_prefix_eviction_slot(&self.prefix_slots, Instant::now());
+                // Pick first empty slot, or evict via three-tier quick demotion + Premix
+                // shadowed-ancestor / mirror-aware scoring (arXiv:2609.28870 + 2612.00909 + 2612.17776).
+                let idx = pick_prefix_eviction_slot_with_ddr5(
+                    &self.prefix_slots,
+                    &self.host_prefix_cache,
+                    Instant::now(),
+                );
                 // Never self-evict a reusable ancestor checkpoint (e.g. a shared system-prompt split
                 // boundary just saved in this same request) just to extend it by a tiny trailing user
                 // turn (< 256 tokens) that follow-up turns cannot reuse.
@@ -3152,11 +3156,12 @@ impl ShmClient {
             data,
             hidraft_pages,
         };
-        if !insert_host_cache_entry(
+        if !insert_host_cache_entry_with_vram(
             &mut self.host_prefix_cache,
             &mut self.host_prefix_bytes,
             self.host_prefix_max_bytes,
             &mut self.park_buf_pool,
+            &self.prefix_slots,
             entry,
         ) {
             return false;
@@ -3286,7 +3291,11 @@ impl ShmClient {
         let entry = self.host_prefix_cache.swap_remove(host_idx);
         self.host_prefix_bytes = self.host_prefix_bytes.saturating_sub(entry.data.len());
 
-        let target_idx = pick_prefix_eviction_slot(&self.prefix_slots, Instant::now());
+        let target_idx = pick_prefix_eviction_slot_with_ddr5(
+            &self.prefix_slots,
+            &self.host_prefix_cache,
+            Instant::now(),
+        );
         if self.prefix_slots[target_idx].is_some() {
             let _ = self.park_vram_prefix_slot(target_idx, false);
         }
@@ -3302,11 +3311,12 @@ impl ShmClient {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("[park] DDR5->VRAM import begin failed slot={target_idx}: {e}");
-                let _ = insert_host_cache_entry(
+                let _ = insert_host_cache_entry_with_vram(
                     &mut self.host_prefix_cache,
                     &mut self.host_prefix_bytes,
                     self.host_prefix_max_bytes,
                     &mut self.park_buf_pool,
+                    &self.prefix_slots,
                     entry,
                 );
                 return None;
@@ -3315,11 +3325,12 @@ impl ShmClient {
         let brp = ReplySlice(bresp.payload_slice());
         if brp.len() < 12 {
             let _ = self.evict_vram_slot_rpc(target_idx);
-            let _ = insert_host_cache_entry(
+            let _ = insert_host_cache_entry_with_vram(
                 &mut self.host_prefix_cache,
                 &mut self.host_prefix_bytes,
                 self.host_prefix_max_bytes,
                 &mut self.park_buf_pool,
+                &self.prefix_slots,
                 entry,
             );
             return None;
@@ -3333,11 +3344,12 @@ impl ShmClient {
         }
         if expected_total != entry.data.len() {
             let _ = self.evict_vram_slot_rpc(target_idx);
-            let _ = insert_host_cache_entry(
+            let _ = insert_host_cache_entry_with_vram(
                 &mut self.host_prefix_cache,
                 &mut self.host_prefix_bytes,
                 self.host_prefix_max_bytes,
                 &mut self.park_buf_pool,
+                &self.prefix_slots,
                 entry,
             );
             return None;
@@ -3447,11 +3459,12 @@ impl ShmClient {
         }
         if !import_ok {
             let _ = self.evict_vram_slot_rpc(target_idx);
-            let _ = insert_host_cache_entry(
+            let _ = insert_host_cache_entry_with_vram(
                 &mut self.host_prefix_cache,
                 &mut self.host_prefix_bytes,
                 self.host_prefix_max_bytes,
                 &mut self.park_buf_pool,
+                &self.prefix_slots,
                 entry,
             );
             return None;
@@ -3478,11 +3491,12 @@ impl ShmClient {
         let mut mirror = entry;
         mirror.last_used = self.prefix_clock;
         mirror.hits = mirror.hits.saturating_add(1);
-        let _ = insert_host_cache_entry(
+        let _ = insert_host_cache_entry_with_vram(
             &mut self.host_prefix_cache,
             &mut self.host_prefix_bytes,
             self.host_prefix_max_bytes,
             &mut self.park_buf_pool,
+            &self.prefix_slots,
             mirror,
         );
         self.host_reloads_total = self.host_reloads_total.saturating_add(1);
@@ -4073,7 +4087,21 @@ fn is_pinned_system_prefix(is_system_prefix: bool, hits: u64, idle_secs: f64) ->
 /// 3. Within a tier, eviction minimizes compute-aware reuse value:
 ///    `score = (1 + hits) * tokens * (1 + tokens / 16384.0) / idle_secs`,
 ///    weighting deeper prefixes super-linearly to reflect attention prefill cost.
+#[cfg(test)]
 fn pick_prefix_eviction_slot(slots: &[Option<PrefixEntry>], now: Instant) -> usize {
+    pick_prefix_eviction_slot_with_ddr5(slots, &[], now)
+}
+
+/// Premix-aware VRAM prefix eviction (arXiv:2609.28870 + arXiv:2612.00909 + arXiv:2612.17776):
+/// - Discounts non-system VRAM ancestors that are shadowed by a live strict descendant in VRAM
+///   (value dependency: requests resume from the descendant, not the ancestor).
+/// - Prefers evicting slots already mirrored in DDR5 (zero-copy eviction avoids synchronous
+///   VRAM->DDR5 export stalls on the TTFT critical path).
+fn pick_prefix_eviction_slot_with_ddr5(
+    slots: &[Option<PrefixEntry>],
+    ddr5_cache: &[ParkedPrefixEntry],
+    now: Instant,
+) -> usize {
     let mut target_idx = 0usize;
     let mut best_tier = u8::MAX;
     let mut best_score = f64::INFINITY;
@@ -4091,8 +4119,26 @@ fn pick_prefix_eviction_slot(slots: &[Option<PrefixEntry>], now: Instant) -> usi
             0u8
         };
         let tok = ent.tokens.len() as f64;
-        let depth_cost = tok * (1.0 + tok / 16384.0);
-        let score = ((1u64.saturating_add(ent.hits)) as f64) * depth_cost / idle_secs;
+        let mut depth_cost = tok * (1.0 + tok / 16384.0);
+        if !ent.is_system_prefix {
+            let shadowed_in_vram = slots.iter().enumerate().any(|(other_idx, other_slot)| {
+                other_idx != idx
+                    && other_slot.as_ref().is_some_and(|other| {
+                        other.loop_depth == ent.loop_depth
+                            && (!other.is_post_decode || ent.is_post_decode)
+                            && other.tokens.len() > ent.tokens.len()
+                            && other.tokens.starts_with(&ent.tokens)
+                    })
+            });
+            if shadowed_in_vram {
+                depth_cost *= 0.25;
+            }
+        }
+        let has_ddr5_mirror = ddr5_cache
+            .iter()
+            .any(|d| d.loop_depth == ent.loop_depth && d.tokens == ent.tokens);
+        let mirror_factor = if has_ddr5_mirror { 0.5 } else { 1.0 };
+        let score = ((1u64.saturating_add(ent.hits)) as f64) * depth_cost * mirror_factor / idle_secs;
         let is_better = tier < best_tier
             || (tier == best_tier
                 && (score < best_score || (score == best_score && ent.last_used < best_lru)));
@@ -4106,7 +4152,21 @@ fn pick_prefix_eviction_slot(slots: &[Option<PrefixEntry>], now: Instant) -> usi
     target_idx
 }
 
-/// Find the longest strict prefix match in the host DDR5 pool strictly exceeding `min_len`.
+/// Premix (arXiv:2612.17776 Alg. 1): net TTFT saved (ms) by promoting a DDR5 prefix of
+/// `host_len` tokens (`data_bytes`) over an existing `vram_len` hit instead of prefilling the delta.
+fn host_promotion_net_gain_ms(vram_len: usize, host_len: usize, data_bytes: usize) -> f64 {
+    let delta_tok = host_len.saturating_sub(vram_len);
+    if delta_tok == 0 {
+        return -1.0;
+    }
+    let prefill_saved_ms = (delta_tok as f64) * (1.0 + (host_len as f64) / 32_768.0) / 8.0;
+    let fixed_ms = if data_bytes >= 1024 * 1024 { 6.0 } else { 0.0 };
+    let dma_ms = fixed_ms + (data_bytes as f64) / (2.5 * 1024.0 * 1024.0);
+    prefill_saved_ms - dma_ms
+}
+
+/// Find the best strict prefix match in the host DDR5 pool strictly exceeding `min_len` whose
+/// incremental prefill savings exceed the estimated CE DMA reload cost (Premix Alg. 1).
 fn find_best_host_prefix_match(
     cache: &[ParkedPrefixEntry],
     tokens: &[u32],
@@ -4115,19 +4175,30 @@ fn find_best_host_prefix_match(
     min_len: usize,
 ) -> Option<(usize, usize)> {
     let limit = tokens.len().min(max_len);
-    let mut best: Option<(usize, usize)> = None;
+    let mut best: Option<(usize, usize, f64)> = None;
     for (idx, ent) in cache.iter().enumerate() {
         let clen = ent.tokens.len();
         if ent.loop_depth == loop_depth
             && clen > min_len
             && clen < limit
             && tokens[..clen] == ent.tokens[..clen]
-            && best.is_none_or(|b| clen > b.1)
         {
-            best = Some((idx, clen));
+            let net_gain_ms = host_promotion_net_gain_ms(min_len, clen, ent.data.len());
+            if min_len > 0 && net_gain_ms <= 0.0 {
+                continue;
+            }
+            let better = match best {
+                None => true,
+                Some((_, blen, bgain)) => {
+                    net_gain_ms > bgain || ((net_gain_ms - bgain).abs() < 1e-6 && clen > blen)
+                }
+            };
+            if better {
+                best = Some((idx, clen, net_gain_ms));
+            }
         }
     }
-    best
+    best.map(|(idx, len, _)| (idx, len))
 }
 
 fn find_best_prefix_lcp(
@@ -4367,15 +4438,30 @@ fn take_park_buf(pool: &mut Vec<Vec<u8>>, need: usize) -> Vec<u8> {
     }
 }
 
-/// Insert `entry` into the host DDR5 pool, superseding any single-use non-system linear ancestor
-/// from the same session and evicting probation (`tier 0`) then single-session (`tier 1`) LRU
-/// before reused shared system prefixes (`tier 2`, arxiv:2612.00909), until
-/// `used_bytes + entry.data.len() <= max_bytes`.
+#[cfg(test)]
 fn insert_host_cache_entry(
     cache: &mut Vec<ParkedPrefixEntry>,
     used_bytes: &mut usize,
     max_bytes: usize,
     pool: &mut Vec<Vec<u8>>,
+    entry: ParkedPrefixEntry,
+) -> bool {
+    insert_host_cache_entry_with_vram(cache, used_bytes, max_bytes, pool, &[], entry)
+}
+
+/// Insert `entry` into the host DDR5 pool, superseding any single-use non-system linear ancestor
+/// from the same session and applying Premix tiered Landlord eviction (arXiv:2612.17776 §4.2, §6.3):
+/// - Tier 0: clean DDR5 mirrors whose exact prefix is still resident in VRAM (0 recompute loss).
+/// - Tier 1: DDR5-only probation (`hits == 0`).
+/// - Tier 2: DDR5-only active sessions (`hits > 0`).
+/// - Tier 3: DDR5-only pinned shared system prefixes (`is_system_prefix && hits >= 1`).
+/// Within each DDR5-only tier, evicts the lowest marginal recompute value per byte (aged by recency).
+fn insert_host_cache_entry_with_vram(
+    cache: &mut Vec<ParkedPrefixEntry>,
+    used_bytes: &mut usize,
+    max_bytes: usize,
+    pool: &mut Vec<Vec<u8>>,
+    vram_slots: &[Option<PrefixEntry>],
     entry: ParkedPrefixEntry,
 ) -> bool {
     let need = entry.data.len();
@@ -4402,16 +4488,67 @@ fn insert_host_cache_entry(
         }
     }
     while used_bytes.saturating_add(need) > max_bytes {
-        let Some((victim, _)) = cache.iter().enumerate().min_by_key(|(_, e)| {
-            let tier = if e.is_system_prefix && e.hits >= 1 {
-                2u8
-            } else if e.hits > 0 {
-                1u8
-            } else {
+        let max_clock = cache.iter().map(|e| e.last_used).max().unwrap_or(0);
+        let mut victim_idx: Option<usize> = None;
+        let mut best_tier = u8::MAX;
+        let mut best_score = f64::INFINITY;
+        let mut best_lru = u64::MAX;
+
+        for (idx, e) in cache.iter().enumerate() {
+            let is_vram_mirrored = vram_slots
+                .iter()
+                .flatten()
+                .any(|v| v.loop_depth == e.loop_depth && v.tokens == e.tokens);
+            let is_sys = e.is_system_prefix && e.hits >= 1;
+            let tier = if is_vram_mirrored {
                 0u8
+            } else if is_sys {
+                3u8
+            } else if e.hits > 0 {
+                2u8
+            } else {
+                1u8
             };
-            (tier, e.last_used)
-        }) else {
+            let score = if is_vram_mirrored {
+                if is_sys { 1.0 } else { 0.0 }
+            } else {
+                let mut anc_len = 0usize;
+                for (oidx, other) in cache.iter().enumerate() {
+                    if oidx != idx
+                        && other.loop_depth == e.loop_depth
+                        && (!e.is_post_decode || other.is_post_decode)
+                        && other.tokens.len() < e.tokens.len()
+                        && e.tokens.starts_with(&other.tokens)
+                    {
+                        anc_len = anc_len.max(other.tokens.len());
+                    }
+                }
+                for v in vram_slots.iter().flatten() {
+                    if v.loop_depth == e.loop_depth
+                        && (!e.is_post_decode || v.is_post_decode)
+                        && v.tokens.len() < e.tokens.len()
+                        && e.tokens.starts_with(&v.tokens)
+                    {
+                        anc_len = anc_len.max(v.tokens.len());
+                    }
+                }
+                let marginal_tok = e.tokens.len().saturating_sub(anc_len).max(1) as f64;
+                let depth_cost = marginal_tok * (1.0 + (e.tokens.len() as f64) / 16_384.0);
+                let age = max_clock.saturating_sub(e.last_used) as f64;
+                ((1u64.saturating_add(e.hits)) as f64) * depth_cost
+                    / ((e.data.len().max(1) as f64) * (1.0 + age / 16.0))
+            };
+            let is_better = tier < best_tier
+                || (tier == best_tier
+                    && (score < best_score || (score == best_score && e.last_used < best_lru)));
+            if is_better {
+                best_tier = tier;
+                best_score = score;
+                best_lru = e.last_used;
+                victim_idx = Some(idx);
+            }
+        }
+        let Some(victim) = victim_idx else {
             break;
         };
         let removed = cache.swap_remove(victim);
@@ -4754,5 +4891,102 @@ mod prefix_eviction_tests {
         assert_eq!(installs4.len(), 7);
         assert_eq!(installs4[0].0, 5);
         assert_eq!(installs4[6].0, 205);
+    }
+
+    #[test]
+    fn premix_cost_gated_promotion_and_mirror_first_landlord_eviction() {
+        let now = Instant::now();
+        let mk_parked = |toks: Vec<u32>, hits: u64, last_used: u64, bytes: usize, is_sys: bool| {
+            ParkedPrefixEntry {
+                tokens: toks,
+                loop_depth: 1,
+                prev2: 0,
+                prev1: 0,
+                use_t1: true,
+                last_used,
+                hits,
+                is_system_prefix: is_sys,
+                is_post_decode: false,
+                data: vec![0u8; bytes],
+                hidraft_pages: Vec::new(),
+            }
+        };
+
+        // 1. Cost-gated promotion (Premix Alg. 1): a 100 MiB DDR5 entry only +64 tokens ahead
+        // of VRAM must NOT promote (DMA ~46 ms > prefill ~10 ms), while +2048 tokens DOES promote.
+        let base_prompt: Vec<u32> = (0u32..10_500).collect();
+        let ddr5_tiny_gain = vec![mk_parked(base_prompt[..8064].to_vec(), 2, 10, 100 * 1024 * 1024, false)];
+        assert_eq!(
+            find_best_host_prefix_match(&ddr5_tiny_gain, &base_prompt, 1, base_prompt.len(), 8000),
+            None,
+            "100 MiB reload for +64 tokens loses to incremental prefill"
+        );
+        let ddr5_big_gain = vec![mk_parked(base_prompt[..10_048].to_vec(), 2, 10, 100 * 1024 * 1024, false)];
+        assert_eq!(
+            find_best_host_prefix_match(&ddr5_big_gain, &base_prompt, 1, base_prompt.len(), 8000),
+            Some((0, 10_048))
+        );
+
+        // 2. Mirror-first DDR5 eviction (Premix §6.3): a DDR5 mirror of a hot VRAM system prompt
+        // must evict ahead of a DDR5-only unique session so recomputation is never thrown away.
+        let sys_toks = vec![10u32; 2000];
+        let vram_slots = vec![Some(PrefixEntry {
+            tokens: sys_toks.clone(),
+            loop_depth: 1,
+            prev2: 0,
+            prev1: 0,
+            last_used: 50,
+            hits: 10,
+            last_touch: now,
+            is_system_prefix: true,
+            is_post_decode: false,
+            hidraft_pages: Vec::new(),
+        })];
+        let mut cache = Vec::new();
+        let mut pool = Vec::new();
+        let mut used = 0usize;
+        assert!(insert_host_cache_entry_with_vram(
+            &mut cache, &mut used, 200, &mut pool, &vram_slots,
+            mk_parked(sys_toks.clone(), 10, 50, 100, true),
+        ));
+        assert!(insert_host_cache_entry_with_vram(
+            &mut cache, &mut used, 200, &mut pool, &vram_slots,
+            mk_parked(vec![20u32; 4000], 0, 1, 100, false),
+        ));
+        // Inserting a 3rd 100B entry must drop the VRAM-mirrored sys copy, keeping the DDR5-only session.
+        assert!(insert_host_cache_entry_with_vram(
+            &mut cache, &mut used, 200, &mut pool, &vram_slots,
+            mk_parked(vec![30u32; 4000], 0, 2, 100, false),
+        ));
+        assert!(cache.iter().any(|e| e.tokens == vec![20u32; 4000]));
+        assert!(!cache.iter().any(|e| e.tokens == sys_toks));
+
+        // 3. Shadowed VRAM ancestor discounting + mirror tie-break (Premix §3 & §4.2):
+        // an ancestor shadowed by a live VRAM descendant evicts before an unshadowed peer.
+        let anc_toks: Vec<u32> = (0u32..8000).collect();
+        let desc_toks: Vec<u32> = (0u32..16000).collect();
+        let peer_toks: Vec<u32> = (100_000u32..108_000).collect();
+        let mk_v = |toks: Vec<u32>, lu: u64| {
+            Some(PrefixEntry {
+                tokens: toks,
+                loop_depth: 1,
+                prev2: 0,
+                prev1: 0,
+                last_used: lu,
+                hits: 2,
+                last_touch: now - Duration::from_secs(10),
+                is_system_prefix: false,
+                is_post_decode: false,
+                hidraft_pages: Vec::new(),
+            })
+        };
+        let slots = vec![mk_v(anc_toks, 20), mk_v(desc_toks, 25), mk_v(peer_toks.clone(), 15)];
+        assert_eq!(pick_prefix_eviction_slot_with_ddr5(&slots, &[], now), 0);
+
+        // Among equal peers, the one already mirrored in DDR5 evicts first (zero-copy eviction).
+        let peer2_toks: Vec<u32> = (200_000u32..208_000).collect();
+        let slots_eq = vec![mk_v(peer_toks.clone(), 15), mk_v(peer2_toks.clone(), 20)];
+        let ddr5_m = vec![mk_parked(peer2_toks, 2, 20, 100, false)];
+        assert_eq!(pick_prefix_eviction_slot_with_ddr5(&slots_eq, &ddr5_m, now), 1);
     }
 }
