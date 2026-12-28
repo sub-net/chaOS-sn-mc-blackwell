@@ -1306,7 +1306,7 @@ impl GlimmerEngine {
                     )?;
                     self.push_k(
                         GlKernelId::SwigluQuantNvfp4,
-                        [max_b, 6, 1],
+                        [max_b, 11, 1],
                         [256, 1, 1],
                         &PGlSwigluQuantNvfp4 {
                             out_f32: sb + scratch::FFN_ACT,
@@ -2153,23 +2153,25 @@ impl GlimmerEngine {
                     coeff_part: sb + scratch::DF_CONV_PART,
                     x_in: sb + scratch::DF_XN,
                     base_bf16: wb + dlo.attn_conv_base,
-                    out_data: 0,
-                    out_scales: 0,
-                    out_s2: 0,
+                    out_data: sb + scratch::ACT_NVFP4_DATA,
+                    out_scales: sb + scratch::ACT_NVFP4_SC,
+                    out_s2: sb + scratch::ACT_NVFP4_S2,
                     hidden_size: HIDDEN_SIZE as u32,
                     block_size: DF_BLOCK_SIZE as u32,
                     split_k_cnt: 2,
-                    write_nvfp4: 0,
+                    write_nvfp4: 1,
                 },
                 true,
             )?;
             self.push_k(
-                GlKernelId::Nvfp4W4a16GemmB16,
-                [(DF_QKV_DIM as u32).div_ceil(64), 1, 1],
-                [256, 1, 1],
-                &PGlNvfp4W4a16GemmB16 {
+                GlKernelId::Nvfp4GemmN32,
+                [(DF_QKV_DIM as u32).div_ceil(32), 1, 1],
+                [128, 1, 1],
+                &PGlNvfp4Gemm {
                     out_f32: sb + scratch::DF_QKV,
-                    x_f32: sb + scratch::DF_CONV_OUT,
+                    x_data: sb + scratch::ACT_NVFP4_DATA,
+                    x_scales: sb + scratch::ACT_NVFP4_SC,
+                    x_s2: sb + scratch::ACT_NVFP4_S2,
                     w_data: wb + dlo.w_qkv_data,
                     w_scales: wb + dlo.w_qkv_scale,
                     batch_ptr: b16_ptr,
