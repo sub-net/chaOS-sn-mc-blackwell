@@ -1,0 +1,72 @@
+# Audited sm_120a (CUDA 13.5.79) uniform-register false positives for
+# tools/check_uniform.py across glimmer, nemochonk, and qwen4 kernels.
+# Format: <kernel_name_regex> <comma-separated URn or *>
+#
+# Every entry below was inspected in raw `cuobjdump --dump-sass` output on
+# gpu02 (RTX 5090 / RTX PRO 6000, CUDA 13.5.79) on 2026-12-28:
+# - Branch predicates are grid/CTA/warp-uniform (c[0x0][...], SR_CTAID.*,
+#   SR_CgaCtaId, warp_id = SR_TID.X >> 5, constant uniform table loads, or
+#   warp-reduced uniform scale denormal checks), or
+# - Writes are idempotent reloads of identical kernel-parameter pointers /
+#   constants (e.g. R2UR from MOV.64 UR6, LDCU.64 from c[0x0][...]).
+#
+# Having this file present switches tools/build_kernels.py from warn-only to
+# strict enforcement: any new or shifted UR* finding fails the build until
+# audited in SASS.
+
+# glimmer_sm120a.cu (8 kernels)
+k_gl_gqa_ver_splitk UR5,UR10,UR11
+k_gl_lm_head_sample2 UR5
+k_gl_mb_df_accept_pack UR4
+k_gl_mb_qk_norm_rope_cache UR5
+k_gl_pen_update UR4
+k_gl_q2_quant_x UR4
+k_gl_qk_norm_rope_cache UR5,UR6
+k_gl_vis_mxfp8_gemm UR5
+
+# nemochonk_sm120a.cu (18 kernels)
+k_nc_dsa_index_pf_ties UR4
+k_nc_dsa_mqa_splitk UR5
+k_nc_dsa_topk2048_ties UR4
+k_nc_lm_head_screen1_q2 UR4,UR8
+k_nc_mb_gdp_commit_factors UR4
+k_nc_mb_mtp_ctrl UR4,UR5
+k_nc_moe_rco_down_m8_iq2s UR4,UR5
+k_nc_moe_rco_down_m8_iq2xs UR4,UR5
+k_nc_moe_rco_down_m8_iq2xxs UR4,UR5
+k_nc_moe_rco_down_m8_iq3s UR4,UR5
+k_nc_moe_rco_down_m8_iq3xxs UR4,UR5
+k_nc_moe_rco_up_m8_iq2s UR4,UR5,UR12
+k_nc_moe_rco_up_m8_iq2xs UR4,UR5,UR12,UR13
+k_nc_moe_rco_up_m8_iq2xxs UR4,UR5,UR12,UR13
+k_nc_moe_rco_up_m8_iq3s UR4,UR5
+k_nc_moe_rco_up_m8_iq3xxs UR4,UR5,UR12,UR13
+k_nc_mxfp8_gemm UR5
+k_nc_pen_update UR4
+
+# qwen4_sm120a.cu (25 kernels)
+k_b_bf16_gemm UR13,UR15
+k_b_gdn_conv_silu UR5,UR6,UR7,UR13,UR16,UR17,UR21
+k_b_gdn_delta_rule UR5
+k_b_hc_up_mix UR5,UR11
+k_b_moe_router_topk8 UR4
+k_bf16_matvec_hc_combine UR5,UR14
+k_df_check_accept UR20
+k_df_rms_norm_quant UR11
+k_df_swiglu_quant UR6
+k_gdn_in_proj UR7
+k_hc_down_inject UR4,UR5
+k_hc_up_mix UR12
+k_loop_entry_prep UR8
+k_loop_mixer_stage2 UR5
+k_mb_df_window_gqa UR5,UR6
+k_mb_gdn_conv_silu UR4
+k_mb_gdn_delta_rule UR5
+k_moe_nvfp4_down_hc UR4,UR5,UR10,UR11,UR13,UR15,UR17,UR23
+k_p_moe_nvfp4_down_acc UR4,UR22
+k_p_qsa_gqa_prefill UR5,UR8,UR9,UR17
+k_p_qsa_gqa_prefill_reduce UR4
+k_q4_lm_head_rescore_i8 UR5
+k_q4_pen_update UR4
+k_q4_q2_quant_x UR4
+k_tc_i8_gemm UR5
