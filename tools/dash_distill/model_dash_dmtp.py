@@ -58,6 +58,11 @@ class DashDmtpConfig:
     dsa_kv_dim: int = 256
     dsa_tap_layers: Tuple[int, ...] = (1, 4, 7)  # DSA mixer indices (blocks 7, 22, 36)
 
+    # LinearSpec (arXiv:2612.02985 §4.3): Zero-init Successor Read on shared DSA latents
+    use_successor_read: bool = False
+    successor_heads: int = 4
+    successor_topk: int = 8
+
     # DASH high-ROI zero-init add-ons
     use_carryover: bool = True
     use_pass2: bool = True
@@ -370,6 +375,18 @@ class DFly2SharedDsaAttention(nn.Module):
             nn.init.normal_(self.dsa_k_up.weight, std=0.02)
             nn.init.zeros_(self.dsa_v_up.weight)
 
+        self.use_successor_read = cfg.use_successor_read and self.use_dfly2_dsa
+        self.successor_heads = cfg.successor_heads
+        self.successor_topk = cfg.successor_topk
+        if self.use_successor_read:
+            # LinearSpec (arXiv:2612.02985 §4.3): anchor query matches target DSA keys -> top-8
+            # positions p_n, then slot j gathers V[p_n + j] through a zero-init output projection.
+            self.succ_head_dim = cfg.dsa_kv_dim // max(cfg.successor_heads, 1)
+            self.succ_q_proj = nn.Linear(cfg.hidden_size, cfg.dsa_kv_dim, bias=False)
+            self.succ_o_proj = nn.Linear(cfg.dsa_kv_dim, cfg.hidden_size, bias=False)
+            nn.init.normal_(self.succ_q_proj.weight, std=0.02)
+            nn.init.zeros_(self.succ_o_proj.weight)
+
     def forward(
         self,
         h: torch.Tensor,
@@ -377,6 +394,7 @@ class DFly2SharedDsaAttention(nn.Module):
         dsa_k_latents: Optional[torch.Tensor] = None,
         dsa_v_latents: Optional[torch.Tensor] = None,
         dsa_attn_mask: Optional[torch.Tensor] = None,
+        dsa_v_successors: Optional[torch.Tensor] = None,
         ctx_hidden: Optional[torch.Tensor] = None,
         carryover_hidden: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
@@ -461,7 +479,38 @@ class DFly2SharedDsaAttention(nn.Module):
 
         out = F.scaled_dot_product_attention(q, k_all, v_all, attn_mask=attn_mask, is_causal=False)
         out = out.transpose(1, 2).contiguous().view(bsz, k_len, self.q_dim)
-        return self.o_proj(out)
+        res = self.o_proj(out)
+
+        # LinearSpec Successor Read (arXiv:2612.02985 §4.3): match slot-0 anchor against target
+        # DSA keys (top-8 positions p_n) and gather successor values V[p_n + j] for slot j.
+        if (
+            self.use_successor_read
+            and dsa_k_latents is not None
+            and dsa_v_successors is not None
+            and dsa_k_latents.shape[1] > 0
+        ):
+            # dsa_k_latents: [B, R, dsa_kv_dim], dsa_v_successors: [B, R, K, dsa_kv_dim]
+            r_len = dsa_k_latents.shape[1]
+            s_heads = self.successor_heads
+            s_hd = self.succ_head_dim
+            q0 = self.succ_q_proj(h[:, 0]).view(bsz, s_heads, s_hd).float()  # [B, Hs, Ds]
+            k_s = dsa_k_latents.view(bsz, r_len, s_heads, s_hd).permute(0, 2, 1, 3).float()  # [B, Hs, R, Ds]
+            scores = torch.einsum("bhd,bhrd->bhr", q0, k_s) * (s_hd ** -0.5)
+            if dsa_attn_mask is not None:
+                valid = dsa_attn_mask.to(device=h.device, dtype=torch.bool).unsqueeze(1)
+                scores = scores.masked_fill(~valid, float("-inf"))
+            tk = min(self.successor_topk, r_len)
+            top_scores, top_idx = torch.topk(scores, k=tk, dim=-1)  # [B, Hs, tk]
+            weights = F.softmax(top_scores, dim=-1)
+            weights = torch.nan_to_num(weights, nan=0.0)
+            # Gather successor values for all K slots: [B, R, K, Hs, Ds] -> [B, Hs, R, K, Ds]
+            v_s = dsa_v_successors[:, :, :k_len].view(bsz, r_len, k_len, s_heads, s_hd).permute(0, 3, 1, 2, 4).float()
+            gather_idx = top_idx.unsqueeze(-1).unsqueeze(-1).expand(bsz, s_heads, tk, k_len, s_hd)
+            v_top = torch.gather(v_s, dim=2, index=gather_idx)  # [B, Hs, tk, K, Ds]
+            succ_out = torch.einsum("bht,bhtkd->bkhd", weights, v_top).reshape(bsz, k_len, s_heads * s_hd)
+            res = res + self.succ_o_proj(succ_out.to(h.dtype))
+
+        return res
 
 
 class SwiGLUMlp(nn.Module):
