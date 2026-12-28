@@ -1737,8 +1737,26 @@ impl GlimmerEngine {
                 in_vals: sb + scratch::SAMPLE_VALS,
                 in_ids: sb + scratch::SAMPLE_IDS,
                 sample_cnt_ptr: if is_mb { batch_ptr } else { sb + scratch::SCALAR_SAMPLE_CNT },
+                inv_temp_ptr: sb
+                    + if is_mb {
+                        scratch::SCALAR_SLOT_INV_TEMP
+                    } else {
+                        scratch::SCALAR_INV_TEMP
+                    },
+                seed_ptr: sb
+                    + if is_mb {
+                        scratch::SCALAR_SLOT_SEED
+                    } else {
+                        scratch::SCALAR_SEED
+                    },
+                samp_cfg_ptr: sb
+                    + if is_mb {
+                        scratch::SCALAR_SLOT_SAMP_CFG
+                    } else {
+                        scratch::SCALAR_SAMP_CFG
+                    },
                 grid_x: LM_HEAD_GRID,
-                _pad: 0,
+                is_mb: u32::from(is_mb),
             },
             true,
         )
@@ -2478,7 +2496,7 @@ impl GlimmerEngine {
                     mode: 2,
                     num_tiles: GL_Q2_TILES as u32,
                     grid_x: LM_HEAD_GRID,
-                    samp_cfg_ptr: 0,
+                    samp_cfg_ptr: sb + scratch::SCALAR_SAMP_CFG,
                 },
                 true,
             )?;
@@ -2505,7 +2523,7 @@ impl GlimmerEngine {
                     flags_grid: pack_gl_rescore_flags(DF_NUM_DRAFTS as u32, 0, 2, LM_HEAD_GRID),
                     vocab_size: VOCAB_SIZE as u32,
                     hidden_size: HIDDEN_SIZE as u32,
-                    samp_cfg_ptr: 0,
+                    samp_cfg_ptr: sb + scratch::SCALAR_SAMP_CFG,
                 },
                 true,
             )?;

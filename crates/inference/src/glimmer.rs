@@ -25,7 +25,7 @@ pub const FLAG_HAS_DFLASH2: u32 = 1 << 0;
 pub const FLAG_HAS_VISION: u32 = 1 << 1;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHGLKERN";
-pub const KERNEL_VERSION: u32 = 15;
+pub const KERNEL_VERSION: u32 = 16;
 pub const NUM_KERNELS: usize = 60;
 
 pub const HIDDEN_SIZE: usize = 6656;
@@ -459,8 +459,8 @@ pub mod scratch {
     pub const GATE_UP_OUT: u64 = 0x0590_0000;          // 78.0 MiB  [512, 39936] FP32 (fused Gate|Up)
     pub const FFN_ACT: u64 = 0x0A70_0000;              // 39.0 MiB  [512, 19968] FP32 (SiLU(Gate)*Up for W4A16 B=1)
     pub const SPLITK_PARTIAL: u64 = 0x0CE0_0000;       // 16.0 MiB  [16, 32, 32, 130] FP32 (GQA split-K partials)
-    pub const SAMPLE_VALS: u64 = 0x0DE0_0000;          // 64 KiB    [16, 680] FP32
-    pub const SAMPLE_IDS: u64 = 0x0DE1_0000;           // 64 KiB    [16, 680] u32
+    pub const SAMPLE_VALS: u64 = 0x0DE0_0000;          // 256 KiB   [16, 1020, 4] FP32 (top-4/CTA for trunc)
+    pub const SAMPLE_IDS: u64 = 0x0DE4_0000;           // 256 KiB   [16, 1020, 4] u32
 
     // DFlash-2 scratch buffers (sized for B <= 512 context commit, B = 16 draft block)
     pub const DF_TAPS: u64 = 0x0DF0_0000;              // 65.0 MiB  [512, 5 * 6656 = 33280] FP32 target taps
@@ -993,8 +993,11 @@ pub struct PGlLmHeadSample2 {
     pub in_vals: u64,
     pub in_ids: u64,
     pub sample_cnt_ptr: u64,
+    pub inv_temp_ptr: u64,
+    pub seed_ptr: u64,
+    pub samp_cfg_ptr: u64,
     pub grid_x: u32,
-    pub _pad: u32,
+    pub is_mb: u32,
 }
 
 #[repr(C)]
@@ -1483,7 +1486,10 @@ mod tests {
         assert!(size_of::<PGlDfConv2Apply>() <= 128);
         assert!(size_of::<PGlDfConv2PostAddNorm>() <= 128);
         assert!(size_of::<PGlLmHeadSample1>() <= 128);
+        assert!(size_of::<PGlLmHeadSample2>() <= 128);
         assert!(size_of::<PGlMbLmHeadSample1>() <= 128);
+        assert!(scratch::SAMPLE_VALS + (GL_MAX_SAMPLE_BATCH * (LM_HEAD_GRID as usize) * 4 * 4) as u64 <= scratch::SAMPLE_IDS);
+        assert!(scratch::SAMPLE_IDS + (GL_MAX_SAMPLE_BATCH * (LM_HEAD_GRID as usize) * 4 * 4) as u64 <= scratch::DF_TAPS);
         assert!(size_of::<PGlVisInitMeta>() <= 128);
         assert!(size_of::<PGlVisBf16Gemm>() <= 128);
         assert!(size_of::<PGlVisPosLnPrePerm>() <= 128);
