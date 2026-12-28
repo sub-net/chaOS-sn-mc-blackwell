@@ -21,7 +21,7 @@ use inference::ipc::{MAX_BATCH_SLOTS, PREFILL_MAX_BATCH, SamplingParams};
 use inference::qwen4::format::{DF2_NUM_LAYERS, LOOP_MAX_PASSES, ModelHeader};
 use inference::qwen4::kernels::{
     DF2_DRAFT_VOCAB_N, KernelId, KernelMeta, MbBatchDesc, NUM_KERNELS, PBBf16Gemm, PBI8Gemm,
-    PBInitResHc, PBNvfp4Gemm1W, PBNvfp4Swiglu1W, PBQuantI8, PBf16Matvec, PDfHiDraftXfer,
+    PBInitResHc, PBQuantI8, PBf16Matvec, PDfHiDraftXfer,
     PGdnSSnapFp8, PHcNorm, PI8Matvec, PInitResHc, PQ4PenUpdate, PQuantI8ToNvfp4, df, param_bytes,
     parse_kernel_bundle, scratch, vis,
 };
@@ -1081,136 +1081,6 @@ impl Qwen4Engine {
         let (warps_per_blk, block_x): (u32, u16) = if m <= 512 { (1, 32) } else { (4, 128) };
         let grid_x = m.div_ceil(warps_per_blk);
         self.push_k(KernelId::Bf16Matvec, [grid_x, 1, 1], [block_x, 1, 1], &p, wait_after)
-    }
-
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    fn push_b_nvfp4_gemm_bp(
-        &mut self,
-        out: u64,
-        w: u64,
-        x_i8: u64,
-        x_sc: u64,
-        m: u32,
-        k: u32,
-        scale: f32,
-        batch_ptr: u64,
-        wait_after: bool,
-    ) -> Result<(), ExecError> {
-        self.push_k(
-            KernelId::BNvfp4Gemm1W,
-            [m.div_ceil(16), 1, 1],
-            [128, 1, 1],
-            &PBNvfp4Gemm1W {
-                out,
-                w,
-                x_i8,
-                x_sc,
-                m,
-                k,
-                scale,
-                _pad: 0,
-                batch_ptr,
-            },
-            wait_after,
-        )
-    }
-
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    fn push_b_nvfp4_swiglu_bp(
-        &mut self,
-        out: u64,
-        w_gate: u64,
-        w_up: u64,
-        x_i8: u64,
-        x_sc: u64,
-        m: u32,
-        k: u32,
-        batch_ptr: u64,
-        wait_after: bool,
-    ) -> Result<(), ExecError> {
-        self.push_k(
-            KernelId::BNvfp4Swiglu1W,
-            [m.div_ceil(16), 1, 1],
-            [128, 1, 1],
-            &PBNvfp4Swiglu1W {
-                out,
-                w_gate,
-                w_up,
-                x_i8,
-                x_sc,
-                m,
-                k,
-                batch_ptr,
-            },
-            wait_after,
-        )
-    }
-
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    fn push_tc_nvfp4_gemm_bp(
-        &mut self,
-        out: u64,
-        w: u64,
-        x_i8: u64,
-        x_sc: u64,
-        m: u32,
-        k: u32,
-        scale: f32,
-        batch_ptr: u64,
-        wait_after: bool,
-    ) -> Result<(), ExecError> {
-        self.push_k(
-            KernelId::TcNvfp4Gemm,
-            [m.div_ceil(64), 1, 1],
-            [128, 1, 1],
-            &PBNvfp4Gemm1W {
-                out,
-                w,
-                x_i8,
-                x_sc,
-                m,
-                k,
-                scale,
-                _pad: 0,
-                batch_ptr,
-            },
-            wait_after,
-        )
-    }
-
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    fn push_tc_nvfp4_swiglu_bp(
-        &mut self,
-        out: u64,
-        w_gate: u64,
-        w_up: u64,
-        x_i8: u64,
-        x_sc: u64,
-        m: u32,
-        k: u32,
-        batch_ptr: u64,
-        wait_after: bool,
-    ) -> Result<(), ExecError> {
-        self.push_k(
-            KernelId::TcNvfp4Swiglu,
-            [m.div_ceil(64), 1, 1],
-            [128, 1, 1],
-            &PBNvfp4Swiglu1W {
-                out,
-                w_gate,
-                w_up,
-                x_i8,
-                x_sc,
-                m,
-                k,
-                batch_ptr,
-            },
-            wait_after,
-        )
     }
 
     #[inline]

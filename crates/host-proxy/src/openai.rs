@@ -822,6 +822,36 @@ impl OutputLoopGuard {
     }
 }
 
+/// Flush a completed Muse Glimmer `gl_in_tool` block on `GLIMMER_EOM` / `GLIMMER_EOT`.
+/// In non-streaming mode, appends the raw block once to `full_content` (parsed later by
+/// `finalize_completion_response`) without double-appending `clean` text.
+/// In streaming mode, parses out `(clean, tool_calls)` and returns them for SSE emission.
+fn drain_glimmer_tool_block(
+    is_stream: bool,
+    dec_content: &mut StreamDecoder,
+    tool_call_buf: &mut String,
+    full_content: &mut String,
+) -> (String, Vec<Value>) {
+    let tail = dec_content.flush();
+    if !tail.is_empty() {
+        tool_call_buf.push_str(&tail);
+    }
+    if tool_call_buf.is_empty() {
+        return (String::new(), Vec::new());
+    }
+    if !is_stream {
+        full_content.push_str(tool_call_buf);
+        tool_call_buf.clear();
+        return (String::new(), Vec::new());
+    }
+    let (clean, parsed) = parse_glimmer_tool_calls(tool_call_buf);
+    if !clean.is_empty() {
+        full_content.push_str(&clean);
+    }
+    tool_call_buf.clear();
+    (clean, parsed)
+}
+
 fn run_completion_stream(
     stream: &mut TcpStream,
     state: &ServerState,
@@ -948,30 +978,29 @@ fn run_completion_stream(
                             }
                         }
                     } else if cur_tok == GLIMMER_EOM || cur_tok == GLIMMER_EOT {
-                        if gl_in_tool && !tool_call_buf.is_empty() {
-                            let (clean, parsed) = parse_glimmer_tool_calls(&tool_call_buf);
-                            if !clean.is_empty() {
-                                full_content.push_str(&clean);
-                                if prep.is_stream
+                        if gl_in_tool {
+                            let (clean, parsed) = drain_glimmer_tool_block(
+                                prep.is_stream,
+                                &mut dec_content,
+                                &mut tool_call_buf,
+                                &mut full_content,
+                            );
+                            if prep.is_stream {
+                                if !clean.is_empty()
                                     && sse.send_delta(json!({"content": clean})).is_err()
                                 {
                                     return None;
                                 }
-                            }
-                            for mut tc in parsed {
-                                tc["id"] = json!(make_tool_call_id(&prep.req_id, streamed_tool_calls));
-                                tc["index"] = json!(streamed_tool_calls);
-                                streamed_tool_calls += 1;
-                                if prep.is_stream
-                                    && sse.send_delta(json!({"tool_calls": [tc]})).is_err()
-                                {
-                                    return None;
+                                for mut tc in parsed {
+                                    tc["id"] =
+                                        json!(make_tool_call_id(&prep.req_id, streamed_tool_calls));
+                                    tc["index"] = json!(streamed_tool_calls);
+                                    streamed_tool_calls += 1;
+                                    if sse.send_delta(json!({"tool_calls": [tc]})).is_err() {
+                                        return None;
+                                    }
                                 }
                             }
-                            if !prep.is_stream {
-                                full_content.push_str(&tool_call_buf);
-                            }
-                            tool_call_buf.clear();
                         }
                         in_think = false;
                         gl_in_tool = false;
@@ -1176,7 +1205,7 @@ fn run_completion_stream(
             let _ = sse.send_delta(json!({"content": flush_content}));
         }
         if !sse.headers_sent {
-            let _ = sse.send_delta(json!({}));
+            let _ = sse.send_headers_and_role();
         }
     }
 
@@ -1881,5 +1910,23 @@ mod tests {
         assert_ne!(a0, a1);
         assert_ne!(a0, b0);
         assert!(a0.len() <= 40);
+    }
+
+    #[test]
+    fn glimmer_non_stream_tool_block_does_not_duplicate_surrounding_text() {
+        let mut dec = StreamDecoder::new();
+        let mut buf = String::from(
+            "Checking now.\n<atem:function_calls>\n<atem:invoke name=\"ping\">\n</atem:invoke>\n</atem:function_calls>",
+        );
+        let mut full = String::new();
+        let (clean, parsed) = drain_glimmer_tool_block(false, &mut dec, &mut buf, &mut full);
+        assert!(clean.is_empty());
+        assert!(parsed.is_empty());
+        assert!(buf.is_empty());
+        // Finalize parses full_content once; surrounding text must appear exactly once.
+        let (final_clean, final_calls) = parse_glimmer_tool_calls(&full);
+        assert_eq!(final_clean, "Checking now.");
+        assert_eq!(final_calls.len(), 1);
+        assert_eq!(final_calls[0]["function"]["name"], "ping");
     }
 }

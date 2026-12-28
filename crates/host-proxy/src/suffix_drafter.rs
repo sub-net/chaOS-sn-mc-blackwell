@@ -705,7 +705,9 @@ impl SuffixDrafter {
         }
         let n = self.tokens.len();
         let mut best_match = 0usize;
-        let mut matches: [(usize, usize); 32] = [(0, 0); 32];
+        let mut common_tpl = 0usize;
+        let mut common_pos = 0usize;
+        let mut common_len = 0usize;
         let mut n_matches = 0usize;
 
         for (ti, tpl) in self.grammar_templates.iter().enumerate() {
@@ -726,34 +728,31 @@ impl SuffixDrafter {
                 if self.tokens[n - m..] == tpl[..m] {
                     if m > best_match {
                         best_match = m;
-                        n_matches = 0;
-                    }
-                    if n_matches < matches.len() {
-                        matches[n_matches] = (ti, m);
+                        common_tpl = ti;
+                        common_pos = m;
+                        common_len = (tpl.len() - m).min(max_k);
+                        n_matches = 1;
+                    } else {
                         n_matches += 1;
+                        let ref_slice =
+                            &self.grammar_templates[common_tpl][common_pos..common_pos + common_len];
+                        let cand_slice = &tpl[m..];
+                        common_len = ref_slice
+                            .iter()
+                            .zip(cand_slice.iter())
+                            .take_while(|(a, b)| a == b)
+                            .count();
                     }
                     break;
                 }
             }
         }
-        if n_matches == 0 {
+        if n_matches == 0 || common_len == 0 {
             return 0;
         }
-        let (first_ti, first_pos) = matches[0];
-        let first_tpl = &self.grammar_templates[first_ti];
-        let mut k = 0usize;
-        while k < max_k && first_pos + k < first_tpl.len() {
-            let tok = first_tpl[first_pos + k];
-            let all_agree = matches[1..n_matches].iter().all(|&(ti, pos)| {
-                self.grammar_templates[ti].get(pos + k).copied() == Some(tok)
-            });
-            if !all_agree {
-                break;
-            }
-            out[k] = tok;
-            k += 1;
-        }
-        k
+        out[..common_len]
+            .copy_from_slice(&self.grammar_templates[common_tpl][common_pos..common_pos + common_len]);
+        common_len
     }
 
     /// Out-degree-1 grammar continuation after appending temporary tokens `extra` (used for
@@ -1057,5 +1056,22 @@ mod tests {
         d_nc.set_grammar_templates(vec![t1, t2]);
         let k_shared = d_nc.propose_grammar(8, &mut out);
         assert_eq!(&out[..k_shared], &[1500]);
+    }
+
+    #[test]
+    fn grammar_templates_beyond_32_matches_still_stop_at_divergence() {
+        const TRIG: u32 = 248_058;
+        let mut templates = Vec::new();
+        for _ in 0..33 {
+            templates.push(vec![TRIG, 10, 20, 30]);
+        }
+        // 34th matching template diverges at token index 2 (`99` vs `20`).
+        templates.push(vec![TRIG, 10, 99, 30]);
+        let mut d = SuffixDrafter::new(3, 64, 512, Some(D0));
+        d.set_grammar_templates(templates);
+        d.append(&[TRIG]);
+        let mut out = [0u32; 8];
+        let k = d.propose_grammar(8, &mut out);
+        assert_eq!(&out[..k], &[10]);
     }
 }

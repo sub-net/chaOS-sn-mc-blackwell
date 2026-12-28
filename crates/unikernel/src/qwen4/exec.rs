@@ -161,6 +161,7 @@ impl Qwen4Engine {
                     if let Some((evicted_cid, _)) = self.kv_pool.evict_lru_prefix() {
                         if evicted_cid < self.prefix_slots.len() {
                             self.prefix_slots[evicted_cid].valid = false;
+                            self.prefix_slots[evicted_cid].saved_pos = 0;
                         }
                         continue;
                     }
@@ -426,8 +427,16 @@ impl Qwen4Engine {
             .kv_pool
             .restore_prefix(aid, cid)
             .map_err(|_| ExecError::MissingStaticInfo)?;
-        self.sync_active_block_table_range(bar0, bar1, aid, streams, 0, n_blks - 1)?;
-        let _ = self.copy_slot_vram_state(bar0, bar1, aslot, cslot, want_t1, false)?;
+        if n_blks > 0 {
+            if let Err(err) = self.sync_active_block_table_range(bar0, bar1, aid, streams, 0, n_blks - 1) {
+                self.kv_pool.release_active_slot(aid);
+                return Err(err);
+            }
+        }
+        if let Err(err) = self.copy_slot_vram_state(bar0, bar1, aslot, cslot, want_t1, false) {
+            self.kv_pool.release_active_slot(aid);
+            return Err(err);
+        }
         let dt_ns = chaos::time::now_ns().saturating_sub(t0);
         let inv_temp = if sampling.temperature > 1e-5 {
             1.0 / sampling.temperature
@@ -1045,7 +1054,12 @@ impl Qwen4Engine {
         self.kv_pool
             .save_prefix(idx, aid, pos, streams)
             .map_err(|_| ExecError::MissingStaticInfo)?;
-        let _ = self.copy_slot_vram_state(bar0, bar1, aslot, cslot, use_t1, true)?;
+        if let Err(err) = self.copy_slot_vram_state(bar0, bar1, aslot, cslot, use_t1, true) {
+            self.kv_pool.release_prefix_slot(idx);
+            self.prefix_slots[idx].valid = false;
+            self.prefix_slots[idx].saved_pos = 0;
+            return Err(err);
+        }
         let dt_ns = chaos::time::now_ns().saturating_sub(t0);
         self.prefix_slots[idx].saved_pos = pos;
         self.prefix_slots[idx].use_t1 = use_t1;

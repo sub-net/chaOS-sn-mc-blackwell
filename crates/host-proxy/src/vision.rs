@@ -437,9 +437,10 @@ pub fn glimmer_smart_resize(
         }
     }
     if candidates.is_empty() {
-        let ph = (ideal_h.round() as usize).max(1);
-        let pw = (ideal_w.round() as usize).max(1).min(max_tokens / ph);
-        candidates.push((ph, pw.max(1)));
+        let ph = (ideal_h.round() as usize).clamp(1, max_tokens.max(1));
+        let pw = (ideal_w.round() as usize)
+            .clamp(1, (max_tokens / ph).max(1));
+        candidates.push((ph, pw));
     }
     let orig_ar = (height as f64) / (width as f64);
     let (best_h, best_w) = candidates
@@ -1093,14 +1094,14 @@ pub fn smart_resize(
         let beta = ((min_pixels as f64) / ((height * width) as f64)).sqrt();
         h_bar = (((height as f64) * beta / f).ceil() as usize * factor).max(factor);
         w_bar = (((width as f64) * beta / f).ceil() as usize * factor).max(factor);
-        while h_bar * w_bar > max_pixels && (h_bar > factor || w_bar > factor) {
-            if h_bar >= w_bar && h_bar > factor {
-                h_bar -= factor;
-            } else if w_bar > factor {
-                w_bar -= factor;
-            } else {
-                break;
-            }
+    }
+    while h_bar * w_bar > max_pixels && (h_bar > factor || w_bar > factor) {
+        if h_bar >= w_bar && h_bar > factor {
+            h_bar -= factor;
+        } else if w_bar > factor {
+            w_bar -= factor;
+        } else {
+            break;
         }
     }
     Ok((h_bar, w_bar))
@@ -1183,5 +1184,21 @@ mod tests {
         assert_eq!(read_bf16(7, last_px), -1.0);
         assert_eq!(read_bf16(7, 392 + last_px), 1.0);
         assert_eq!(read_bf16(7, 588 + 392 + last_px), 1.0);
+    }
+
+    #[test]
+    fn extreme_aspect_ratios_never_exceed_token_or_pixel_caps() {
+        // Tall thin image where ideal_h > max_tokens (fallback path in glimmer_smart_resize).
+        let (gh, gw) = glimmer_smart_resize(10_000, 5, 28, 1024).unwrap();
+        assert_eq!(gh % 28, 0);
+        assert_eq!(gw % 28, 0);
+        assert!((gh / 28) * (gw / 28) <= 1024);
+
+        // Tall thin image within 200:1 aspect ratio where clamping w_bar up to `factor`
+        // would push h_bar * w_bar over max_pixels without post-clamping.
+        let (sh, sw) = smart_resize(19_900, 100, 32, 65_536, 65_536).unwrap();
+        assert_eq!(sh % 32, 0);
+        assert_eq!(sw % 32, 0);
+        assert!(sh * sw <= 65_536);
     }
 }

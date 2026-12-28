@@ -1457,28 +1457,35 @@ impl StreamDecoder {
 
     pub fn push(&mut self, bytes: &[u8]) -> String {
         self.pending.extend_from_slice(bytes);
-        match std::str::from_utf8(&self.pending) {
-            Ok(valid) => {
-                let out = valid.to_string();
-                self.pending.clear();
-                out
-            }
-            Err(err) => {
-                let valid_up_to = err.valid_up_to();
-                let mut out = String::new();
-                if valid_up_to > 0 {
-                    out.push_str(
-                        std::str::from_utf8(&self.pending[..valid_up_to]).unwrap_or_default(),
-                    );
-                    self.pending.drain(..valid_up_to);
+        let mut out = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    self.pending.clear();
+                    break;
                 }
-                if let Some(bad_len) = err.error_len() {
-                    out.push('\u{FFFD}');
-                    self.pending.drain(..bad_len.min(self.pending.len()));
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        out.push_str(
+                            std::str::from_utf8(&self.pending[..valid_up_to]).unwrap_or_default(),
+                        );
+                        self.pending.drain(..valid_up_to);
+                    }
+                    if let Some(bad_len) = err.error_len() {
+                        out.push('\u{FFFD}');
+                        self.pending.drain(..bad_len.min(self.pending.len()));
+                        if self.pending.is_empty() {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
                 }
-                out
             }
         }
+        out
     }
 
     pub fn flush(&mut self) -> String {
@@ -1805,5 +1812,14 @@ mod tekken_tests {
         assert_eq!(pretokenize_tekken_chunks("12345"), vec!["12", "345"]);
         assert_eq!(pretokenize_tekken_chunks("287663"), vec!["287", "663"]);
         assert_eq!(pretokenize_tekken_chunks("HelloWorld"), vec!["Hello", "World"]);
+    }
+
+    #[test]
+    fn stream_decoder_drains_valid_suffix_after_invalid_utf8_byte() {
+        let mut dec = StreamDecoder::new();
+        // Invalid byte followed immediately by valid UTF-8 and a split 2-byte UTF-8 char (é = C3 A9).
+        assert_eq!(dec.push(&[0xFF, b'o', b'k', 0xC3]), "\u{FFFD}ok");
+        assert_eq!(dec.push(&[0xA9]), "é");
+        assert_eq!(dec.flush(), "");
     }
 }
