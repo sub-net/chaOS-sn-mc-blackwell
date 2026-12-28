@@ -1069,8 +1069,30 @@ impl GlimmerEngine {
                         true,
                     )?;
                 }
-                BodyKind::Verify16 | BodyKind::Verify16Tree | BodyKind::Verify32 | BodyKind::MbVerify16B32 => {
-                    // 3-CTA/SM Nvfp4GemmN64 Split-K=2 with PDL early-start (19us, half postn reads vs sk=4!)
+                BodyKind::Verify16 | BodyKind::Verify16Tree => {
+                    // 5-CTA/SM Swap-AB Nvfp4GemmN16 (19us, 0 global Split-K writes, 1x postn read!)
+                    self.push_k(
+                        GlKernelId::Nvfp4GemmN16,
+                        [(HIDDEN_SIZE as u32).div_ceil(16), 1, 1],
+                        [128, 1, 1],
+                        &PGlNvfp4Gemm {
+                            out_f32: sb + scratch::DELTA,
+                            x_data: sb + scratch::ACT_NVFP4_DATA,
+                            x_scales: sb + scratch::ACT_NVFP4_SC,
+                            x_s2: sb + scratch::ACT_NVFP4_S2,
+                            w_data: wb + l.w_o_data,
+                            w_scales: wb + l.w_o_scale,
+                            batch_ptr,
+                            n_out: HIDDEN_SIZE as u32,
+                            k_in: Q_DIM as u32,
+                            w_s2: l.w_o_s2,
+                            out_stride: HIDDEN_SIZE as u32,
+                        },
+                        true,
+                    )?;
+                }
+                BodyKind::Verify32 | BodyKind::MbVerify16B32 => {
+                    // 3-CTA/SM Nvfp4GemmN64 Split-K=2 with PDL early-start (20us, half postn reads vs sk=4!)
                     self.push_k(
                         GlKernelId::Nvfp4GemmN64,
                         [(HIDDEN_SIZE as u32).div_ceil(64), 2, 1],
@@ -1178,12 +1200,12 @@ impl GlimmerEngine {
             //    (+ fused dynamic NVFP4 quantization for Verify16/Verify32/MultiBatch/Prefill — saves 52 launches/step!)
             let fuse_ffn_quant = kind != BodyKind::Decode1;
             let o_sk_cnt = match kind {
-                BodyKind::Verify16 | BodyKind::Verify16Tree | BodyKind::Verify32 | BodyKind::MbVerify16B32 => 2u32,
+                BodyKind::Verify32 | BodyKind::MbVerify16B32 => 2u32,
                 BodyKind::MbVerify16 => 4u32,
                 _ => 1u32,
             };
             let o_sk_stride = match kind {
-                BodyKind::Verify16 | BodyKind::Verify16Tree | BodyKind::Verify32 | BodyKind::MbVerify16B32 => (32 * HIDDEN_SIZE) as u32,
+                BodyKind::Verify32 | BodyKind::MbVerify16B32 => (32 * HIDDEN_SIZE) as u32,
                 BodyKind::MbVerify16 => (64 * HIDDEN_SIZE) as u32,
                 _ => 0u32,
             };
@@ -1267,7 +1289,8 @@ impl GlimmerEngine {
                     )?;
                 }
                 BodyKind::Verify16 | BodyKind::Verify16Tree | BodyKind::Verify32 => {
-                    // 3-CTA/SM Nvfp4GemmN64 with PDL early-start + K-rotation + Split-K=3 w_down (half postn reads!)
+                    // w_gu: 3-CTA/SM Nvfp4GemmN64 (101us); w_down: Swap-AB Nvfp4GemmN16 (57us, sk=1) for B<=16,
+                    // Nvfp4GemmN64 Split-K=3 (58us) for Verify32!
                     let swiglu_gy = if kind == BodyKind::Verify32 { 11u32 } else { 13u32 };
                     self.push_k(
                         GlKernelId::Nvfp4GemmN64,
@@ -1304,25 +1327,47 @@ impl GlimmerEngine {
                         },
                         true,
                     )?;
-                    self.push_k(
-                        GlKernelId::Nvfp4GemmN64,
-                        [(HIDDEN_SIZE as u32).div_ceil(64), 3, 1],
-                        [256, 1, 1],
-                        &PGlNvfp4Gemm {
-                            out_f32: sb + scratch::DELTA,
-                            x_data: sb + scratch::ACT_NVFP4_DATA,
-                            x_scales: sb + scratch::ACT_NVFP4_SC,
-                            x_s2: sb + scratch::ACT_NVFP4_S2,
-                            w_data: wb + l.w_down_data,
-                            w_scales: wb + l.w_down_scale,
-                            batch_ptr,
-                            n_out: HIDDEN_SIZE as u32,
-                            k_in: INTERMEDIATE_SIZE as u32,
-                            w_s2: l.w_down_s2,
-                            out_stride: HIDDEN_SIZE as u32,
-                        },
-                        true,
-                    )?;
+                    if kind == BodyKind::Verify32 {
+                        self.push_k(
+                            GlKernelId::Nvfp4GemmN64,
+                            [(HIDDEN_SIZE as u32).div_ceil(64), 3, 1],
+                            [256, 1, 1],
+                            &PGlNvfp4Gemm {
+                                out_f32: sb + scratch::DELTA,
+                                x_data: sb + scratch::ACT_NVFP4_DATA,
+                                x_scales: sb + scratch::ACT_NVFP4_SC,
+                                x_s2: sb + scratch::ACT_NVFP4_S2,
+                                w_data: wb + l.w_down_data,
+                                w_scales: wb + l.w_down_scale,
+                                batch_ptr,
+                                n_out: HIDDEN_SIZE as u32,
+                                k_in: INTERMEDIATE_SIZE as u32,
+                                w_s2: l.w_down_s2,
+                                out_stride: HIDDEN_SIZE as u32,
+                            },
+                            true,
+                        )?;
+                    } else {
+                        self.push_k(
+                            GlKernelId::Nvfp4GemmN16,
+                            [(HIDDEN_SIZE as u32).div_ceil(16), 1, 1],
+                            [128, 1, 1],
+                            &PGlNvfp4Gemm {
+                                out_f32: sb + scratch::DELTA,
+                                x_data: sb + scratch::ACT_NVFP4_DATA,
+                                x_scales: sb + scratch::ACT_NVFP4_SC,
+                                x_s2: sb + scratch::ACT_NVFP4_S2,
+                                w_data: wb + l.w_down_data,
+                                w_scales: wb + l.w_down_scale,
+                                batch_ptr,
+                                n_out: HIDDEN_SIZE as u32,
+                                k_in: INTERMEDIATE_SIZE as u32,
+                                w_s2: l.w_down_s2,
+                                out_stride: HIDDEN_SIZE as u32,
+                            },
+                            true,
+                        )?;
+                    }
                 }
                 BodyKind::MultiBatch => {
                     // Exact QAT W4A4 NVFP4 Tensor Cores (OMMA.SF.16864.UE4M3) for all 52 MLPs!
@@ -1512,12 +1557,12 @@ impl GlimmerEngine {
             };
             let fuse_next_qkv_quant = kind != BodyKind::Decode1 && (li + 1 < NUM_LAYERS);
             let dn_sk_cnt = match kind {
-                BodyKind::Verify16 | BodyKind::Verify16Tree | BodyKind::Verify32 | BodyKind::MbVerify16B32 => 3u32,
+                BodyKind::Verify32 | BodyKind::MbVerify16B32 => 3u32,
                 BodyKind::MbVerify16 => 5u32,
                 _ => 1u32,
             };
             let dn_sk_stride = match kind {
-                BodyKind::Verify16 | BodyKind::Verify16Tree | BodyKind::Verify32 | BodyKind::MbVerify16B32 => (32 * HIDDEN_SIZE) as u32,
+                BodyKind::Verify32 | BodyKind::MbVerify16B32 => (32 * HIDDEN_SIZE) as u32,
                 BodyKind::MbVerify16 => (64 * HIDDEN_SIZE) as u32,
                 _ => 0u32,
             };
