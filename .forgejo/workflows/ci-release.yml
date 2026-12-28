@@ -45,12 +45,13 @@ jobs:
             fi
           done
 
-      - name: Run host crate tests and PDL SASS auditor self-test
+      - name: Run host crate tests and SASS auditor self-tests
         run: |
           set -euo pipefail
           export PATH="$CARGO_HOME/bin:$PATH"
           cargo test --locked
           PYTHONDONTWRITEBYTECODE=1 python3 tools/check_pdl_order.py --self-test
+          PYTHONDONTWRITEBYTECODE=1 python3 tools/check_uniform.py --self-test
 
       - name: Run live QEMU + OVMF ivshmem smoke test
         run: |

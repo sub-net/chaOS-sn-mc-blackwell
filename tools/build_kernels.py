@@ -21,6 +21,7 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import check_pdl_order
+import check_uniform
 
 MAGIC = b"CHQ4KERN"
 VERSION = 1
@@ -456,7 +457,7 @@ def inspect_metadata(
             cur_fn = m.group(1) if m.group(1) in meta else None
             continue
         if cur_fn:
-            if re.search(r"\bCALL\.ABS\b", line):
+            if re.search(r"\bCALL\.(ABS|REL)\b", line):
                 meta[cur_fn]["has_call"] = True
             for cm in re.findall(r"c\[0x([1-9a-fA-F][0-9a-fA-F]*)\]", line):
                 meta[cur_fn]["bad_cmem"].append(cm)
@@ -464,7 +465,9 @@ def inspect_metadata(
 
 
 def main() -> None:
-    default_pdl_allow = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pdl_order.allow")
+    here = os.path.dirname(os.path.abspath(__file__))
+    default_pdl_allow = os.path.join(here, "pdl_order.allow")
+    default_uniform_allow = os.path.join(here, "uniform_clobber.allow")
     ap = argparse.ArgumentParser()
     ap.add_argument("--target", choices=sorted(TARGETS.keys()), default="qwen4")
     ap.add_argument("--src", required=True)
@@ -489,8 +492,27 @@ def main() -> None:
         action="store_false",
         help="Downgrade unallowed pre-wait LDG*.CONSTANT loads to warnings instead of failing the build",
     )
+    ap.add_argument(
+        "--uniform-allow",
+        default=default_uniform_allow if os.path.isfile(default_uniform_allow) else None,
+        help="Optional path to uniform-register clobber allowlist (default: tools/uniform_clobber.allow if present)",
+    )
+    ap.add_argument(
+        "--strict-uniform",
+        dest="strict_uniform",
+        action="store_true",
+        default=None,
+        help="Fail build on any unallowed divergent UR* clobber (default: enabled when --uniform-allow is set; warn-only otherwise)",
+    )
+    ap.add_argument(
+        "--no-strict-uniform",
+        dest="strict_uniform",
+        action="store_false",
+        help="Downgrade unallowed divergent UR* clobbers to warnings instead of failing the build",
+    )
     args = ap.parse_args()
     strict_pdl = (args.pdl_allow is not None) if args.strict_pdl is None else args.strict_pdl
+    strict_uniform = (args.uniform_allow is not None) if args.strict_uniform is None else args.strict_uniform
     tcfg = TARGETS[args.target]
     magic: bytes = tcfg["magic"]
     version: int = tcfg["version"]
@@ -553,6 +575,33 @@ def main() -> None:
                     )
         else:
             print("[pdl-audit] OK: 0 pre-wait LDG*.CONSTANT loads before ACQBULK")
+
+        uniform_findings = check_uniform.scan_sass_text(sass_out)
+        uniform_ok, uniform_violations = check_uniform.audit_sass_text(
+            sass_out, args.uniform_allow, findings=uniform_findings
+        )
+        if uniform_findings:
+            total_ur = sum(len(v) for v in uniform_findings.values())
+            if uniform_ok:
+                print(
+                    f"[uniform-audit] OK: {len(uniform_findings)} kernel(s) ({total_ur} divergent "
+                    f"UR* finding(s)), all allowed by {args.uniform_allow}"
+                )
+            else:
+                print(
+                    f"[uniform-audit] WARNING: {len(uniform_violations)} unallowed divergent UR* "
+                    f"write(s) across {len(uniform_findings)} kernel(s) "
+                    f"(allowlist={args.uniform_allow or 'none'}):"
+                )
+                for vline in uniform_violations:
+                    print(f"[uniform-audit]   {vline}")
+                if strict_uniform:
+                    raise RuntimeError(
+                        f"Uniform-register SASS audit failed: {len(uniform_violations)} unallowed "
+                        "divergent UR* write(s)"
+                    )
+        else:
+            print("[uniform-audit] OK: 0 divergent UR* clobber findings")
 
         # Header layout (256-byte aligned blobs):
         #   magic[8] = target magic ("CHQ4KERN" / "CHNCKERN")
