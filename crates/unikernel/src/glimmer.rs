@@ -1956,7 +1956,7 @@ impl GlimmerEngine {
             true,
         )?;
 
-        if use_pf_gemm || max_b > 16 {
+        if use_pf_gemm {
             self.push_k(
                 GlKernelId::QuantNvfp4,
                 [max_b, 1, 1],
@@ -2003,29 +2003,9 @@ impl GlimmerEngine {
                     },
                     true,
                 )?;
-            } else if max_b > 16 {
-                // Supports B <= 32 tree suffix-extended commits (100% consistent with prefill NVFP4 KV!)
-                self.push_k(
-                    GlKernelId::Nvfp4GemmN32,
-                    [kv_out.div_ceil(32), 1, 1],
-                    [128, 1, 1],
-                    &PGlNvfp4Gemm {
-                        out_f32: sb + scratch::DF_QKV,
-                        x_data: sb + scratch::ACT_NVFP4_DATA,
-                        x_scales: sb + scratch::ACT_NVFP4_SC,
-                        x_s2: sb + scratch::ACT_NVFP4_S2,
-                        w_data: wb + dlo.w_qkv_data + kv_row_data_off,
-                        w_scales: wb + dlo.w_qkv_scale + kv_row_scale_off,
-                        batch_ptr,
-                        n_out: kv_out,
-                        k_in: HIDDEN_SIZE as u32,
-                        w_s2: dlo.w_qkv_s2,
-                        out_stride: kv_out,
-                    },
-                    true,
-                )?;
             } else {
-                // Keep DFlash-2 KV ring commit exact W4A16 for maximum acceptance length!
+                // Keep DFlash-2 KV ring commit exact W4A16 (supports B <= 64 in 1x weight read!)
+                // for maximum acceptance length!
                 self.push_k(
                     GlKernelId::Nvfp4W4a16GemmB16,
                     [kv_out.div_ceil(64), 1, 1],
@@ -2153,25 +2133,23 @@ impl GlimmerEngine {
                     coeff_part: sb + scratch::DF_CONV_PART,
                     x_in: sb + scratch::DF_XN,
                     base_bf16: wb + dlo.attn_conv_base,
-                    out_data: sb + scratch::ACT_NVFP4_DATA,
-                    out_scales: sb + scratch::ACT_NVFP4_SC,
-                    out_s2: sb + scratch::ACT_NVFP4_S2,
+                    out_data: 0,
+                    out_scales: 0,
+                    out_s2: 0,
                     hidden_size: HIDDEN_SIZE as u32,
                     block_size: DF_BLOCK_SIZE as u32,
                     split_k_cnt: 2,
-                    write_nvfp4: 1,
+                    write_nvfp4: 0,
                 },
                 true,
             )?;
             self.push_k(
-                GlKernelId::Nvfp4GemmN32,
-                [(DF_QKV_DIM as u32).div_ceil(32), 1, 1],
-                [128, 1, 1],
-                &PGlNvfp4Gemm {
+                GlKernelId::Nvfp4W4a16GemmB16,
+                [(DF_QKV_DIM as u32).div_ceil(64), 1, 1],
+                [256, 1, 1],
+                &PGlNvfp4W4a16GemmB16 {
                     out_f32: sb + scratch::DF_QKV,
-                    x_data: sb + scratch::ACT_NVFP4_DATA,
-                    x_scales: sb + scratch::ACT_NVFP4_SC,
-                    x_s2: sb + scratch::ACT_NVFP4_S2,
+                    x_f32: sb + scratch::DF_CONV_OUT,
                     w_data: wb + dlo.w_qkv_data,
                     w_scales: wb + dlo.w_qkv_scale,
                     batch_ptr: b16_ptr,
