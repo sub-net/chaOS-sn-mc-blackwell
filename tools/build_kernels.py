@@ -457,7 +457,7 @@ def inspect_metadata(
             cur_fn = m.group(1) if m.group(1) in meta else None
             continue
         if cur_fn:
-            if re.search(r"\bCALL\.(ABS|REL)\b", line):
+            if re.search(r"\bCALL\.(ABS|REL(?!\.NOINC))\b", line):
                 meta[cur_fn]["has_call"] = True
             for cm in re.findall(r"c\[0x([1-9a-fA-F][0-9a-fA-F]*)\]", line):
                 meta[cur_fn]["bad_cmem"].append(cm)
