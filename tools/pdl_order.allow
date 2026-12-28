@@ -48,7 +48,8 @@ k_p_gdn_chunk64_recur_v48 p+48
 k_tc_nvfp4_swiglu p+48
 
 # Muse-Glimmer PDL early-start static read-only weight & dimension roots:
-# k_gl_nvfp4_gemm_n32 / n64: p+32 = w_data, p+40 = w_scales, p+56 = n_out, p+60 = k_in
+# k_gl_nvfp4_gemm_n16 / n32 / n64: p+32 = w_data, p+40 = w_scales, p+56 = n_out, p+60 = k_in
+k_gl_nvfp4_gemm_n16 p+32,p+40,p+56,p+60
 k_gl_nvfp4_gemm_n32 p+32,p+40,p+56,p+60
 k_gl_nvfp4_gemm_n64 p+32,p+40,p+56,p+60
 # k_gl_nvfp4_w4a16_gemm_b16: p+16 = w_data, p+24 = w_scales, p+40 = n_out, p+44 = k_in
