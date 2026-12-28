@@ -6662,26 +6662,106 @@ extern "C" __global__ void __launch_bounds__(512, 1) k_gl_lm_head_rescore_nvfp4(
             }
         }
     } else {
-        // DFlash-2 mode: extract top-16 (ranked by ZE Gumbel score when inv_temp > 0, raw logit when greedy)
-        // and emit unperturbed exact logits `s_raw_val` for `k_gl_df_pair_scores`!
+        // DFlash-2 mode: extract top-16 and emit unperturbed exact logits for `k_gl_df_pair_scores`.
+        // When target truncation is active (`any_trunc`), restrict to the exact `top_k -> min_p -> top_p`
+        // nucleus first and rank inside that nucleus by coupled ZE Gumbel-max so rank 16..63 target
+        // winners enter `DF_CAND_ID[0..15]` without 202k-vocab tail pollution!
         if (warp == 0u) {
-            for (uint32_t k = 0u; k < 16u; ++k) {
-                float bv = -1.0e30f;
-                uint32_t bpos = 0u;
-                for (uint32_t idx = lane; idx < total_top; idx += 32u) {
-                    const float v = s_top_val[idx];
-                    if (v > bv) { bv = v; bpos = idx; }
-                }
+            if (!any_trunc) {
+                for (uint32_t k = 0u; k < 16u; ++k) {
+                    float bv = -1.0e30f;
+                    uint32_t bpos = 0u;
+                    for (uint32_t idx = lane; idx < total_top; idx += 32u) {
+                        const float v = s_top_val[idx];
+                        if (v > bv) { bv = v; bpos = idx; }
+                    }
 #pragma unroll
-                for (int o = 16; o > 0; o >>= 1) {
-                    const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-                    const uint32_t op = __shfl_xor_sync(0xffffffffu, bpos, o);
-                    if (ov > bv || (ov == bv && op < bpos)) { bv = ov; bpos = op; }
+                    for (int o = 16; o > 0; o >>= 1) {
+                        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                        const uint32_t op = __shfl_xor_sync(0xffffffffu, bpos, o);
+                        if (ov > bv || (ov == bv && op < bpos)) { bv = ov; bpos = op; }
+                    }
+                    if (lane == 0u) {
+                        out_vals[(size_t)s * 16u + k] = s_raw_val[bpos];
+                        out_ids[(size_t)s * 16u + k] = s_sel_id[bpos];
+                        s_top_val[bpos] = -1.0e30f;
+                    }
                 }
+            } else {
+                const uint32_t k_eff = (cfg_top_k > 0u && cfg_top_k < 64u) ? cfg_top_k : 64u;
+                const uint32_t k_sort = (k_eff < 16u) ? 16u : k_eff;
+                for (uint32_t k = 0u; k < k_sort; ++k) {
+                    float bv = -1.0e30f;
+                    uint32_t bpos = 0u;
+                    for (uint32_t idx = lane; idx < total_top; idx += 32u) {
+                        const float v = s_top_val[idx];
+                        if (v > bv) { bv = v; bpos = idx; }
+                    }
+#pragma unroll
+                    for (int o = 16; o > 0; o >>= 1) {
+                        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                        const uint32_t op = __shfl_xor_sync(0xffffffffu, bpos, o);
+                        if (ov > bv || (ov == bv && op < bpos)) { bv = ov; bpos = op; }
+                    }
+                    if (lane == 0u) {
+                        s_cv[k] = s_raw_val[bpos];
+                        s_ci[k] = s_sel_id[bpos];
+                        s_top_val[bpos] = -1.0e30f;
+                    }
+                }
+                const float z_max = gl_softcap_logit(s_cv[0], out_mult, softcap);
+                float wsum = 0.0f;
+                for (uint32_t idx = lane; idx < k_eff; idx += 32u) {
+                    const float lg = gl_softcap_logit(s_cv[idx], out_mult, softcap);
+                    float w = __expf((lg - z_max) * inv_temp);
+                    if (idx > 0u && cfg_min_p > 0.0f && w < cfg_min_p) w = 0.0f;
+                    s_raw_val[idx] = w;
+                    wsum += w;
+                }
+                wsum = gl_warp_sum(wsum);
+                uint32_t keep = 1u;
                 if (lane == 0u) {
-                    out_vals[(size_t)s * 16u + k] = s_raw_val[bpos];
-                    out_ids[(size_t)s * 16u + k] = s_sel_id[bpos];
-                    s_top_val[bpos] = -1.0e30f;
+                    const float thresh = cfg_top_p * wsum;
+                    float cum = 0.0f;
+                    keep = 0u;
+                    for (uint32_t i = 0u; i < k_eff; ++i) {
+                        const float wi = s_raw_val[i];
+                        if (i > 0u && wi <= 0.0f) break;
+                        keep = i + 1u;
+                        cum += wi;
+                        if (cfg_top_p < 0.999999f && cum >= thresh) break;
+                    }
+                    if (keep == 0u) keep = 1u;
+                }
+                keep = __shfl_sync(0xffffffffu, keep, 0);
+                for (uint32_t idx = lane; idx < k_sort; idx += 32u) {
+                    const float raw_v = s_cv[idx];
+                    if (idx < keep) {
+                        const float lg = gl_softcap_logit(raw_v, out_mult, softcap);
+                        s_top_val[idx] = lg * inv_temp + gl_gumbel_noise(seed, s_ci[idx]);
+                    } else {
+                        s_top_val[idx] = -1.0e10f + raw_v;
+                    }
+                }
+                __syncwarp();
+                for (uint32_t k = 0u; k < 16u; ++k) {
+                    float bv = -1.0e30f;
+                    uint32_t bpos = 0u;
+                    for (uint32_t idx = lane; idx < k_sort; idx += 32u) {
+                        const float v = s_top_val[idx];
+                        if (v > bv) { bv = v; bpos = idx; }
+                    }
+#pragma unroll
+                    for (int o = 16; o > 0; o >>= 1) {
+                        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                        const uint32_t op = __shfl_xor_sync(0xffffffffu, bpos, o);
+                        if (ov > bv || (ov == bv && op < bpos)) { bv = ov; bpos = op; }
+                    }
+                    if (lane == 0u) {
+                        out_vals[(size_t)s * 16u + k] = s_cv[bpos];
+                        out_ids[(size_t)s * 16u + k] = s_ci[bpos];
+                        s_top_val[bpos] = -1.0e30f;
+                    }
                 }
             }
         }
