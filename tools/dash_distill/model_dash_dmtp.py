@@ -78,6 +78,52 @@ class DashDmtpConfig:
 
     @classmethod
     def from_preset(cls, name: str) -> "DashDmtpConfig":
+        if name == "runtime-df2":
+            return cls(
+                hidden_size=3072,
+                intermediate_size=12288,
+                num_layers=3,
+                num_attention_heads=24,
+                num_kv_heads=8,
+                head_dim=128,
+                vocab_size=262_144,
+                block_size=16,
+                slim_rank=384,
+                gdp_tap_layers=(7, 18, 30),
+                dsa_tap_layers=(1, 4, 7),
+                use_dmtp=True,
+                use_gdp_reader=True,
+                use_dfly2_dsa=True,
+                use_slimspec=True,
+                use_tap_fc=False,
+                use_carryover=False,
+                use_pass2=False,
+                use_xpress=False,
+                preset_name="runtime-df2",
+            )
+        if name == "runtime-compact3":
+            return cls(
+                hidden_size=3072,
+                intermediate_size=4096,
+                num_layers=3,
+                num_attention_heads=24,
+                num_kv_heads=8,
+                head_dim=128,
+                vocab_size=262_144,
+                block_size=16,
+                slim_rank=384,
+                gdp_tap_layers=(7, 18, 30),
+                dsa_tap_layers=(1, 4, 7),
+                use_dmtp=True,
+                use_gdp_reader=True,
+                use_dfly2_dsa=True,
+                use_slimspec=True,
+                use_tap_fc=False,
+                use_carryover=False,
+                use_pass2=False,
+                use_xpress=False,
+                preset_name="runtime-compact3",
+            )
         if name == "compact3":
             return cls(
                 hidden_size=3072,
@@ -196,6 +242,31 @@ def apply_rope(x: torch.Tensor, positions: torch.Tensor, theta: float = 10_000.0
     return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1)
 
 
+def dequantize_dsa_kv_rows(raw_u8: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Bit-exact dequantization of NemoChonk 544B FP8 DSA KV rows matching `k_nc_dash_dfly2_attn`.
+
+    Row layout (`NC_DSA_KV_ROW_BYTES = 544`):
+      - `[0..256)`:   K in FP8 E4M3FN (`float8_e4m3fn`), 2 blocks of 128
+      - `[256..512)`: V in FP8 E4M3FN (`float8_e4m3fn`), 2 blocks of 128
+      - `[512..520)`: `k_sc[2]` float32 (`k_sc[0]` for dims 0..127, `k_sc[1]` for dims 128..255)
+      - `[520..528)`: `v_sc[2]` float32 (`v_sc[0]` for dims 0..127, `v_sc[1]` for dims 128..255)
+      - `[528..544)`: 16B zero padding
+
+    Accepts `raw_u8` of shape `[..., 544]` (`torch.uint8`) and returns `(k_f32, v_f32)` of shape `[..., 256]`.
+    """
+    assert raw_u8.dtype == torch.uint8 and raw_u8.shape[-1] == 544
+    lead = raw_u8.shape[:-1]
+    flat = raw_u8.reshape(-1, 544).contiguous()
+    k_fp8 = flat[:, :256].view(torch.float8_e4m3fn).to(torch.float32)
+    v_fp8 = flat[:, 256:512].view(torch.float8_e4m3fn).to(torch.float32)
+    scales = flat[:, 512:528].contiguous().view(torch.float32)  # [N, 4]
+    k_sc = scales[:, 0:2]  # [N, 2]
+    v_sc = scales[:, 2:4]  # [N, 2]
+    k_f32 = (k_fp8.view(-1, 2, 128) * k_sc.unsqueeze(-1)).view(*lead, 256)
+    v_f32 = (v_fp8.view(-1, 2, 128) * v_sc.unsqueeze(-1)).view(*lead, 256)
+    return k_f32, v_f32
+
+
 class DmtpT1Injector(nn.Module):
     """DMTP (arXiv:2611.37561 §4.1-4.3): Zero-init T1-only residual from frozen native MTP h_mtp.
 
@@ -254,7 +325,9 @@ class DashGdpStateReader(nn.Module):
         # gdp_state: [B, H_v, d_v, d_k] (matches NemoChonk GDP_STATE_S_OFF [24, 64, 128] FP32)
         bsz, k_len, _ = h.shape
         q = self.w_q(self.in_norm(h)).view(bsz, k_len, self.gdp_heads, self.gdp_k_dim)
-        q_f32 = F.normalize(q.float(), p=2, dim=-1, eps=1e-6)
+        # Exact parity with `k_nc_dash_gdp_read`: rsqrtf(sum(q^2) + 1e-6f)
+        qf = q.float()
+        q_f32 = qf * torch.rsqrt(qf.pow(2).sum(dim=-1, keepdim=True) + 1e-6)
         o_f32 = torch.einsum("bkhd,bhvd->bkhv", q_f32, gdp_state.float())
         o_flat = o_f32.reshape(bsz, k_len, self.gdp_heads * self.gdp_v_dim).to(h.dtype)
         return h + self.w_o(self.o_norm(o_flat))
@@ -300,9 +373,10 @@ class DFly2SharedDsaAttention(nn.Module):
     def forward(
         self,
         h: torch.Tensor,
-        pos_offset: int = 0,
+        pos_offset: int | torch.Tensor = 0,
         dsa_k_latents: Optional[torch.Tensor] = None,
         dsa_v_latents: Optional[torch.Tensor] = None,
+        dsa_attn_mask: Optional[torch.Tensor] = None,
         ctx_hidden: Optional[torch.Tensor] = None,
         carryover_hidden: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
@@ -314,12 +388,19 @@ class DFly2SharedDsaAttention(nn.Module):
         q = self.q_norm(q)
         k_blk = self.k_norm(k_blk)
         if self.use_rope:
-            blk_pos = torch.arange(pos_offset, pos_offset + k_len, device=h.device)
+            if isinstance(pos_offset, torch.Tensor):
+                # pos_offset: [B] -> blk_pos: [B, K]
+                blk_pos = pos_offset.to(device=h.device, dtype=torch.long).unsqueeze(1) + torch.arange(
+                    k_len, device=h.device
+                ).unsqueeze(0)
+            else:
+                blk_pos = torch.arange(pos_offset, pos_offset + k_len, device=h.device)
             q = apply_rope(q, blk_pos, theta=self.rope_theta)
             k_blk = apply_rope(k_blk, blk_pos, theta=self.rope_theta)
 
         k_parts = []
         v_parts = []
+        mask_parts = []
 
         # 1. DFly2 shared target DSA top-2048 cached KV latents (0 drafter KV cache!)
         # Keep dsa_k_up linear (no k_norm) so sm_120a exact W_uk absorption into Q is bit-identical.
@@ -329,6 +410,10 @@ class DFly2SharedDsaAttention(nn.Module):
             v_dsa = self.dsa_v_up(dsa_v_latents).view(bsz, r_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
             k_parts.append(k_dsa)
             v_parts.append(v_dsa)
+            if dsa_attn_mask is not None:
+                mask_parts.append(dsa_attn_mask.to(device=h.device, dtype=torch.bool))
+            else:
+                mask_parts.append(torch.ones((bsz, r_len), device=h.device, dtype=torch.bool))
 
         # 2. Optional DFlash-2 tap-fused context hidden states
         if ctx_hidden is not None and ctx_hidden.shape[1] > 0:
@@ -337,10 +422,15 @@ class DFly2SharedDsaAttention(nn.Module):
             v_ctx = self.v_proj(ctx_hidden).view(bsz, c_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
             k_ctx = self.k_norm(k_ctx)
             if self.use_rope:
-                ctx_pos = torch.arange(max(0, pos_offset - c_len), max(0, pos_offset - c_len) + c_len, device=h.device)
+                if isinstance(pos_offset, torch.Tensor):
+                    base_c = (pos_offset.to(device=h.device, dtype=torch.long) - c_len).clamp(min=0).unsqueeze(1)
+                    ctx_pos = base_c + torch.arange(c_len, device=h.device).unsqueeze(0)
+                else:
+                    ctx_pos = torch.arange(max(0, pos_offset - c_len), max(0, pos_offset - c_len) + c_len, device=h.device)
                 k_ctx = apply_rope(k_ctx, ctx_pos, theta=self.rope_theta)
             k_parts.append(k_ctx)
             v_parts.append(v_ctx)
+            mask_parts.append(torch.ones((bsz, c_len), device=h.device, dtype=torch.bool))
 
         # 3. DASH rejected-hidden-state carryover (free — target verify already computed them!)
         if carryover_hidden is not None and carryover_hidden.shape[1] > 0:
@@ -349,12 +439,19 @@ class DFly2SharedDsaAttention(nn.Module):
             v_rej = self.v_proj(carryover_hidden).view(bsz, j_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
             k_parts.append(self.k_norm(k_rej))
             v_parts.append(v_rej)
+            mask_parts.append(torch.ones((bsz, j_len), device=h.device, dtype=torch.bool))
 
         # 4. Bidirectional current draft block
         k_parts.append(k_blk)
         v_parts.append(v_blk)
+        mask_parts.append(torch.ones((bsz, k_len), device=h.device, dtype=torch.bool))
         k_all = torch.cat(k_parts, dim=2)
         v_all = torch.cat(v_parts, dim=2)
+
+        attn_mask = None
+        if dsa_attn_mask is not None and self.use_dfly2_dsa and dsa_k_latents is not None:
+            # Shape [B, 1, 1, L_total] bool (True = attend, False = mask out)
+            attn_mask = torch.cat(mask_parts, dim=1)[:, None, None, :]
 
         # Expand GQA KV heads if PyTorch SDPA enable_gqa isn't needed or for clarity
         if self.num_kv_heads != self.num_q_heads:
@@ -362,7 +459,7 @@ class DFly2SharedDsaAttention(nn.Module):
             k_all = k_all.repeat_interleave(rep, dim=1)
             v_all = v_all.repeat_interleave(rep, dim=1)
 
-        out = F.scaled_dot_product_attention(q, k_all, v_all, is_causal=False)
+        out = F.scaled_dot_product_attention(q, k_all, v_all, attn_mask=attn_mask, is_causal=False)
         out = out.transpose(1, 2).contiguous().view(bsz, k_len, self.q_dim)
         return self.o_proj(out)
 
@@ -402,10 +499,11 @@ class DashDmtpLayer(nn.Module):
     def forward(
         self,
         h: torch.Tensor,
-        pos_offset: int = 0,
+        pos_offset: int | torch.Tensor = 0,
         gdp_state: Optional[torch.Tensor] = None,
         dsa_k_latents: Optional[torch.Tensor] = None,
         dsa_v_latents: Optional[torch.Tensor] = None,
+        dsa_attn_mask: Optional[torch.Tensor] = None,
         ctx_hidden: Optional[torch.Tensor] = None,
         carryover_hidden: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
@@ -414,6 +512,7 @@ class DashDmtpLayer(nn.Module):
             pos_offset=pos_offset,
             dsa_k_latents=dsa_k_latents,
             dsa_v_latents=dsa_v_latents,
+            dsa_attn_mask=dsa_attn_mask,
             ctx_hidden=ctx_hidden,
             carryover_hidden=carryover_hidden,
         )
@@ -599,12 +698,13 @@ class DashDmtpDraftModel(nn.Module):
     def _run_backbone(
         self,
         h: torch.Tensor,
-        pos_offset: int,
+        pos_offset: int | torch.Tensor,
         gdp_states: Optional[Sequence[Optional[torch.Tensor]]],
         dsa_k_latents: Optional[Sequence[Optional[torch.Tensor]]],
         dsa_v_latents: Optional[Sequence[Optional[torch.Tensor]]],
         ctx_hidden: Optional[torch.Tensor],
         carryover_hidden: Optional[torch.Tensor],
+        dsa_attn_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         for i, layer in enumerate(self.layers):
             gs = gdp_states[i] if gdp_states is not None else None
@@ -618,6 +718,7 @@ class DashDmtpDraftModel(nn.Module):
                     gs,
                     dk,
                     dv,
+                    dsa_attn_mask,
                     ctx_hidden,
                     carryover_hidden,
                     use_reentrant=False,
@@ -629,6 +730,7 @@ class DashDmtpDraftModel(nn.Module):
                     gdp_state=gs,
                     dsa_k_latents=dk,
                     dsa_v_latents=dv,
+                    dsa_attn_mask=dsa_attn_mask,
                     ctx_hidden=ctx_hidden,
                     carryover_hidden=carryover_hidden,
                 )
@@ -638,10 +740,11 @@ class DashDmtpDraftModel(nn.Module):
         self,
         block_token_ids: torch.Tensor,
         h_mtp: Optional[torch.Tensor] = None,
-        pos_offset: int = 0,
+        pos_offset: int | torch.Tensor = 0,
         gdp_states: Optional[Sequence[Optional[torch.Tensor]]] = None,
         dsa_k_latents: Optional[Sequence[Optional[torch.Tensor]]] = None,
         dsa_v_latents: Optional[Sequence[Optional[torch.Tensor]]] = None,
+        dsa_attn_mask: Optional[torch.Tensor] = None,
         target_taps: Optional[torch.Tensor] = None,
         rejected_hidden: Optional[torch.Tensor] = None,
         run_pass2: bool = False,
@@ -650,10 +753,14 @@ class DashDmtpDraftModel(nn.Module):
         """Compute final pre-LM-head draft hidden states `[B, K, D]`.
 
         `block_token_ids`: `[B, K]` containing `[A, T1, MASK, ..., MASK]` (DMTP) or `[A, MASK, ...]`.
+        Handles CPU-resident frozen `embed_tokens` automatically when backbone runs on CUDA.
         """
-        x = self.embed_tokens(block_token_ids)
+        target_dev = self.norm.weight.device
+        target_dtype = self.norm.weight.dtype
+        emb_dev = self.embed_tokens.weight.device
+        x = self.embed_tokens(block_token_ids.to(emb_dev)).to(device=target_dev, dtype=target_dtype)
         if self.dmtp_injector is not None and h_mtp is not None:
-            x = self.dmtp_injector(x, h_mtp)
+            x = self.dmtp_injector(x, h_mtp.to(device=target_dev, dtype=target_dtype))
 
         ctx_hidden = None
         if self.fc is not None and target_taps is not None:
@@ -671,6 +778,7 @@ class DashDmtpDraftModel(nn.Module):
             dsa_v_latents=dsa_v_latents,
             ctx_hidden=ctx_hidden,
             carryover_hidden=carryover_hidden,
+            dsa_attn_mask=dsa_attn_mask,
         )
 
         # Optional DASH weight-shared Pass 2 (reusing pass-1 target states/latents)
@@ -682,7 +790,7 @@ class DashDmtpDraftModel(nn.Module):
                         pass1_pred_ids = top1.squeeze(-1)
                     else:
                         pass1_pred_ids = block_token_ids
-            p2_emb = self.embed_tokens(pass1_pred_ids).detach()
+            p2_emb = self.embed_tokens(pass1_pred_ids.to(emb_dev)).to(device=target_dev, dtype=target_dtype).detach()
             x2 = x + self.pass2_up(F.silu(self.pass2_down(p2_emb)))
             h1 = self._run_backbone(
                 x2,
@@ -692,6 +800,7 @@ class DashDmtpDraftModel(nn.Module):
                 dsa_v_latents=dsa_v_latents,
                 ctx_hidden=ctx_hidden,
                 carryover_hidden=carryover_hidden,
+                dsa_attn_mask=dsa_attn_mask,
             )
 
         if self.xpress is not None:
@@ -707,6 +816,31 @@ class DashDmtpDraftModel(nn.Module):
         h = self.forward_hidden(block_token_ids, **kwargs)
         logits = self.slim_head(h) if (return_logits and self.slim_head is not None) else None
         return h, logits
+
+    @torch.no_grad()
+    def load_heretic_embeddings(self, safetensors_path: str | Path, key: str = "tok_embeddings.weight") -> Tuple[int, ...]:
+        """Load exact frozen target Heretic `tok_embeddings.weight` matching live `self.embed_va`."""
+        from safetensors import safe_open
+
+        with safe_open(str(safetensors_path), framework="pt", device="cpu") as sf:
+            t = sf.get_tensor(key)
+            assert tuple(t.shape) == tuple(self.embed_tokens.weight.shape), (
+                f"Embedding shape mismatch: {tuple(t.shape)} vs {tuple(self.embed_tokens.weight.shape)}"
+            )
+            self.embed_tokens.weight.copy_(t.to(self.embed_tokens.weight.dtype))
+            self.embed_tokens.weight.requires_grad_(False)
+            return tuple(t.shape)
+
+    @torch.no_grad()
+    def load_slim_svd(self, svd_pt_path: str | Path) -> Dict[str, Any]:
+        """Initialize SlimSpec `w_down` / `w_up` from precomputed teacher LM-head SVD."""
+        assert self.slim_head is not None, "Model has no slim_head"
+        blob = torch.load(str(svd_pt_path), map_location="cpu", weights_only=False)
+        assert tuple(blob["w_down"].shape) == tuple(self.slim_head.w_down.weight.shape)
+        assert tuple(blob["w_up"].shape) == tuple(self.slim_head.w_up.weight.shape)
+        self.slim_head.w_down.weight.copy_(blob["w_down"].to(self.slim_head.w_down.weight.dtype))
+        self.slim_head.w_up.weight.copy_(blob["w_up"].to(self.slim_head.w_up.weight.dtype))
+        return {"rank": int(blob["rank"]), "cos_256": float(blob.get("cos_256", 0.0))}
 
     @torch.no_grad()
     def warm_start_from_dflash2(
