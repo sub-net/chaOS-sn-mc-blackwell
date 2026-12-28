@@ -699,9 +699,10 @@ impl ActiveEngine {
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
         anchor_tok: u32,
-    ) -> Result<(u32, [u32; 16], u64), ExecError> {
+        suffix: &[u32],
+    ) -> Result<(u32, [u32; 32], u64), ExecError> {
         match self {
-            Self::Glimmer(e) => e.step_gl_df16(bar0, bar1, anchor_tok),
+            Self::Glimmer(e) => e.step_gl_df16(bar0, bar1, anchor_tok, suffix),
             Self::Qwen4(_) | Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
         }
     }

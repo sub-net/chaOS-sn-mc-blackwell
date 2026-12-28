@@ -25,7 +25,7 @@ pub const FLAG_HAS_DFLASH2: u32 = 1 << 0;
 pub const FLAG_HAS_VISION: u32 = 1 << 1;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHGLKERN";
-pub const KERNEL_VERSION: u32 = 12;
+pub const KERNEL_VERSION: u32 = 13;
 pub const NUM_KERNELS: usize = 59;
 
 pub const HIDDEN_SIZE: usize = 6656;
@@ -351,7 +351,7 @@ pub enum GlKernelId {
     Nvfp4GemmM64N64 = 55,
     Nvfp4GemmM64N32 = 56,
     MbDfAcceptPack = 57,
-    Nvfp4GemmB32Sk = 58,
+    LmHeadScreen1Q2_32 = 58,
 }
 
 impl GlKernelId {
@@ -438,7 +438,11 @@ pub mod scratch {
     pub const SCALAR_MB_COMMIT_SRC_ROW: u64 = SCALARS + 5936;  // u32[64] (5936..6192: packed DF_TAPS source row indices)
     pub const SCALAR_MB_COMMIT_SLOT_ROW: u64 = SCALARS + 6192; // u32[64] (6192..6448: per-packed-row active slot ID)
     pub const SCALAR_MB_COMMIT_POS_ROW: u64 = SCALARS + 6448;  // u32[64] (6448..6704: per-packed-row KV position)
-    const _MB_DF_SCALAR_BOUNDS: () = assert!(SCALAR_MB_COMMIT_POS_ROW + 256 <= EMBED_BF16);
+    // Post-depth-15 suffix extension + B=32 tree accept buffers (6704..7088):
+    pub const SCALAR_DF_SUFFIX: u64 = SCALARS + 6704;          // u32[32]: [0]=len(0..=31), [1..31]=suffix_toks
+    pub const SCALAR_TREE_EMIT_TOK: u64 = SCALARS + 6832;      // u32[32] (6832..6960: up to 32 accepted tokens)
+    pub const SCALAR_TREE_ACCEPT_PATH_32: u64 = SCALARS + 6960;// u32[32] (6960..7088: up to 32 accepted node indices)
+    const _MB_DF_SCALAR_BOUNDS: () = assert!(SCALAR_TREE_ACCEPT_PATH_32 + 128 <= EMBED_BF16);
 
     // Target activation buffers (all sized for B <= 512, 64 KiB aligned)
     pub const EMBED_BF16: u64 = 0x0001_0000;           // 6.50 MiB  [512, 6656] BF16 (host upload)
@@ -869,6 +873,7 @@ pub struct PGlDfTreeBuild {
     pub num_slots: u32,
     pub _pad: u32,
     pub samp_cfg_ptr: u64,
+    pub suffix_ptr: u64,
 }
 
 #[repr(C)]

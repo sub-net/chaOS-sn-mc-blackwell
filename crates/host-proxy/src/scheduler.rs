@@ -1487,10 +1487,14 @@ impl Scheduler {
                 }
                 let is_gl = self.model.engine_kind() == inference::ipc::EngineKind::Glimmer
                     && self.spec_draft_len > 0;
-                // DFlash-2 (block_size=16) averages 8-10 tok/step on code/math/tools; only
-                // let the host suffix drafter preempt it on long exact-copy bursts (>=12 tok).
+                // On Glimmer, never preempt fused B=32 DFlash-2 tree verify with B=16 host verify;
+                // instead pass optional post-depth-15 suffix hints directly into the B=32 tree!
+                let gl_suffix_ext = is_gl
+                    && std::env::var("CHAOS_GL_SUFFIX_EXT")
+                        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                        .unwrap_or(true);
                 let use_host = if is_gl {
-                    host_k >= 12
+                    false
                 } else if is_nc && self.nc_df_verify_b >= 2 {
                     false
                 } else if is_nc {
@@ -1536,8 +1540,17 @@ impl Scheduler {
                     && rem >= 2
                     && seq_headroom >= 16
                 {
-                    // Single-RPC, single-GPU-submit fused DFlash-2 (block_size=16) draft + verify + ring commit.
-                    self.client.step_gl_df16(last_tok).map(|(toks, dt_ns)| {
+                    // Single-RPC, single-GPU-submit fused DFlash-2 B=32 tree verify + optional
+                    // post-depth-15 suffix continuation (strictly behind depth 15 when DFlash-2 agrees!).
+                    let mut suf_buf = [0u32; 31];
+                    let suf_cap = rem.min(seq_headroom).saturating_sub(1).min(31);
+                    let suf_len = if gl_suffix_ext && suf_cap > 15 {
+                        aj.drafter.propose(suf_cap, &mut suf_buf).0
+                    } else {
+                        0
+                    };
+                    let suf_slice = if suf_len > 15 { &suf_buf[..suf_len] } else { &[] };
+                    self.client.step_gl_df16(last_tok, suf_slice).map(|(toks, dt_ns)| {
                         let (mut p2, mut p1) = (aj.prev2, aj.prev1);
                         let mut cur = last_tok;
                         for &t in &toks {
