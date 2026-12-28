@@ -363,6 +363,7 @@ GLIMMER_KERNEL_NAMES = [
     "k_gl_nvfp4_gemm_m64n32",
     "k_gl_mb_df_accept_pack",
     "k_gl_lm_head_screen1_q2_32",
+    "k_gl_lm_head_screen1_q2_16",
 ]
 
 KERNEL_NAMES = QWEN4_KERNEL_NAMES
@@ -382,7 +383,7 @@ TARGETS = {
     },
     "glimmer": {
         "magic": b"CHGLKERN",
-        "version": 14,
+        "version": 15,
         "kernels": GLIMMER_KERNEL_NAMES,
         "cubin": "glimmer.cubin",
     },

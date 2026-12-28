@@ -1540,17 +1540,21 @@ impl Scheduler {
                     && rem >= 2
                     && seq_headroom >= 16
                 {
-                    // Single-RPC, single-GPU-submit fused DFlash-2 B=32 tree verify + optional
-                    // post-depth-15 suffix continuation (strictly behind depth 15 when DFlash-2 agrees!).
+                    // Single-RPC, single-GPU-submit fused DFlash-2 (`CHAOS_GL_TREE_MODE`: tree16 | lin16 | tree32).
+                    let tree_mode: u8 = match std::env::var("CHAOS_GL_TREE_MODE").as_deref() {
+                        Ok("tree32") | Ok("32") => 0,
+                        Ok("lin16") | Ok("linear") | Ok("linear16") => 2,
+                        _ => 1, // default: B=16 calibrated adaptive tree!
+                    };
                     let mut suf_buf = [0u32; 31];
                     let suf_cap = rem.min(seq_headroom).saturating_sub(1).min(31);
-                    let suf_len = if gl_suffix_ext && suf_cap > 15 {
+                    let suf_len = if tree_mode == 0 && gl_suffix_ext && suf_cap > 15 {
                         aj.drafter.propose(suf_cap, &mut suf_buf).0
                     } else {
                         0
                     };
                     let suf_slice = if suf_len > 15 { &suf_buf[..suf_len] } else { &[] };
-                    self.client.step_gl_df16(last_tok, suf_slice).map(|(toks, dt_ns)| {
+                    self.client.step_gl_df16(last_tok, suf_slice, tree_mode).map(|(toks, dt_ns)| {
                         let (mut p2, mut p1) = (aj.prev2, aj.prev1);
                         let mut cur = last_tok;
                         for &t in &toks {

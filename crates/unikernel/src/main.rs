@@ -1872,11 +1872,13 @@ fn ipc_poll_loop(
                                 }
                             }
                             inference::ipc::STEP_MODE_GL_DF16 => {
-                                let suf_len = if p.len() >= 12 {
-                                    (u32::from_le_bytes(p[8..12].try_into().unwrap()) as usize).min(31)
+                                let arg2 = if p.len() >= 12 {
+                                    u32::from_le_bytes(p[8..12].try_into().unwrap())
                                 } else {
                                     0
                                 };
+                                let suf_len = ((arg2 & 0xFF) as usize).min(31);
+                                let tree_mode = ((arg2 >> 8) & 0xFF) as u8;
                                 let mut suf_buf = [0u32; 31];
                                 if suf_len > 0
                                     && let Some(in_bulk) = shm_bulk_slice(shm, suf_len * 4)
@@ -1887,7 +1889,7 @@ fn ipc_poll_loop(
                                         );
                                     }
                                 }
-                                match eng.step_gl_df16(bar0, bar1.as_ref(), arg0, &suf_buf[..suf_len]) {
+                                match eng.step_gl_df16(bar0, bar1.as_ref(), arg0, &suf_buf[..suf_len], tree_mode) {
                                     Ok((accept, toks, gpu_ns)) => {
                                         if let Some(out_bulk) = shm_bulk_slice_mut(shm, 128) {
                                             for i in 0..32 {

@@ -25,8 +25,8 @@ pub const FLAG_HAS_DFLASH2: u32 = 1 << 0;
 pub const FLAG_HAS_VISION: u32 = 1 << 1;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHGLKERN";
-pub const KERNEL_VERSION: u32 = 14;
-pub const NUM_KERNELS: usize = 59;
+pub const KERNEL_VERSION: u32 = 15;
+pub const NUM_KERNELS: usize = 60;
 
 pub const HIDDEN_SIZE: usize = 6656;
 pub const INTERMEDIATE_SIZE: usize = 19_968;
@@ -352,6 +352,7 @@ pub enum GlKernelId {
     Nvfp4GemmM64N32 = 56,
     MbDfAcceptPack = 57,
     LmHeadScreen1Q2_32 = 58,
+    LmHeadScreen1Q2_16 = 59,
 }
 
 impl GlKernelId {
@@ -871,7 +872,7 @@ pub struct PGlDfTreeBuild {
     pub out_mult: f32,
     pub softcap: f32,
     pub num_slots: u32,
-    pub _pad: u32,
+    pub tree_size: u32,
     pub samp_cfg_ptr: u64,
     pub suffix_ptr: u64,
 }
