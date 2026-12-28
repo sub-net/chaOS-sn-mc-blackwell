@@ -145,7 +145,7 @@ class Tracer:
             elif o >= PARAM_BASE:
                 out.add(f"p+{o - PARAM_BASE}")
         if op.startswith(("LDG", "LD.", "LDS", "LDL")):
-            am = re.search(r"\[(U?R\d+)", src)
+            am = re.search(r"\]\[(U?R\d+)", src) or re.search(r"\[(U?R\d+)", src)
             if am and not op.startswith(("LDS", "LDL")):
                 out |= self.before(j, am.group(1), depth + 1)  # pointer loaded from memory
             return frozenset(out)
@@ -165,11 +165,13 @@ def pre_wait_loads(ins: list[tuple[int, str]]) -> list[int]:
     succ: list[list[int]] = [[] for _ in range(n)]
     for k, (_, text) in enumerate(ins):
         body = strip_pred(text)
-        op = body.split(" ")[0]
+        op, _, rest = body.partition(" ")
+        args = [a.strip() for a in rest.split(",")] if rest else []
         tm = re.search(r"\b(0x[0-9a-f]+)\s*$", body)
         if op.startswith(("BRA", "CALL", "BREAK", "WARPSYNC")) and tm and int(tm.group(1), 16) in at:
             succ[k].append(at[int(tm.group(1), 16)])
-        if not (op.startswith(("BRA", "EXIT", "RET", "BRX", "JMX", "KILL")) and not text.startswith("@")) and k + 1 < n:
+        is_cond_bra = op.startswith("BRA") and bool(args and re.match(r"!?U?P\d", args[0]))
+        if not (op.startswith(("BRA", "EXIT", "RET", "BRX", "JMX", "KILL")) and not text.startswith("@") and not is_cond_bra) and k + 1 < n:
             succ[k].append(k + 1)
     reach = [False] * n
     stack = [0]
@@ -346,22 +348,47 @@ def run_self_test() -> int:
 	/*0000*/                   MOV R2, c[0x0][0x380] ;
 	/*0010*/                   LDG.E.CONSTANT R4, [R2.64] ;
 	/*0020*/                   EXIT ;
+
+	Function : k_desc_ptr_chase
+	/*0000*/                   ULDC.64 UR4, c[0x0][0x380] ;
+	/*0010*/                   LDC.64 R2, c[0x0][0x390] ;
+	/*0020*/                   LDG.E.64 R6, desc[UR4][R2.64] ;
+	/*0030*/                   LDG.E.CONSTANT R8, desc[UR4][R6.64] ;
+	/*0040*/                   ACQBULK ;
+	/*0050*/                   EXIT ;
+
+	Function : k_bra_pred_arg
+	/*0000*/                   LDC.64 R2, c[0x0][0x388] ;
+	/*0010*/                   BRA P0, 0x0040 ;
+	/*0020*/                   LDG.E.CONSTANT R4, desc[UR4][R2.64] ;
+	/*0030*/                   ACQBULK ;
+	/*0040*/                   EXIT ;
 """
 
     findings = scan_sass_text(synthetic_sass)
-    assert set(findings.keys()) == {"k_bad_hoist", "k_branch_bypass", "k_const_sym"}, (
-        f"unexpected flagged functions: {sorted(findings.keys())}"
-    )
+    assert set(findings.keys()) == {
+        "k_bad_hoist",
+        "k_branch_bypass",
+        "k_const_sym",
+        "k_desc_ptr_chase",
+        "k_bra_pred_arg",
+    }, f"unexpected flagged functions: {sorted(findings.keys())}"
     assert findings["k_bad_hoist"] == [(0x0020, frozenset({"p+8"}))], f"bad hoist mismatch: {findings['k_bad_hoist']}"
     assert findings["k_branch_bypass"] == [(0x0030, frozenset({"p+16"}))], (
         f"branch bypass mismatch: {findings['k_branch_bypass']}"
     )
     assert findings["k_const_sym"] == [(0x0010, frozenset({"sym"}))], f"const sym mismatch: {findings['k_const_sym']}"
+    assert findings["k_desc_ptr_chase"] == [(0x0030, frozenset({"p+16"}))], (
+        f"desc ptr chase mismatch: {findings['k_desc_ptr_chase']}"
+    )
+    assert findings["k_bra_pred_arg"] == [(0x0020, frozenset({"p+8"}))], (
+        f"bra pred-arg fallthrough mismatch: {findings['k_bra_pred_arg']}"
+    )
     assert "k_clean_after_wait" not in findings
     assert "k_no_pdl" not in findings
 
     ok_none, viol_none = audit_sass_text(synthetic_sass, None)
-    assert not ok_none and len(viol_none) == 3, f"expected 3 violations, got ok={ok_none} viol={viol_none}"
+    assert not ok_none and len(viol_none) == 5, f"expected 5 violations, got ok={ok_none} viol={viol_none}"
 
     clean_only = """
 	Function : k_clean_only
@@ -378,6 +405,8 @@ def run_self_test() -> int:
         tf.write("k_bad_hoist p+8\n")
         tf.write("k_branch_bypass p+16\n")
         tf.write("k_const_sym sym\n")
+        tf.write("k_desc_ptr_chase p+16\n")
+        tf.write("k_bra_pred_arg p+8\n")
         allow_ok_path = tf.name
     with tempfile.NamedTemporaryFile("w", suffix=".allow", delete=False, encoding="utf-8") as tf:
         tf.write("k_bad_hoist p+0\n")
@@ -386,7 +415,7 @@ def run_self_test() -> int:
         ok_allow, viol_allow = audit_sass_text(synthetic_sass, allow_ok_path)
         assert ok_allow and not viol_allow, f"expected allowlist pass, got viol={viol_allow}"
         ok_partial, viol_partial = audit_sass_text(synthetic_sass, allow_bad_path)
-        assert not ok_partial and len(viol_partial) == 3, f"expected allowlist fail, got viol={viol_partial}"
+        assert not ok_partial and len(viol_partial) == 5, f"expected allowlist fail, got viol={viol_partial}"
     finally:
         os.unlink(allow_ok_path)
         os.unlink(allow_bad_path)

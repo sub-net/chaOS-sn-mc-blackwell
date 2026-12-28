@@ -8,9 +8,7 @@
 // - Dynamic B=1..16 batched prefill kernels (read dense weights ONCE per 16 tokens)
 // - Zero Linux/CUDA host runtime dependencies, zero spills, zero gmem, zero CALL.ABS.
 
-#include <stdint.h>
-#include <cuda_fp16.h>
-#include <cuda_bf16.h>
+#include "sm120a_common.cuh"
 
 struct MbBatchDesc {
     uint32_t batch_size;
@@ -73,18 +71,12 @@ __device__ __forceinline__ uint32_t q4_vmode_from_acc(const uint32_t *acc_ptr) {
 // Hopper/Blackwell Programmatic Dependent Launch (PDL) wait barrier (`ACQBULK`).
 // Suspends the calling thread until the predecessor QMD finishes and flushes L1/L2;
 // 1-cycle no-op when the QMD is not launched in PDL consumer mode.
-__device__ __forceinline__ void pdl_wait() {
-    asm volatile("griddepcontrol.wait;" ::: "memory");
-}
+__device__ __forceinline__ void pdl_wait() { sm120_pdl_wait(); }
 
 // Blackwell (sm_120a, CUDA 13.4+) L2 streaming eviction policy for read-once weight tensors.
 // Marks large weight streams `evict_first` + `L1::no_allocate.L2::256B` so activations,
 // GDN state, KV cache, and the 42K DFlash2 Turbo head stay L2-resident.
-__device__ __forceinline__ uint64_t l2_evict_first_policy() {
-    unsigned long long p = 0;
-    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
-    return static_cast<uint64_t>(p);
-}
+__device__ __forceinline__ uint64_t l2_evict_first_policy() { return sm120_l2_evict_first_policy(); }
 
 __device__ __forceinline__ uint64_t l2_evict_normal_policy() {
     unsigned long long p = 0;
@@ -92,25 +84,8 @@ __device__ __forceinline__ uint64_t l2_evict_normal_policy() {
     return static_cast<uint64_t>(p);
 }
 
-__device__ __forceinline__ uint4 ld_weight_v4_evict_first(const void *p, uint64_t pol) {
-    uint4 r;
-    asm volatile(
-        "ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-        : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
-        : "l"(p), "l"(pol)
-    );
-    return r;
-}
-
-__device__ __forceinline__ uint2 ld_weight_v2_evict_first(const void *p, uint64_t pol) {
-    uint2 r;
-    asm volatile(
-        "ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v2.u32 {%0,%1}, [%2], %3;"
-        : "=r"(r.x), "=r"(r.y)
-        : "l"(p), "l"(pol)
-    );
-    return r;
-}
+__device__ __forceinline__ uint4 ld_weight_v4_evict_first(const void *p, uint64_t pol) { return sm120_ld_v4_evict(p, pol); }
+__device__ __forceinline__ uint2 ld_weight_v2_evict_first(const void *p, uint64_t pol) { return sm120_ld_v2_evict(p, pol); }
 
 __device__ __forceinline__ uint2 ld_scale_v2_evict_first(const void *p, uint64_t pol) {
     uint2 r;
@@ -132,10 +107,7 @@ __device__ __forceinline__ uint8_t ld_scale_u8_evict_first(const void *p, uint64
     return static_cast<uint8_t>(r);
 }
 
-__device__ __forceinline__ float bf16_to_f32(uint16_t h) {
-    uint32_t bits = static_cast<uint32_t>(h) << 16;
-    return __uint_as_float(bits);
-}
+__device__ __forceinline__ float bf16_to_f32(uint16_t h) { return sm120_bf16_to_f32(h); }
 
 __device__ __forceinline__ uint16_t f32_to_bf16(float f) {
     uint32_t bits = __float_as_uint(f);
@@ -220,14 +192,7 @@ __device__ __forceinline__ void mma_m16n8k16_f16(
     float &d0, float &d1, float &d2, float &d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1
-) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
-        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
-    );
-}
+) { sm120_mma_m16n8k16_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1); }
 
 // Native sm_120a single-instruction NVFP4 E2M1x2 -> __half2 via F2FP.F16.E2M1.UNPACK_B
 __device__ __forceinline__ __half2 e2m1x2_to_h2(uint32_t byte_pair) {
@@ -238,12 +203,7 @@ __device__ __forceinline__ __half2 e2m1x2_to_h2(uint32_t byte_pair) {
 }
 
 // Native sm_120a single-instruction f32x2 -> NVFP4 E2M1x2 (lo in low nibble, hi in high nibble)
-__device__ __forceinline__ uint8_t f32x2_to_e2m1x2(float lo, float hi) {
-    uint32_t out;
-    asm("{ .reg .b8 r; cvt.rn.satfinite.e2m1x2.f32 r, %2, %1; cvt.u32.u8 %0, r; }"
-        : "=r"(out) : "f"(lo), "f"(hi));
-    return static_cast<uint8_t>(out);
-}
+__device__ __forceinline__ uint8_t f32x2_to_e2m1x2(float lo, float hi) { return sm120_f32x2_to_e2m1x2(lo, hi); }
 
 __device__ __forceinline__ uint8_t f32_to_fp8_e4m3(float v) {
     uint16_t r;
@@ -251,37 +211,17 @@ __device__ __forceinline__ uint8_t f32_to_fp8_e4m3(float v) {
     return static_cast<uint8_t>(r & 0xFFu);
 }
 
-__device__ __forceinline__ uint32_t clean_ue4m3(uint32_t v) {
-    v &= 0x7F7F7F7Fu;
-    return v & ~__vcmpeq4(v, 0x7F7F7F7Fu);
-}
+__device__ __forceinline__ uint32_t clean_ue4m3(uint32_t v) { return sm120_clean_ue4m3(v); }
 
 __device__ __forceinline__ void mma_m16n8k64_nvfp4(
     float &d0, float &d1, float &d2, float &d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1,
     uint32_t sfa, uint32_t sfb
-) {
-    constexpr uint16_t kId = 0u;
-    asm volatile(
-        "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
-        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
-          "r"(b0), "r"(b1),
-          "r"(sfa), "h"(kId), "h"(kId),
-          "r"(sfb), "h"(kId), "h"(kId)
-    );
-}
+) { sm120_mma_m16n8k64_nvfp4(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, sfa, sfb); }
 
 // 16-lane sub-warp max reduction (zero shared memory, 4 warp shuffles)
-__device__ __forceinline__ float block16_max(float v) {
-    v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 8));
-    v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 4));
-    v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 2));
-    v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 1));
-    return v;
-}
+__device__ __forceinline__ float block16_max(float v) { return sm120_block16_max(v); }
 
 // Orthonormal 256-point Fast Walsh-Hadamard Transform across a 256-thread CTA (8 warps x 32 lanes).
 // Scale 1/sqrt(256) = 1/16 makes H symmetric and self-inverse: (H*q).(H*k) == q.k identically,
@@ -329,12 +269,7 @@ static constexpr uint64_t KV_BLOCK_K_BYTES     = KV_BLOCK_TOKENS * KV_NVFP4_K_RO
 static constexpr uint64_t KV_BLOCK_HALF_BYTES  = KV_BLOCK_TOKENS * KV_NVFP4_ROW_BYTES;
 static constexpr uint64_t KV_BLOCK_BYTES       = KV_BLOCK_K_BYTES + KV_BLOCK_HALF_BYTES;
 
-__device__ __forceinline__ __half2 ue4m3x2_to_h2(uint16_t u8_pair) {
-    uint32_t h2_bits;
-    asm("{ .reg .b16 b; mov.b16 b, %1; cvt.rn.f16x2.e4m3x2 %0, b; }"
-        : "=r"(h2_bits) : "h"(u8_pair));
-    return *reinterpret_cast<const __half2 *>(&h2_bits);
-}
+__device__ __forceinline__ __half2 ue4m3x2_to_h2(uint16_t u8_pair) { return sm120_ue4m3x2_h2(u8_pair); }
 
 // Native sm_120a 4x FP8 E4M3FN -> 4x IEEE FP16 (2 x u32 half2 pairs)
 __device__ __forceinline__ void e4m3x4_to_f16x4(uint32_t w, uint32_t &lo, uint32_t &hi) {
@@ -635,78 +570,21 @@ __device__ __forceinline__ void mma_m16n8k16_bf16(
     float &d0, float &d1, float &d2, float &d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1
-) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
-        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
-    );
-}
+) { sm120_mma_m16n8k16_bf16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1); }
 
 __device__ __forceinline__ uint32_t pack_f32x2_bf16(float v0, float v1) {
     return static_cast<uint32_t>(f32_to_bf16(v0))
          | (static_cast<uint32_t>(f32_to_bf16(v1)) << 16);
 }
 
-__device__ __forceinline__ uint32_t smem_u32addr(const void *ptr) {
-    uint32_t addr;
-    asm("{ .reg .u64 u64addr; cvta.to.shared.u64 u64addr, %1; cvt.u32.u64 %0, u64addr; }"
-        : "=r"(addr) : "l"(ptr));
-    return addr;
-}
-
-__device__ __forceinline__ void ldmatrix_x4(
-    uint32_t &r0, uint32_t &r1, uint32_t &r2, uint32_t &r3,
-    uint32_t smem_addr
-) {
-    asm volatile(
-        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
-        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-        : "r"(smem_addr)
-    );
-}
-
-__device__ __forceinline__ void ldmatrix_x2(
-    uint32_t &r0, uint32_t &r1,
-    uint32_t smem_addr
-) {
-    asm volatile(
-        "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];"
-        : "=r"(r0), "=r"(r1)
-        : "r"(smem_addr)
-    );
-}
-
-__device__ __forceinline__ void ldmatrix_x4_trans(
-    uint32_t &r0, uint32_t &r1, uint32_t &r2, uint32_t &r3,
-    uint32_t smem_addr
-) {
-    asm volatile(
-        "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];"
-        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-        : "r"(smem_addr)
-    );
-}
-
-__device__ __forceinline__ void cp_async_ca_16(
-    uint32_t smem_addr, const void *gmem_ptr, bool pred
-) {
-    uint32_t src_bytes = pred ? 16u : 0u;
-    asm volatile(
-        "cp.async.ca.shared.global.L2::128B [%0], [%1], 16, %2;"
-        :: "r"(smem_addr), "l"(gmem_ptr), "r"(src_bytes)
-    );
-}
-
-__device__ __forceinline__ void cp_async_commit() {
-    asm volatile("cp.async.commit_group;" ::: "memory");
-}
-
+__device__ __forceinline__ uint32_t smem_u32addr(const void *ptr) { return sm120_smem_u32addr(ptr); }
+__device__ __forceinline__ void ldmatrix_x4(uint32_t &r0, uint32_t &r1, uint32_t &r2, uint32_t &r3, uint32_t smem_addr) { sm120_ldmatrix_x4(r0, r1, r2, r3, smem_addr); }
+__device__ __forceinline__ void ldmatrix_x2(uint32_t &r0, uint32_t &r1, uint32_t smem_addr) { sm120_ldmatrix_x2(r0, r1, smem_addr); }
+__device__ __forceinline__ void ldmatrix_x4_trans(uint32_t &r0, uint32_t &r1, uint32_t &r2, uint32_t &r3, uint32_t smem_addr) { sm120_ldmatrix_x4_trans(r0, r1, r2, r3, smem_addr); }
+__device__ __forceinline__ void cp_async_ca_16(uint32_t smem_addr, const void *gmem_ptr, bool pred) { sm120_cp_async_ca_16(smem_addr, gmem_ptr, pred); }
+__device__ __forceinline__ void cp_async_commit() { sm120_cp_async_commit(); }
 template <int N>
-__device__ __forceinline__ void cp_async_wait_group() {
-    asm volatile("cp.async.wait_group %0;" :: "n"(N) : "memory");
-}
+__device__ __forceinline__ void cp_async_wait_group() { sm120_cp_async_wait_group<N>(); }
 
 __device__ __forceinline__ float ex2_approx(float x) {
     float r;
@@ -2029,47 +1907,13 @@ __device__ __forceinline__ float gumbel_noise(uint64_t seed, uint32_t idx) {
 }
 
 __device__ __forceinline__ void q4_load_samp_cfg(
-    const uint32_t *cfg,
-    float &top_p,
-    float &min_p,
-    uint32_t &top_k,
-    float &pres_pen,
-    float &freq_pen,
-    const uint8_t *&pen_ptr
-) {
-    if (cfg == nullptr) {
-        top_p = 1.0f;
-        min_p = 0.0f;
-        top_k = 0u;
-        pres_pen = 0.0f;
-        freq_pen = 0.0f;
-        pen_ptr = nullptr;
-        return;
-    }
-    top_p = *reinterpret_cast<const float *>(cfg + 0);
-    min_p = *reinterpret_cast<const float *>(cfg + 1);
-    top_k = cfg[2];
-    pres_pen = *reinterpret_cast<const float *>(cfg + 3);
-    freq_pen = *reinterpret_cast<const float *>(cfg + 4);
-    const uint64_t pva = *reinterpret_cast<const uint64_t *>(cfg + 6);
-    pen_ptr = reinterpret_cast<const uint8_t *>(pva);
-}
+    const uint32_t *cfg, float &top_p, float &min_p, uint32_t &top_k,
+    float &pres_pen, float &freq_pen, const uint8_t *&pen_ptr
+) { sm120_load_samp_cfg(cfg, top_p, min_p, top_k, pres_pen, freq_pen, pen_ptr); }
 
 __device__ __forceinline__ float q4_apply_penalty(
-    float logit,
-    uint32_t row,
-    const uint8_t *pen_ptr,
-    float pres_pen,
-    float freq_pen
-) {
-    if (pen_ptr != nullptr) {
-        const uint32_t c = static_cast<uint32_t>(__ldg(pen_ptr + row));
-        if (c > 0u) {
-            logit -= pres_pen + freq_pen * static_cast<float>(c);
-        }
-    }
-    return logit;
-}
+    float logit, uint32_t row, const uint8_t *pen_ptr, float pres_pen, float freq_pen
+) { return sm120_apply_penalty(logit, row, pen_ptr, pres_pen, freq_pen); }
 
 // Warp-0 exact top_k -> softmax(1/T) -> min_p -> top_p -> deterministic ZE Gumbel-max
 // over `total_top <= 64` exact candidates in `s_raw_val[0..total_top]` / `s_sel_id[0..total_top]`.
@@ -2106,6 +1950,7 @@ __device__ __forceinline__ uint32_t q4_warp_trunc_sample(
             s_top_id[k] = s_sel_id[bpos];
             s_raw_val[bpos] = -1.0e30f;
         }
+        __syncwarp();
     }
     const float z_max = s_top_val[0];
     float wsum = 0.0f;
@@ -2305,6 +2150,7 @@ extern "C" __global__ void k_sample_stage2(
                 s_sel[warp * 8u + k] = s_ci[bp];
                 s_cv[bp] = -1.0e30f;
             }
+            __syncwarp();
         }
         __syncthreads();
         if (warp == 0u) {
@@ -16417,9 +16263,7 @@ extern "C" __global__ void k_df_hidraft_xfer(const HiDraftXferDesc *__restrict__
 // 124-127: Basalt 2-bit Q2 LM-Head Screener + Exact INT8 Rescore (V=248,320!)
 // ===========================================================================
 
-__device__ __forceinline__ int q4_q2_level(float w, float sh) {
-    return (w >= -sh) + (w >= 0.0f) + (w >= sh);
-}
+__device__ __forceinline__ int q4_q2_level(float w, float sh) { return sm120_q2_level(w, sh); }
 
 __device__ __forceinline__ uint32_t ld_u32_evict_first(const uint32_t *ptr, uint64_t policy) {
     uint32_t v;
@@ -16953,6 +16797,7 @@ extern "C" __global__ void __launch_bounds__(512, 1) k_q4_lm_head_rescore_i8(
             s_top_val[warp * 8u + k] = (bpos < sh_hi) ? bv : -1.0e30f;
             if (bpos < sh_hi) s_cv[bpos] = -1.0e30f;
         }
+        __syncwarp();
     }
     __syncthreads();
 
@@ -16979,6 +16824,7 @@ extern "C" __global__ void __launch_bounds__(512, 1) k_q4_lm_head_rescore_i8(
                 s_sel_id[k] = s_top_id[bpos];
                 s_top_val[bpos] = -1.0e30f;
             }
+            __syncwarp();
         }
     }
     __syncthreads();
@@ -17085,6 +16931,7 @@ extern "C" __global__ void __launch_bounds__(512, 1) k_q4_lm_head_rescore_i8(
                     if (k == 0u && out_argmax != nullptr) out_argmax[s] = gid;
                     s_top_val[bpos] = -1.0e30f;
                 }
+                __syncwarp();
             }
         }
     }
@@ -17188,8 +17035,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_q4_pen_update(
     uint32_t slot_stride
 ) {
     pdl_wait();
-    const uint32_t mode = *mode_ptr;
-    const uint32_t slot = *slot_ptr;
+    const uint32_t mode = sm120_ld_u32_coh(mode_ptr);
+    const uint32_t slot = sm120_ld_u32_coh(slot_ptr);
     uint8_t *dst = pen_counts + static_cast<size_t>(slot) * slot_stride;
     if (mode == 0u) {
         const uint32_t n_v4 = slot_stride >> 4;
@@ -17201,10 +17048,10 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_q4_pen_update(
             dst4[i] = z4;
         }
     } else if (blockIdx.x == 0u && threadIdx.x == 0u) {
-        const uint32_t cnt = *cnt_ptr;
+        const uint32_t cnt = sm120_ld_u32_coh(cnt_ptr);
         const uint32_t n = (cnt < 16u) ? cnt : 16u;
         for (uint32_t i = 0u; i < n; ++i) {
-            const uint32_t tok = toks_ptr[i];
+            const uint32_t tok = sm120_ld_u32_coh(toks_ptr + i);
             if (tok < vocab_size) {
                 const uint32_t cur = static_cast<uint32_t>(dst[tok]);
                 if (cur < 255u) dst[tok] = static_cast<uint8_t>(cur + 1u);

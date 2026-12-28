@@ -6,9 +6,7 @@
 // - Static shared memory <= 49,152 B per kernel.
 // - Parameter structs match `crates/inference/src/glimmer.rs` (`PGl*`) verbatim.
 
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <stdint.h>
+#include "sm120a_common.cuh"
 
 static constexpr int GL_Q_HEADS = 32;
 static constexpr int GL_HD = 128;
@@ -32,13 +30,8 @@ static constexpr int DF_CONV_PROJ_DIM = 1664; // 2 * 2 * 416
 // Device primitives (inlined, sm_120a native PTX)
 // ---------------------------------------------------------------------------
 
-__device__ __forceinline__ void gl_pdl_wait() {
-    asm volatile("griddepcontrol.wait;" ::: "memory");
-}
-
-__device__ __forceinline__ void gl_pdl_trigger() {
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-}
+__device__ __forceinline__ void gl_pdl_wait() { sm120_pdl_wait(); }
+__device__ __forceinline__ void gl_pdl_trigger() { sm120_pdl_trigger(); }
 
 __device__ __forceinline__ uint32_t gl_ld_acquire_gpu_u32(const uint32_t* p) {
     uint32_t v;
@@ -50,89 +43,23 @@ __device__ __forceinline__ void gl_st_release_gpu_u32(uint32_t* p, uint32_t v) {
     asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
 }
 
-__device__ __forceinline__ float gl_ld_f32_coh(const float* p) {
-    float v;
-    asm volatile("ld.global.f32 %0, [%1];" : "=f"(v) : "l"(p));
-    return v;
-}
-
-__device__ __forceinline__ uint32_t gl_ld_u32_coh(const void* p) {
-    uint32_t v;
-    asm volatile("ld.global.u32 %0, [%1];" : "=r"(v) : "l"(p));
-    return v;
-}
-
-__device__ __forceinline__ uint64_t gl_ld_u64_coh(const void* p) {
-    uint64_t v;
-    asm volatile("ld.global.u64 %0, [%1];" : "=l"(v) : "l"(p));
-    return v;
-}
-
-__device__ __forceinline__ float gl_sigmoid(float x) {
-    return 1.0f / (1.0f + __expf(-x));
-}
+__device__ __forceinline__ float gl_ld_f32_coh(const float* p) { return sm120_ld_f32_coh(p); }
+__device__ __forceinline__ uint32_t gl_ld_u32_coh(const void* p) { return sm120_ld_u32_coh(p); }
+__device__ __forceinline__ uint64_t gl_ld_u64_coh(const void* p) { return sm120_ld_u64_coh(p); }
+__device__ __forceinline__ float gl_sigmoid(float x) { return sm120_sigmoid_fast(x); }
 
 __device__ __forceinline__ float gl_silu(float x) {
     return x / (1.0f + __expf(-x));
 }
 
-__device__ __forceinline__ uint64_t gl_l2_evict_first_policy() {
-    unsigned long long p = 0;
-    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
-    return (uint64_t)p;
-}
-
-__device__ __forceinline__ uint4 gl_ld_v4_evict(const void* p, uint64_t pol) {
-    uint4 r;
-    asm volatile(
-        "ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-        : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
-        : "l"(p), "l"(pol));
-    return r;
-}
-
-__device__ __forceinline__ uint4 gl_ld_v4_evict_128(const void* p, uint64_t pol) {
-    uint4 r;
-    asm volatile(
-        "ld.global.nc.L1::no_allocate.L2::cache_hint.L2::128B.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-        : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
-        : "l"(p), "l"(pol));
-    return r;
-}
-
-__device__ __forceinline__ uint32_t gl_ld_u32_evict(const void* p, uint64_t pol) {
-    uint32_t r;
-    asm volatile(
-        "ld.global.nc.L2::cache_hint.u32 %0, [%1], %2;"
-        : "=r"(r)
-        : "l"(p), "l"(pol));
-    return r;
-}
-
-__device__ __forceinline__ uint32_t gl_smem_u32addr(const void* ptr) {
-    uint32_t addr;
-    asm("{ .reg .u64 u64addr; cvta.to.shared.u64 u64addr, %1; cvt.u32.u64 %0, u64addr; }"
-        : "=r"(addr) : "l"(ptr));
-    return addr;
-}
-
-__device__ __forceinline__ void gl_ldmatrix_x2(uint32_t& r0, uint32_t& r1, uint32_t smem_addr) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];"
-                 : "=r"(r0), "=r"(r1) : "r"(smem_addr));
-}
-
-__device__ __forceinline__ void gl_ldmatrix_x4(
-    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t smem_addr
-) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
-                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(smem_addr));
-}
-
-__device__ __forceinline__ void gl_cp_async_ca_16(uint32_t smem_addr, const void* gmem_ptr, bool pred) {
-    uint32_t src_bytes = pred ? 16u : 0u;
-    asm volatile("cp.async.ca.shared.global.L2::128B [%0], [%1], 16, %2;"
-                 :: "r"(smem_addr), "l"(gmem_ptr), "r"(src_bytes));
-}
+__device__ __forceinline__ uint64_t gl_l2_evict_first_policy() { return sm120_l2_evict_first_policy(); }
+__device__ __forceinline__ uint4 gl_ld_v4_evict(const void* p, uint64_t pol) { return sm120_ld_v4_evict(p, pol); }
+__device__ __forceinline__ uint4 gl_ld_v4_evict_128(const void* p, uint64_t pol) { return sm120_ld_v4_evict128(p, pol); }
+__device__ __forceinline__ uint32_t gl_ld_u32_evict(const void* p, uint64_t pol) { return sm120_ld_u32_evict(p, pol); }
+__device__ __forceinline__ uint32_t gl_smem_u32addr(const void* ptr) { return sm120_smem_u32addr(ptr); }
+__device__ __forceinline__ void gl_ldmatrix_x2(uint32_t& r0, uint32_t& r1, uint32_t smem_addr) { sm120_ldmatrix_x2(r0, r1, smem_addr); }
+__device__ __forceinline__ void gl_ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t smem_addr) { sm120_ldmatrix_x4(r0, r1, r2, r3, smem_addr); }
+__device__ __forceinline__ void gl_cp_async_ca_16(uint32_t smem_addr, const void* gmem_ptr, bool pred) { sm120_cp_async_ca_16(smem_addr, gmem_ptr, pred); }
 
 __device__ __forceinline__ void gl_cp_async_ca_8(uint32_t smem_addr, const void* gmem_ptr, bool pred) {
     uint32_t src_bytes = pred ? 8u : 0u;
@@ -146,11 +73,7 @@ __device__ __forceinline__ void gl_cp_async_ca_4(uint32_t smem_addr, const void*
                  :: "r"(smem_addr), "l"(gmem_ptr), "r"(src_bytes));
 }
 
-__device__ __forceinline__ void gl_cp_async_cg_16(uint32_t smem_addr, const void* gmem_ptr, bool pred) {
-    uint32_t src_bytes = pred ? 16u : 0u;
-    asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16, %2;"
-                 :: "r"(smem_addr), "l"(gmem_ptr), "r"(src_bytes));
-}
+__device__ __forceinline__ void gl_cp_async_cg_16(uint32_t smem_addr, const void* gmem_ptr, bool pred) { sm120_cp_async_cg_16(smem_addr, gmem_ptr, pred); }
 
 __device__ __forceinline__ void gl_cp_async_cg_16_256(uint32_t smem_addr, const void* gmem_ptr, bool pred) {
     uint32_t src_bytes = pred ? 16u : 0u;
@@ -158,44 +81,14 @@ __device__ __forceinline__ void gl_cp_async_cg_16_256(uint32_t smem_addr, const 
                  :: "r"(smem_addr), "l"(gmem_ptr), "r"(src_bytes));
 }
 
-__device__ __forceinline__ void gl_cp_async_commit() {
-    asm volatile("cp.async.commit_group;" ::: "memory");
-}
-
+__device__ __forceinline__ void gl_cp_async_commit() { sm120_cp_async_commit(); }
 template <int N>
-__device__ __forceinline__ void gl_cp_async_wait_group() {
-    asm volatile("cp.async.wait_group %0;" :: "n"(N) : "memory");
-}
-
-__device__ __forceinline__ float gl_warp_sum(float x) {
-#pragma unroll
-    for (int d = 16; d > 0; d >>= 1) x += __shfl_xor_sync(0xffffffffu, x, d);
-    return x;
-}
-
-__device__ __forceinline__ float gl_warp_max(float x) {
-#pragma unroll
-    for (int d = 16; d > 0; d >>= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, d));
-    return x;
-}
-
-__device__ __forceinline__ float gl_block16_max(float v) {
-    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 8));
-    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 4));
-    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
-    v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
-    return v;
-}
-
-__device__ __forceinline__ float gl_bf16_to_f32(uint16_t b) {
-    return __uint_as_float(((uint32_t)b) << 16);
-}
-
-__device__ __forceinline__ uint16_t gl_f32_to_bf16_rn(float f) {
-    uint16_t out;
-    asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(out) : "f"(f));
-    return out;
-}
+__device__ __forceinline__ void gl_cp_async_wait_group() { sm120_cp_async_wait_group<N>(); }
+__device__ __forceinline__ float gl_warp_sum(float x) { return sm120_warp_sum_xor(x); }
+__device__ __forceinline__ float gl_warp_max(float x) { return sm120_warp_max_xor(x); }
+__device__ __forceinline__ float gl_block16_max(float v) { return sm120_block16_max(v); }
+__device__ __forceinline__ float gl_bf16_to_f32(uint16_t b) { return sm120_bf16_to_f32(b); }
+__device__ __forceinline__ uint16_t gl_f32_to_bf16_rn(float f) { return sm120_f32_to_bf16_rn(f); }
 
 __device__ __forceinline__ uint32_t gl_e2m1x2_f16x2(uint32_t byte_u32) {
     uint32_t out;
@@ -233,57 +126,13 @@ __device__ __forceinline__ uint32_t gl_sel4(const uint32_t (&p)[4], uint32_t idx
     return (idx & 2u) ? h : r;
 }
 
-__device__ __forceinline__ void gl_e2m1x8_f16x2(uint32_t w, uint32_t (&d)[4]) {
-    asm("{ .reg .b8 b0, b1, b2, b3; mov.b32 {b0, b1, b2, b3}, %4;\n"
-        " cvt.rn.f16x2.e2m1x2 %0, b0; cvt.rn.f16x2.e2m1x2 %1, b1;\n"
-        " cvt.rn.f16x2.e2m1x2 %2, b2; cvt.rn.f16x2.e2m1x2 %3, b3; }"
-        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
-        : "r"(w));
-}
-
-__device__ __forceinline__ uint8_t gl_f32x2_to_e2m1x2(float lo, float hi) {
-    uint32_t out;
-    asm("{ .reg .b8 r; cvt.rn.satfinite.e2m1x2.f32 r, %2, %1; cvt.u32.u8 %0, r; }"
-        : "=r"(out)
-        : "f"(lo), "f"(hi));
-    return (uint8_t)out;
-}
-
-__device__ __forceinline__ uint8_t gl_f32_to_ue4m3(float v) {
-    uint16_t r;
-    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(r) : "f"(0.0f), "f"(v));
-    uint32_t u = (uint32_t)(r & 0x7Fu);
-    return (u == 0x7Fu) ? (uint8_t)0x7Eu : (uint8_t)u;
-}
-
-__device__ __forceinline__ uint32_t gl_clean_ue4m3(uint32_t v) {
-    v &= 0x7F7F7F7Fu;
-    return v & ~__vcmpeq4(v, 0x7F7F7F7Fu);
-}
-
-__device__ __forceinline__ __half2 gl_ue4m3x2_h2(uint16_t u8_pair) {
-    uint32_t h2_bits;
-    asm("{ .reg .b16 b; mov.b16 b, %1; cvt.rn.f16x2.e4m3x2 %0, b; }"
-        : "=r"(h2_bits) : "h"(u8_pair));
-    return *reinterpret_cast<const __half2*>(&h2_bits);
-}
-
-__device__ __forceinline__ uint32_t gl_f32x4_to_e4m3x4(float4 v) {
-    uint16_t lo, hi;
-    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(lo) : "f"(v.x), "f"(v.y));
-    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(hi) : "f"(v.z), "f"(v.w));
-    return ((uint32_t)lo) | (((uint32_t)hi) << 16);
-}
-
-__device__ __forceinline__ float4 gl_e4m3x4_f32(uint32_t packed) {
-    uint32_t lo, hi;
-    asm("{ .reg .b16 h0, h1; mov.b32 {h0, h1}, %2;\n"
-        " cvt.rn.f16x2.e4m3x2 %0, h0; cvt.rn.f16x2.e4m3x2 %1, h1; }"
-        : "=r"(lo), "=r"(hi) : "r"(packed));
-    float2 a = __half22float2(*reinterpret_cast<const __half2*>(&lo));
-    float2 b = __half22float2(*reinterpret_cast<const __half2*>(&hi));
-    return make_float4(a.x, a.y, b.x, b.y);
-}
+__device__ __forceinline__ void gl_e2m1x8_f16x2(uint32_t w, uint32_t (&d)[4]) { sm120_e2m1x8_f16x2(w, d); }
+__device__ __forceinline__ uint8_t gl_f32x2_to_e2m1x2(float lo, float hi) { return sm120_f32x2_to_e2m1x2(lo, hi); }
+__device__ __forceinline__ uint8_t gl_f32_to_ue4m3(float v) { return sm120_f32_to_ue4m3(v); }
+__device__ __forceinline__ uint32_t gl_clean_ue4m3(uint32_t v) { return sm120_clean_ue4m3(v); }
+__device__ __forceinline__ __half2 gl_ue4m3x2_h2(uint16_t u8_pair) { return sm120_ue4m3x2_h2(u8_pair); }
+__device__ __forceinline__ uint32_t gl_f32x4_to_e4m3x4(float4 v) { return sm120_f32x4_to_e4m3x4(v); }
+__device__ __forceinline__ float4 gl_e4m3x4_f32(uint32_t packed) { return sm120_e4m3x4_f32(packed); }
 
 // BitDecoding-FP4 (arXiv:2611.09825): exact orthonormal 16-point Walsh-Hadamard transform
 // across each 16-lane sub-warp (`H_16^T H_16 = I_16`, 4 shuffles, 0 SMEM!) to suppress
@@ -316,17 +165,7 @@ __device__ __forceinline__ void gl_mma_m16n8k64_nvfp4(
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1,
     uint32_t sfa, uint32_t sfb
-) {
-    constexpr uint16_t kId = 0u;
-    asm volatile(
-        "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
-        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
-          "r"(b0), "r"(b1),
-          "r"(sfa), "h"(kId), "h"(kId),
-          "r"(sfb), "h"(kId), "h"(kId));
-}
+) { sm120_mma_m16n8k64_nvfp4(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, sfa, sfb); }
 
 __device__ __forceinline__ uint32_t gl_f32x2_to_bf16x2_rn(float lo, float hi) {
     uint32_t out;
@@ -338,25 +177,13 @@ __device__ __forceinline__ void gl_hmma_m16n8k16_bf16(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1
-) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-}
+) { sm120_mma_m16n8k16_bf16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1); }
 
 __device__ __forceinline__ void gl_hmma_m16n8k16_f16(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1
-) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-}
+) { sm120_mma_m16n8k16_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1); }
 
 __device__ __forceinline__ float gl_gumbel_noise(uint64_t seed, uint32_t idx) {
     uint64_t z = seed + (uint64_t)idx * 0x9E3779B97F4A7C15ULL;
@@ -377,47 +204,13 @@ __device__ __forceinline__ float gl_softcap_logit(float raw, float out_mult, flo
 }
 
 __device__ __forceinline__ void gl_load_samp_cfg(
-    const uint32_t* cfg,
-    float& top_p,
-    float& min_p,
-    uint32_t& top_k,
-    float& pres_pen,
-    float& freq_pen,
-    const uint8_t*& pen_ptr
-) {
-    if (cfg == nullptr) {
-        top_p = 1.0f;
-        min_p = 0.0f;
-        top_k = 0u;
-        pres_pen = 0.0f;
-        freq_pen = 0.0f;
-        pen_ptr = nullptr;
-        return;
-    }
-    top_p = gl_ld_f32_coh(reinterpret_cast<const float*>(cfg + 0));
-    min_p = gl_ld_f32_coh(reinterpret_cast<const float*>(cfg + 1));
-    top_k = gl_ld_u32_coh(cfg + 2);
-    pres_pen = gl_ld_f32_coh(reinterpret_cast<const float*>(cfg + 3));
-    freq_pen = gl_ld_f32_coh(reinterpret_cast<const float*>(cfg + 4));
-    const uint64_t pva = gl_ld_u64_coh(reinterpret_cast<const uint64_t*>(cfg + 6));
-    pen_ptr = reinterpret_cast<const uint8_t*>(pva);
-}
+    const uint32_t* cfg, float& top_p, float& min_p, uint32_t& top_k,
+    float& pres_pen, float& freq_pen, const uint8_t*& pen_ptr
+) { sm120_load_samp_cfg(cfg, top_p, min_p, top_k, pres_pen, freq_pen, pen_ptr); }
 
 __device__ __forceinline__ float gl_apply_penalty(
-    float logit,
-    uint32_t row,
-    const uint8_t* pen_ptr,
-    float pres_pen,
-    float freq_pen
-) {
-    if (pen_ptr != nullptr) {
-        const uint32_t c = (uint32_t)__ldg(pen_ptr + row);
-        if (c > 0u) {
-            logit -= pres_pen + freq_pen * (float)c;
-        }
-    }
-    return logit;
-}
+    float logit, uint32_t row, const uint8_t* pen_ptr, float pres_pen, float freq_pen
+) { return sm120_apply_penalty(logit, row, pen_ptr, pres_pen, freq_pen); }
 
 __device__ __forceinline__ void gl_df_cand16_select_warp(
     uint32_t lane,
@@ -438,8 +231,8 @@ __device__ __forceinline__ void gl_df_cand16_select_warp(
 ) {
     float sc = -1.0e30f;
     if (lane < 16u) {
-        float lv = gl_apply_penalty(raw_v, tok, cfg_pen_ptr, cfg_pres, cfg_freq);
-        sc = (inv_temp > 0.0f) ? (gl_softcap_logit(lv, out_mult, softcap) * inv_temp) : lv;
+        float lv = gl_apply_penalty(gl_softcap_logit(raw_v, out_mult, softcap), tok, cfg_pen_ptr, cfg_pres, cfg_freq);
+        sc = (inv_temp > 0.0f) ? (lv * inv_temp) : lv;
     }
     const float mv = gl_warp_max(sc);
     const float w = (lane < 16u && sc > -1.0e29f) ? __expf(sc - mv) : 0.0f;
@@ -510,8 +303,8 @@ __device__ __forceinline__ void gl_df_cand16_best_unused(
     uint32_t argm = 0u;
 #pragma unroll
     for (uint32_t c = 0u; c < 16u; ++c) {
-        float lv = gl_apply_penalty(row_s[c], row_id[c], cfg_pen_ptr, cfg_pres, cfg_freq);
-        float v = (inv_temp > 0.0f) ? (gl_softcap_logit(lv, out_mult, softcap) * inv_temp) : lv;
+        float lv = gl_apply_penalty(gl_softcap_logit(row_s[c], out_mult, softcap), row_id[c], cfg_pen_ptr, cfg_pres, cfg_freq);
+        float v = (inv_temp > 0.0f) ? (lv * inv_temp) : lv;
         sc[c] = v;
         if (v > mv) { mv = v; argm = c; }
     }
@@ -3811,6 +3604,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_gl_lm_head_sample2(
             s_top_id[warp * 8u + k] = (bpos < sh_hi) ? s_ci[bpos] : 0u;
             if (bpos < sh_hi) s_cv[bpos] = -1.0e30f;
         }
+        __syncwarp();
     }
     __syncthreads();
 
@@ -3834,6 +3628,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_gl_lm_head_sample2(
                 s_i[k] = s_top_id[bpos];
                 s_top_val[bpos] = -1.0e30f;
             }
+            __syncwarp();
         }
         const float z_max = s_v[0];
         float wsum = 0.0f;
@@ -5879,9 +5674,7 @@ extern "C" __global__ void __launch_bounds__(128, 5) k_gl_nvfp4_gemm_n16(
 //      Exact m16n8k32.u8.s8 bit-interleaved layout with variance calibration!
 //      grid=(6314, 1, 1), block=256 (8 warps, lane=0..31 = row within 32-row tile).
 // ===========================================================================
-__device__ __forceinline__ int gl_q2_level(float w, float sh) {
-    return (w >= -sh) + (w >= 0.0f) + (w >= sh);
-}
+__device__ __forceinline__ int gl_q2_level(float w, float sh) { return sm120_q2_level(w, sh); }
 
 extern "C" __global__ void __launch_bounds__(256, 2) k_gl_quant_nvfp4_to_q2(
     uint4* __restrict__ wq_out,
@@ -6452,6 +6245,7 @@ extern "C" __global__ void __launch_bounds__(512, 1) k_gl_lm_head_rescore_nvfp4(
             s_top_val[warp * 8u + k] = (bpos < sh_hi) ? bv : -1.0e30f;
             if (bpos < sh_hi) s_cv[bpos] = -1.0e30f;
         }
+        __syncwarp();
     }
     __syncthreads();
 
@@ -6480,6 +6274,7 @@ extern "C" __global__ void __launch_bounds__(512, 1) k_gl_lm_head_rescore_nvfp4(
                 s_sel_id[k] = s_top_id[bpos];
                 s_top_val[bpos] = -1.0e30f;
             }
+            __syncwarp();
         }
     }
     __syncthreads();
@@ -6628,6 +6423,7 @@ extern "C" __global__ void __launch_bounds__(512, 1) k_gl_lm_head_rescore_nvfp4(
                         s_top_id[k] = s_sel_id[bpos];
                         s_raw_val[bpos] = -1.0e30f;
                     }
+                    __syncwarp();
                 }
                 const float z_max = s_top_val[0];
                 float wsum = 0.0f;
@@ -6694,6 +6490,7 @@ extern "C" __global__ void __launch_bounds__(512, 1) k_gl_lm_head_rescore_nvfp4(
                         out_ids[(size_t)s * 16u + k] = s_sel_id[bpos];
                         s_top_val[bpos] = -1.0e30f;
                     }
+                    __syncwarp();
                 }
             } else {
                 const uint32_t k_eff = (cfg_top_k > 0u && cfg_top_k < 64u) ? cfg_top_k : 64u;
@@ -6716,6 +6513,7 @@ extern "C" __global__ void __launch_bounds__(512, 1) k_gl_lm_head_rescore_nvfp4(
                         s_ci[k] = s_sel_id[bpos];
                         s_top_val[bpos] = -1.0e30f;
                     }
+                    __syncwarp();
                 }
                 const float z_max = gl_softcap_logit(s_cv[0], out_mult, softcap);
                 float wsum = 0.0f;
@@ -6770,6 +6568,7 @@ extern "C" __global__ void __launch_bounds__(512, 1) k_gl_lm_head_rescore_nvfp4(
                         out_ids[(size_t)s * 16u + k] = s_ci[bpos];
                         s_top_val[bpos] = -1.0e30f;
                     }
+                    __syncwarp();
                 }
             }
         }
@@ -6891,20 +6690,7 @@ __device__ __forceinline__ float gl_vis_gelu(float v) {
 
 __device__ __forceinline__ void gl_ue8m0_from_amax(
     float amax, float inv_max_code, uint8_t& ue8m0_out, float& inv_sc_out
-) {
-    const float raw = amax * inv_max_code;
-    if (raw <= 0.0f) {
-        ue8m0_out = 0x7Fu;
-        inv_sc_out = 0.0f;
-        return;
-    }
-    uint32_t bits = (__float_as_uint(raw) + 0x007FFFFFu) & 0x7F800000u;
-    uint32_t e = bits >> 23;
-    if (e < 1u) e = 1u;
-    if (e > 254u) e = 254u;
-    ue8m0_out = (uint8_t)e;
-    inv_sc_out = __uint_as_float((254u - e) << 23);
-}
+) { sm120_ue8m0_from_amax(amax, inv_max_code, ue8m0_out, inv_sc_out); }
 
 template <uint16_t BID>
 __device__ __forceinline__ void gl_mma_m16n8k32_mxf8(
@@ -6912,17 +6698,7 @@ __device__ __forceinline__ void gl_mma_m16n8k32_mxf8(
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1,
     uint32_t sfa, uint32_t sfb
-) {
-    constexpr uint16_t kTid = 0u;
-    constexpr uint16_t kBid = BID;
-    asm volatile(
-        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
-        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
-          "r"(sfa), "h"(kBid), "h"(kTid),
-          "r"(sfb), "h"(kBid), "h"(kTid));
-}
+) { sm120_mma_m16n8k32_mxf8<BID>(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, sfa, sfb); }
 
 // ---------------------------------------------------------------------------
 // [39] k_gl_vis_init_meta: grid=(1), block=(256) (non-PDL consumer; runs first)
@@ -8877,7 +8653,7 @@ extern "C" __global__ void __launch_bounds__(32, 1) k_gl_df_tree_build(
                     float mv = -1.0e30f;
 #pragma unroll
                     for (uint32_t c = 0u; c < 16u; ++c) {
-                        const float lv = gl_apply_penalty(row_s[c], row_id[c], cfg_pen_ptr, cfg_pres, cfg_freq);
+                        const float lv = gl_apply_penalty(gl_softcap_logit(row_s[c], out_mult, softcap), row_id[c], cfg_pen_ptr, cfg_pres, cfg_freq);
                         const float v = 0.7f * lv;
                         sc[c] = v;
                         if (v > mv) mv = v;

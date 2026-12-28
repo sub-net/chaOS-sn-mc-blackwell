@@ -23,8 +23,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import check_pdl_order
 import check_uniform
 
-MAGIC = b"CHQ4KERN"
-VERSION = 1
+# Static shared memory ceiling enforced by Ring-0 QMD carveout (48 KiB).
+MAX_STATIC_SMEM_BYTES = 49152
 
 # Canonical Qwen4 kernel order — MUST match `KernelId` enum in `crates/inference/src/qwen4/kernels.rs`.
 QWEN4_KERNEL_NAMES = [
@@ -604,8 +604,8 @@ def main() -> None:
             print("[uniform-audit] OK: 0 divergent UR* clobber findings")
 
         # Header layout (256-byte aligned blobs):
-        #   magic[8] = target magic ("CHQ4KERN" / "CHNCKERN")
-        #   version: u32 = 1
+        #   magic[8] = target magic ("CHQ4KERN" / "CHNCKERN" / "CHGLKERN")
+        #   version: u32 = TARGETS[target]["version"]
         #   count: u32 = len(kernel_names)
         #   entries[count]: (code_offset: u32, code_size: u32, regs: u16, barriers: u8, pad: u8, smem_bytes: u32) = 16 B each
         hdr_size = 16 + len(kernel_names) * 16
@@ -635,6 +635,10 @@ def main() -> None:
                 raise RuntimeError(f"Kernel {name} references non-zero constant bank(s): {set(meta[name]['bad_cmem'])}")
             if meta[name]["stack"] != 0:
                 raise RuntimeError(f"Kernel {name} uses {meta[name]['stack']} B stack frame!")
+            if smem > MAX_STATIC_SMEM_BYTES:
+                raise RuntimeError(
+                    f"Kernel {name} static shared memory {smem} B exceeds {MAX_STATIC_SMEM_BYTES} B limit!"
+                )
 
             # Also warn if any constant bank other than c[0x0] is referenced
             entries.append((code_cursor, len(code), regs, barriers, smem))
