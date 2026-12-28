@@ -879,6 +879,8 @@ def run_smoke_test(args: argparse.Namespace) -> None:
 
     preset = args.preset if args.preset in ("runtime-df2", "runtime-compact3") else "runtime-df2"
     cfg = DashDmtpConfig.from_preset(preset)
+    if getattr(args, "use_successor_read", False):
+        cfg.use_successor_read = True
     model = DashDmtpDraftModel(cfg)
     # Keep embeddings on CPU, move backbone + slim_head to GPU in BF16
     model.embed_tokens.to("cpu", dtype=torch.bfloat16)
@@ -933,6 +935,42 @@ def run_smoke_test(args: argparse.Namespace) -> None:
         f"bs={bs} loss={loss.item():.4f} peak_vram={peak_gib:.2f} GiB (free_before={free_m/1024:.2f} GiB)",
         flush=True,
     )
+
+    if getattr(args, "use_dspruce", False):
+        from dspruce import DSpruceShortlistHead, extract_shortlist_and_tail
+
+        d_head = DSpruceShortlistHead(
+            hidden_size=cfg.hidden_size,
+            lm_dim=model.slim_head.rank if model.slim_head is not None else cfg.hidden_size,
+            vocab_size=cfg.vocab_size,
+            state_dim=getattr(args, "dspruce_dim", 256),
+            shortlist_m=getattr(args, "dspruce_shortlist", 64),
+        ).to(device=device, dtype=dtype)
+        with torch.no_grad():
+            h_s = h[:, 1:-1, :].detach()
+            proj_h = model.slim_head.project_lowrank(h_s) if model.slim_head is not None else h_s
+            lm_w = model.slim_head.w_up.weight if model.slim_head is not None else model.lm_head.weight
+            s_ids, s_base, _, lse_rest = extract_shortlist_and_tail(
+                proj_h, lm_w, shortlist_m=d_head.shortlist_m, vocab_chunk=16384
+            )
+        prev_toks = batch["block_ids"][:, :-2].to(device=device, non_blocking=True).clamp(0, cfg.vocab_size - 1)
+        d_loss = d_head.exact_top64_kl_loss(
+            h_s,
+            prev_toks,
+            s_ids,
+            s_base,
+            lse_rest,
+            lm_w,
+            batch["top64_ids"].to(device=device, non_blocking=True),
+            batch["top64_logits"].to(device=device, non_blocking=True),
+        )
+        d_loss.backward()
+        assert torch.isfinite(d_loss) and d_head.u_proj.weight.grad is not None
+        print(
+            f"[smoke] DSpruce (r={d_head.state_dim}, M={d_head.shortlist_m}) exact top-64 KL fwd+bwd PASS: "
+            f"loss={d_loss.item():.4f}",
+            flush=True,
+        )
 
     # Save & pack tiny-smoke to verify pack_dash_nvfp4 round-trip cleanly
     out_dir = Path(args.out_dir)
@@ -990,6 +1028,8 @@ def build_or_resume_model(
         cfg = DashDmtpConfig.from_preset(args.preset)
         if args.exact_lm_head:
             cfg.use_slimspec = False
+        if getattr(args, "use_successor_read", False):
+            cfg.use_successor_read = True
         model = DashDmtpDraftModel(cfg)
         if args.heretic_embed:
             shp = model.load_heretic_embeddings(args.heretic_embed)
@@ -1373,6 +1413,10 @@ def main() -> None:
     ap.add_argument("--poll-interval", type=float, default=5.0)
     ap.add_argument("--max-idle-s", type=float, default=0.0)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--use-dspruce", action="store_true", help="Enable DSpruce shortlist-restricted serial head (arXiv:2612.25909)")
+    ap.add_argument("--dspruce-dim", type=int, default=256, help="DSpruce recurrent state dim r (default: 256)")
+    ap.add_argument("--dspruce-shortlist", type=int, default=64, help="DSpruce shortlist size M (default: 64)")
+    ap.add_argument("--use-successor-read", action="store_true", help="Enable LinearSpec SuccessorRead heads in DFly2 attention (arXiv:2612.02985)")
     args = ap.parse_args()
 
     if args.smoke_test:
