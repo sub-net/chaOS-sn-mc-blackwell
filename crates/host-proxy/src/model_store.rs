@@ -1838,7 +1838,8 @@ impl ShmClient {
         // Stage C: High-throughput Tensor Core chunked prefill (B <= pf_cap) for non-sampled prefix chunks >= 96 tok
         // (supports both T=1 and Looped T=2/T=3 via dedicated pf_large_body / pf_large_body_t1 slices!).
         let _ = use_t1;
-        let prefill_end = if want_sample_last {
+        let fused_sample_pf = want_sample_last && model.engine_kind() == EngineKind::Glimmer;
+        let prefill_end = if want_sample_last && !fused_sample_pf {
             tokens.len().saturating_sub(1)
         } else {
             tokens.len()
@@ -1879,10 +1880,18 @@ impl ShmClient {
             // Skip DFlash2 ring commit on intermediate chunks > DF2_WINDOW tokens before prompt end unless HiDraft is archiving.
             let rem_in_range = tokens.len() - (i + chunk);
             let skip_df = u32::from(!want_hidraft && rem_in_range > DF2_WINDOW as usize);
+            let do_sample = fused_sample_pf && (i + chunk == tokens.len());
+            let flags = skip_df | (u32::from(do_sample) << 1);
             let mut ep = PayloadWriter::new();
-            ep.u32(chunk as u32).u32(STEP_MODE_PF_EXEC).u32(skip_df);
+            ep.u32(chunk as u32).u32(STEP_MODE_PF_EXEC).u32(flags);
             let resp = self.rpc(MsgType::TokenStep, ep.as_slice(), Duration::from_secs(120))?;
-            let gpu_ns = ReplySlice(resp.payload_slice()).u64_or(0, 0);
+            let rp = ReplySlice(resp.payload_slice());
+            let gpu_ns = if do_sample && rp.len() >= 12 {
+                sampled = rp.u32_at(0);
+                rp.u64_at(4)
+            } else {
+                rp.u64_or(0, 0)
+            };
             total_gpu_ns = total_gpu_ns.saturating_add(gpu_ns);
             self.slot_pos[0] += chunk;
             if want_hidraft {
@@ -1990,7 +1999,10 @@ impl ShmClient {
         self.log_prefix_miss_diag(tokens, loop_depth, cached_tokens);
 
         // 2. Build sorted semantic checkpoint boundaries strictly inside `(cur_pos .. n_tok)` within `prefix_max_seq`.
-        let cps = self.plan_prefix_checkpoints(cur_pos, n_tok, split_points, 32);
+        // On Glimmer, short prompts (< 1024 tok) run in a single fused `g_prefill_sample` call without
+        // stalling TTFT on a pre-decode checkpoint + synchronous DDR5 park (post-decode still checkpoints!).
+        let min_cp = if model.engine_kind() == EngineKind::Glimmer { 1024 } else { 32 };
+        let cps = self.plan_prefix_checkpoints(cur_pos, n_tok, split_points, min_cp);
 
         // 3. Prefill up to each semantic checkpoint and save snapshot in GDDR7.
         let use_t1 = loop_depth == 1 || !model.has_loop_adapter();

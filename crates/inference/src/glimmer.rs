@@ -25,8 +25,8 @@ pub const FLAG_HAS_DFLASH2: u32 = 1 << 0;
 pub const FLAG_HAS_VISION: u32 = 1 << 1;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHGLKERN";
-pub const KERNEL_VERSION: u32 = 11;
-pub const NUM_KERNELS: usize = 58;
+pub const KERNEL_VERSION: u32 = 12;
+pub const NUM_KERNELS: usize = 59;
 
 pub const HIDDEN_SIZE: usize = 6656;
 pub const INTERMEDIATE_SIZE: usize = 19_968;
@@ -351,6 +351,7 @@ pub enum GlKernelId {
     Nvfp4GemmM64N64 = 55,
     Nvfp4GemmM64N32 = 56,
     MbDfAcceptPack = 57,
+    Nvfp4GemmB32Sk = 58,
 }
 
 impl GlKernelId {
@@ -506,7 +507,10 @@ pub mod scratch {
     pub const MB_DF_CONV_PART: u64 = 0x149A_0000;      //   2 MiB   [2, 64, 1664] FP32 (851,968 B)
     pub const MB_DF_K_BLK: u64 = 0x14BA_0000;          // 256 KiB   [64, 1024] FP32 (262,144 B)
     pub const MB_DF_V_BLK: u64 = 0x14BE_0000;          // 256 KiB   [64, 1024] FP32 (262,144 B)
-    // End of scratch used: 0x14C2_0000 (~332.1 MiB) < 384 MiB (0x1800_0000)
+    // Stream-K persistent GEMM partial + flag buffers (~2.0 MiB, 64 KiB aligned; flags zero at rest)
+    pub const SK_PART: u64 = 0x14C4_0000;              //   2 MiB   [256, 32, 64] FP32 (2,097,152 B; fits up to 256 SMs)
+    pub const SK_FLAGS: u64 = 0x14E4_0000;             //   4 KiB   [256] u32 (1,024 B, zero-initialized at boot)
+    // End of scratch used: 0x14E4_1000 (~334.3 MiB) < 384 MiB (0x1800_0000)
 }
 
 /// Meta Muse Glimmer 1.5 50-layer Ring-0 ViT (`muse_glimmer_vision` + `vision_adapter` + `vision_projection`)
@@ -730,6 +734,24 @@ pub struct PGlNvfp4Gemm {
     pub w_data: u64,
     pub w_scales: u64,
     pub batch_ptr: u64,
+    pub n_out: u32,
+    pub k_in: u32,
+    pub w_s2: f32,
+    pub out_stride: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PGlNvfp4GemmSk {
+    pub out_f32: u64,
+    pub x_data: u64,
+    pub x_scales: u64,
+    pub x_s2: u64,
+    pub w_data: u64,
+    pub w_scales: u64,
+    pub batch_ptr: u64,
+    pub sk_part: u64,
+    pub sk_flags: u64,
     pub n_out: u32,
     pub k_in: u32,
     pub w_s2: f32,
@@ -1476,6 +1498,8 @@ mod tests {
         assert!(size_of::<PGlDfTreeAccept>() <= 128);
         assert!(size_of::<PGlTreeKvCompact>() <= 128);
         assert!(size_of::<PGlPenUpdate>() <= 128);
+        assert!(size_of::<PGlNvfp4GemmSk>() <= 128);
+        assert!(scratch::SK_FLAGS + 4096 <= scratch::ARENA_BYTES);
         assert!(scratch::SCALAR_MB_DF_Q2_CNT_HI + 4 <= scratch::EMBED_BF16);
         assert!(scratch::Q2_CAND32_ID + 512 * 1024 <= scratch::ARENA_BYTES);
     }

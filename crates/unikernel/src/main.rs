@@ -1633,30 +1633,60 @@ fn ipc_poll_loop(
                             }
                             inference::ipc::STEP_MODE_PF_EXEC => {
                                 let tok_count = arg0;
-                                let skip_df = p.len() >= 12
-                                    && (u32::from_le_bytes(p[8..12].try_into().unwrap()) & 1) != 0;
+                                let flags = if p.len() >= 12 {
+                                    u32::from_le_bytes(p[8..12].try_into().unwrap())
+                                } else {
+                                    0
+                                };
+                                let skip_df = (flags & 1) != 0;
+                                let want_sample = (flags & 2) != 0;
                                 let slot_id = if p.len() >= 16 {
                                     u32::from_le_bytes(p[12..16].try_into().unwrap())
                                 } else {
                                     0
                                 };
-                                match eng.exec_pf_large(bar0, bar1.as_ref(), tok_count, skip_df, slot_id) {
-                                    Ok(gpu_ns) => {
-                                        push_reply(
-                                            shm,
-                                            Message::new(MsgType::ModelAck, msg.seq, &gpu_ns.to_le_bytes()),
-                                        );
+                                if want_sample {
+                                    match eng.exec_pf_large_sample(bar0, bar1.as_ref(), tok_count, skip_df, slot_id) {
+                                        Ok((tok, gpu_ns)) => {
+                                            let mut rb = [0u8; 12];
+                                            rb[0..4].copy_from_slice(&tok.to_le_bytes());
+                                            rb[4..12].copy_from_slice(&gpu_ns.to_le_bytes());
+                                            push_reply(
+                                                shm,
+                                                Message::new(MsgType::ModelAck, msg.seq, &rb),
+                                            );
+                                        }
+                                        Err(err) => {
+                                            let (gg, gp, pb, qm) = eng.runtime().debug_gr_state(bar0);
+                                            kprintln!(
+                                                "[q4]   PfExecSample n={} failed: {:?} (GP_GET={} GP_PUT={} pb={}B qmds={})",
+                                                tok_count, err, gg, gp, pb, qm
+                                            );
+                                            let mut lsink = chaos::serial::LogWriter;
+                                            session.log_rm.drain_to(&mut lsink);
+                                            session.log_intr.drain_to(&mut lsink);
+                                            send_error(shm, msg.seq, 36);
+                                        }
                                     }
-                                    Err(err) => {
-                                        let (gg, gp, pb, qm) = eng.runtime().debug_gr_state(bar0);
-                                        kprintln!(
-                                            "[q4]   PfExec n={} failed: {:?} (GP_GET={} GP_PUT={} pb={}B qmds={})",
-                                            tok_count, err, gg, gp, pb, qm
-                                        );
-                                        let mut lsink = chaos::serial::LogWriter;
-                                        session.log_rm.drain_to(&mut lsink);
-                                        session.log_intr.drain_to(&mut lsink);
-                                        send_error(shm, msg.seq, 36);
+                                } else {
+                                    match eng.exec_pf_large(bar0, bar1.as_ref(), tok_count, skip_df, slot_id) {
+                                        Ok(gpu_ns) => {
+                                            push_reply(
+                                                shm,
+                                                Message::new(MsgType::ModelAck, msg.seq, &gpu_ns.to_le_bytes()),
+                                            );
+                                        }
+                                        Err(err) => {
+                                            let (gg, gp, pb, qm) = eng.runtime().debug_gr_state(bar0);
+                                            kprintln!(
+                                                "[q4]   PfExec n={} failed: {:?} (GP_GET={} GP_PUT={} pb={}B qmds={})",
+                                                tok_count, err, gg, gp, pb, qm
+                                            );
+                                            let mut lsink = chaos::serial::LogWriter;
+                                            session.log_rm.drain_to(&mut lsink);
+                                            session.log_intr.drain_to(&mut lsink);
+                                            send_error(shm, msg.seq, 36);
+                                        }
                                     }
                                 }
                             }

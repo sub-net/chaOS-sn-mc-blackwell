@@ -600,6 +600,20 @@ impl ActiveEngine {
         }
     }
 
+    pub fn exec_pf_large_sample(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        tok_count: u32,
+        skip_df_commit: bool,
+        slot_id: u32,
+    ) -> Result<(u32, u64), ExecError> {
+        match self {
+            Self::Glimmer(e) => e.exec_pf_large_sample(bar0, bar1, tok_count, skip_df_commit, slot_id),
+            Self::Qwen4(_) | Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
     pub fn set_mrope(
         &mut self,
         bar0: &MmioRegion,

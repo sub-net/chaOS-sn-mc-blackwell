@@ -46,3 +46,6 @@ k_p_gdn_chunk64_recur_v48 p+48
 
 # k_tc_nvfp4_swiglu: p+48 = batch_ptr (host-uploaded scalar packet)
 k_tc_nvfp4_swiglu p+48
+
+# k_gl_nvfp4_gemm_b32_sk: p+32 = w_data, p+40 = w_scales (read-only weights), p+72 = n_out, p+76 = k_in
+k_gl_nvfp4_gemm_b32_sk p+32,p+40,p+72,p+76
