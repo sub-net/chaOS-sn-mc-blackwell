@@ -95,15 +95,15 @@ Every kernel, scratch buffer, and host/unikernel table is header-driven (`CHQ4NV
 
 - **Host proxy (`crates/host-proxy`):** Pure Rust OpenAI HTTP/SSE server with continuous multi-slot scheduler (`bs=1..8`), COW LRU prefix-cache index, Qwen4 `tiktoken` tokenizer, multimodal image preprocessing for Ring-0 ViT, `<think>` separation, OpenAI `tool_calls` parsing, `MADV_WILLNEED` embeddings, `MADV_HUGEPAGE` PLE staging, and lock-free `ivshmem-plain` SPSC rings + `8 MiB` bulk window (supports dual-GPU multi-VM hosts via `--shm`).
 - **`chaOS` Ring-0 unikernel (`crates/unikernel`):** `no_std` PVH ELF (`~60 ms` cold boot, `1 GiB` identity huge pages). Uses `chaos-drv-gb202` for VFIO BAR0/BAR1 mapping, FSP Chain-of-Trust -> GSP-RM R620 MSGQ + `450 W` PMGR cap, Async Copy Engine (`0xCAB5`), and Compute Channel (`0xCEC0`, `16,384`-slot QMD v5.0 pool with hardware PDL latches, task chasing, `c[0x0]` prefetch, and `PROGRAM_PREFETCH`).
-- **Blackwell `sm_120a` kernels (`kernels/qwen4_sm120a.cu`, `kernels/nemochonk_sm120a.cu`, `kernels/glimmer_sm120a.cu`):** `130` zero-spill Qwen4 kernels, `138` zero-spill NemoChonk kernels, and `60` zero-spill Muse-Glimmer kernels (`0 bytes stack frame, 0 spills`, `--strict-pdl` verified) covering native `mxf4nvf4` `m16n8k64` NVFP4/MXFP4 and `mxf8f6f4` `m16n8k32` MXFP8 Tensor Core MoE and dense GEMMs, `128B`/`256B`-coalesced `L2::evict_first` W4A16 `HMMA.16816` & W4A4 `OMMA.SF.16864` projections, SM-aligned persistent `half2` `__hfma2` matvecs, Basalt 2-bit LM head proxy with exact top-64/128 INT8 rescore, on-GPU boot quantization + ACE Global Spectral Proxy + DAMP FP16/FP8 head selector, Chunk-64 GDN and zero-bank-conflict Chunk-16 WY Householder GDP, Twig snapshot-free compact-factor 1-launch GDP commit + TreeWY free top-2 branch verification, BF16 Tensor Core GQA-16 FlashAttention, PagedKV NVFP4 FlashDecoding, MpFA QK4V8 + WHT-16 Global-NoPE KV cache, LiteTopK fused zero-materialization DSA indexer+top-2048 and LiteDSA 2-query SMEM-union shared-KV MQA, Windowed-MTP StreamingLLM ring KV, Zero Entropy Spec exact Gumbel-Max stochastic draft alignment, single-submit adaptive `spec3/4/6/8` HybridSpec confidence-gated MTP and `block_size=8/16` DFlash-2 speculative decoding, Qwen4-VL, Pixtral-1540, and Muse-Glimmer 50L Ring-0 ViTs, `r=16` Tensor Core LoRA, and `Looped-Qwen4` Open-Channel v4.
+- **Blackwell `sm_120a` kernels (`kernels/sm120a_common.cuh`, `kernels/qwen4_sm120a.cu`, `kernels/nemochonk_sm120a.cu`, `kernels/glimmer_sm120a.cu`):** `130` zero-spill Qwen4 kernels, `138` zero-spill NemoChonk kernels, and `60` zero-spill Muse-Glimmer kernels (`0 bytes stack frame, 0 spills`, `--strict-pdl --strict-uniform` verified) sharing common PTX helpers in `sm120a_common.cuh` and covering native `mxf4nvf4` `m16n8k64` NVFP4/MXFP4 and `mxf8f6f4` `m16n8k32` MXFP8 Tensor Core MoE and dense GEMMs, `128B`/`256B`-coalesced `L2::evict_first` W4A16 `HMMA.16816` & W4A4 `OMMA.SF.16864` projections, SM-aligned persistent `half2` `__hfma2` matvecs, Basalt 2-bit LM head proxy with exact top-64/128 INT8 rescore, on-GPU boot quantization + ACE Global Spectral Proxy + DAMP FP16/FP8 head selector, Chunk-64 GDN and zero-bank-conflict Chunk-16 WY Householder GDP, Twig snapshot-free compact-factor 1-launch GDP commit + TreeWY free top-2 branch verification, BF16 Tensor Core GQA-16 FlashAttention, PagedKV NVFP4 FlashDecoding, MpFA QK4V8 + WHT-16 Global-NoPE KV cache, LiteTopK fused zero-materialization DSA indexer+top-2048 and LiteDSA 2-query SMEM-union shared-KV MQA, Windowed-MTP StreamingLLM ring KV, Zero Entropy Spec exact Gumbel-Max stochastic draft alignment, single-submit adaptive `spec3/4/6/8` HybridSpec confidence-gated MTP and `block_size=8/16` DFlash-2 speculative decoding, Qwen4-VL, Pixtral-1540, and Muse-Glimmer 50L Ring-0 ViTs, `r=16` Tensor Core LoRA, and `Looped-Qwen4` Open-Channel v4.
 
 ## Repository Layout
 
-- [`crates/unikernel/`](crates/unikernel/): `chaOS` Ring-0 module (`BOOTX64` PVH ELF / `BOOTX64.EFI`) with unified `ActiveEngine` dispatch (`qwen4/`, `nemochonk.rs`, and `glimmer.rs`), GB202 boot, parameterized graph recording, prefix caching, speculative decoding, Ring-0 ViT, and `ivshmem` poll loop.
-- [`crates/inference/`](crates/inference/): `no_std` `CHQ4NVF4` v6, `CHNC4MX4` v2, and `CHGLNVF4` v1 binary formats and `CHQ4KERN` (`130`) / `CHNCKERN` (`138`) / `CHGLKERN` (`60`) descriptor ABIs.
-- [`crates/host-proxy/`](crates/host-proxy/): Linux host `ivshmem` client, multi-slot continuous-batch scheduler, prefix manager, Qwen4 `tiktoken`, Mistral Tekken v15, and Muse-Glimmer `o200k` BPE tokenizers, Qwen4-VL and Pixtral-1540 vision frontends, and OpenAI-compatible HTTP/SSE server (`serve`, `generate`, `status`, `ping`, `shutdown`).
-- [`kernels/`](kernels/): clean-room MIT `sm_120a` CUDA C++ / inline PTX sources (`qwen4_sm120a.cu`, `nemochonk_sm120a.cu`, `glimmer_sm120a.cu`).
-- [`tools/`](tools/): `build_kernels.py` (`--target qwen4|nemochonk|glimmer`, strict zero-spill `sm_120a` cubin packer + `--strict-pdl` SASS auditor), `pack_qwen4_nvfp4.py`, `pack_nemochonk_mxfp4.py`, and `pack_glimmer_nvfp4.py`.
+- [`crates/unikernel/`](crates/unikernel/): `chaOS` Ring-0 module (`BOOTX64` PVH ELF / `BOOTX64.EFI`) with `main.rs`, `ipc.rs`, `engine.rs`, and modular per-model trees (`qwen4/`, `nemochonk/`, and `glimmer/`) for GB202 boot, parameterized graph recording, prefix caching, speculative decoding, and Ring-0 ViT.
+- [`crates/inference/`](crates/inference/): `no_std` `CHQ4NVF4` v6, `CHNC4MX4` v2, and `CHGLNVF4` v1 binary formats and `CHQ4KERN` (`130`) / `CHNCKERN` (`138`) / `CHGLKERN` (`60`) descriptor ABIs split into `qwen4/`, `nemochonk/`, and `glimmer/` modules plus `bundle.rs` and `ipc.rs`.
+- [`crates/host-proxy/`](crates/host-proxy/): Linux host `ivshmem` client with modular `model_store/` and `scheduler/` trees, Qwen4 `tiktoken`, Mistral Tekken v15, and Muse-Glimmer `o200k` BPE tokenizers, Qwen4-VL, Pixtral-1540, and Muse-Glimmer vision frontends, and OpenAI-compatible HTTP/SSE server (`serve`, `generate`, `status`, `ping`, `shutdown`).
+- [`kernels/`](kernels/): clean-room MIT `sm_120a` CUDA C++ / inline PTX sources (`sm120a_common.cuh`, `qwen4_sm120a.cu`, `nemochonk_sm120a.cu`, `glimmer_sm120a.cu`).
+- [`tools/`](tools/): `build_kernels.py` (`--target qwen4|nemochonk|glimmer`, strict zero-spill + 48 KiB static smem gate + `--strict-pdl --strict-uniform` SASS auditor), `pack_qwen4_nvfp4.py`, `pack_nemochonk_mxfp4.py`, and `pack_glimmer_nvfp4.py`.
 - [`infra/`](infra/): sanitized example OpenTofu and Ansible snippets for VFIO + `ivshmem-plain` hosts.
 - [`scripts/`](scripts/): local QEMU + OVMF / PVH smoke tests and rootless UEFI ESP image builder.
 
@@ -128,26 +128,26 @@ RUSTFLAGS="-C link-arg=-T/path/to/chaOS/crates/chaos/pvh.ld -C relocation-model=
 On a host with CUDA 13.5+ (`nvcc` + `cuobjdump`):
 
 ```bash
-# Qwen4 (124 kernels)
+# Qwen4 (130 kernels)
 python3 tools/build_kernels.py \
   --target qwen4 \
   --src kernels/qwen4_sm120a.cu \
   --out /tmp/qwen4_kernels.bin \
-  --strict-pdl
+  --strict-pdl --strict-uniform
 
-# Mistral 5 NemoChonk (107 kernels)
+# Mistral 5 NemoChonk (138 kernels, CHNCKERN v43)
 python3 tools/build_kernels.py \
   --target nemochonk \
   --src kernels/nemochonk_sm120a.cu \
   --out /tmp/nemochonk_kernels.bin \
-  --strict-pdl
+  --strict-pdl --strict-uniform
 
-# Meta Muse-Glimmer-1.5-30B + DFlash-2 + 50L ViT (60 kernels, CHGLKERN v15)
+# Meta Muse-Glimmer-1.5-30B + DFlash-2 + 50L ViT (60 kernels, CHGLKERN v16)
 python3 tools/build_kernels.py \
   --target glimmer \
   --src kernels/glimmer_sm120a.cu \
   --out /tmp/glimmer_kernels.bin \
-  --strict-pdl
+  --strict-pdl --strict-uniform
 ```
 
 Pack `qwen4_kernels.bin`, `nemochonk_kernels.bin`, or `glimmer_kernels.bin` alongside your locally supplied GB202 firmware blobs into the PVH `-initrd` ustar tar archive.
