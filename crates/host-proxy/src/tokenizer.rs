@@ -1285,16 +1285,18 @@ fn pretokenize_glimmer_chunks(s: &str) -> Vec<&str> {
     chunks
 }
 
-/// Multi-engine tokenizer facade (Qwen4 tiktoken + Mistral 5 Tekken v15 + Muse Glimmer 1.5 BPE).
+/// Multi-engine tokenizer facade (Qwen4 tiktoken + Mistral 5 Tekken v15 + Muse Glimmer 1.5 BPE + MiniCPM-o 5.5 BPE).
 pub enum Tokenizer {
     Qwen4(Qwen4Tokenizer),
     Tekken(TekkenTokenizer),
     Glimmer(GlimmerTokenizer),
+    MiniCpmO(GlimmerTokenizer),
 }
 
 const QWEN4_STOP_TOKENS: &[u32] = &[TOK_IM_END, TOK_ENDOFTEXT];
 const TEKKEN_STOP_TOKENS: &[u32] = &[TEKKEN_EOS];
 const GLIMMER_STOP_TOKENS: &[u32] = &[GLIMMER_EOT, GLIMMER_EOS];
+const MINICPMO_STOP_TOKENS: &[u32] = &[TOK_IM_END, TOK_ENDOFTEXT];
 
 impl Tokenizer {
     pub fn from_path(engine: EngineKind, path: &Path) -> Result<Self, String> {
@@ -1302,15 +1304,16 @@ impl Tokenizer {
             EngineKind::Qwen4 => Ok(Self::Qwen4(Qwen4Tokenizer::from_tiktoken_file(path)?)),
             EngineKind::NemoChonk => Ok(Self::Tekken(TekkenTokenizer::from_tekken_json(path)?)),
             EngineKind::Glimmer => Ok(Self::Glimmer(GlimmerTokenizer::from_tokenizer_json(path)?)),
-            // MiniCPM-o is ByteLevel BPE in tokenizer.json. Chat dialect wiring lands with the duplex path.
-            EngineKind::MiniCpmO => Ok(Self::Glimmer(GlimmerTokenizer::from_tokenizer_json(path)?)),
+            // MiniCPM-o is ByteLevel BPE in tokenizer.json. Chat uses the checkpoint ChatML template.
+            EngineKind::MiniCpmO => Ok(Self::MiniCpmO(GlimmerTokenizer::from_tokenizer_json(path)?)),
         }
     }
 
     #[inline]
     pub const fn dialect(&self) -> ChatDialect {
         match self {
-            Self::Qwen4(_) => ChatDialect::Qwen4,
+            // MiniCPM-o uses the same ChatML specials and tool XML as Qwen4.
+            Self::Qwen4(_) | Self::MiniCpmO(_) => ChatDialect::Qwen4,
             Self::Tekken(_) => ChatDialect::MistralV7,
             Self::Glimmer(_) => ChatDialect::MuseGlimmer,
         }
@@ -1319,8 +1322,8 @@ impl Tokenizer {
     #[inline]
     pub const fn starts_in_think(&self, enable_thinking: bool) -> bool {
         match self {
-            // Qwen4 prompt ends with `<think>` when enabled; Mistral 5 & Glimmer emit their own tags.
-            Self::Qwen4(_) => enable_thinking,
+            // Qwen4 and MiniCPM-o prompts end with `<think>` when thinking is enabled.
+            Self::Qwen4(_) | Self::MiniCpmO(_) => enable_thinking,
             Self::Tekken(_) | Self::Glimmer(_) => false,
         }
     }
@@ -1331,13 +1334,14 @@ impl Tokenizer {
             Self::Qwen4(_) => TOK_ENDOFTEXT,
             Self::Tekken(_) => TEKKEN_EOS,
             Self::Glimmer(_) => GLIMMER_EOT,
+            Self::MiniCpmO(_) => TOK_IM_END,
         }
     }
 
     #[inline]
     pub const fn turn_boundary_token_id(&self) -> u32 {
         match self {
-            Self::Qwen4(_) => TOK_IM_START,
+            Self::Qwen4(_) | Self::MiniCpmO(_) => TOK_IM_START,
             Self::Tekken(_) => TEKKEN_INST_START,
             Self::Glimmer(_) => GLIMMER_START,
         }
@@ -1346,7 +1350,7 @@ impl Tokenizer {
     #[inline]
     pub const fn think_start_token_id(&self) -> Option<u32> {
         match self {
-            Self::Qwen4(_) => Some(TOK_THINK_START),
+            Self::Qwen4(_) | Self::MiniCpmO(_) => Some(TOK_THINK_START),
             Self::Tekken(_) => Some(TEKKEN_THINK_START),
             Self::Glimmer(_) => None,
         }
@@ -1355,7 +1359,7 @@ impl Tokenizer {
     #[inline]
     pub const fn think_end_token_id(&self) -> Option<u32> {
         match self {
-            Self::Qwen4(_) => Some(TOK_THINK_END),
+            Self::Qwen4(_) | Self::MiniCpmO(_) => Some(TOK_THINK_END),
             Self::Tekken(_) => Some(TEKKEN_THINK_END),
             Self::Glimmer(_) => None,
         }
@@ -1367,6 +1371,7 @@ impl Tokenizer {
             Self::Qwen4(_) => QWEN4_STOP_TOKENS,
             Self::Tekken(_) => TEKKEN_STOP_TOKENS,
             Self::Glimmer(_) => GLIMMER_STOP_TOKENS,
+            Self::MiniCpmO(_) => MINICPMO_STOP_TOKENS,
         }
     }
 
@@ -1376,6 +1381,7 @@ impl Tokenizer {
             Self::Qwen4(t) => t.is_stop_token(id),
             Self::Tekken(t) => t.is_stop_token(id),
             Self::Glimmer(t) => t.is_stop_token(id),
+            Self::MiniCpmO(_) => id == TOK_IM_END || id == TOK_ENDOFTEXT,
         }
     }
 
@@ -1384,7 +1390,7 @@ impl Tokenizer {
         match self {
             Self::Qwen4(t) => t.token_bytes(id),
             Self::Tekken(t) => t.token_bytes(id),
-            Self::Glimmer(t) => t.token_bytes(id),
+            Self::Glimmer(t) | Self::MiniCpmO(t) => t.token_bytes(id),
         }
     }
 
@@ -1393,7 +1399,7 @@ impl Tokenizer {
         match self {
             Self::Qwen4(t) => t.encode_ordinary(text, out),
             Self::Tekken(t) => t.encode_ordinary(text, out),
-            Self::Glimmer(t) => t.encode_ordinary(text, out),
+            Self::Glimmer(t) | Self::MiniCpmO(t) => t.encode_ordinary(text, out),
         }
     }
 
@@ -1402,7 +1408,7 @@ impl Tokenizer {
         match self {
             Self::Qwen4(t) => t.digit0_token_id(),
             Self::Tekken(t) => t.digit0_token_id(),
-            Self::Glimmer(t) => t.digit0_token_id(),
+            Self::Glimmer(t) | Self::MiniCpmO(t) => t.digit0_token_id(),
         }
     }
 
@@ -1420,8 +1426,164 @@ impl Tokenizer {
             Self::Glimmer(t) => {
                 t.encode_chat(messages, enable_thinking, reasoning_effort, current_date, tools_json)
             }
+            Self::MiniCpmO(t) => encode_minicpmo_chat(t, messages, enable_thinking, tools_json),
         }
     }
+}
+
+fn minicpmo_render_parts(tok: &GlimmerTokenizer, parts: &[ChatPart], out: &mut Vec<u32>) {
+    let text_only = parts.iter().all(|p| {
+        matches!(
+            p,
+            ChatPart::Text(_) | ChatPart::EscapedText(_) | ChatPart::ToolName(_)
+        )
+    });
+    if text_only {
+        let mut text = String::new();
+        for part in parts {
+            match part {
+                ChatPart::Text(t) | ChatPart::EscapedText(t) => text.push_str(t),
+                ChatPart::ToolName(_)
+                | ChatPart::Special(_)
+                | ChatPart::ImageTokens { .. } => {}
+            }
+        }
+        let text = text.trim();
+        if !text.is_empty() {
+            tok.encode_ordinary(text, out);
+        }
+        return;
+    }
+    for part in parts {
+        match part {
+            ChatPart::Text(t) | ChatPart::EscapedText(t) => {
+                if !t.is_empty() {
+                    tok.encode_ordinary(t, out);
+                }
+            }
+            ChatPart::Special(id) => out.push(*id),
+            ChatPart::ToolName(_) => {}
+            ChatPart::ImageTokens { .. } => tok.encode_ordinary("(<image>./</image>)", out),
+        }
+    }
+}
+
+fn minicpmo_push_turn(tok: &GlimmerTokenizer, role: &str, parts: &[ChatPart], out: &mut Vec<u32>) {
+    out.push(TOK_IM_START);
+    let mut header = String::with_capacity(role.len() + 1);
+    header.push_str(role);
+    header.push('\n');
+    tok.encode_ordinary(&header, out);
+    minicpmo_render_parts(tok, parts, out);
+    out.push(TOK_IM_END);
+    tok.encode_ordinary("\n", out);
+}
+
+fn minicpmo_push_closed_think(tok: &GlimmerTokenizer, out: &mut Vec<u32>) {
+    out.push(TOK_THINK_START);
+    tok.encode_ordinary("\n\n", out);
+    out.push(TOK_THINK_END);
+    tok.encode_ordinary("\n\n", out);
+}
+
+/// MiniCPM-o 5.5 `chat_template.jinja` for text turns. Specials are inserted by id so
+/// message text cannot inject `<|im_start|>` or think tags.
+fn encode_minicpmo_chat(
+    tok: &GlimmerTokenizer,
+    messages: &[(String, Vec<ChatPart>)],
+    enable_thinking: bool,
+    tools_json: &[String],
+) -> (Vec<u32>, Vec<usize>) {
+    let mut tokens = Vec::with_capacity(256);
+    let mut start = 0usize;
+    let first_is_system = messages
+        .first()
+        .is_some_and(|(role, _)| role == "system" || role == "developer");
+
+    if !tools_json.is_empty() {
+        tokens.push(TOK_IM_START);
+        tok.encode_ordinary(
+            "system\n# Tools\n\nYou have access to the following functions:\n\n<tools>",
+            &mut tokens,
+        );
+        for tool in tools_json {
+            tok.encode_ordinary("\n", &mut tokens);
+            tok.encode_ordinary(tool, &mut tokens);
+        }
+        tok.encode_ordinary(
+            "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>",
+            &mut tokens,
+        );
+        if first_is_system {
+            let mut sys = String::new();
+            if let Some((_, parts)) = messages.first() {
+                for part in parts {
+                    if let ChatPart::Text(t) | ChatPart::EscapedText(t) = part {
+                        sys.push_str(t);
+                    }
+                }
+            }
+            let sys = sys.trim();
+            if !sys.is_empty() {
+                tok.encode_ordinary("\n\n", &mut tokens);
+                tok.encode_ordinary(sys, &mut tokens);
+            }
+            start = 1;
+        }
+        tokens.push(TOK_IM_END);
+        tok.encode_ordinary("\n", &mut tokens);
+    } else if first_is_system {
+        if let Some((_, parts)) = messages.first() {
+            tokens.push(TOK_IM_START);
+            tok.encode_ordinary("system\n", &mut tokens);
+            minicpmo_render_parts(tok, parts, &mut tokens);
+            tokens.push(TOK_IM_END);
+            tok.encode_ordinary("\n", &mut tokens);
+        }
+        start = 1;
+    }
+
+    let rest = &messages[start..];
+    for (i, (role, parts)) in rest.iter().enumerate() {
+        match role.as_str() {
+            "system" | "developer" => {}
+            "user" => minicpmo_push_turn(tok, "user", parts, &mut tokens),
+            "assistant" => {
+                tokens.push(TOK_IM_START);
+                tok.encode_ordinary("assistant\n", &mut tokens);
+                minicpmo_push_closed_think(tok, &mut tokens);
+                minicpmo_render_parts(tok, parts, &mut tokens);
+                tokens.push(TOK_IM_END);
+                tok.encode_ordinary("\n", &mut tokens);
+            }
+            "tool" => {
+                let prev_is_tool = i > 0 && rest[i - 1].0 == "tool";
+                if !prev_is_tool {
+                    tokens.push(TOK_IM_START);
+                    tok.encode_ordinary("user", &mut tokens);
+                }
+                tok.encode_ordinary("\n<tool_response>\n", &mut tokens);
+                minicpmo_render_parts(tok, parts, &mut tokens);
+                tok.encode_ordinary("\n</tool_response>", &mut tokens);
+                let next_is_tool = rest.get(i + 1).is_some_and(|(r, _)| r == "tool");
+                if !next_is_tool {
+                    tokens.push(TOK_IM_END);
+                    tok.encode_ordinary("\n", &mut tokens);
+                }
+            }
+            other => minicpmo_push_turn(tok, other, parts, &mut tokens),
+        }
+    }
+
+    tokens.push(TOK_IM_START);
+    tok.encode_ordinary("assistant\n", &mut tokens);
+    if enable_thinking {
+        tokens.push(TOK_THINK_START);
+        tok.encode_ordinary("\n", &mut tokens);
+    } else {
+        minicpmo_push_closed_think(tok, &mut tokens);
+    }
+    (tokens, Vec::new())
 }
 
 pub fn esc_glimmer_header(s: &str) -> String {
@@ -1814,6 +1976,115 @@ mod tekken_tests {
         assert_eq!(pretokenize_tekken_chunks("12345"), vec!["12", "345"]);
         assert_eq!(pretokenize_tekken_chunks("287663"), vec!["287", "663"]);
         assert_eq!(pretokenize_tekken_chunks("HelloWorld"), vec!["Hello", "World"]);
+    }
+
+    fn write_min_bpe_tokenizer(path: &Path) {
+        let mut vocab = serde_json::Map::new();
+        // GPT-2 byte pieces for the ASCII used by the MiniCPM chat frame.
+        let pieces = [
+            ("H", 0u32),
+            ("e", 1),
+            ("l", 2),
+            ("o", 3),
+            ("u", 4),
+            ("s", 5),
+            ("r", 6),
+            ("a", 7),
+            ("i", 8),
+            ("n", 9),
+            ("t", 10),
+            ("\u{0120}", 11), // space, GPT-2 Ġ
+            ("\u{010a}", 12), // newline, GPT-2 Ċ
+        ];
+        for (piece, id) in pieces {
+            vocab.insert(piece.to_string(), serde_json::json!(id));
+        }
+        let doc = serde_json::json!({
+            "model": { "vocab": vocab, "merges": [] },
+            "added_tokens": [
+                {"id": 248045, "content": "<|im_start|>", "special": true},
+                {"id": 248046, "content": "<|im_end|>", "special": true},
+                {"id": 248044, "content": "<|endoftext|>", "special": true},
+                {"id": 248068, "content": "<think>", "special": true},
+                {"id": 248069, "content": "</think>", "special": true}
+            ]
+        });
+        std::fs::write(path, serde_json::to_vec(&doc).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn minicpmo_chat_uses_chatml_not_glimmer_specials() {
+        let path = std::env::temp_dir().join(format!(
+            "minicpmo-tok-{}.json",
+            std::process::id()
+        ));
+        write_min_bpe_tokenizer(&path);
+        let tok = Tokenizer::from_path(EngineKind::MiniCpmO, &path).expect("load minicpm tokenizer");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(tok.dialect(), ChatDialect::Qwen4);
+        assert!(tok.starts_in_think(true));
+        assert!(!tok.starts_in_think(false));
+        assert_eq!(tok.stop_token_ids(), &[TOK_IM_END, TOK_ENDOFTEXT]);
+        assert!(tok.is_stop_token(TOK_IM_END));
+        assert!(!tok.is_stop_token(GLIMMER_EOT));
+
+        let (ids, images) = tok.encode_chat(
+            &[(
+                "user".to_string(),
+                vec![ChatPart::Text("Hello".to_string())],
+            )],
+            false,
+            None,
+            None,
+            &[],
+        );
+        assert!(images.is_empty());
+        assert_eq!(ids.first().copied(), Some(TOK_IM_START));
+        assert!(!ids.contains(&GLIMMER_BOS));
+        assert!(!ids.contains(&GLIMMER_START));
+        assert!(ids.contains(&TOK_THINK_START));
+        assert!(ids.contains(&TOK_THINK_END));
+        assert_eq!(ids.iter().filter(|&&id| id == TOK_IM_START).count(), 2);
+        assert_eq!(ids.iter().filter(|&&id| id == TOK_IM_END).count(), 1);
+        let mut trail = Vec::new();
+        tok.encode_ordinary("\n\n", &mut trail);
+        assert_eq!(ids[ids.len() - trail.len()..], trail[..]);
+        assert_eq!(ids[ids.len() - trail.len() - 1], TOK_THINK_END);
+
+        let (think_ids, _) = tok.encode_chat(
+            &[(
+                "user".to_string(),
+                vec![ChatPart::Text("Hello".to_string())],
+            )],
+            true,
+            None,
+            None,
+            &[],
+        );
+        assert_eq!(think_ids.iter().filter(|&&id| id == TOK_THINK_END).count(), 0);
+        assert_eq!(think_ids.iter().rev().nth(1).copied(), Some(TOK_THINK_START));
+
+        if let Ok(real) = std::env::var("MINICPMO_TOK_PATH") {
+            let real_tok =
+                Tokenizer::from_path(EngineKind::MiniCpmO, Path::new(&real)).expect("load real tokenizer");
+            let (real_ids, _) = real_tok.encode_chat(
+                &[(
+                    "user".to_string(),
+                    vec![ChatPart::Text("Say hello.".to_string())],
+                )],
+                false,
+                None,
+                None,
+                &[],
+            );
+            assert_eq!(
+                &real_ids[..11],
+                &[248045, 846, 198, 44240, 23066, 13, 248046, 198, 248045, 74455, 198]
+            );
+            assert!(real_ids.contains(&TOK_THINK_START));
+            assert!(real_ids.contains(&TOK_THINK_END));
+            assert!(!real_ids.contains(&GLIMMER_BOS));
+        }
     }
 
     #[test]
