@@ -10,6 +10,10 @@ use std::time::Instant;
 
 use inference::glimmer::{GlimmerHeader, MODEL_MAGIC as GLIMMER_MODEL_MAGIC};
 use inference::ipc::EngineKind;
+use inference::minicpmo::{
+    HIDDEN as MC_HIDDEN, MODEL_MAGIC as MINICPMO_MODEL_MAGIC, MiniCpmOHeader, PAYLOAD_OFF,
+    VOCAB as MC_VOCAB, validate_header_table,
+};
 use inference::nemochonk::{MODEL_MAGIC as NEMOCHONK_MODEL_MAGIC, NemoChonkHeader};
 use inference::qwen4::format::{
     DF2_NUM_LAYERS, ModelHeader, build_ple_lut, ple_lookup_bf16_bytes,
@@ -106,6 +110,46 @@ impl MappedModel {
             vocab_size: 0,
             embed_off: 0,
         };
+        if len >= 8 && m.as_bytes()[0..8] == MINICPMO_MODEL_MAGIC {
+            let bytes = m.as_bytes();
+            let Some(h) = validate_header_table(bytes.get(..PAYLOAD_OFF).unwrap_or(&[])) else {
+                return Err(format!(
+                    "{} does not contain a valid CHMC0NV4 MiniCPM-o header and tensor table",
+                    path.display()
+                ));
+            };
+            let emb_off = (h.payload_off + h.vram_payload_bytes) as usize;
+            let emb_len = (MC_VOCAB).saturating_mul(MC_HIDDEN * 2);
+            let total = h.total_payload_bytes as usize;
+            if h.payload_off as usize + total > len || emb_off.saturating_add(emb_len) > len {
+                return Err(format!(
+                    "{} is truncated: file len={} < CHMC0NV4 payload end",
+                    path.display(),
+                    len
+                ));
+            }
+            let _ = MiniCpmOHeader::parse(bytes);
+            m.engine_kind = EngineKind::MiniCpmO;
+            m.has_ple = false;
+            m.spec_draft_len = 0;
+            m.header_len = PAYLOAD_OFF;
+            m.hidden_size = MC_HIDDEN;
+            m.vram_file_off = h.payload_off;
+            // Stream Region A and the BF16 embed table so the guest can look up tokens.
+            m.vram_total_bytes = h.total_payload_bytes;
+            m.embed_bytes = MC_HIDDEN * 2;
+            m.pair_bytes = MC_HIDDEN * 2;
+            m.vocab_size = MC_VOCAB;
+            m.embed_off = emb_off;
+            unsafe {
+                libc::madvise(
+                    m.ptr.add(emb_off) as *mut libc::c_void,
+                    emb_len,
+                    libc::MADV_WILLNEED,
+                );
+            }
+            return Ok(m);
+        }
         if len >= 8 && m.as_bytes()[0..8] == GLIMMER_MODEL_MAGIC {
             let (emb_off, emb_len, vram_off, vram_len, hs, eb, vs, has_df2) = match m.gl_header() {
                 Some(h) => (

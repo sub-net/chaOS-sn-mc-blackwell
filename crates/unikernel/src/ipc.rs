@@ -1,5 +1,6 @@
 //! `ivshmem-plain` host-to-guest RPC poll loop, bulk buffer helpers, and GPU telemetry refresh.
 
+use chaos::gb202::exec::ExecError;
 use chaos::gb202::gsp::GspSession;
 use chaos::ipc::{BULK_OFFSET, GuestState, Message, MsgType, ShmGpuTelemetry, ShmLayout};
 use chaos::kprintln;
@@ -279,6 +280,265 @@ pub(crate) fn ipc_poll_loop(
                         let arg0 = u32::from_le_bytes(p[0..4].try_into().unwrap());
                         let mode = u32::from_le_bytes(p[4..8].try_into().unwrap());
                         match mode {
+                            inference::ipc::STEP_MODE_MINICPMO_DECODE => {
+                                if p.len() < 48 {
+                                    send_error(shm, msg.seq, 46);
+                                } else {
+                                    let slot_id = u32::from_le_bytes(p[0..4].try_into().unwrap());
+                                    let session_gen = u32::from_le_bytes(p[4..8].try_into().unwrap());
+                                    let tok = u32::from_le_bytes(p[8..12].try_into().unwrap());
+                                    let flags = u32::from_le_bytes(p[12..16].try_into().unwrap());
+                                    let listen_id = u32::from_le_bytes(p[16..20].try_into().unwrap());
+                                    let speak_id = u32::from_le_bytes(p[20..24].try_into().unwrap());
+                                    eng.minicpmo_configure(listen_id, speak_id, 0);
+                                    let mask = (flags & 4) != 0;
+                                    match eng.minicpmo_step_token(bar0, bar1.as_ref(), tok, mask) {
+                                        Ok(step) => {
+                                            let mut out = [0u8; 48];
+                                            let (pos_before, cap) = eng.minicpmo_limits();
+                                            let mut valid = 0u32;
+                                            let mut ring_idx = 0u32;
+                                            let mut bulk_off = 0u32;
+                                            if (flags & 1) != 0 {
+                                                ring_idx = step.pos.wrapping_sub(1) & 0x7F;
+                                                bulk_off = (inference::ipc::MINICPMO_HIDDEN_RING_OFF
+                                                    + (ring_idx as usize)
+                                                        * inference::ipc::MINICPMO_HIDDEN_SLOT_BYTES)
+                                                    as u32;
+                                                if let Some(dst) = shm_bulk_slice_mut_at(
+                                                    shm,
+                                                    bulk_off as usize,
+                                                    inference::ipc::MINICPMO_HIDDEN_SLOT_BYTES,
+                                                ) {
+                                                    dst.fill(0);
+                                                    dst[0..4].copy_from_slice(
+                                                        &inference::ipc::MINICPMO_HIDDEN_MAGIC
+                                                            .to_le_bytes(),
+                                                    );
+                                                    dst[4..8].copy_from_slice(&session_gen.to_le_bytes());
+                                                    dst[8..12].copy_from_slice(&slot_id.to_le_bytes());
+                                                    dst[12..16].copy_from_slice(
+                                                        &step.pos.wrapping_sub(1).to_le_bytes(),
+                                                    );
+                                                    dst[16..20].copy_from_slice(&tok.to_le_bytes());
+                                                    dst[32..32 + step.hidden_bf16.len()]
+                                                        .copy_from_slice(&step.hidden_bf16);
+                                                    core::sync::atomic::fence(
+                                                        core::sync::atomic::Ordering::Release,
+                                                    );
+                                                    valid |= inference::ipc::MINICPMO_FLAG_HIDDEN;
+                                                }
+                                            }
+                                            if (flags & 2) != 0 {
+                                                valid |= inference::ipc::MINICPMO_FLAG_LS;
+                                            }
+                                            if cap > 0 && step.pos + 1024 >= cap {
+                                                valid |= inference::ipc::MINICPMO_FLAG_CTX_NEAR;
+                                            }
+                                            let _ = pos_before;
+                                            out[0..4].copy_from_slice(&slot_id.to_le_bytes());
+                                            out[4..8].copy_from_slice(&session_gen.to_le_bytes());
+                                            out[8..12].copy_from_slice(
+                                                &step.pos.wrapping_sub(1).to_le_bytes(),
+                                            );
+                                            out[12..16].copy_from_slice(&step.sampled.to_le_bytes());
+                                            out[16..20].copy_from_slice(&valid.to_le_bytes());
+                                            out[20..24].copy_from_slice(&ring_idx.to_le_bytes());
+                                            out[24..28].copy_from_slice(&bulk_off.to_le_bytes());
+                                            out[28..32]
+                                                .copy_from_slice(&step.logit_listen.to_le_bytes());
+                                            out[32..36]
+                                                .copy_from_slice(&step.logit_speak.to_le_bytes());
+                                            out[36..40].copy_from_slice(&step.pos.to_le_bytes());
+                                            out[40..44].copy_from_slice(&cap.to_le_bytes());
+                                            out[44..48].copy_from_slice(
+                                                &inference::ipc::MINICPMO_STATUS_OK.to_le_bytes(),
+                                            );
+                                            push_reply(
+                                                shm,
+                                                Message::new(MsgType::ModelAck, msg.seq, &out),
+                                            );
+                                        }
+                                        Err(ExecError::InvalidArgument) => {
+                                            let mut out = [0u8; 48];
+                                            let (used, cap) = eng.minicpmo_limits();
+                                            out[0..4].copy_from_slice(&slot_id.to_le_bytes());
+                                            out[4..8].copy_from_slice(&session_gen.to_le_bytes());
+                                            out[36..40].copy_from_slice(&used.to_le_bytes());
+                                            out[40..44].copy_from_slice(&cap.to_le_bytes());
+                                            out[44..48].copy_from_slice(
+                                                &inference::ipc::MINICPMO_STATUS_CONTEXT
+                                                    .to_le_bytes(),
+                                            );
+                                            push_reply(
+                                                shm,
+                                                Message::new(MsgType::ModelAck, msg.seq, &out),
+                                            );
+                                        }
+                                        Err(err) => {
+                                            kprintln!("[mc]   decode failed: {:?}", err);
+                                            send_error(shm, msg.seq, 47);
+                                        }
+                                    }
+                                }
+                            }
+                            inference::ipc::STEP_MODE_MINICPMO_PREFILL_MIXED => {
+                                if p.len() < 40 {
+                                    send_error(shm, msg.seq, 48);
+                                } else {
+                                    let slot_id = u32::from_le_bytes(p[0..4].try_into().unwrap());
+                                    let session_gen = u32::from_le_bytes(p[4..8].try_into().unwrap());
+                                    let num_tokens = u32::from_le_bytes(p[8..12].try_into().unwrap());
+                                    let num_embeds = u32::from_le_bytes(p[12..16].try_into().unwrap());
+                                    let rope_delta = i32::from_le_bytes(p[16..20].try_into().unwrap());
+                                    let flags = u32::from_le_bytes(p[20..24].try_into().unwrap());
+                                    let listen_id = u32::from_le_bytes(p[24..28].try_into().unwrap());
+                                    let speak_id = u32::from_le_bytes(p[28..32].try_into().unwrap());
+                                    let bulk_len = u32::from_le_bytes(p[36..40].try_into().unwrap()) as usize;
+                                    eng.minicpmo_configure(listen_id, speak_id, rope_delta);
+                                    let (used, cap) = eng.minicpmo_limits();
+                                    if num_tokens == 0
+                                        || used.saturating_add(num_tokens) > cap
+                                        || bulk_len == 0
+                                    {
+                                        let mut out = [0u8; 48];
+                                        out[0..4].copy_from_slice(&slot_id.to_le_bytes());
+                                        out[4..8].copy_from_slice(&session_gen.to_le_bytes());
+                                        out[36..40].copy_from_slice(&used.to_le_bytes());
+                                        out[40..44].copy_from_slice(&cap.to_le_bytes());
+                                        let status = if used.saturating_add(num_tokens) > cap {
+                                            inference::ipc::MINICPMO_STATUS_CONTEXT
+                                        } else {
+                                            1
+                                        };
+                                        out[44..48].copy_from_slice(&status.to_le_bytes());
+                                        push_reply(
+                                            shm,
+                                            Message::new(MsgType::ModelAck, msg.seq, &out),
+                                        );
+                                    } else if let Some(r0) = shm_bulk_slice_at(shm, 0, bulk_len) {
+                                        // R0: 32 B header, L selectors, L token ids, L*[T,H,W], K embeddings.
+                                        let sel_off = 32usize;
+                                        let tok_off = sel_off + num_tokens as usize;
+                                        let mrope_off = tok_off + (num_tokens as usize) * 4;
+                                        let emb_off = mrope_off + (num_tokens as usize) * 12;
+                                        let need = emb_off + (num_embeds as usize) * (2048 * 2);
+                                        let mut ok = need <= r0.len();
+                                        let mut last = None;
+                                        let mut embed_i = 0usize;
+                                        if ok {
+                                            for i in 0..num_tokens as usize {
+                                                let sel = r0[sel_off + i];
+                                                let step = if sel == 0 {
+                                                    let to = tok_off + i * 4;
+                                                    let tok = u32::from_le_bytes(
+                                                        r0[to..to + 4].try_into().unwrap(),
+                                                    );
+                                                    eng.minicpmo_step_token(
+                                                        bar0,
+                                                        bar1.as_ref(),
+                                                        tok,
+                                                        false,
+                                                    )
+                                                } else if sel == 1 && embed_i < num_embeds as usize {
+                                                    let eo = emb_off + embed_i * (2048 * 2);
+                                                    embed_i += 1;
+                                                    // Host embeddings reuse the ordinary pair step.
+                                                    eng.step_tokens(
+                                                        bar0,
+                                                        bar1.as_ref(),
+                                                        &r0[eo..eo + 2048 * 2],
+                                                        1,
+                                                        true,
+                                                    )
+                                                    .map(|(sampled, gpu_ns)| {
+                                                        crate::minicpmo::MiniCpmOStep {
+                                                            sampled,
+                                                            hidden_bf16: [0u8; 4096],
+                                                            logit_listen: 0.0,
+                                                            logit_speak: 0.0,
+                                                            pos: eng.minicpmo_limits().0,
+                                                            gpu_ns,
+                                                        }
+                                                    })
+                                                } else {
+                                                    Err(ExecError::InvalidArgument)
+                                                };
+                                                match step {
+                                                    Ok(s) => last = Some(s),
+                                                    Err(_) => {
+                                                        ok = false;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if let (true, Some(step)) = (ok, last) {
+                                            let mut out = [0u8; 48];
+                                            let mut valid = 0u32;
+                                            let mut ring_idx = 0u32;
+                                            let mut bulk_off = 0u32;
+                                            if (flags & 1) != 0 && step.hidden_bf16.iter().any(|&b| b != 0)
+                                            {
+                                                ring_idx = step.pos.wrapping_sub(1) & 0x7F;
+                                                bulk_off = (inference::ipc::MINICPMO_HIDDEN_RING_OFF
+                                                    + (ring_idx as usize)
+                                                        * inference::ipc::MINICPMO_HIDDEN_SLOT_BYTES)
+                                                    as u32;
+                                                if let Some(dst) = shm_bulk_slice_mut_at(
+                                                    shm,
+                                                    bulk_off as usize,
+                                                    inference::ipc::MINICPMO_HIDDEN_SLOT_BYTES,
+                                                ) {
+                                                    dst.fill(0);
+                                                    dst[0..4].copy_from_slice(
+                                                        &inference::ipc::MINICPMO_HIDDEN_MAGIC
+                                                            .to_le_bytes(),
+                                                    );
+                                                    dst[4..8]
+                                                        .copy_from_slice(&session_gen.to_le_bytes());
+                                                    dst[8..12].copy_from_slice(&slot_id.to_le_bytes());
+                                                    dst[12..16].copy_from_slice(
+                                                        &step.pos.wrapping_sub(1).to_le_bytes(),
+                                                    );
+                                                    dst[32..32 + step.hidden_bf16.len()]
+                                                        .copy_from_slice(&step.hidden_bf16);
+                                                    core::sync::atomic::fence(
+                                                        core::sync::atomic::Ordering::Release,
+                                                    );
+                                                    valid |= inference::ipc::MINICPMO_FLAG_HIDDEN;
+                                                }
+                                            }
+                                            if (flags & 2) != 0 {
+                                                valid |= inference::ipc::MINICPMO_FLAG_LS;
+                                            }
+                                            out[0..4].copy_from_slice(&slot_id.to_le_bytes());
+                                            out[4..8].copy_from_slice(&session_gen.to_le_bytes());
+                                            out[8..12].copy_from_slice(
+                                                &step.pos.wrapping_sub(1).to_le_bytes(),
+                                            );
+                                            out[12..16].copy_from_slice(&step.sampled.to_le_bytes());
+                                            out[16..20].copy_from_slice(&valid.to_le_bytes());
+                                            out[20..24].copy_from_slice(&ring_idx.to_le_bytes());
+                                            out[24..28].copy_from_slice(&bulk_off.to_le_bytes());
+                                            out[28..32]
+                                                .copy_from_slice(&step.logit_listen.to_le_bytes());
+                                            out[32..36]
+                                                .copy_from_slice(&step.logit_speak.to_le_bytes());
+                                            out[36..40].copy_from_slice(&step.pos.to_le_bytes());
+                                            out[40..44].copy_from_slice(&cap.to_le_bytes());
+                                            push_reply(
+                                                shm,
+                                                Message::new(MsgType::ModelAck, msg.seq, &out),
+                                            );
+                                        } else {
+                                            send_error(shm, msg.seq, 49);
+                                        }
+                                    } else {
+                                        send_error(shm, msg.seq, 50);
+                                    }
+                                }
+                            }
                             inference::ipc::STEP_MODE_DF_MASK_INIT => {
                                 let embed_bytes = eng.embed_bytes();
                                 if let Some(bulk) = shm_bulk_slice(shm, embed_bytes) {

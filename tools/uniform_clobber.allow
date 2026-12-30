@@ -70,3 +70,13 @@ k_q4_lm_head_rescore_i8 UR5
 k_q4_pen_update UR4
 k_q4_q2_quant_x UR4
 k_tc_i8_gemm UR5
+
+# minicpmo_sm120a.cu (CUDA 13.4, inspected 2026-12-30)
+# k_mc_qsa_gqa: @!P0 BRA at /*02a0*/ tests pos+1 >= 2. pos is loaded from the
+# CTA-uniform pos pointer, so every lane takes the same side. UR4 is the
+# unrolled token index on the long path and the tail base on the short path.
+k_mc_qsa_gqa UR4
+# k_mc_shared_down_res: @!P0 BRA at /*01a0*/ compares lane+(inter/16) with 224.
+# Decode launches inter=512, so every lane is below 224 and the branch is
+# warp-uniform. The flagged write is an idempotent LDCU of the weight pointer.
+k_mc_shared_down_res UR7

@@ -99,11 +99,11 @@ Every kernel, scratch buffer, and host/unikernel table is header-driven (`CHQ4NV
 
 ## Repository Layout
 
-- [`crates/unikernel/`](crates/unikernel/): `chaOS` Ring-0 module (`BOOTX64` PVH ELF / `BOOTX64.EFI`) with `main.rs`, `ipc.rs`, `engine.rs`, and modular per-model trees (`qwen4/`, `nemochonk/`, and `glimmer/`) for GB202 boot, parameterized graph recording, prefix caching, speculative decoding, and Ring-0 ViT.
-- [`crates/inference/`](crates/inference/): `no_std` `CHQ4NVF4` v6, `CHNC4MX4` v2, and `CHGLNVF4` v1 binary formats and `CHQ4KERN` (`130`) / `CHNCKERN` (`138`) / `CHGLKERN` (`60`) descriptor ABIs split into `qwen4/`, `nemochonk/`, and `glimmer/` modules plus `bundle.rs` and `ipc.rs`.
-- [`crates/host-proxy/`](crates/host-proxy/): Linux host `ivshmem` client with modular `model_store/` and `scheduler/` trees, Qwen4 `tiktoken`, Mistral Tekken v15, and Muse-Glimmer `o200k` BPE tokenizers, Qwen4-VL, Pixtral-1540, and Muse-Glimmer vision frontends, and OpenAI-compatible HTTP/SSE server (`serve`, `generate`, `status`, `ping`, `shutdown`).
-- [`kernels/`](kernels/): clean-room MIT `sm_120a` CUDA C++ / inline PTX sources (`sm120a_common.cuh`, `qwen4_sm120a.cu`, `nemochonk_sm120a.cu`, `glimmer_sm120a.cu`).
-- [`tools/`](tools/): `build_kernels.py` (`--target qwen4|nemochonk|glimmer`, strict zero-spill + 48 KiB static smem gate + `--strict-pdl --strict-uniform` SASS auditor), `pack_qwen4_nvfp4.py`, `pack_nemochonk_mxfp4.py`, and `pack_glimmer_nvfp4.py`.
+- [`crates/unikernel/`](crates/unikernel/): `chaOS` Ring-0 module (`BOOTX64` PVH ELF / `BOOTX64.EFI`) with `main.rs`, `ipc.rs`, `engine.rs`, and modular per-model trees (`qwen4/`, `nemochonk/`, `glimmer/`, and `minicpmo/`) for GB202 boot, parameterized graph recording, prefix caching, speculative decoding, and Ring-0 ViT.
+- [`crates/inference/`](crates/inference/): `no_std` `CHQ4NVF4` v6, `CHNC4MX4` v2, `CHGLNVF4` v1, and `CHMC0NV4` v1 binary formats and `CHQ4KERN` (`130`) / `CHNCKERN` (`138`) / `CHGLKERN` (`60`) / `CHMCKERN` (`21`) descriptor ABIs split into `qwen4/`, `nemochonk/`, `glimmer/`, and `minicpmo/` modules plus `bundle.rs` and `ipc.rs`.
+- [`crates/host-proxy/`](crates/host-proxy/): Linux host `ivshmem` client with modular `model_store/` and `scheduler/` trees, Qwen4 `tiktoken`, Mistral Tekken v15, Muse-Glimmer `o200k` BPE, and MiniCPM-o `tokenizer.json` loaders, Qwen4-VL, Pixtral-1540, and Muse-Glimmer vision frontends, and OpenAI-compatible HTTP/SSE server (`serve`, `generate`, `status`, `ping`, `shutdown`).
+- [`kernels/`](kernels/): clean-room MIT `sm_120a` CUDA C++ / inline PTX sources (`sm120a_common.cuh`, `qwen4_sm120a.cu`, `nemochonk_sm120a.cu`, `glimmer_sm120a.cu`, `minicpmo_sm120a.cu`).
+- [`tools/`](tools/): `build_kernels.py` (`--target qwen4|nemochonk|glimmer|minicpmo`, strict zero-spill + 48 KiB static smem gate + `--strict-pdl --strict-uniform` SASS auditor), `pack_qwen4_nvfp4.py`, `pack_nemochonk_mxfp4.py`, and `pack_glimmer_nvfp4.py`.
 - [`infra/`](infra/): sanitized example OpenTofu and Ansible snippets for VFIO + `ivshmem-plain` hosts.
 - [`scripts/`](scripts/): local QEMU + OVMF / PVH smoke tests and rootless UEFI ESP image builder.
 
@@ -148,9 +148,16 @@ python3 tools/build_kernels.py \
   --src kernels/glimmer_sm120a.cu \
   --out /tmp/glimmer_kernels.bin \
   --strict-pdl --strict-uniform
+
+# MiniCPM-o 5.5 (21 kernels, CHMCKERN v1)
+python3 tools/build_kernels.py \
+  --target minicpmo \
+  --src kernels/minicpmo_sm120a.cu \
+  --out /tmp/minicpmo_kernels.bin \
+  --strict-pdl --strict-uniform
 ```
 
-Pack `qwen4_kernels.bin`, `nemochonk_kernels.bin`, or `glimmer_kernels.bin` alongside your locally supplied GB202 firmware blobs into the PVH `-initrd` ustar tar archive.
+Pack `qwen4_kernels.bin`, `nemochonk_kernels.bin`, `glimmer_kernels.bin`, or `minicpmo_kernels.bin` alongside your locally supplied GB202 firmware blobs into the PVH `-initrd` ustar tar archive.
 
 ### 3. Pack or Dry-Run a `CHQ4NVF4` v6 Model Image
 

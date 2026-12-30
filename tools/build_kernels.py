@@ -367,6 +367,31 @@ GLIMMER_KERNEL_NAMES = [
     "k_gl_lm_head_screen1_q2_16",
 ]
 
+# Canonical MiniCPM-o kernel order — MUST match `McKernelId` in `crates/inference/src/minicpmo/kernels.rs`.
+MINICPMO_KERNEL_NAMES = [
+    "k_rmsnorm_i8",
+    "k_residual_add_bf16",
+    "k_mc_i8_matvec",
+    "k_mc_bf16_matvec",
+    "k_mc_gdn_in_proj",
+    "k_mc_gdn_conv_silu",
+    "k_gdn_delta_rule_silu",
+    "k_mc_quant_i8",
+    "k_mc_qsa_qkv",
+    "k_mc_qsa_rope_cache",
+    "k_mc_qsa_gqa",
+    "k_mc_moe_router",
+    "k_mc_moe_gate_up",
+    "k_mc_moe_down_res",
+    "k_mc_shared_gate_up",
+    "k_mc_shared_down_res",
+    "k_mc_embed_lookup",
+    "k_mc_hidden_bf16",
+    "k_mc_argmax",
+    "k_mc_listen_speak",
+    "k_mc_bf16_to_f32",
+]
+
 KERNEL_NAMES = QWEN4_KERNEL_NAMES
 
 TARGETS = {
@@ -387,6 +412,12 @@ TARGETS = {
         "version": 16,
         "kernels": GLIMMER_KERNEL_NAMES,
         "cubin": "glimmer.cubin",
+    },
+    "minicpmo": {
+        "magic": b"CHMCKERN",
+        "version": 1,
+        "kernels": MINICPMO_KERNEL_NAMES,
+        "cubin": "minicpmo.cubin",
     },
 }
 

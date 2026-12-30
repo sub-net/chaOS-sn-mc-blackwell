@@ -1302,6 +1302,8 @@ impl Tokenizer {
             EngineKind::Qwen4 => Ok(Self::Qwen4(Qwen4Tokenizer::from_tiktoken_file(path)?)),
             EngineKind::NemoChonk => Ok(Self::Tekken(TekkenTokenizer::from_tekken_json(path)?)),
             EngineKind::Glimmer => Ok(Self::Glimmer(GlimmerTokenizer::from_tokenizer_json(path)?)),
+            // MiniCPM-o is ByteLevel BPE in tokenizer.json. Chat dialect wiring lands with the duplex path.
+            EngineKind::MiniCpmO => Ok(Self::Glimmer(GlimmerTokenizer::from_tokenizer_json(path)?)),
         }
     }
 

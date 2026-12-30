@@ -10,6 +10,7 @@
 mod engine;
 mod glimmer;
 mod ipc;
+mod minicpmo;
 mod nemochonk;
 mod qwen4;
 
@@ -106,7 +107,12 @@ fn load_nvidia_firmware(
 fn load_engine_kernels(ctx: &BootContext) -> Option<(EngineKind, &'static [u8])> {
     #[cfg(feature = "pvh")]
     if let Some(archive) = ctx.initrd {
-        for kind in [EngineKind::Glimmer, EngineKind::NemoChonk, EngineKind::Qwen4] {
+        for kind in [
+            EngineKind::MiniCpmO,
+            EngineKind::Glimmer,
+            EngineKind::NemoChonk,
+            EngineKind::Qwen4,
+        ] {
             if let Some(bundle) = find_tar_entry(archive, kind.kernel_tar_name()) {
                 return Some((kind, bundle));
             }

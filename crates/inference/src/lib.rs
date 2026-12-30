@@ -6,5 +6,6 @@
 pub mod bundle;
 pub mod glimmer;
 pub mod ipc;
+pub mod minicpmo;
 pub mod nemochonk;
 pub mod qwen4;

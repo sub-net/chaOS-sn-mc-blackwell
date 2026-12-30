@@ -47,6 +47,22 @@ pub const STEP_MODE_NC_VERIFY_PLD: u32 = 39;
 pub const STEP_MODE_SET_DRIFTGUARD: u32 = 40;
 pub const STEP_MODE_NC_TEACHER_RUN: u32 = 41;
 pub const STEP_MODE_NC_TEACHER_READ: u32 = 42;
+/// MiniCPM-o mixed token/embedding prefill. Numeric id is the next free mode after 42.
+pub const STEP_MODE_MINICPMO_PREFILL_MIXED: u32 = 43;
+/// MiniCPM-o one-token decode with optional hidden-state and listen/speak logits.
+pub const STEP_MODE_MINICPMO_DECODE: u32 = 44;
+
+/// Hidden-ring record written at bulk `MINICPMO_HIDDEN_RING_OFF`.
+pub const MINICPMO_HIDDEN_MAGIC: u32 = 0x4D43_4853;
+pub const MINICPMO_HIDDEN_RING_OFF: usize = 0x0080_0000;
+pub const MINICPMO_HIDDEN_SLOT_BYTES: usize = 4128;
+pub const MINICPMO_HIDDEN_SLOTS: usize = 128;
+pub const MINICPMO_REPLY_BYTES: usize = 48;
+pub const MINICPMO_FLAG_HIDDEN: u32 = 1 << 0;
+pub const MINICPMO_FLAG_LS: u32 = 1 << 1;
+pub const MINICPMO_FLAG_CTX_NEAR: u32 = 1 << 2;
+pub const MINICPMO_STATUS_OK: u32 = 0;
+pub const MINICPMO_STATUS_CONTEXT: u32 = 4;
 
 /// NemoChonk `CHNCFEAT` v1 teacher-dump binary schema constants (shared by unikernel & host-proxy).
 pub const TEACHER_MAGIC: [u8; 8] = *b"CHNCFEAT";
@@ -190,6 +206,7 @@ pub enum EngineKind {
     Qwen4 = 1,
     NemoChonk = 2,
     Glimmer = 3,
+    MiniCpmO = 4,
 }
 
 impl EngineKind {
@@ -199,6 +216,7 @@ impl EngineKind {
             1 => Some(Self::Qwen4),
             2 => Some(Self::NemoChonk),
             3 => Some(Self::Glimmer),
+            4 => Some(Self::MiniCpmO),
             _ => None,
         }
     }
@@ -209,6 +227,7 @@ impl EngineKind {
             Self::Qwen4 => "qwen4",
             Self::NemoChonk => "nemochonk",
             Self::Glimmer => "glimmer",
+            Self::MiniCpmO => "minicpmo",
         }
     }
 
@@ -218,6 +237,7 @@ impl EngineKind {
             Self::Qwen4 => "qwen4_kernels.bin",
             Self::NemoChonk => "nemochonk_kernels.bin",
             Self::Glimmer => "glimmer_kernels.bin",
+            Self::MiniCpmO => "minicpmo_kernels.bin",
         }
     }
 }
