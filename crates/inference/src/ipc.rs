@@ -64,6 +64,30 @@ pub const MINICPMO_FLAG_CTX_NEAR: u32 = 1 << 2;
 pub const MINICPMO_STATUS_OK: u32 = 0;
 pub const MINICPMO_STATUS_CONTEXT: u32 = 4;
 
+/// Select a MiniCPM-o TokenStep mode without treating `session_gen` as the mode word.
+///
+/// Other engines carry the mode in `payload[4..8]`. The MiniCPM-o ABI payloads start
+/// with `slot_id` and `session_gen`, so modes 43 and 44 are taken from the unused
+/// tail word of a 48-byte payload, or from the exact ABI lengths (40-byte prefill,
+/// 44-byte decode). Shorter legacy commands such as cache-info return `None` so the
+/// caller can keep reading the mode from offset 4.
+pub fn minicpmo_token_step_mode(payload: &[u8]) -> Option<u32> {
+    if payload.len() >= 48 {
+        let tail = u32::from_le_bytes([payload[44], payload[45], payload[46], payload[47]]);
+        if tail == STEP_MODE_MINICPMO_PREFILL_MIXED || tail == STEP_MODE_MINICPMO_DECODE {
+            return Some(tail);
+        }
+        return Some(STEP_MODE_MINICPMO_DECODE);
+    }
+    if payload.len() >= 44 {
+        return Some(STEP_MODE_MINICPMO_DECODE);
+    }
+    if payload.len() >= 40 {
+        return Some(STEP_MODE_MINICPMO_PREFILL_MIXED);
+    }
+    None
+}
+
 /// NemoChonk `CHNCFEAT` v1 teacher-dump binary schema constants (shared by unikernel & host-proxy).
 pub const TEACHER_MAGIC: [u8; 8] = *b"CHNCFEAT";
 pub const TEACHER_VERSION: u32 = 1;
@@ -245,6 +269,35 @@ impl EngineKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn minicpmo_mode_does_not_consume_session_gen() {
+        let mut prefill = [0u8; 48];
+        prefill[4..8].copy_from_slice(&1u32.to_le_bytes());
+        prefill[44..48].copy_from_slice(&STEP_MODE_MINICPMO_PREFILL_MIXED.to_le_bytes());
+        assert_eq!(
+            minicpmo_token_step_mode(&prefill),
+            Some(STEP_MODE_MINICPMO_PREFILL_MIXED)
+        );
+        assert_eq!(
+            minicpmo_token_step_mode(&prefill[..40]),
+            Some(STEP_MODE_MINICPMO_PREFILL_MIXED)
+        );
+
+        let mut decode = [0u8; 48];
+        decode[4..8].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            minicpmo_token_step_mode(&decode),
+            Some(STEP_MODE_MINICPMO_DECODE)
+        );
+        assert_eq!(
+            minicpmo_token_step_mode(&decode[..44]),
+            Some(STEP_MODE_MINICPMO_DECODE)
+        );
+
+        let cache_info = [0u8, 0, 0, 0, 7, 0, 0, 0];
+        assert_eq!(minicpmo_token_step_mode(&cache_info), None);
+    }
 
     #[test]
     fn teacher_df_taps_schema_and_bf16_rne() {

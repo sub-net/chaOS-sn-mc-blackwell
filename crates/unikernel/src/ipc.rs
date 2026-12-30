@@ -278,10 +278,15 @@ pub(crate) fn ipc_poll_loop(
                             (active_engine.as_mut(), active_gsp.as_mut())
                     {
                         let arg0 = u32::from_le_bytes(p[0..4].try_into().unwrap());
-                        let mode = u32::from_le_bytes(p[4..8].try_into().unwrap());
+                        let legacy_mode = u32::from_le_bytes(p[4..8].try_into().unwrap());
+                        let mode = if eng.kind() == inference::ipc::EngineKind::MiniCpmO {
+                            inference::ipc::minicpmo_token_step_mode(p).unwrap_or(legacy_mode)
+                        } else {
+                            legacy_mode
+                        };
                         match mode {
                             inference::ipc::STEP_MODE_MINICPMO_DECODE => {
-                                if p.len() < 48 {
+                                if p.len() < 44 {
                                     send_error(shm, msg.seq, 46);
                                 } else {
                                     let slot_id = u32::from_le_bytes(p[0..4].try_into().unwrap());
