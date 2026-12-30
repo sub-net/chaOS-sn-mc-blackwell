@@ -2,7 +2,7 @@
 name = "chaos-sn-mc-blackwell"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "chaOS inference module for NVIDIA Blackwell GB202 (RTX 5090 / RTX PRO 6000)"
 
 [[bin]]
