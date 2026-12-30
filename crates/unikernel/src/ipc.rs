@@ -104,12 +104,32 @@ pub(crate) fn ipc_poll_loop(
     mut active_engine: Option<ActiveEngine>,
 ) -> ! {
     const TELEM_INTERVAL_NS: u64 = 2_000_000_000;
+    const IDLE_PSTATE_RELEASE_NS: u64 = 15_000_000_000;
+    const IDLE_TELEM_LOG_DELAY_NS: u64 = 10_000_000_000;
     refresh_gpu_telemetry(shm, &mut active_gsp, active_engine.as_ref(), true);
     let mut last_telem_ns: u64 = chaos::time::now_ns();
+    let mut last_work_ns: u64 = last_telem_ns;
+    let mut p0_boosted: bool = true;
+    let mut log_idle_telem_at_ns: u64 = 0;
     let mut idle_spins: u32 = 0;
     loop {
         if let Some(msg) = shm.h2g.try_pop() {
             idle_spins = 0;
+            if !matches!(
+                msg.kind(),
+                MsgType::Ping | MsgType::InfoRequest | MsgType::Shutdown
+            ) {
+                last_work_ns = chaos::time::now_ns();
+                log_idle_telem_at_ns = 0;
+                if !p0_boosted
+                    && let (Some(eng), Some((session, bar0, _))) =
+                        (active_engine.as_ref(), active_gsp.as_mut())
+                {
+                    let mut lsink = chaos::serial::LogWriter;
+                    let _ = eng.runtime().set_p0_boost(bar0, session, true, &mut lsink);
+                    p0_boosted = true;
+                }
+            }
             match msg.kind() {
                 MsgType::Ping => {
                     kprintln!("[ipc]  rx Ping seq={} len={}", msg.seq, msg.flags);
@@ -2236,13 +2256,31 @@ pub(crate) fn ipc_poll_loop(
                 }
             }
         } else {
+            let now_ns = chaos::time::now_ns();
+            // Release the infinite boot-time CUDA P0 boost once the GPU has been idle for 15 s
+            // so GSP-RM can step down clocks/P-state (P8) between requests.
+            if p0_boosted
+                && idle_spins >= 50_000
+                && now_ns.saturating_sub(last_work_ns) >= IDLE_PSTATE_RELEASE_NS
+                && let (Some(eng), Some((session, bar0, _))) =
+                    (active_engine.as_ref(), active_gsp.as_mut())
+            {
+                let mut lsink = chaos::serial::LogWriter;
+                let _ = eng.runtime().set_p0_boost(bar0, session, false, &mut lsink);
+                p0_boosted = false;
+                log_idle_telem_at_ns = now_ns.saturating_add(IDLE_TELEM_LOG_DELAY_NS);
+            }
             // Avoid interrupting active draft<->verify cycles with synchronous GSP-RM telemetry RPCs:
             // poll every 2 s when idle (`idle_spins >= 50_000`), or fallback every 10 s under continuous load.
-            let elapsed_ns = chaos::time::now_ns().saturating_sub(last_telem_ns);
+            let elapsed_ns = now_ns.saturating_sub(last_telem_ns);
             if (idle_spins >= 50_000 && elapsed_ns >= TELEM_INTERVAL_NS)
                 || elapsed_ns >= 10_000_000_000
             {
-                refresh_gpu_telemetry(shm, &mut active_gsp, active_engine.as_ref(), false);
+                let log_settled = log_idle_telem_at_ns != 0 && now_ns >= log_idle_telem_at_ns;
+                if log_settled {
+                    log_idle_telem_at_ns = 0;
+                }
+                refresh_gpu_telemetry(shm, &mut active_gsp, active_engine.as_ref(), log_settled);
                 last_telem_ns = chaos::time::now_ns();
             }
             if idle_spins < 2_000_000 {
