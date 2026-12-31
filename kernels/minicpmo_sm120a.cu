@@ -689,12 +689,14 @@ __device__ __forceinline__ float mc_nvfp4_row_scale(
 }
 
 // Max-normalize K FP32 activations into packed half2 SMEM. K is a multiple of 512.
+// Keep SMEM pointers non-__restrict__ and read s_wmax[0..3] after the barrier directly:
+// CUDA 13 nvcc hoists a post-barrier load of a __restrict__ __shared__ scalar
+// ahead of bar.sync 0 for non-writing threads.
 template<int K>
 __device__ __forceinline__ void mc_stage_xh2(
-    __half2 *__restrict__ dst,
+    __half2 *dst,
     const float *__restrict__ x,
-    float *__restrict__ s_wmax,
-    float *__restrict__ s_xmax,
+    float *s_wmax,
     float &x_max
 ) {
     uint32_t warp_id = threadIdx.x >> 5;
@@ -709,10 +711,7 @@ __device__ __forceinline__ void mc_stage_xh2(
     mx = warp_max(mx);
     if (!lane) s_wmax[warp_id] = mx;
     __syncthreads();
-    if (!threadIdx.x)
-        s_xmax[0] = fmaxf(fmaxf(s_wmax[0], s_wmax[1]), fmaxf(s_wmax[2], s_wmax[3]));
-    __syncthreads();
-    x_max = s_xmax[0];
+    x_max = fmaxf(fmaxf(s_wmax[0], s_wmax[1]), fmaxf(s_wmax[2], s_wmax[3]));
     float inv = x_max > 0.f ? 1.f / x_max : 0.f;
     #pragma unroll
     for (int i = 0; i < K / 512; ++i)
@@ -1053,9 +1052,9 @@ extern "C" __global__ void k_mc_gdn_in_proj_nvfp4(
     total = s_total;
     if (blockIdx.x < i8_end / 4) {
         __shared__ __half2 s_xh2[1024];
-        __shared__ float s_wmax[4], s_xmax;
+        __shared__ float s_wmax[4];
         float x_max;
-        mc_stage_xh2<2048>(s_xh2, x_f32, s_wmax, &s_xmax, x_max);
+        mc_stage_xh2<2048>(s_xh2, x_f32, s_wmax, x_max);
         if (g_row >= i8_end) return;
         const uint8_t *W;
         float *dst;
@@ -1099,9 +1098,9 @@ extern "C" __global__ void k_mc_qsa_qkv_nvfp4(
     sm120_pdl_wait();
     sm120_pdl_trigger();
     __shared__ __half2 s_xh2[1024];
-    __shared__ float s_wmax[4], s_xmax;
+    __shared__ float s_wmax[4];
     float x_max;
-    mc_stage_xh2<2048>(s_xh2, x_f32, s_wmax, &s_xmax, x_max);
+    mc_stage_xh2<2048>(s_xh2, x_f32, s_wmax, x_max);
     uint32_t warp_id = threadIdx.x >> 5;
     uint32_t lane = threadIdx.x & 31u;
     uint32_t g_row = blockIdx.x * 4u + warp_id;
@@ -1142,9 +1141,9 @@ extern "C" __global__ void k_mc_nvfp4_matvec(
     sm120_pdl_trigger();
     if (K != 4096u) return;
     __shared__ __half2 s_xh2[2048];
-    __shared__ float s_wmax[4], s_xmax;
+    __shared__ float s_wmax[4];
     float x_max;
-    mc_stage_xh2<4096>(s_xh2, x_f32, s_wmax, &s_xmax, x_max);
+    mc_stage_xh2<4096>(s_xh2, x_f32, s_wmax, x_max);
     uint32_t warp_id = threadIdx.x >> 5;
     uint32_t lane = threadIdx.x & 31u;
     uint32_t row = blockIdx.x * 4u + warp_id;
@@ -1185,9 +1184,9 @@ extern "C" __global__ void k_mc_shared_gate_up_nvfp4(
         return;
     }
     __shared__ __half2 s_xh2[1024];
-    __shared__ float s_wmax[4], s_xmax;
+    __shared__ float s_wmax[4];
     float x_max;
-    mc_stage_xh2<2048>(s_xh2, x, s_wmax, &s_xmax, x_max);
+    mc_stage_xh2<2048>(s_xh2, x, s_wmax, x_max);
     unsigned row = blockIdx.x * 4 + warp_id;
     float ga = mc_nvfp4_dot_row<2048>(W_gate, inter_u, row, s_xh2, x_max);
     float ua = mc_nvfp4_dot_row<2048>(W_up, inter_u, row, s_xh2, x_max);

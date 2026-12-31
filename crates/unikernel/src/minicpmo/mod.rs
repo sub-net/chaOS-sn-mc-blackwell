@@ -1551,7 +1551,28 @@ impl MiniCpmOEngine {
             }
             self.profile_scalars(bar0, bar1, pos, k)?;
             let ns = self.warm_ns(bar0, bar1, self.g_decode)?;
-            kprintln!("[mc]   e2e-profile decode pos={} k={} {}ns", pos, k, ns);
+            let mut bad = [0u8; 4];
+            let mut top = [0u8; 8];
+            self.rt
+                .download_vram_dma(bar0, bar1, self.scratch_va + scratch::Q2_BAD, &mut bad)?;
+            self.rt.download_vram_dma(
+                bar0,
+                bar1,
+                self.scratch_va + scratch::SAMPLE_RESULT + 8,
+                &mut top,
+            )?;
+            let q2_bad = read_u32(&bad, 0);
+            let top_logit = read_f32(&top, 0);
+            let top_id = read_u32(&top, 1);
+            kprintln!(
+                "[mc]   e2e-profile decode pos={} k={} {}ns q2_bad={} top_id={} top_logit={:.2}",
+                pos,
+                k,
+                ns,
+                q2_bad,
+                top_id,
+                top_logit
+            );
         }
         if self.pf.cap >= 8 {
             // The arena was zeroed before recording. Use the first eight embeddings
