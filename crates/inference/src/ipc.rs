@@ -72,14 +72,30 @@ pub const MINICPMO_STATUS_CONTEXT: u32 = 4;
 /// 44-byte decode). Shorter legacy commands such as cache-info return `None` so the
 /// caller can keep reading the mode from offset 4.
 pub fn minicpmo_token_step_mode(payload: &[u8]) -> Option<u32> {
+    let mode4 = if payload.len() >= 8 {
+        u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]])
+    } else {
+        0
+    };
     if payload.len() >= 48 {
         let tail = u32::from_le_bytes([payload[44], payload[45], payload[46], payload[47]]);
         if tail == STEP_MODE_MINICPMO_PREFILL_MIXED || tail == STEP_MODE_MINICPMO_DECODE {
             return Some(tail);
         }
+        if mode4 == STEP_MODE_SLOT_CACHE_RESTORE {
+            return None;
+        }
         return Some(STEP_MODE_MINICPMO_DECODE);
     }
     if payload.len() >= 44 {
+        // Legacy 44-byte `CACHE_RESTORE` / `SLOT_RESET` carry `top_p` (f32 in (0, 1], bits >= 0x3800_0000)
+        // at offset 24, whereas MiniCPM-o ABI decode carries `listen_id` (< 248_168) at offset 24.
+        if mode4 == STEP_MODE_CACHE_RESTORE || mode4 == STEP_MODE_SLOT_RESET {
+            let top_p = f32::from_le_bytes([payload[24], payload[25], payload[26], payload[27]]);
+            if top_p.is_finite() && top_p > 0.0 && top_p <= 1.0 {
+                return None;
+            }
+        }
         return Some(STEP_MODE_MINICPMO_DECODE);
     }
     if payload.len() >= 40 {
@@ -297,6 +313,26 @@ mod tests {
 
         let cache_info = [0u8, 0, 0, 0, 7, 0, 0, 0];
         assert_eq!(minicpmo_token_step_mode(&cache_info), None);
+
+        // 44-byte CACHE_RESTORE (mode=9, top_p=0.95 at offset 24) must NOT be hijacked as mode 44.
+        let mut cache_restore = [0u8; 44];
+        cache_restore[4..8].copy_from_slice(&STEP_MODE_CACHE_RESTORE.to_le_bytes());
+        cache_restore[24..28].copy_from_slice(&0.95f32.to_le_bytes());
+        assert_eq!(minicpmo_token_step_mode(&cache_restore), None);
+
+        // 44-byte MiniCPM-o decode with session_gen=9 and listen_id=248102 still dispatches mode 44.
+        let mut mc_dec_gen9 = [0u8; 44];
+        mc_dec_gen9[4..8].copy_from_slice(&9u32.to_le_bytes());
+        mc_dec_gen9[24..28].copy_from_slice(&248_102u32.to_le_bytes());
+        assert_eq!(
+            minicpmo_token_step_mode(&mc_dec_gen9),
+            Some(STEP_MODE_MINICPMO_DECODE)
+        );
+
+        // 48-byte SLOT_CACHE_RESTORE (mode=21) must NOT be hijacked as mode 44.
+        let mut slot_restore = [0u8; 48];
+        slot_restore[4..8].copy_from_slice(&STEP_MODE_SLOT_CACHE_RESTORE.to_le_bytes());
+        assert_eq!(minicpmo_token_step_mode(&slot_restore), None);
     }
 
     #[test]
