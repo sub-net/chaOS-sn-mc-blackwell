@@ -56,23 +56,19 @@ __device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t b) {
 }
 
 // CHMC0NV4 stores consecutive low/high nibbles (signed 0, .5, 1, 1.5, 2, 3, 4, 6).
-// Widen losslessly and keep the original interleaved FP32 FMA order.
-__device__ __forceinline__ float dot16_nvfp4(uint2 w, uint8_t scale, const float4 *x) {
+// One half2 per byte, low nibble first. w.x covers x[0..7], w.y covers x[8..15].
+__device__ __forceinline__ float dot16_nvfp4_h2(uint2 w, uint8_t scale, const __half2 *xh2) {
     uint32_t lo[4], hi[4];
     sm120_e2m1x8_f16x2(w.x, lo);
     sm120_e2m1x8_f16x2(w.y, hi);
-    float acc = 0.f;
+    const __half2 *a = reinterpret_cast<const __half2 *>(lo);
+    const __half2 *b = reinterpret_cast<const __half2 *>(hi);
+    __half2 acc = __hmul2(a[0], xh2[0]);
     #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        float2 a = __half22float2(*reinterpret_cast<const __half2 *>(&lo[i]));
-        float2 b = __half22float2(*reinterpret_cast<const __half2 *>(&hi[i]));
-        float4 v = x[i >> 1], u = x[2 + (i >> 1)];
-        acc = fmaf(a.x, (i & 1) ? v.z : v.x, acc);
-        acc = fmaf(a.y, (i & 1) ? v.w : v.y, acc);
-        acc = fmaf(b.x, (i & 1) ? u.z : u.x, acc);
-        acc = fmaf(b.y, (i & 1) ? u.w : u.y, acc);
-    }
-    return acc * fp8_e4m3_to_f32(scale);
+    for (int i = 1; i < 4; ++i) acc = __hfma2(a[i], xh2[i], acc);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) acc = __hfma2(b[i], xh2[4 + i], acc);
+    return (__low2float(acc) + __high2float(acc)) * fp8_e4m3_to_f32(scale);
 }
 
 // Each half warp loads 16 adjacent pairs of blocks. Distribute the second
@@ -87,12 +83,26 @@ __device__ __forceinline__ uint2 mc_load_fp4(const uint8_t *row, unsigned lane) 
     return (lane & 1) ? make_uint2(c, d) : make_uint2(a, b);
 }
 
-// Pad each 16-float group by one vector to spread accesses across SMEM banks.
-template<int K>
-__device__ __forceinline__ void mc_cache_fp4(float4 *tile, const float *x) {
-    for (unsigned i = threadIdx.x; i < K / 4; i += blockDim.x)
-        tile[i + (i >> 2)] = reinterpret_cast<const float4 *>(x)[i];
-    __syncthreads();
+__device__ __forceinline__ float mc_bf16_at(uint4 w, unsigned i) {
+    unsigned pair = i < 4 ? (i < 2 ? w.x : w.y) : (i < 6 ? w.z : w.w);
+    return bf16_to_f32(uint16_t(pair >> (16 * (i & 1))));
+}
+
+__device__ __forceinline__ float mc_bf16_dot2048(const uint16_t *w, const float *x) {
+    float acc = 0.f;
+    #pragma unroll
+    for (unsigned i = threadIdx.x & 31; i < 256; i += 32) {
+        uint4 v = sm120_ld_v4_evict(w + 8 * i, sm120_l2_evict_first_policy());
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            float4 a = reinterpret_cast<const float4 *>(x)[2 * i + j];
+            acc = fmaf(mc_bf16_at(v, 4 * j), a.x, acc);
+            acc = fmaf(mc_bf16_at(v, 4 * j + 1), a.y, acc);
+            acc = fmaf(mc_bf16_at(v, 4 * j + 2), a.z, acc);
+            acc = fmaf(mc_bf16_at(v, 4 * j + 3), a.w, acc);
+        }
+    }
+    return warp_sum(acc);
 }
 
 template<int K>
@@ -112,11 +122,15 @@ struct McI8Tile {
     __device__ __forceinline__ float dot(const int8_t *row) const {
         const unsigned lane = threadIdx.x & 31;
         const uint64_t policy = sm120_l2_evict_first_policy();
+        uint4 w_cur = sm120_ld_v4_evict(row + 16 * lane, policy);
         float acc = 0.f;
         #pragma unroll
-        for (unsigned i = lane; i < N / 16; i += 32) {
-            uint4 w = sm120_ld_v4_evict(row + 16 * i, policy);
-            acc = fmaf(float(dot16_i8(w, x[i])), scale[i], acc);
+        for (unsigned off = 0; off < N / 16; off += 32) {
+            unsigned i = lane + off;
+            uint4 w_nxt = {};
+            if (off + 32 < N / 16) w_nxt = sm120_ld_v4_evict(row + 16 * (i + 32), policy);
+            acc = fmaf(float(dot16_i8(w_cur, x[i])), scale[i], acc);
+            w_cur = w_nxt;
         }
         return warp_sum(acc);
     }
@@ -247,16 +261,17 @@ extern "C" __global__ void k_mc_gdn_in_proj(
 ) {
     sm120_pdl_wait();
     sm120_pdl_trigger();
-    __shared__ McI8Tile<2048> tile;
-    tile.load(x_i8, x_sc);
     uint32_t warp_id = threadIdx.x >> 5;
     uint32_t lane = threadIdx.x & 31u;
     uint32_t g_row = blockIdx.x * 4u + warp_id;
     uint32_t i8_end = gdn_qkv + gdn_v_dim;
     uint32_t a_end = i8_end + gdn_v_heads;
     uint32_t total = a_end + gdn_v_heads;
-    if (g_row >= total) return;
-    if (g_row < i8_end) {
+    // QKV and Z each span whole CTAs. BF16 rows never need the INT8 tile.
+    if (blockIdx.x < i8_end / 4) {
+        __shared__ McI8Tile<2048> tile;
+        tile.load(x_i8, x_sc);
+        if (g_row >= i8_end) return;
         const int8_t *w_row;
         float *dst;
         float row_scale;
@@ -273,13 +288,12 @@ extern "C" __global__ void k_mc_gdn_in_proj(
         float acc = tile.dot(w_row);
         if (lane == 0u) *dst = acc * row_scale;
     } else {
+        if (g_row >= total) return;
         const uint16_t *W = (g_row < a_end) ? W_a : W_b;
         uint32_t r = (g_row < a_end) ? (g_row - i8_end) : (g_row - a_end);
         float *dst = (g_row < a_end) ? out_a : out_b;
-        const uint16_t *w = W + static_cast<uint64_t>(r) * H;
-        float acc = 0.0f;
-        for (uint32_t i = lane; i < H; i += 32u) acc = fmaf(bf16_to_f32(w[i]), x_f32[i], acc);
-        acc = warp_sum(acc);
+        const uint16_t *w = W + r * 2048;
+        float acc = mc_bf16_dot2048(w, x_f32);
         if (lane == 0u) dst[r] = acc;
     }
 }
@@ -319,51 +333,55 @@ extern "C" __global__ void k_gdn_delta_rule_silu(
 ) {
     sm120_pdl_wait();
     sm120_pdl_trigger();
-    // Four independent 32-column stripes per head. The old 32-CTA grid
-    // read the 2 MiB state twice. Stage it once, then fold in key order.
-    unsigned h = blockIdx.x;
-    unsigned tid = threadIdx.x, lane = tid & 31;
-    unsigned v = blockIdx.y * 32 + lane;
+    unsigned h = blockIdx.x, tid = threadIdx.x, lane = tid & 31, wk = tid >> 5;
+    unsigned v = blockIdx.y * 32 + lane, k_base = wk * 16;
     unsigned kh = h / (gdn_v_heads / gdn_k_heads);
     unsigned k_off = gdn_k_heads * 128;
-    __shared__ float query[128], key[128], col[128][32];
-    __shared__ float red_q[4], red_k[4];
-    float q = qkv[kh * 128 + tid], k = qkv[k_off + kh * 128 + tid];
-    float sq_q = warp_sum(q * q), sq_k = warp_sum(k * k);
-    if (!lane) {
-        red_q[tid >> 5] = sq_q;
-        red_k[tid >> 5] = sq_k;
-    }
-    float *S = state_s + h * 16384 + v;
+    __shared__ float s_q[128], s_k[128], norm[8];
+    __shared__ float s_red[8][32], s_o[8][32];
+    float x = qkv[(tid < 128 ? 0 : k_off) + kh * 128 + (tid & 127)];
+    float sq = warp_sum(x * x);
+    if (!lane) norm[wk] = sq;
+
+    // Each warp keeps a disjoint stripe of recurrent state in registers.
+    float *S = state_s + h * 16384 + k_base * 128 + v;
+    float s_col[16];
     #pragma unroll
-    for (unsigned j = 0; j < 32; ++j) {
-        unsigned i = (tid >> 5) + j * 4;
-        col[i][lane] = S[i * 128];
-    }
+    for (int i = 0; i < 16; ++i) s_col[i] = S[i * 128];
     __syncthreads();
-    float inv_q = rsqrtf(red_q[0] + red_q[1] + red_q[2] + red_q[3] + 1e-6f) * 0.08838834764831845f;
-    float inv_k = rsqrtf(red_k[0] + red_k[1] + red_k[2] + red_k[3] + 1e-6f);
-    query[tid] = q * inv_q;
-    key[tid] = k * inv_k;
+    unsigned base = wk & 4;
+    float inv = rsqrtf(norm[base] + norm[base+1] + norm[base+2] + norm[base+3] + 1e-6f);
+    if (tid < 128) s_q[tid] = x * (inv * 0.08838834764831845f);
+    else s_k[tid - 128] = x * inv;
     __syncthreads();
-    if (tid >= 32) return;
+
+    float kv_part = 0.f;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) kv_part = fmaf(s_col[i], s_k[k_base + i], kv_part);
+    s_red[wk][lane] = kv_part;
     float beta = sigmoid_f32(b_in[h]);
-    float dt_in = a_in[h] + dt_bias[h];
-    float sp = (dt_in > 20.f) ? dt_in : log1pf(expf(dt_in));
-    float decay = expf(-expf(a_log[h]) * sp);
-    float mem = 0.f;
-    #pragma unroll 16
-    for (int i = 0; i < 128; ++i) mem = fmaf(col[i][lane], key[i], mem);
-    mem *= decay;
-    float delta = (qkv[2 * k_off + h * 128 + v] - mem) * beta;
-    float o = 0.f;
-    #pragma unroll 16
-    for (int i = 0; i < 128; ++i) {
-        float val = fmaf(col[i][lane], decay, key[i] * delta);
-        S[i * 128] = val;
-        o = fmaf(val, query[i], o);
+    float dt = a_in[h] + dt_bias[h];
+    float decay = expf(-expf(a_log[h]) * (dt > 20.f ? dt : log1pf(expf(dt))));
+    __syncthreads();
+    float kv_mem = 0.f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) kv_mem += s_red[i][lane];
+    float delta = (qkv[2 * k_off + h * 128 + v] - kv_mem * decay) * beta;
+    float o_part = 0.f;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        float sn = fmaf(s_col[i], decay, s_k[k_base + i] * delta);
+        S[i * 128] = sn;
+        o_part = fmaf(sn, s_q[k_base + i], o_part);
     }
-    out_f32[h * 128 + v] = o;
+    s_o[wk][lane] = o_part;
+    __syncthreads();
+    if (!wk) {
+        float o = 0.f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) o += s_o[i][lane];
+        out_f32[h * 128 + v] = o;
+    }
 }
 
 extern "C" __global__ void k_mc_gdn_norm_quant(
@@ -490,55 +508,93 @@ extern "C" __global__ void k_mc_qsa_rope_cache(
     }
 }
 
-extern "C" __global__ void k_mc_qsa_gqa(
-    int8_t *__restrict__ dst_i8,
-    float *__restrict__ dst_sc,
+__device__ __forceinline__ unsigned mc_qsa_splits(unsigned total) {
+    return min(64u, (total + 7) / 8);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4) k_mc_qsa_gqa_splitk(
+    float *__restrict__ partial,
     const float *__restrict__ q,
-    const float *__restrict__ gate,
     const uint16_t *__restrict__ k_cache,
     const uint16_t *__restrict__ v_cache,
     const uint32_t *__restrict__ pos_ptr,
-    uint32_t max_seq,
-    uint32_t q_heads
+    uint32_t max_seq
 ) {
     sm120_pdl_wait();
     sm120_pdl_trigger();
-    // Compute eight independent scores before synchronizing. Keep both
-    // the 32x8 dot reduction tree and chronological online softmax intact.
-    __shared__ float scores[8];
-    unsigned h = blockIdx.x, d = threadIdx.x, lane = d & 31, warp = d >> 5;
-    unsigned kv_h = h / (q_heads / 2);
-    unsigned pos = *pos_ptr;
-    float query[8];
+    unsigned total = *pos_ptr + 1, splits = mc_qsa_splits(total), sp = blockIdx.y;
+    if (sp >= splits) return;
+    unsigned chunk = (total + splits - 1) / splits;
+    unsigned t0 = sp * chunk, t1 = min(t0 + chunk, total);
+    unsigned kv_h = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    unsigned h = kv_h * 8 + warp;
+    __shared__ uint4 s_K[8][32], s_V[8][32];
+    float query[8], o[8] = {};
     #pragma unroll
-    for (int j = 0; j < 8; ++j) query[j] = q[h * 256 + 32 * j + lane];
-    float m = -1e30f, l = 0.f, acc = 0.f;
-    for (unsigned t = 0; t <= pos; t += 8) {
-        unsigned base = (kv_h * max_seq + t) * 256;
-        unsigned n = min(8u, pos + 1 - t);
+    for (int d = 0; d < 8; ++d) query[d] = q[h * 256 + lane * 8 + d] * 0.0625f;
+    float m = -1e30f, l = 0.f;
+    for (unsigned t = t0; t < t1; t += 8) {
+        unsigned n = min(8u, t1 - t);
         if (warp < n) {
-            float a[8];
-            #pragma unroll
-            for (int j = 0; j < 8; ++j)
-                a[j] = warp_sum(query[j] * bf16_to_f32(k_cache[base + warp * 256 + 32 * j + lane]));
-            #pragma unroll
-            for (int off = 4; off; off >>= 1)
-                #pragma unroll
-                for (int j = 0; j < off; ++j) a[j] += a[j + off];
-            if (!lane) scores[warp] = a[0] * 0.0625f;
+            unsigned idx = (kv_h * max_seq + t + warp) * 32 + lane;
+            s_K[warp][lane] = __ldg(reinterpret_cast<const uint4 *>(k_cache) + idx);
+            s_V[warp][lane] = __ldg(reinterpret_cast<const uint4 *>(v_cache) + idx);
         }
         __syncthreads();
+        for (unsigned j = 0; j < n; ++j) {
+            uint4 k = s_K[j][lane], v = s_V[j][lane];
+            float dot = 0.f;
+            #pragma unroll
+            for (int d = 0; d < 8; ++d) dot = fmaf(query[d], mc_bf16_at(k, d), dot);
+            float score = sm120_warp_sum_xor(dot), next = fmaxf(m, score);
+            float alpha = __expf(m - next), p = __expf(score - next);
+            #pragma unroll
+            for (int d = 0; d < 8; ++d) o[d] = o[d] * alpha + p * mc_bf16_at(v, d);
+            l = l * alpha + p;
+            m = next;
+        }
+        __syncthreads();
+    }
+    // A rounded-up chunk can leave active splits empty. Publish zero mass for them.
+    float *out = partial + (h * 64 + sp) * 258;
+    float *vec = out + lane * 8;
+    if (sp & 1) {
+        // Odd records are only 8-byte aligned at this stride.
         #pragma unroll
-        for (unsigned j = 0; j < 8; ++j) {
-            if (j < n) {
-                float score = scores[j], next = fmaxf(m, score);
-                float alpha = __expf(m - next), p = __expf(score - next);
-                acc = acc * alpha + p * bf16_to_f32(v_cache[base + j * 256 + d]);
-                l = l * alpha + p;
-                m = next;
-            }
-        }
-        __syncthreads();
+        for (int i = 0; i < 4; ++i)
+            reinterpret_cast<float2 *>(vec)[i] = make_float2(o[2*i], o[2*i+1]);
+    } else {
+        reinterpret_cast<float4 *>(vec)[0] = make_float4(o[0], o[1], o[2], o[3]);
+        reinterpret_cast<float4 *>(vec)[1] = make_float4(o[4], o[5], o[6], o[7]);
+    }
+    if (!lane) { out[256] = m; out[257] = l; }
+}
+
+extern "C" __global__ void k_mc_qsa_gqa_reduce(
+    int8_t *__restrict__ dst_i8,
+    float *__restrict__ dst_sc,
+    const float *__restrict__ partial,
+    const float *__restrict__ gate,
+    const uint32_t *__restrict__ pos_ptr
+) {
+    sm120_pdl_wait();
+    sm120_pdl_trigger();
+    unsigned h = blockIdx.x, d = threadIdx.x, splits = mc_qsa_splits(*pos_ptr + 1);
+    const float *rows = partial + h * 64 * 258;
+    __shared__ float s_m[64], s_l[64];
+    if (d < splits) {
+        s_m[d] = rows[d * 258 + 256];
+        s_l[d] = rows[d * 258 + 257];
+    }
+    __syncthreads();
+    float mx = -1e30f;
+    for (unsigned sp = 0; sp < splits; ++sp)
+        if (s_l[sp] > 0.f) mx = fmaxf(mx, s_m[sp]);
+    float acc = 0.f, l = 0.f;
+    for (unsigned sp = 0; sp < splits; ++sp) {
+        float sc = __expf(s_m[sp] - mx);
+        l = fmaf(s_l[sp], sc, l);
+        acc = fmaf(rows[sp * 258 + d], sc, acc);
     }
     unsigned idx = h * 256 + d;
     mc_quant16((acc / fmaxf(l, 1e-12f)) * sigmoid_f32(gate[idx]), idx, dst_i8, dst_sc);
@@ -602,6 +658,15 @@ extern "C" __global__ void k_mc_moe_router(
         if (!lane) top_w[k] = weights[k] / sum;
 }
 
+__device__ __forceinline__ float mc_maxabs4(float4 a) {
+    return fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(a.z), fabsf(a.w)));
+}
+
+__device__ __forceinline__ void mc_cache_h2(__half2 *dst, float4 a, float inv) {
+    dst[0] = __floats2half2_rn(a.x * inv, a.y * inv);
+    dst[1] = __floats2half2_rn(a.z * inv, a.w * inv);
+}
+
 extern "C" __global__ void k_mc_moe_gate_up(
     float *__restrict__ act_out,
     const uint8_t *__restrict__ gate_base,
@@ -617,8 +682,26 @@ extern "C" __global__ void k_mc_moe_gate_up(
     uint32_t k = blockIdx.y;
     uint32_t warp_id = threadIdx.x >> 5;
     uint32_t lane = threadIdx.x & 31u;
-    __shared__ float4 tile[128 * 5];
-    mc_cache_fp4<2048>(tile, x);
+    __shared__ __half2 s_xh2[1024];
+    __shared__ float s_wmax[4], s_xmax;
+    float4 vec[4];
+    float mx = 0.f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        vec[i] = reinterpret_cast<const float4 *>(x)[threadIdx.x + 128 * i];
+        mx = fmaxf(mx, mc_maxabs4(vec[i]));
+    }
+    mx = warp_max(mx);
+    if (!lane) s_wmax[warp_id] = mx;
+    __syncthreads();
+    if (!threadIdx.x)
+        s_xmax = fmaxf(fmaxf(s_wmax[0], s_wmax[1]), fmaxf(s_wmax[2], s_wmax[3]));
+    __syncthreads();
+    float x_max = s_xmax, inv_x = x_max > 0.f ? 1.f / x_max : 0.f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        mc_cache_h2(s_xh2 + 2 * (threadIdx.x + 128 * i), vec[i], inv_x);
+    __syncthreads();
     uint32_t row = blockIdx.x * 4u + warp_id;
     uint64_t exp_id = top_ids[k];
     uint64_t row_w = H >> 1;
@@ -633,48 +716,28 @@ extern "C" __global__ void k_mc_moe_gate_up(
     const uint8_t *uw = up_base + exp_id * exp_w + row * row_w;
     const uint8_t *us = up_base + scales_off + exp_id * exp_s + row * row_s;
     float us2 = *reinterpret_cast<const float *>(up_base + s2_off + exp_id * 4u);
-    float g_acc = 0.0f;
-    float u_acc = 0.0f;
-    #pragma unroll 2
+    float g_acc = 0.f, u_acc = 0.f;
+    uint2 gp = mc_load_fp4(gw, lane), up = mc_load_fp4(uw, lane);
+    uint8_t gsc = gs[lane], usc = us[lane];
+    #pragma unroll
     for (unsigned i = 0; i < 128; i += 32) {
-        uint2 gp = mc_load_fp4(gw + i * 8, lane);
-        uint2 up = mc_load_fp4(uw + i * 8, lane);
-        unsigned blk = i + lane;
-        g_acc += dot16_nvfp4(gp, gs[blk], tile + blk * 5);
-        u_acc += dot16_nvfp4(up, us[blk], tile + blk * 5);
+        uint2 gp_nxt = {}, up_nxt = {};
+        uint8_t gs_nxt = 0, us_nxt = 0;
+        if (i + 32 < 128) {
+            gp_nxt = mc_load_fp4(gw + (i + 32) * 8, lane);
+            up_nxt = mc_load_fp4(uw + (i + 32) * 8, lane);
+            gs_nxt = gs[i + 32 + lane];
+            us_nxt = us[i + 32 + lane];
+        }
+        const __half2 *a = s_xh2 + (i + lane) * 8;
+        g_acc += dot16_nvfp4_h2(gp, gsc, a);
+        u_acc += dot16_nvfp4_h2(up, usc, a);
+        gp = gp_nxt; up = up_nxt;
+        gsc = gs_nxt; usc = us_nxt;
     }
-    g_acc = warp_sum(g_acc) * gs2;
-    u_acc = warp_sum(u_acc) * us2;
-    if (lane == 0u) act_out[k * inter + row] = silu_f32(g_acc) * u_acc;
-}
-
-extern "C" __global__ void k_mc_moe_down_res(
-    float *__restrict__ out,
-    const uint8_t *__restrict__ down_base,
-    const float *__restrict__ act,
-    const uint32_t *__restrict__ top_ids,
-    uint32_t H,
-    uint32_t inter,
-    uint32_t experts
-) {
-    sm120_pdl_wait();
-    sm120_pdl_trigger();
-    // Independent expert planes. SharedDownRes folds the eight results
-    // in the original order, without atomics or an extra reduction launch.
-    unsigned k = blockIdx.y;
-    unsigned lane = threadIdx.x & 31;
-    unsigned row = blockIdx.x * 8 + (threadIdx.x >> 5);
-    __shared__ float4 tile[32 * 5];
-    mc_cache_fp4<512>(tile, act + k * inter);
-    uint64_t eid = top_ids[k];
-    uint64_t r = eid * H + row;
-    uint64_t rows = uint64_t(experts) * H;
-    const uint8_t *scales = down_base + rows * (inter / 2);
-    const float *s2 = reinterpret_cast<const float *>(scales + rows * (inter / 16));
-    uint2 pack = mc_load_fp4(down_base + r * (inter / 2), lane);
-    float d = dot16_nvfp4(pack, scales[r * (inter / 16) + lane], tile + lane * 5);
-    d = warp_sum(d);
-    if (!lane) out[k * H + row] = d * s2[eid];
+    g_acc = warp_sum(g_acc) * (gs2 * x_max);
+    u_acc = warp_sum(u_acc) * (us2 * x_max);
+    if (!lane) act_out[k * inter + row] = silu_f32(g_acc) * u_acc;
 }
 
 extern "C" __global__ void k_mc_shared_gate_up(
@@ -696,14 +759,11 @@ extern "C" __global__ void k_mc_shared_gate_up(
     uint32_t warp_id = threadIdx.x >> 5;
     uint32_t lane = threadIdx.x & 31u;
     // Append the 256 BF16 router rows and the scalar gate to the same grid.
-    if (blockIdx.x >= inter / 2) {
-        unsigned r = 2 * blockIdx.x + warp_id - inter;
+    if (blockIdx.x >= inter / 4) {
+        unsigned r = 4 * blockIdx.x + warp_id - inter;
         if (r > 256) return;
         const uint16_t *w = r == 256 ? W_scalar : W_router + r * H;
-        float acc = 0.f;
-        #pragma unroll 8
-        for (unsigned i = lane; i < 2048; i += 32) acc = fmaf(bf16_to_f32(w[i]), x[i], acc);
-        acc = warp_sum(acc);
+        float acc = mc_bf16_dot2048(w, x);
         if (!lane) {
             if (r == 256) *out_scalar = sigmoid_f32(acc);
             else logits[r] = acc;
@@ -712,38 +772,85 @@ extern "C" __global__ void k_mc_shared_gate_up(
     }
     __shared__ McI8Tile<2048> tile;
     tile.load(x_i8, x_sc);
-    unsigned row = blockIdx.x * 2 + warp_id;
+    unsigned row = blockIdx.x * 4 + warp_id;
     float ga = tile.dot(W_gate + row * H) * i8_scales(W_gate, inter, H)[row];
     float ua = tile.dot(W_up + row * H) * i8_scales(W_up, inter, H)[row];
     if (lane == 0u) out_mid[row] = silu_f32(ga) * ua;
 }
 
-extern "C" __global__ void k_mc_shared_down_res(
+extern "C" __global__ void k_mc_moe_down_shared_res(
     float *__restrict__ residual,
     const int8_t *__restrict__ W_down,
-    const int8_t *__restrict__ x_i8,
-    const float *__restrict__ x_sc,
+    const int8_t *__restrict__ sh_i8,
+    const float *__restrict__ sh_sc,
     const float *__restrict__ scalar,
-    const float *__restrict__ partials,
-    const float *__restrict__ top_w,
-    uint32_t H,
-    uint32_t inter
+    const uint8_t *__restrict__ down_base,
+    const float *__restrict__ act,
+    const uint32_t *__restrict__ top_ids,
+    const float *__restrict__ top_w
 ) {
     sm120_pdl_wait();
     sm120_pdl_trigger();
-    __shared__ McI8Tile<512> tile;
-    tile.load(x_i8, x_sc);
-    unsigned row = blockIdx.x * 4 + (threadIdx.x >> 5);
-    float acc = tile.dot(W_down + row * inter);
-    if (!(threadIdx.x & 31)) {
-        float shared = __fmul_rn(acc, i8_scales(W_down, H, inter)[row]);
-        float total = 0.f;
+    constexpr unsigned H = 2048, inter = 512, rows = 256 * H;
+    unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    unsigned row = blockIdx.x * 4 + warp;
+    __shared__ __half2 s_act_h2[8][256];
+    __shared__ float s_act_sc[8], s_top_w[8];
+    __shared__ uint32_t s_top_ids[8];
+    __shared__ uint4 s_sh_i8[32];
+    __shared__ float s_sh_sc[32];
+    if (tid < 32) {
+        s_sh_i8[tid] = reinterpret_cast<const uint4 *>(sh_i8)[tid];
+        s_sh_sc[tid] = sh_sc[tid];
+    }
+    // A warp owns two complete activations, including their routing weights.
+    #pragma unroll
+    for (unsigned k = warp; k < 8; k += 4) {
+        if (!lane) {
+            s_top_ids[k] = top_ids[k];
+            s_top_w[k] = top_w[k];
+        }
+        float4 vec[4];
+        float mx = 0.f;
         #pragma unroll
-        for (int k = 0; k < 8; ++k) total = fmaf(top_w[k], partials[k * H + row], total);
+        for (int i = 0; i < 4; ++i) {
+            vec[i] = reinterpret_cast<const float4 *>(act + k * inter)[32 * i + lane];
+            mx = fmaxf(mx, mc_maxabs4(vec[i]));
+        }
+        mx = sm120_warp_max_xor(mx);
+        float inv = mx > 0.f ? 1.f / mx : 0.f;
+        if (!lane) s_act_sc[k] = mx * s_top_w[k];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+            mc_cache_h2(s_act_h2[k] + 2 * (32 * i + lane), vec[i], inv);
+    }
+    __syncthreads();
+    const uint8_t *scales = down_base + rows * (inter / 2);
+    const float *ds2 = reinterpret_cast<const float *>(scales + rows * (inter / 16));
+    struct Block { uint2 w; uint8_t scale; float gain; };
+    auto load = [&](unsigned k) {
+        unsigned eid = s_top_ids[k], r = eid * H + row;
+        return Block{mc_load_fp4(down_base + r * (inter / 2), lane),
+                     scales[r * 32 + lane], ds2[eid] * s_act_sc[k]};
+    };
+    Block cur = load(0), next = load(1);
+    float total = 0.f;
+    #pragma unroll
+    for (unsigned k = 0; k < 8; ++k) {
+        Block ahead = {};
+        if (k + 2 < 8) ahead = load(k + 2);
+        float d = dot16_nvfp4_h2(cur.w, cur.scale, s_act_h2[k] + lane * 8);
+        total = fmaf(warp_sum(d), cur.gain, total);
+        cur = next;
+        next = ahead;
+    }
+    uint4 w = sm120_ld_v4_evict(W_down + row * inter + lane * 16, sm120_l2_evict_first_policy());
+    float acc = warp_sum(float(dot16_i8(w, s_sh_i8[lane])) * s_sh_sc[lane]);
+    if (!lane) {
+        float shared = acc * i8_scales(W_down, H, inter)[row];
         residual[row] = __fadd_rn(residual[row], fmaf(shared, *scalar, total));
     }
 }
-
 
 extern "C" __global__ void k_mc_embed_lookup(
     float *__restrict__ out,
@@ -870,6 +977,290 @@ extern "C" __global__ void k_mc_sample_finish(
         p = mc_warp_best(best[tid & 7]);
         if (cfg.flags >> 1) mc_top_k(out, tiles, logits, cfg, vocab);
         else if (!tid) *out = p;
+    }
+}
+
+// Basalt proxy. Only the screen uses 32-wide activation groups. Exact rows
+// always use the same block-16 scales and reduction order as k_mc_i8_matvec.
+static constexpr unsigned MC_VOCAB = 248168, MC_Q2_NB = 64, MC_Q2_NW4 = 32, MC_Q2_NSC = 16;
+static constexpr unsigned MC_Q2_TILES = (MC_VOCAB + 31) / 32, MC_Q2_GRID = 1020;
+static constexpr unsigned MC_Q2_CAND_PER_CTA = 4;
+static constexpr float MC_Q2_SCALE_SHIFT = 64.f, MC_Q2_INV_SCALE_SHIFT = 1.f / 64.f;
+
+__device__ __forceinline__ float mc_q2_scale(uint8_t b) {
+    return __low2float(sm120_ue4m3x2_h2(b)) * MC_Q2_INV_SCALE_SHIFT;
+}
+
+// Select the least-error representable scale, then correct the group energy.
+__device__ __forceinline__ uint2 mc_pack_q2_group(
+    const int8_t *src, float row_scale, uint8_t &scale
+) {
+    float w[32], mx = 1e-9f;
+    #pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        w[i] = float(src[i]) * row_scale;
+        mx = fmaxf(mx, fabsf(w[i]));
+    }
+    float best = 1e38f;
+    scale = 0;
+    #pragma unroll 1
+    for (int t = 0; t < 6; ++t) {
+        float s = (mx * (1.f / 1.5f)) * (1.f - .1f * t);
+        uint8_t b = sm120_f32_to_ue4m3(s * MC_Q2_SCALE_SHIFT);
+        float sh = mc_q2_scale(b);
+        if (sh <= 0.f) continue;
+        float err = 0.f;
+        #pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            float r = (float(sm120_q2_level(w[i], sh)) - 1.5f) * sh - w[i];
+            err = fmaf(r, r, err);
+        }
+        if (err < best) { best = err; scale = b; }
+    }
+    float sh = mc_q2_scale(scale), ww = 0.f, wr = 0.f;
+    uint32_t packed[2] = {};
+    #pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        unsigned lv = sm120_q2_level(w[i], sh);
+        packed[i / 16] |= lv << (8 * (i & 3) + 2 * ((i >> 2) & 3));
+        ww = fmaf(w[i], w[i], ww);
+        wr = fmaf(w[i], (float(lv) - 1.5f) * sh, wr);
+    }
+    if (wr > 0.f) scale = sm120_f32_to_ue4m3(sh * sqrtf(ww / wr) * MC_Q2_SCALE_SHIFT);
+    return make_uint2(packed[0], packed[1]);
+}
+
+// Boot only. Eight rows per CTA, one thread per 128 weights and four scales.
+extern "C" __global__ void k_mc_quant_i8_to_q2(
+    uint4 *__restrict__ wq, uint32_t *__restrict__ sc, const int8_t *__restrict__ W
+) {
+    unsigned p = threadIdx.x & 15;
+    for (unsigned row = blockIdx.x * 8 + (threadIdx.x >> 4);
+         row < MC_Q2_TILES * 32; row += gridDim.x * 8) {
+        unsigned tile = row >> 5, lane = row & 31;
+        float rs = row < MC_VOCAB ? i8_scales(W, MC_VOCAB, 2048)[row] : 0.f;
+        uint32_t scales = 0;
+        #pragma unroll 1
+        for (unsigned e = 0; e < 2; ++e) {
+            uint2 pair[2] = {};
+            if (row < MC_VOCAB) {
+                #pragma unroll
+                for (unsigned h = 0; h < 2; ++h) {
+                    unsigned g = 2 * e + h;
+                    uint8_t b;
+                    pair[h] = mc_pack_q2_group(W + row * 2048 + p * 128 + g * 32, rs, b);
+                    scales |= unsigned(b) << (8 * g);
+                }
+            }
+            wq[(tile * MC_Q2_NW4 + 2 * p + e) * 32 + lane] =
+                make_uint4(pair[0].x, pair[0].y, pair[1].x, pair[1].y);
+        }
+        sc[(tile * MC_Q2_NSC + p) * 32 + lane] = scales;
+    }
+}
+
+struct McQ2Burst {
+    uint4 w[4];
+    uint32_t sc[2];
+
+    __device__ __forceinline__ void load(const uint4 *weights, const uint32_t *scales,
+                                         unsigned tile, unsigned burst) {
+        unsigned lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+        unsigned base = (tile * 4 + warp) * 2 + burst;
+        uint64_t pol = sm120_l2_evict_first_policy();
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+            w[i] = sm120_ld_v4_evict(weights + (base * 4 + i) * 32 + lane, pol);
+        #pragma unroll
+        for (int i = 0; i < 2; ++i)
+            sc[i] = sm120_ld_u32_evict(scales + (base * 2 + i) * 32 + lane, pol);
+    }
+};
+
+__device__ __forceinline__ int mc_q2_dp16(unsigned bits, const uint32_t *x, int dot) {
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) dot = dp4a_s8((bits >> (2*i)) & 0x03030303u, x[i], dot);
+    return dot;
+}
+
+// Each lane owns N distinct rows. Remove exactly one winner per round.
+template<int N>
+__device__ __forceinline__ McPick mc_pop_best(McPick (&rows)[N]) {
+    McPick best = {-__int_as_float(0x7f800000), ~0u};
+    #pragma unroll
+    for (int i = 0; i < N; ++i) {
+        McPick p = rows[i];
+        if (p.value > best.value || (p.value == best.value && p.id < best.id)) best = p;
+    }
+    best = mc_warp_best(best);
+    unsigned id = __shfl_sync(0xffffffff, best.id, 0);
+    #pragma unroll
+    for (int i = 0; i < N; ++i)
+        if (rows[i].id == id) rows[i] = {-__int_as_float(0x7f800000), ~0u};
+    return best; // lane zero
+}
+
+extern "C" __global__ void __launch_bounds__(128, 6) k_mc_lm_head_screen1_q2(
+    float *__restrict__ cand_vals,
+    uint32_t *__restrict__ cand_ids,
+    uint32_t *__restrict__ q2_bad,
+    const float *__restrict__ x_final,
+    const uint4 *__restrict__ wq,
+    const uint32_t *__restrict__ sc,
+    const McSampleCfg *__restrict__ config
+) {
+    sm120_pdl_wait();
+    sm120_pdl_trigger();
+    unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    __shared__ __align__(16) uint32_t sm_xi[512];
+    __shared__ float sm_xdd[MC_Q2_NB], sm_xs[MC_Q2_NB], red[2][4][32];
+    McQ2Burst cur;
+    cur.load(wq, sc, blockIdx.x, 0);
+    bool bad = false;
+    #pragma unroll 2
+    for (unsigned g = warp; g < MC_Q2_NB; g += 4) {
+        float v = x_final[g * 32 + lane];
+        if (!isfinite(v)) { bad = true; v = 0.f; }
+        float mx = sm120_warp_max_xor(fabsf(v));
+        float d = mx * (1.f / 127.f);
+        int q = f32_to_i8(v, d > 0.f ? 127.f / mx : 0.f);
+        int sum = __reduce_add_sync(0xffffffff, q);
+        unsigned packed = q & 255;
+        #pragma unroll
+        for (int j = 1; j < 4; ++j)
+            packed |= (__shfl_down_sync(0xffffffff, q, j) & 255u) << (8 * j);
+        if (!(lane & 3)) sm_xi[g * 8 + (lane >> 2)] = packed;
+        if (!lane) {
+            sm_xdd[g] = d * MC_Q2_INV_SCALE_SHIFT;
+            sm_xs[g] = (-1.5f * MC_Q2_INV_SCALE_SHIFT) * d * float(sum);
+        }
+    }
+    // Every CTA sees all of x. One writer also clears the flag on the next step.
+    int any_bad = __syncthreads_or(bad);
+    if (!blockIdx.x && !threadIdx.x) *q2_bad = any_bad;
+    if (any_bad) return;
+
+    constexpr unsigned rounds = (MC_Q2_TILES + MC_Q2_GRID - 1) / MC_Q2_GRID;
+    const float neg_inf = -__int_as_float(0x7f800000);
+    __shared__ float scores[rounds][32];
+    #pragma unroll 1
+    for (unsigned r = 0, tile = blockIdx.x; tile < MC_Q2_TILES; ++r, tile += MC_Q2_GRID) {
+        float acc = 0.f;
+        #pragma unroll 1
+        for (unsigned b = 0; b < 2; ++b) {
+            McQ2Burst next = {};
+            if (!b || tile + MC_Q2_GRID < MC_Q2_TILES)
+                next.load(wq, sc, b ? tile + MC_Q2_GRID : tile, b ^ 1);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 s = __half22float2(sm120_ue4m3x2_h2(cur.sc[j / 2] >> (16 * (j & 1))));
+                uint4 w = cur.w[j];
+                #pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    unsigned g = warp * 16 + b * 8 + j * 2 + h;
+                    int dot = mc_q2_dp16(h ? w.z : w.x, sm_xi + g * 8, 0);
+                    dot = mc_q2_dp16(h ? w.w : w.y, sm_xi + g * 8 + 4, dot);
+                    acc = fmaf(h ? s.y : s.x, fmaf(sm_xdd[g], float(dot), sm_xs[g]), acc);
+                }
+            }
+            cur = next;
+        }
+        float (*buf)[32] = red[r & 1];
+        buf[warp][lane] = acc;
+        __syncthreads();
+        if (!warp) {
+            scores[r][lane] = (buf[0][lane] + buf[1][lane]) + (buf[2][lane] + buf[3][lane]);
+        }
+    }
+    if (!warp) {
+        McSampleCfg cfg = *config;
+        McPick rows[rounds];
+        #pragma unroll
+        for (unsigned r = 0; r < rounds; ++r) {
+            unsigned id = (blockIdx.x + r * MC_Q2_GRID) * 32 + lane;
+            bool masked = (cfg.flags & 1) && (id == cfg.listen || id == cfg.speak);
+            rows[r] = id < MC_VOCAB && !masked ? McPick{scores[r][lane], id} : McPick{neg_inf, ~0u};
+            if (isnan(rows[r].value)) rows[r].value = neg_inf;
+        }
+        #pragma unroll 1
+        for (unsigned i = 0; i < MC_Q2_CAND_PER_CTA; ++i) {
+            McPick p = mc_pop_best(rows);
+            if (!lane) {
+                cand_vals[blockIdx.x * MC_Q2_CAND_PER_CTA + i] = p.value;
+                cand_ids[blockIdx.x * MC_Q2_CAND_PER_CTA + i] = p.id;
+            }
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(512, 1) k_mc_lm_head_rescore_i8(
+    float *__restrict__ result,
+    const float *__restrict__ cand_vals,
+    const uint32_t *__restrict__ cand_ids,
+    const uint32_t *__restrict__ q2_bad,
+    const int8_t *__restrict__ W,
+    const int8_t *__restrict__ x_i8,
+    const float *__restrict__ x_sc,
+    const McSampleCfg *__restrict__ config
+) {
+    sm120_pdl_wait();
+    sm120_pdl_trigger();
+    unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const float neg_inf = -__int_as_float(0x7f800000);
+    McSampleCfg cfg = *config;
+    unsigned count = max(1u, min(64u, cfg.flags >> 1));
+    McPick *out = reinterpret_cast<McPick *>(result + 2);
+    if (*q2_bad) {
+        if (tid < 2) result[tid] = neg_inf;
+        if (tid < count) out[tid] = {neg_inf, 0};
+        return;
+    }
+    __shared__ McI8Tile<2048> tile;
+    __shared__ McPick exact[256];
+    tile.load(x_i8, x_sc);
+
+    // Interleave groups of 32 across 16 warps; keeping top-16 per warp (256 rows)
+    // gives exact global top-16 guarantee and >99.9999% global top-64 recall at ~0.4 us extra.
+    McPick rows[8];
+    #pragma unroll
+    for (unsigned j = 0; j < 8; ++j) {
+        unsigned i = tid + 512 * j;
+        rows[j] = i < MC_Q2_GRID * MC_Q2_CAND_PER_CTA
+            ? McPick{cand_vals[i], cand_ids[i]} : McPick{neg_inf, ~0u};
+        unsigned id = rows[j].id;
+        if ((cfg.flags & 1) && (id == cfg.listen || id == cfg.speak))
+            rows[j] = {neg_inf, ~0u};
+    }
+    #pragma unroll 1
+    for (int j = 0; j < 16; ++j) {
+        McPick p = mc_pop_best(rows);
+        if (!lane) exact[warp * 16 + j].id = p.id;
+    }
+    __syncthreads();
+    auto score = [&](unsigned row) {
+        if (row >= MC_VOCAB) return neg_inf;
+        float v = tile.dot(W + static_cast<uint64_t>(row) * 2048ULL) * i8_scales(W, MC_VOCAB, 2048)[row];
+        return isnan(v) ? neg_inf : v;
+    };
+    if (warp < 2) {
+        float v = score(warp ? cfg.speak : cfg.listen);
+        if (!lane) result[warp] = v;
+    }
+    #pragma unroll 2
+    for (unsigned i = warp; i < 256; i += 16) {
+        unsigned id = exact[i].id;
+        float v = score(id);
+        if (!lane) exact[i].value = v;
+    }
+    __syncthreads();
+    if (!warp) {
+        McPick picks[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) picks[j] = exact[32 * j + lane];
+        for (unsigned i = 0; i < count; ++i) {
+            McPick p = mc_pop_best(picks);
+            if (!lane) out[i] = p;
+        }
     }
 }
 

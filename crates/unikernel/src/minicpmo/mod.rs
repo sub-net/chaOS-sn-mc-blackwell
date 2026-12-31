@@ -25,6 +25,8 @@ const MAX_MROPE_TOKENS: usize = 4096;
 struct ImageBuf([u8; PAYLOAD_OFF]);
 static mut IMAGE_BUF: ImageBuf = ImageBuf([0u8; PAYLOAD_OFF]);
 const SAMPLE_CAP: usize = 64;
+const Q2_TILES: u64 = (VOCAB as u64).div_ceil(32);
+const Q2_GRID: u32 = 1020;
 static mut MROPE_BUF: [[u32; 3]; MAX_MROPE_TOKENS] = [[0u32; 3]; MAX_MROPE_TOKENS];
 
 #[derive(Clone, Copy, Default)]
@@ -96,6 +98,7 @@ pub struct MiniCpmOEngine {
     aud_enabled: bool,
     pf: PfArena,
     max_seq: u32,
+    kv_capacity: u32,
     pos: u32,
     rope_delta: i32,
     mrope_active: bool,
@@ -106,6 +109,9 @@ pub struct MiniCpmOEngine {
     layers: [LayerW; NUM_LAYERS],
     final_norm: u64,
     lm_head: u64,
+    lm_q2_wq_va: u64,
+    lm_q2_sc_va: u64,
+    lm_q2_built: bool,
     g_decode: GraphSlice,
     g_hidden: GraphSlice,
     g_layers: GraphSlice,
@@ -168,6 +174,7 @@ impl MiniCpmOEngine {
             aud_enabled: false,
             pf: PfArena::default(),
             max_seq: MAX_SLOT_TOKENS,
+            kv_capacity: 0,
             pos: 0,
             rope_delta: 0,
             mrope_active: false,
@@ -178,6 +185,9 @@ impl MiniCpmOEngine {
             layers: [LayerW::default(); NUM_LAYERS],
             final_norm: 0,
             lm_head: 0,
+            lm_q2_wq_va: 0,
+            lm_q2_sc_va: 0,
+            lm_q2_built: false,
             g_decode: GraphSlice::default(),
             g_hidden: GraphSlice::default(),
             g_layers: GraphSlice::default(),
@@ -317,11 +327,17 @@ impl MiniCpmOEngine {
         let image = unsafe {
             core::slice::from_raw_parts(core::ptr::addr_of!(IMAGE_BUF.0) as *const u8, PAYLOAD_OFF)
         };
-        self.max_seq = if requested_max_seq == 0 {
+        let max_seq = if requested_max_seq == 0 {
             MAX_SLOT_TOKENS
         } else {
             requested_max_seq.clamp(256, MAX_SLOT_TOKENS)
         };
+        // Reinitialization reuses the original allocations. Bound the profiler's
+        // full-cache clears and the permanent graph strides to those allocations.
+        if self.weights_va != 0 && max_seq > self.kv_capacity {
+            return Err(ExecError::DmaOutOfMemory);
+        }
+        self.max_seq = max_seq;
         let gdn_layers = 30u64;
         let s_bytes = gdn_layers * (GDN_V_HEADS as u64) * 128 * 128 * 4;
         let conv_bytes = gdn_layers * (GDN_QKV as u64) * 3 * 4;
@@ -334,6 +350,17 @@ impl MiniCpmOEngine {
             self.weights_va = weights_va;
             self.weights_bytes = total;
             self.embed_va = weights_va + hdr.vram_payload_bytes;
+            let page = |bytes: u64| bytes.div_ceil(4096) * 4096;
+            (_, self.lm_q2_wq_va) = self.rt.alloc_vram_mapped_deferred(
+                bar0,
+                page(Q2_TILES * 32 * 32 * 16),
+                2 * 1024 * 1024,
+            )?;
+            (_, self.lm_q2_sc_va) = self.rt.alloc_vram_mapped_deferred(
+                bar0,
+                page(Q2_TILES * 16 * 32 * 4),
+                2 * 1024 * 1024,
+            )?;
             let (_, s_va) = self
                 .rt
                 .alloc_vram_mapped_deferred(bar0, s_bytes, 2 * 1024 * 1024)?;
@@ -421,6 +448,7 @@ impl MiniCpmOEngine {
             }
             self.num_prefix_slots = allocated;
             self.rt.flush_mmu(bar0)?;
+            self.kv_capacity = max_seq;
         }
         let mut gdn_i = 0usize;
         let mut qsa_i = 0usize;
@@ -490,6 +518,7 @@ impl MiniCpmOEngine {
             self.va(find_desc(image, -1, KIND_FINAL_NORM).ok_or(ExecError::MissingStaticInfo)?);
         self.lm_head =
             self.va(find_desc(image, -1, KIND_LM_HEAD).ok_or(ExecError::MissingStaticInfo)?);
+        self.lm_q2_built = false;
         self.graph_ready = false;
         kprintln!(
             "[mc]   ModelInit CHMC0NV4 v1 weights={} MiB max_seq={} vision={} audio={} prefix_slots={} pf_cap={}",
@@ -514,6 +543,8 @@ impl MiniCpmOEngine {
         {
             return Err(ExecError::DmaOutOfMemory);
         }
+        self.graph_ready = false;
+        self.lm_q2_built = false;
         self.rt
             .upload_vram_dma(bar0, bar1, self.weights_va + vram_off, bytes)
     }
@@ -530,6 +561,8 @@ impl MiniCpmOEngine {
         {
             return Err(ExecError::DmaOutOfMemory);
         }
+        self.graph_ready = false;
+        self.lm_q2_built = false;
         let _ = self.rt.submit_upload_vram_dma_async(
             bar0,
             bar1,
@@ -541,277 +574,347 @@ impl MiniCpmOEngine {
     }
 
     fn record_body(&mut self) -> Result<(), ExecError> {
-        let sb = self.scratch_va;
-        let mut gdn_i = 0u64;
-        let mut qsa_i = 0u64;
+        let mut gdn_i = 0;
+        let mut qsa_i = 0;
         for li in 0..NUM_LAYERS {
             let w = self.layers[li];
-            self.push_k(
-                McKernelId::RmsNormI8,
-                [1, 1, 1],
-                [256, 1, 1],
-                &PRmsNormI8 {
-                    out_f32: sb + scratch::NORM,
-                    out_i8: sb + scratch::XI8,
-                    out_sc: sb + scratch::XSC,
-                    x: sb + scratch::RES,
-                    delta: 0,
-                    w_bf16: w.input_norm,
-                    n: H,
-                    eps: 1e-6,
-                },
-            )?;
+            self.record_rmsnorm(w)?;
             if is_qsa_layer(li) {
-                self.push_k(
-                    McKernelId::QsaQkv,
-                    [(16 * 512 + 512 + 512) / 4, 1, 1],
-                    [128, 1, 1],
-                    &PQsaQkv {
-                        out_q: sb + scratch::QGATE,
-                        out_k: sb + scratch::KRAW,
-                        out_v: sb + scratch::VRAW,
-                        w_q: w.q_w,
-                        w_k: w.k_w,
-                        w_v: w.v_w,
-                        x_i8: sb + scratch::XI8,
-                        x_sc: sb + scratch::XSC,
-                        hidden: H,
-                        q_rows: 16 * 512,
-                        kv_rows: 512,
-                        _pad: 0,
-                    },
-                )?;
-                let kv_stride = (KV_HEADS as u64) * (self.max_seq as u64) * (HEAD_DIM as u64) * 2;
-                self.push_k(
-                    McKernelId::QsaRopeCache,
-                    [18, 1, 1],
-                    [256, 1, 1],
-                    &PQsaRope {
-                        q_out: sb + scratch::Q,
-                        gate_out: sb + scratch::GATE,
-                        k_cache: self.kv_k_va + qsa_i * kv_stride,
-                        v_cache: self.kv_v_va + qsa_i * kv_stride,
-                        q_gate: sb + scratch::QGATE,
-                        k_raw: sb + scratch::KRAW,
-                        v_raw: sb + scratch::VRAW,
-                        q_norm: w.q_norm,
-                        k_norm: w.k_norm,
-                        pos_ptr: sb + scratch::POS,
-                        rope_delta_ptr: sb + scratch::ROPE_DELTA,
-                        mrope_ptr: sb + scratch::MROPE,
-                        max_seq: self.max_seq,
-                        q_heads: 16,
-                    },
-                )?;
-                self.push_k(
-                    McKernelId::QsaGqa,
-                    [16, 1, 1],
-                    [256, 1, 1],
-                    &PQsaGqa {
-                        dst_i8: sb + scratch::ATTN_I8,
-                        dst_sc: sb + scratch::ATTN_SC,
-                        q: sb + scratch::Q,
-                        gate: sb + scratch::GATE,
-                        k_cache: self.kv_k_va + qsa_i * kv_stride,
-                        v_cache: self.kv_v_va + qsa_i * kv_stride,
-                        pos_ptr: sb + scratch::POS,
-                        max_seq: self.max_seq,
-                        q_heads: 16,
-                    },
-                )?;
-                self.push_k(
-                    McKernelId::I8Matvec,
-                    [(H + 3) / 4, 1, 1],
-                    [128, 1, 1],
-                    &PI8Matvec {
-                        out: sb + scratch::PROJ,
-                        w: w.o_w,
-                        x_i8: sb + scratch::ATTN_I8,
-                        x_sc: sb + scratch::ATTN_SC,
-                        m: H,
-                        k: 4096,
-                    },
-                )?;
+                self.record_qsa_qkv(w)?;
+                self.record_qsa_rope(w, qsa_i)?;
+                self.record_qsa_gqa(qsa_i)?;
+                self.record_qsa_o(w)?;
                 qsa_i += 1;
             } else {
-                self.push_k(
-                    McKernelId::GdnInProj,
-                    [(GDN_QKV + GDN_VDIM + 32 + 32) / 4, 1, 1],
-                    [128, 1, 1],
-                    &PGdnInProj {
-                        out_qkv: sb + scratch::QKV,
-                        out_z: sb + scratch::Z,
-                        out_a: sb + scratch::AA,
-                        out_b: sb + scratch::BB,
-                        w_qkv: w.gdn_qkv,
-                        w_z: w.gdn_z,
-                        w_a: w.gdn_a,
-                        w_b: w.gdn_b,
-                        x_i8: sb + scratch::XI8,
-                        x_sc: sb + scratch::XSC,
-                        x_f32: sb + scratch::NORM,
-                        hidden: H,
-                        qkv: GDN_QKV,
-                        vdim: GDN_VDIM,
-                        vheads: 32,
-                    },
-                )?;
-                let conv_stride = (GDN_QKV as u64) * 3 * 4;
-                self.push_k(
-                    McKernelId::GdnConvSilu,
-                    [GDN_QKV.div_ceil(256), 1, 1],
-                    [256, 1, 1],
-                    &PGdnConv {
-                        qkv: sb + scratch::QKV,
-                        conv_w: w.gdn_conv,
-                        conv_state: self.gdn_conv_va + gdn_i * conv_stride,
-                        channels: GDN_QKV,
-                        _pad: 0,
-                    },
-                )?;
-                let s_stride = (GDN_V_HEADS as u64) * 128 * 128 * 4;
-                self.push_k(
-                    McKernelId::GdnDeltaRuleSilu,
-                    [32, 4, 1],
-                    [128, 1, 1],
-                    &PGdnDeltaSilu {
-                        out_f32: sb + scratch::ATTN_OUT,
-                        qkv: sb + scratch::QKV,
-                        a_in: sb + scratch::AA,
-                        b_in: sb + scratch::BB,
-                        a_log: w.gdn_alog,
-                        dt_bias: w.gdn_dt,
-                        state_s: self.gdn_s_va + gdn_i * s_stride,
-                        k_heads: 16,
-                        v_heads: 32,
-                    },
-                )?;
-                self.push_k(
-                    McKernelId::GdnNormQuant,
-                    [32, 1, 1],
-                    [128, 1, 1],
-                    &PGdnNormQuant {
-                        dst_i8: sb + scratch::GDN_I8,
-                        dst_sc: sb + scratch::GDN_SC,
-                        src: sb + scratch::ATTN_OUT,
-                        z: sb + scratch::Z,
-                        norm_w: w.gdn_norm,
-                    },
-                )?;
-                self.push_k(
-                    McKernelId::I8Matvec,
-                    [(H + 3) / 4, 1, 1],
-                    [128, 1, 1],
-                    &PI8Matvec {
-                        out: sb + scratch::PROJ,
-                        w: w.gdn_out,
-                        x_i8: sb + scratch::GDN_I8,
-                        x_sc: sb + scratch::GDN_SC,
-                        m: H,
-                        k: GDN_VDIM,
-                    },
-                )?;
+                self.record_gdn_in_proj(w)?;
+                self.record_gdn_conv(w, gdn_i)?;
+                self.record_gdn_delta(w, gdn_i)?;
+                self.record_gdn_normq(w)?;
+                self.record_gdn_out(w)?;
                 gdn_i += 1;
             }
-            self.push_k(
-                McKernelId::RmsNormI8,
-                [1, 1, 1],
-                [256, 1, 1],
-                &PRmsNormI8 {
-                    out_f32: sb + scratch::NORM,
-                    out_i8: sb + scratch::XI8,
-                    out_sc: sb + scratch::XSC,
-                    x: sb + scratch::RES,
-                    delta: sb + scratch::PROJ,
-                    w_bf16: w.post_norm,
-                    n: H,
-                    eps: 1e-6,
-                },
-            )?;
-            self.push_k(
-                McKernelId::SharedGateUp,
-                [(512 + 256 + 1u32).div_ceil(2), 1, 1],
-                [64, 1, 1],
-                &PSharedGateUp {
-                    out_mid: sb + scratch::SH_MID,
-                    out_scalar: sb + scratch::SH_SCALAR,
-                    w_gate: w.sh_gate,
-                    w_up: w.sh_up,
-                    w_scalar: w.sh_scalar,
-                    x: sb + scratch::NORM,
-                    x_i8: sb + scratch::XI8,
-                    x_sc: sb + scratch::XSC,
-                    w_router: w.moe_gate,
-                    logits: sb + scratch::ROUTER,
-                    hidden: H,
-                    inter: 512,
-                },
-            )?;
-            self.push_k(
-                McKernelId::MoeRouter,
-                [1 + 512 / 32, 1, 1],
-                [32, 1, 1],
-                &PMoeRouter {
-                    top_ids: sb + scratch::TOP_IDS,
-                    top_w: sb + scratch::TOP_W,
-                    logits: sb + scratch::ROUTER,
-                    mid: sb + scratch::SH_MID,
-                    mid_i8: sb + scratch::SH_I8,
-                    mid_sc: sb + scratch::SH_SC,
-                },
-            )?;
-            self.push_k(
-                McKernelId::MoeGateUp,
-                [512 / 4, 8, 1],
-                [128, 1, 1],
-                &PMoeGateUp {
-                    act_out: sb + scratch::MOE_ACT,
-                    gate_base: w.exp_gate,
-                    up_base: w.exp_up,
-                    x: sb + scratch::NORM,
-                    top_ids: sb + scratch::TOP_IDS,
-                    hidden: H,
-                    inter: 512,
-                    experts: 256,
-                    _pad: 0,
-                },
-            )?;
-            self.push_k(
-                McKernelId::MoeDownRes,
-                [H / 8, 8, 1],
-                [256, 1, 1],
-                &PMoeDownRes {
-                    out: sb + scratch::MOE_PARTIALS,
-                    down_base: w.exp_down,
-                    act: sb + scratch::MOE_ACT,
-                    top_ids: sb + scratch::TOP_IDS,
-                    hidden: H,
-                    inter: 512,
-                    experts: 256,
-                    _pad: 0,
-                },
-            )?;
-            self.push_k(
-                McKernelId::SharedDownRes,
-                [H / 4, 1, 1],
-                [128, 1, 1],
-                &PSharedDownRes {
-                    residual: sb + scratch::RES,
-                    w_down: w.sh_down,
-                    x_i8: sb + scratch::SH_I8,
-                    x_sc: sb + scratch::SH_SC,
-                    scalar: sb + scratch::SH_SCALAR,
-                    partials: sb + scratch::MOE_PARTIALS,
-                    top_w: sb + scratch::TOP_W,
-                    hidden: H,
-                    inter: 512,
-                },
-            )?;
+            self.record_post_norm(w)?;
+            self.record_sh_gate_up(w)?;
+            self.record_moe_router()?;
+            self.record_moe_gate_up(w)?;
+            self.record_moe_down_shared(w)?;
         }
         Ok(())
     }
 
-    fn record_head(&mut self, config: u64) -> Result<(), ExecError> {
+    fn record_rmsnorm(&mut self, w: LayerW) -> Result<(), ExecError> {
+        let sb = self.scratch_va;
+        self.push_k(
+            McKernelId::RmsNormI8,
+            [1, 1, 1],
+            [256, 1, 1],
+            &PRmsNormI8 {
+                out_f32: sb + scratch::NORM,
+                out_i8: sb + scratch::XI8,
+                out_sc: sb + scratch::XSC,
+                x: sb + scratch::RES,
+                delta: 0,
+                w_bf16: w.input_norm,
+                n: H,
+                eps: 1e-6,
+            },
+        )
+    }
+
+    fn record_qsa_qkv(&mut self, w: LayerW) -> Result<(), ExecError> {
+        let sb = self.scratch_va;
+        self.push_k(
+            McKernelId::QsaQkv,
+            [(16 * 512 + 512 + 512) / 4, 1, 1],
+            [128, 1, 1],
+            &PQsaQkv {
+                out_q: sb + scratch::QGATE,
+                out_k: sb + scratch::KRAW,
+                out_v: sb + scratch::VRAW,
+                w_q: w.q_w,
+                w_k: w.k_w,
+                w_v: w.v_w,
+                x_i8: sb + scratch::XI8,
+                x_sc: sb + scratch::XSC,
+                hidden: H,
+                q_rows: 16 * 512,
+                kv_rows: 512,
+                _pad: 0,
+            },
+        )
+    }
+
+    fn record_qsa_rope(&mut self, w: LayerW, qsa_i: u64) -> Result<(), ExecError> {
+        let sb = self.scratch_va;
+        let kv_stride = (KV_HEADS as u64) * (self.max_seq as u64) * (HEAD_DIM as u64) * 2;
+        self.push_k(
+            McKernelId::QsaRopeCache,
+            [18, 1, 1],
+            [256, 1, 1],
+            &PQsaRope {
+                q_out: sb + scratch::Q,
+                gate_out: sb + scratch::GATE,
+                k_cache: self.kv_k_va + qsa_i * kv_stride,
+                v_cache: self.kv_v_va + qsa_i * kv_stride,
+                q_gate: sb + scratch::QGATE,
+                k_raw: sb + scratch::KRAW,
+                v_raw: sb + scratch::VRAW,
+                q_norm: w.q_norm,
+                k_norm: w.k_norm,
+                pos_ptr: sb + scratch::POS,
+                rope_delta_ptr: sb + scratch::ROPE_DELTA,
+                mrope_ptr: sb + scratch::MROPE,
+                max_seq: self.max_seq,
+                q_heads: 16,
+            },
+        )
+    }
+
+    fn record_qsa_gqa(&mut self, qsa_i: u64) -> Result<(), ExecError> {
+        let sb = self.scratch_va;
+        let kv_stride = (KV_HEADS as u64) * (self.max_seq as u64) * (HEAD_DIM as u64) * 2;
+        self.push_k(
+            McKernelId::QsaGqaSplitK,
+            [2, 64, 1],
+            [256, 1, 1],
+            &PQsaGqaSplitK {
+                partial: sb + scratch::QSA_SPLITK_PARTIAL,
+                q: sb + scratch::Q,
+                k_cache: self.kv_k_va + qsa_i * kv_stride,
+                v_cache: self.kv_v_va + qsa_i * kv_stride,
+                pos_ptr: sb + scratch::POS,
+                max_seq: self.max_seq,
+                _pad: 0,
+            },
+        )?;
+        self.push_k(
+            McKernelId::QsaGqaReduce,
+            [16, 1, 1],
+            [256, 1, 1],
+            &PQsaGqaReduce {
+                dst_i8: sb + scratch::ATTN_I8,
+                dst_sc: sb + scratch::ATTN_SC,
+                partial: sb + scratch::QSA_SPLITK_PARTIAL,
+                gate: sb + scratch::GATE,
+                pos_ptr: sb + scratch::POS,
+            },
+        )
+    }
+
+    fn record_qsa_o(&mut self, w: LayerW) -> Result<(), ExecError> {
+        let sb = self.scratch_va;
+        self.push_k(
+            McKernelId::I8Matvec,
+            [(H + 3) / 4, 1, 1],
+            [128, 1, 1],
+            &PI8Matvec {
+                out: sb + scratch::PROJ,
+                w: w.o_w,
+                x_i8: sb + scratch::ATTN_I8,
+                x_sc: sb + scratch::ATTN_SC,
+                m: H,
+                k: 4096,
+            },
+        )
+    }
+
+    fn record_gdn_in_proj(&mut self, w: LayerW) -> Result<(), ExecError> {
+        let sb = self.scratch_va;
+        self.push_k(
+            McKernelId::GdnInProj,
+            [(GDN_QKV + GDN_VDIM + 32 + 32) / 4, 1, 1],
+            [128, 1, 1],
+            &PGdnInProj {
+                out_qkv: sb + scratch::QKV,
+                out_z: sb + scratch::Z,
+                out_a: sb + scratch::AA,
+                out_b: sb + scratch::BB,
+                w_qkv: w.gdn_qkv,
+                w_z: w.gdn_z,
+                w_a: w.gdn_a,
+                w_b: w.gdn_b,
+                x_i8: sb + scratch::XI8,
+                x_sc: sb + scratch::XSC,
+                x_f32: sb + scratch::NORM,
+                hidden: H,
+                qkv: GDN_QKV,
+                vdim: GDN_VDIM,
+                vheads: 32,
+            },
+        )
+    }
+
+    fn record_gdn_conv(&mut self, w: LayerW, gdn_i: u64) -> Result<(), ExecError> {
+        let sb = self.scratch_va;
+        let conv_stride = (GDN_QKV as u64) * 3 * 4;
+        self.push_k(
+            McKernelId::GdnConvSilu,
+            [GDN_QKV.div_ceil(256), 1, 1],
+            [256, 1, 1],
+            &PGdnConv {
+                qkv: sb + scratch::QKV,
+                conv_w: w.gdn_conv,
+                conv_state: self.gdn_conv_va + gdn_i * conv_stride,
+                channels: GDN_QKV,
+                _pad: 0,
+            },
+        )
+    }
+
+    fn record_gdn_delta(&mut self, w: LayerW, gdn_i: u64) -> Result<(), ExecError> {
+        let sb = self.scratch_va;
+        let s_stride = (GDN_V_HEADS as u64) * 128 * 128 * 4;
+        self.push_k(
+            McKernelId::GdnDeltaRuleSilu,
+            [32, 4, 1],
+            [256, 1, 1],
+            &PGdnDeltaSilu {
+                out_f32: sb + scratch::ATTN_OUT,
+                qkv: sb + scratch::QKV,
+                a_in: sb + scratch::AA,
+                b_in: sb + scratch::BB,
+                a_log: w.gdn_alog,
+                dt_bias: w.gdn_dt,
+                state_s: self.gdn_s_va + gdn_i * s_stride,
+                k_heads: 16,
+                v_heads: 32,
+            },
+        )
+    }
+
+    fn record_gdn_normq(&mut self, w: LayerW) -> Result<(), ExecError> {
+        let sb = self.scratch_va;
+        self.push_k(
+            McKernelId::GdnNormQuant,
+            [32, 1, 1],
+            [128, 1, 1],
+            &PGdnNormQuant {
+                dst_i8: sb + scratch::GDN_I8,
+                dst_sc: sb + scratch::GDN_SC,
+                src: sb + scratch::ATTN_OUT,
+                z: sb + scratch::Z,
+                norm_w: w.gdn_norm,
+            },
+        )
+    }
+
+    fn record_gdn_out(&mut self, w: LayerW) -> Result<(), ExecError> {
+        let sb = self.scratch_va;
+        self.push_k(
+            McKernelId::I8Matvec,
+            [(H + 3) / 4, 1, 1],
+            [128, 1, 1],
+            &PI8Matvec {
+                out: sb + scratch::PROJ,
+                w: w.gdn_out,
+                x_i8: sb + scratch::GDN_I8,
+                x_sc: sb + scratch::GDN_SC,
+                m: H,
+                k: GDN_VDIM,
+            },
+        )
+    }
+
+    fn record_post_norm(&mut self, w: LayerW) -> Result<(), ExecError> {
+        let sb = self.scratch_va;
+        self.push_k(
+            McKernelId::RmsNormI8,
+            [1, 1, 1],
+            [256, 1, 1],
+            &PRmsNormI8 {
+                out_f32: sb + scratch::NORM,
+                out_i8: sb + scratch::XI8,
+                out_sc: sb + scratch::XSC,
+                x: sb + scratch::RES,
+                delta: sb + scratch::PROJ,
+                w_bf16: w.post_norm,
+                n: H,
+                eps: 1e-6,
+            },
+        )
+    }
+
+    fn record_sh_gate_up(&mut self, w: LayerW) -> Result<(), ExecError> {
+        let sb = self.scratch_va;
+        self.push_k(
+            McKernelId::SharedGateUp,
+            [(512 + 256 + 1u32).div_ceil(4), 1, 1],
+            [128, 1, 1],
+            &PSharedGateUp {
+                out_mid: sb + scratch::SH_MID,
+                out_scalar: sb + scratch::SH_SCALAR,
+                w_gate: w.sh_gate,
+                w_up: w.sh_up,
+                w_scalar: w.sh_scalar,
+                x: sb + scratch::NORM,
+                x_i8: sb + scratch::XI8,
+                x_sc: sb + scratch::XSC,
+                w_router: w.moe_gate,
+                logits: sb + scratch::ROUTER,
+                hidden: H,
+                inter: 512,
+            },
+        )
+    }
+
+    fn record_moe_router(&mut self) -> Result<(), ExecError> {
+        let sb = self.scratch_va;
+        self.push_k(
+            McKernelId::MoeRouter,
+            [1 + 512 / 32, 1, 1],
+            [32, 1, 1],
+            &PMoeRouter {
+                top_ids: sb + scratch::TOP_IDS,
+                top_w: sb + scratch::TOP_W,
+                logits: sb + scratch::ROUTER,
+                mid: sb + scratch::SH_MID,
+                mid_i8: sb + scratch::SH_I8,
+                mid_sc: sb + scratch::SH_SC,
+            },
+        )
+    }
+
+    fn record_moe_gate_up(&mut self, w: LayerW) -> Result<(), ExecError> {
+        let sb = self.scratch_va;
+        self.push_k(
+            McKernelId::MoeGateUp,
+            [512 / 4, 8, 1],
+            [128, 1, 1],
+            &PMoeGateUp {
+                act_out: sb + scratch::MOE_ACT,
+                gate_base: w.exp_gate,
+                up_base: w.exp_up,
+                x: sb + scratch::NORM,
+                top_ids: sb + scratch::TOP_IDS,
+                hidden: H,
+                inter: 512,
+                experts: 256,
+                _pad: 0,
+            },
+        )
+    }
+
+    fn record_moe_down_shared(&mut self, w: LayerW) -> Result<(), ExecError> {
+        let sb = self.scratch_va;
+        self.push_k(
+            McKernelId::MoeDownSharedRes,
+            [H / 4, 1, 1],
+            [128, 1, 1],
+            &PMoeDownSharedRes {
+                residual: sb + scratch::RES,
+                w_down: w.sh_down,
+                sh_i8: sb + scratch::SH_I8,
+                sh_sc: sb + scratch::SH_SC,
+                scalar: sb + scratch::SH_SCALAR,
+                down_base: w.exp_down,
+                act: sb + scratch::MOE_ACT,
+                top_ids: sb + scratch::TOP_IDS,
+                top_w: sb + scratch::TOP_W,
+            },
+        )
+    }
+
+    fn record_final_norm(&mut self) -> Result<(), ExecError> {
         let sb = self.scratch_va;
         self.push_k(
             McKernelId::RmsNormI8,
@@ -827,7 +930,46 @@ impl MiniCpmOEngine {
                 n: H,
                 eps: 1e-6,
             },
+        )
+    }
+
+    fn record_head(&mut self, config: u64) -> Result<(), ExecError> {
+        let sb = self.scratch_va;
+        self.record_final_norm()?;
+        self.push_k(
+            McKernelId::LmHeadScreen1Q2,
+            [Q2_GRID, 1, 1],
+            [128, 1, 1],
+            &PLmHeadScreen1Q2 {
+                cand_vals: sb + scratch::Q2_CAND_VALS,
+                cand_ids: sb + scratch::Q2_CAND_IDS,
+                q2_bad: sb + scratch::Q2_BAD,
+                x_final: sb + scratch::NORM,
+                wq: self.lm_q2_wq_va,
+                sc: self.lm_q2_sc_va,
+                config,
+            },
         )?;
+        self.push_k(
+            McKernelId::LmHeadRescoreI8,
+            [1, 1, 1],
+            [512, 1, 1],
+            &PLmHeadRescoreI8 {
+                result: sb + scratch::SAMPLE_RESULT,
+                cand_vals: sb + scratch::Q2_CAND_VALS,
+                cand_ids: sb + scratch::Q2_CAND_IDS,
+                q2_bad: sb + scratch::Q2_BAD,
+                w: self.lm_head,
+                x_i8: sb + scratch::XI8,
+                x_sc: sb + scratch::XSC,
+                config,
+            },
+        )
+    }
+
+    fn record_i8_head(&mut self, config: u64) -> Result<(), ExecError> {
+        let sb = self.scratch_va;
+        self.record_final_norm()?;
         self.push_k(
             McKernelId::I8Matvec,
             [(VOCAB as u32).div_ceil(8), 1, 1],
@@ -869,21 +1011,8 @@ impl MiniCpmOEngine {
         Ok(())
     }
 
-    pub fn finalize_graph(
-        &mut self,
-        bar0: &MmioRegion,
-        bar1: Option<&MmioRegion>,
-    ) -> Result<usize, ExecError> {
-        if self.weights_va == 0 {
-            return Err(ExecError::MissingStaticInfo);
-        }
-        self.rt.flush_ce()?;
-        self.recorded_qmds = 0;
+    fn record_embed(&mut self) -> Result<(), ExecError> {
         let sb = self.scratch_va;
-
-        // A sentinel token selects the uploaded embedding. Both input
-        // modes can therefore replay one uninterrupted decode chain.
-        let start = self.begin_decode_chain();
         self.push_k(
             McKernelId::EmbedLookup,
             [8, 1, 1],
@@ -896,7 +1025,246 @@ impl MiniCpmOEngine {
                 hidden: H,
                 vocab: VOCAB as u32,
             },
+        )
+    }
+
+    fn begin_recording(&mut self) {
+        self.rt.begin_compute_batch();
+        self.recorded_qmds = 0;
+        self.pdl_active = false;
+        self.pdl_prev = None;
+    }
+
+    fn init_lm_head_q2(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+    ) -> Result<(), ExecError> {
+        if self.lm_q2_built {
+            return Ok(());
+        }
+        self.begin_recording();
+        let start = self.rt.begin_chained_graph_slice();
+        self.push_k(
+            McKernelId::QuantI8ToQ2,
+            [4096, 1, 1],
+            [128, 1, 1],
+            &PQuantI8ToQ2 {
+                wq: self.lm_q2_wq_va,
+                sc: self.lm_q2_sc_va,
+                w: self.lm_head,
+            },
         )?;
+        let pack = self.rt.end_chained_graph_slice(start)?;
+        self.rt.sync_graphs_to_vram(bar0, bar1)?;
+        self.rt
+            .submit_slices_and_wait(bar0, bar1, &[pack], 4_000_000_000)?;
+        self.lm_q2_built = true;
+        Ok(())
+    }
+
+    // Unlike a normal session reset, the profiler reads holes in the KV cache.
+    fn clear_profile_state(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+    ) -> Result<(), ExecError> {
+        let kv_bytes = 10 * KV_HEADS as u64 * self.max_seq as u64 * HEAD_DIM as u64 * 2;
+        for va in [self.kv_k_va, self.kv_v_va] {
+            self.rt.memset_vram_dma(bar0, bar1, va, kv_bytes, 0)?;
+        }
+        self.rt
+            .memset_vram_dma(bar0, bar1, self.scratch_va, scratch::ARENA_BYTES, 0)?;
+        self.reset_state(bar0, bar1)
+    }
+
+    // Upload directly so profiling never advances mRoPE, sampling, or position.
+    fn profile_scalars(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        pos: u32,
+        k: u32,
+    ) -> Result<(), ExecError> {
+        let mut packet = [0u8; 48];
+        packet[..4].copy_from_slice(&pos.to_le_bytes());
+        packet[32..36].copy_from_slice(&1u32.to_le_bytes());
+        packet[36..40].copy_from_slice(&self.listen_id.to_le_bytes());
+        packet[40..44].copy_from_slice(&self.speak_id.to_le_bytes());
+        packet[44..48].copy_from_slice(&((k << 1) | 1).to_le_bytes());
+        self.rt
+            .upload_vram_dma(bar0, bar1, self.scratch_va + scratch::POS, &packet)
+    }
+
+    fn warm_ns(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slice: GraphSlice,
+    ) -> Result<u64, ExecError> {
+        self.rt
+            .submit_slices_and_wait(bar0, bar1, &[slice], 4_000_000_000)?;
+        self.rt
+            .submit_slices_and_wait(bar0, bar1, &[slice], 4_000_000_000)
+    }
+
+    fn profile_stages(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+    ) -> Result<(), ExecError> {
+        const { assert!(!is_qsa_layer(0) && is_qsa_layer(3)) }
+        self.begin_recording();
+        // Reuse the production launch definitions, including the two-QMD GQA stage.
+        macro_rules! slice {
+            ($call:expr) => {{
+                let start = self.begin_decode_chain();
+                $call?;
+                self.end_decode_chain(start)?
+            }};
+        }
+        let gdn = self.layers[0];
+        let qsa = self.layers[3];
+        let embed = slice!(self.record_embed());
+        let recurrent = [
+            ("rmsnorm", slice!(self.record_rmsnorm(gdn))),
+            ("gdn_in_proj", slice!(self.record_gdn_in_proj(gdn))),
+            ("gdn_conv", slice!(self.record_gdn_conv(gdn, 0))),
+            ("gdn_delta", slice!(self.record_gdn_delta(gdn, 0))),
+            ("gdn_normq", slice!(self.record_gdn_normq(gdn))),
+            ("gdn_out", slice!(self.record_gdn_out(gdn))),
+        ];
+        let post = slice!(self.record_post_norm(gdn));
+        let experts = [
+            ("sh_gate_up", slice!(self.record_sh_gate_up(gdn))),
+            ("moe_router", slice!(self.record_moe_router())),
+            ("moe_gate_up", slice!(self.record_moe_gate_up(gdn))),
+            ("moe_down_shared", slice!(self.record_moe_down_shared(gdn))),
+        ];
+        let qnorm = slice!(self.record_rmsnorm(qsa));
+        let qkv = slice!(self.record_qsa_qkv(qsa));
+        let rope = slice!(self.record_qsa_rope(qsa, 0));
+        let gqa = slice!(self.record_qsa_gqa(0));
+        let proj = slice!(self.record_qsa_o(qsa));
+        let config = self.scratch_va + scratch::SAMPLE_CFG;
+        let dense = slice!(self.record_i8_head(config));
+        let screened = slice!(self.record_head(config));
+        self.rt.sync_graphs_to_vram(bar0, bar1)?;
+        self.clear_profile_state(bar0, bar1)?;
+        self.profile_scalars(bar0, bar1, 128, 0)?;
+        for (setup, stages) in [(embed, &recurrent[..]), (post, &experts[..])] {
+            self.rt
+                .submit_slices_and_wait(bar0, bar1, &[setup], 4_000_000_000)?;
+            for &(name, stage) in stages {
+                let ns = self.warm_ns(bar0, bar1, stage)?;
+                kprintln!("[mc]   stage-profile {}={}ns", name, ns);
+            }
+        }
+        self.rt
+            .submit_slices_and_wait(bar0, bar1, &[qnorm], 4_000_000_000)?;
+        let qkv_ns = self.warm_ns(bar0, bar1, qkv)?;
+        let rope_ns = self.warm_ns(bar0, bar1, rope)?;
+        kprintln!(
+            "[mc]   stage-profile qsa_qkv={}ns qsa_rope={}ns",
+            qkv_ns,
+            rope_ns
+        );
+        for pos in [128, 512, 2048] {
+            if pos >= self.max_seq {
+                kprintln!("[mc]   stage-profile qsa_gqa pos={} exceeds slot", pos);
+                continue;
+            }
+            self.profile_scalars(bar0, bar1, pos, 0)?;
+            let ns = self.warm_ns(bar0, bar1, gqa)?;
+            kprintln!("[mc]   stage-profile qsa_gqa pos={} {}ns", pos, ns);
+        }
+        let ns = self.warm_ns(bar0, bar1, proj)?;
+        kprintln!("[mc]   stage-profile qsa_o={}ns", ns);
+        for k in [0, 64] {
+            self.profile_scalars(bar0, bar1, 128, k)?;
+            let mut reference = [0u8; 8 + SAMPLE_CAP * 8];
+            let mut actual = [0u8; 8 + SAMPLE_CAP * 8];
+            let len = 8 + k.max(1) as usize * 8;
+            let result = self.scratch_va + scratch::SAMPLE_RESULT;
+            let dense_ns = self.warm_ns(bar0, bar1, dense)?;
+            self.rt
+                .download_vram_dma(bar0, bar1, result, &mut reference[..len])?;
+            let q2_ns = self.warm_ns(bar0, bar1, screened)?;
+            self.rt
+                .download_vram_dma(bar0, bar1, result, &mut actual[..len])?;
+            // Dense top-k is unordered. Compare complete (logit bits, id) pairs.
+            let matches = actual[8..len]
+                .chunks_exact(8)
+                .filter(|p| reference[8..len].chunks_exact(8).any(|r| r == *p))
+                .count();
+            kprintln!(
+                "[mc]   stage-profile k={} lm_head_i8={}ns lm_head_q2={}ns controls_equal={} pairs_equal={}/{}",
+                k,
+                dense_ns,
+                q2_ns,
+                reference[..8] == actual[..8],
+                matches,
+                k.max(1)
+            );
+        }
+        Ok(())
+    }
+
+    fn profile_graphs(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+    ) -> Result<(), ExecError> {
+        for (pos, k) in [(128, 0), (128, 64), (512, 0)] {
+            if pos >= self.max_seq {
+                kprintln!("[mc]   e2e-profile decode pos={} exceeds slot", pos);
+                continue;
+            }
+            self.profile_scalars(bar0, bar1, pos, k)?;
+            let ns = self.warm_ns(bar0, bar1, self.g_decode)?;
+            kprintln!("[mc]   e2e-profile decode pos={} k={} {}ns", pos, k, ns);
+        }
+        if self.pf.cap >= 8 {
+            // The arena was zeroed before recording. Use the first eight embeddings
+            // and leave pos0, rope_delta and mrope_count at zero.
+            self.rt.copy_vram_dma(
+                bar0,
+                bar1,
+                self.pf.pairs_bf16,
+                self.embed_va,
+                8 * H as u64 * 2,
+            )?;
+            self.rt
+                .upload_vram_dma(bar0, bar1, self.pf.scalars, &8u32.to_le_bytes())?;
+            let ns = self.warm_ns(bar0, bar1, self.g_pf_body)?;
+            kprintln!("[mc]   e2e-profile pf_body B=8 {}ns", ns);
+            self.rt
+                .memset_vram_dma(bar0, bar1, self.pf.base_va, self.pf.total_bytes, 0)?;
+        }
+        self.clear_profile_state(bar0, bar1)
+    }
+
+    pub fn finalize_graph(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+    ) -> Result<usize, ExecError> {
+        if self.lm_head == 0 || self.kv_capacity == 0 {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        self.graph_ready = false;
+        self.rt.flush_ce()?;
+        self.init_lm_head_q2(bar0, bar1)?;
+        self.profile_stages(bar0, bar1)?;
+        // Rewind both rings. No pack or profiling QMD survives into the permanent batch.
+        self.begin_recording();
+        self.clear_profile_state(bar0, bar1)?;
+        let sb = self.scratch_va;
+
+        // A sentinel token selects the uploaded embedding. Both input
+        // modes can therefore replay one uninterrupted decode chain.
+        let start = self.begin_decode_chain();
+        self.record_embed()?;
         self.record_body()?;
         self.record_head(sb + scratch::SAMPLE_CFG)?;
         self.g_decode = self.end_decode_chain(start)?;
@@ -950,8 +1318,8 @@ impl MiniCpmOEngine {
         }
 
         self.rt.sync_graphs_to_vram(bar0, bar1)?;
+        self.profile_graphs(bar0, bar1)?;
         self.graph_ready = true;
-        self.reset_state(bar0, bar1)?;
         kprintln!(
             "[mc]   finalize_graph OK: {} QMDs (vision={}, audio={}, pf_cap={})",
             self.recorded_qmds,

@@ -5,8 +5,8 @@ use core::mem::size_of;
 pub use crate::bundle::KernelMeta;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHMCKERN";
-pub const KERNEL_VERSION: u32 = 5;
-pub const NUM_KERNELS: usize = 46;
+pub const KERNEL_VERSION: u32 = 6;
+pub const NUM_KERNELS: usize = 49;
 
 #[repr(usize)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,12 +19,12 @@ pub enum McKernelId {
     GdnDeltaRuleSilu = 5,
     QsaQkv = 6,
     QsaRopeCache = 7,
-    QsaGqa = 8,
+    QsaGqaSplitK = 8,
     MoeRouter = 9,
     MoeGateUp = 10,
-    MoeDownRes = 11,
+    MoeDownSharedRes = 11,
     SharedGateUp = 12,
-    SharedDownRes = 13,
+    QsaGqaReduce = 13,
     EmbedLookup = 14,
     HiddenBf16 = 15,
     SampleTiles = 16,
@@ -57,6 +57,9 @@ pub enum McKernelId {
     ApmPosAdd = 43,
     ApmFlashAttn = 44,
     ApmAvgPool5Bf16 = 45,
+    QuantI8ToQ2 = 46,
+    LmHeadScreen1Q2 = 47,
+    LmHeadRescoreI8 = 48,
 }
 
 pub type KernelBundle<'a> = crate::bundle::KernelBundle<'a, NUM_KERNELS>;
@@ -110,6 +113,10 @@ pub mod scratch {
     pub const SAMPLE_RESULT: u64 = 0x0012_2800; // f32[2] + up to 64 (f32, u32)
     pub const SAMPLE_TILES: u64 = 0x0013_0000; // 7760 padded warp maxima (f32, u32)
     pub const MOE_PARTIALS: u64 = 0x0014_0000; // f32[8][2048]
+    pub const QSA_SPLITK_PARTIAL: u64 = 0x0020_0000; // f32[16][64][258]
+    pub const Q2_CAND_VALS: u64 = 0x0040_0000; // f32[1020][4]
+    pub const Q2_CAND_IDS: u64 = 0x0041_0000; // u32[1020][4]
+    pub const Q2_BAD: u64 = 0x0042_0000; // 64 B
     pub const ATTN_OUT: u64 = 0x0012_4000; // f32[4096] 16 KiB GDN output before norm and gating
 }
 
@@ -412,16 +419,24 @@ pub struct PQsaRope {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct PQsaGqa {
-    pub dst_i8: u64,
-    pub dst_sc: u64,
+pub struct PQsaGqaSplitK {
+    pub partial: u64,
     pub q: u64,
-    pub gate: u64,
     pub k_cache: u64,
     pub v_cache: u64,
     pub pos_ptr: u64,
     pub max_seq: u32,
-    pub q_heads: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PQsaGqaReduce {
+    pub dst_i8: u64,
+    pub dst_sc: u64,
+    pub partial: u64,
+    pub gate: u64,
+    pub pos_ptr: u64,
 }
 
 #[repr(C)]
@@ -451,15 +466,16 @@ pub struct PMoeGateUp {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct PMoeDownRes {
-    pub out: u64,
+pub struct PMoeDownSharedRes {
+    pub residual: u64,
+    pub w_down: u64,
+    pub sh_i8: u64,
+    pub sh_sc: u64,
+    pub scalar: u64,
     pub down_base: u64,
     pub act: u64,
     pub top_ids: u64,
-    pub hidden: u32,
-    pub inter: u32,
-    pub experts: u32,
-    pub _pad: u32,
+    pub top_w: u64,
 }
 
 #[repr(C)]
@@ -481,16 +497,35 @@ pub struct PSharedGateUp {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct PSharedDownRes {
-    pub residual: u64,
-    pub w_down: u64,
+pub struct PQuantI8ToQ2 {
+    pub wq: u64,
+    pub sc: u64,
+    pub w: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PLmHeadScreen1Q2 {
+    pub cand_vals: u64,
+    pub cand_ids: u64,
+    pub q2_bad: u64,
+    pub x_final: u64,
+    pub wq: u64,
+    pub sc: u64,
+    pub config: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PLmHeadRescoreI8 {
+    pub result: u64,
+    pub cand_vals: u64,
+    pub cand_ids: u64,
+    pub q2_bad: u64,
+    pub w: u64,
     pub x_i8: u64,
     pub x_sc: u64,
-    pub scalar: u64,
-    pub partials: u64,
-    pub top_w: u64,
-    pub hidden: u32,
-    pub inter: u32,
+    pub config: u64,
 }
 
 #[repr(C)]
@@ -873,8 +908,13 @@ pub struct PMcApmAvgPool5Bf16 {
 const _: () = {
     assert!(size_of::<PGdnInProj>() <= 128);
     assert!(size_of::<PQsaRope>() <= 128);
-    assert!(size_of::<PMoeDownRes>() <= 128);
+    assert!(size_of::<PQsaGqaSplitK>() <= 128);
+    assert!(size_of::<PQsaGqaReduce>() <= 128);
+    assert!(size_of::<PMoeDownSharedRes>() <= 128);
     assert!(size_of::<PSharedGateUp>() <= 128);
+    assert!(size_of::<PQuantI8ToQ2>() <= 128);
+    assert!(size_of::<PLmHeadScreen1Q2>() <= 128);
+    assert!(size_of::<PLmHeadRescoreI8>() <= 128);
     assert!(size_of::<PMcVitTcGemm>() <= 128);
     assert!(size_of::<PMcPfRmsNormQuant>() <= 128);
     assert!(size_of::<PMcTcI8Gemm>() <= 128);
