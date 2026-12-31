@@ -636,7 +636,7 @@ impl ActiveEngine {
             Self::Qwen4(e) => e.stage_pf_pairs(bar0, bar1, tok_off, tok_count, pairs_bytes),
             Self::NemoChonk(e) => e.stage_pf_pairs(bar0, bar1, tok_off, tok_count, pairs_bytes),
             Self::Glimmer(e) => e.stage_pf_pairs(bar0, bar1, tok_off, tok_count, pairs_bytes),
-            Self::MiniCpmO(_) => Err(ExecError::MissingStaticInfo),
+            Self::MiniCpmO(e) => e.stage_pf_pairs(bar0, bar1, tok_off, tok_count, pairs_bytes),
         }
     }
 
@@ -652,7 +652,7 @@ impl ActiveEngine {
             Self::Qwen4(e) => e.exec_pf_large(bar0, bar1, tok_count, skip_df_commit, slot_id),
             Self::NemoChonk(e) => e.exec_pf_large(bar0, bar1, tok_count, skip_df_commit, slot_id),
             Self::Glimmer(e) => e.exec_pf_large(bar0, bar1, tok_count, skip_df_commit, slot_id),
-            Self::MiniCpmO(_) => Err(ExecError::MissingStaticInfo),
+            Self::MiniCpmO(e) => e.exec_pf_large(bar0, bar1, tok_count, skip_df_commit, slot_id),
         }
     }
 
@@ -666,7 +666,8 @@ impl ActiveEngine {
     ) -> Result<(u32, u64), ExecError> {
         match self {
             Self::Glimmer(e) => e.exec_pf_large_sample(bar0, bar1, tok_count, skip_df_commit, slot_id),
-            Self::Qwen4(_) | Self::NemoChonk(_) | Self::MiniCpmO(_) => Err(ExecError::MissingStaticInfo),
+            Self::MiniCpmO(e) => e.exec_pf_large_sample(bar0, bar1, tok_count, skip_df_commit, slot_id),
+            Self::Qwen4(_) | Self::NemoChonk(_) => Err(ExecError::MissingStaticInfo),
         }
     }
 

@@ -399,6 +399,20 @@ MINICPMO_KERNEL_NAMES = [
     "k_mc_vit_win4_attn",
     "k_mc_vit_mean4",
     "k_mc_vit_f32_to_bf16",
+    "k_mc_pf_rmsnorm_quant",
+    "k_mc_tc_i8_gemm",
+    "k_mc_pf_gdn_conv_norm",
+    "k_mc_pf_gdn_delta_silu",
+    "k_mc_pf_gdn_norm_gate_quant",
+    "k_mc_pf_qsa_rope_cache",
+    "k_mc_pf_qsa_gqa",
+    "k_mc_pf_moe_router",
+    "k_mc_pf_moe_group_csr",
+    "k_mc_pf_moe_gate_up",
+    "k_mc_pf_moe_down_acc",
+    "k_mc_pf_swiglu_quant",
+    "k_mc_pf_moe_add_res",
+    "k_mc_pf_copy_last",
 ]
 
 KERNEL_NAMES = QWEN4_KERNEL_NAMES
@@ -424,7 +438,7 @@ TARGETS = {
     },
     "minicpmo": {
         "magic": b"CHMCKERN",
-        "version": 2,
+        "version": 3,
         "kernels": MINICPMO_KERNEL_NAMES,
         "cubin": "minicpmo.cubin",
     },

@@ -5,8 +5,8 @@ use core::mem::size_of;
 pub use crate::bundle::KernelMeta;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHMCKERN";
-pub const KERNEL_VERSION: u32 = 2;
-pub const NUM_KERNELS: usize = 30;
+pub const KERNEL_VERSION: u32 = 3;
+pub const NUM_KERNELS: usize = 44;
 
 #[repr(usize)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +41,20 @@ pub enum McKernelId {
     VitWin4Attn = 27,
     VitMean4 = 28,
     VitF32ToBf16 = 29,
+    PfRmsNormQuant = 30,
+    TcI8Gemm = 31,
+    PfGdnConvNorm = 32,
+    PfGdnDeltaSilu = 33,
+    PfGdnNormGateQuant = 34,
+    PfQsaRopeCache = 35,
+    PfQsaGqa = 36,
+    PfMoeRouter = 37,
+    PfMoeGroupCsr = 38,
+    PfMoeGateUp = 39,
+    PfMoeDownAcc = 40,
+    PfSwigluQuant = 41,
+    PfMoeAddRes = 42,
+    PfCopyLast = 43,
 }
 
 pub type KernelBundle<'a> = crate::bundle::KernelBundle<'a, NUM_KERNELS>;
@@ -540,12 +554,219 @@ pub struct PMcVitF32ToBf16 {
     pub _pad: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PMcPfRmsNormQuant {
+    pub out_f32: u64,
+    pub out_i8: u64,
+    pub out_sc: u64,
+    pub out_fp4: u64,
+    pub x: u64,
+    pub w_bf16: u64,
+    pub batch_ptr: u64,
+    pub h: u32,
+    pub eps: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PMcTcI8Gemm {
+    pub out: u64,
+    pub w: u64,
+    pub x: u64,
+    pub x_sc: u64,
+    pub batch_ptr: u64,
+    pub m: u32,
+    pub k: u32,
+    pub sc_block: u32,
+    pub add_res: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PMcPfGdnConvNorm {
+    pub qkv: u64,
+    pub conv_w: u64,
+    pub conv_state: u64,
+    pub batch_ptr: u64,
+    pub gdn_qkv: u32,
+    pub k_heads: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PMcPfGdnDeltaSilu {
+    pub out_f32: u64,
+    pub qkv: u64,
+    pub a_in: u64,
+    pub b_in: u64,
+    pub a_log: u64,
+    pub dt_bias: u64,
+    pub state_s: u64,
+    pub batch_ptr: u64,
+    pub k_heads: u32,
+    pub v_heads: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PMcPfGdnNormGateQuant {
+    pub out_i8: u64,
+    pub out_sc: u64,
+    pub o_f32: u64,
+    pub z: u64,
+    pub norm_w: u64,
+    pub batch_ptr: u64,
+    pub v_heads: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PMcPfQsaRopeCache {
+    pub q_out: u64,
+    pub gate_out: u64,
+    pub k_cache: u64,
+    pub v_cache: u64,
+    pub q_gate: u64,
+    pub k_raw: u64,
+    pub v_raw: u64,
+    pub q_norm: u64,
+    pub k_norm: u64,
+    pub mrope_pos: u64,
+    pub scalars_ptr: u64,
+    pub max_seq: u32,
+    pub q_heads: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PMcPfQsaGqa {
+    pub out_i8: u64,
+    pub out_sc: u64,
+    pub q: u64,
+    pub gate: u64,
+    pub k_cache: u64,
+    pub v_cache: u64,
+    pub scalars_ptr: u64,
+    pub max_seq: u32,
+    pub q_heads: u32,
+    pub kv_heads: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PMcPfMoeRouter {
+    pub top_ids: u64,
+    pub top_w: u64,
+    pub logits: u64,
+    pub batch_ptr: u64,
+    pub num_experts: u32,
+    pub top_k: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PMcPfMoeGroupCsr {
+    pub exp_offsets: u64,
+    pub active_ids: u64,
+    pub active_cnt: u64,
+    pub exp_pairs: u64,
+    pub top_ids: u64,
+    pub batch_ptr: u64,
+    pub num_experts: u32,
+    pub top_k: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PMcPfMoeGateUp {
+    pub act_out_fp4: u64,
+    pub gate_base: u64,
+    pub up_base: u64,
+    pub x_fp4: u64,
+    pub tile_offsets: u64,
+    pub tile_meta: u64,
+    pub tile_cnt_ptr: u64,
+    pub exp_pairs: u64,
+    pub h: u32,
+    pub moe_inter: u32,
+    pub num_experts: u32,
+    pub top_k: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PMcPfMoeDownAcc {
+    pub moe_acc: u64,
+    pub down_base: u64,
+    pub act_in_fp4: u64,
+    pub top_weights: u64,
+    pub tile_offsets: u64,
+    pub tile_meta: u64,
+    pub tile_cnt_ptr: u64,
+    pub exp_pairs: u64,
+    pub h: u32,
+    pub moe_inter: u32,
+    pub num_experts: u32,
+    pub top_k: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PMcPfSwigluQuant {
+    pub out_i8: u64,
+    pub out_sc: u64,
+    pub gate: u64,
+    pub up: u64,
+    pub batch_ptr: u64,
+    pub inter: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PMcPfMoeAddRes {
+    pub res: u64,
+    pub moe_acc: u64,
+    pub sh_out: u64,
+    pub sh_scalar: u64,
+    pub batch_ptr: u64,
+    pub h: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PMcPfCopyLast {
+    pub dst_res: u64,
+    pub pf_res: u64,
+    pub batch_ptr: u64,
+    pub h: u32,
+    pub _pad: u32,
+}
+
 const _: () = {
     assert!(size_of::<PGdnInProj>() <= 128);
     assert!(size_of::<PQsaRope>() <= 128);
     assert!(size_of::<PMoeDownRes>() <= 128);
     assert!(size_of::<PSharedGateUp>() <= 128);
     assert!(size_of::<PMcVitTcGemm>() <= 128);
+    assert!(size_of::<PMcPfRmsNormQuant>() <= 128);
+    assert!(size_of::<PMcTcI8Gemm>() <= 128);
+    assert!(size_of::<PMcPfGdnConvNorm>() <= 128);
+    assert!(size_of::<PMcPfGdnDeltaSilu>() <= 128);
+    assert!(size_of::<PMcPfGdnNormGateQuant>() <= 128);
+    assert!(size_of::<PMcPfQsaRopeCache>() <= 128);
+    assert!(size_of::<PMcPfQsaGqa>() <= 128);
+    assert!(size_of::<PMcPfMoeRouter>() <= 128);
+    assert!(size_of::<PMcPfMoeGroupCsr>() <= 128);
+    assert!(size_of::<PMcPfMoeGateUp>() <= 128);
+    assert!(size_of::<PMcPfMoeDownAcc>() <= 128);
+    assert!(size_of::<PMcPfSwigluQuant>() <= 128);
+    assert!(size_of::<PMcPfMoeAddRes>() <= 128);
+    assert!(size_of::<PMcPfCopyLast>() <= 128);
     assert!(mc_vis::BIG + (mc_vis::MAX_PATCHES as u64) * (mc_vis::INTER as u64) * 4 <= mc_vis::SCRATCH_BYTES);
     assert!(mc_vis::BIG + (mc_vis::MAX_MERGED1 as u64) * (mc_vis::WIN_INTER as u64) * 4 <= mc_vis::SCRATCH_BYTES);
 };

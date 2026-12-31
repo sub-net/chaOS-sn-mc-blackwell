@@ -1,6 +1,9 @@
 //! Ring-0 MiniCPM-o 5.5 engine: CHMC0NV4 loader, 1-stream residual, SiLU GDN, Ring-0 ViT.
 
+mod prefill;
 mod vit;
+
+use prefill::{PF_CAP, PfArena};
 
 use chaos::dma::DmaAllocator;
 use chaos::gb202::exec::ExecError;
@@ -88,6 +91,7 @@ pub struct MiniCpmOEngine {
     vis_weights_va: u64,
     vis_scratch_va: u64,
     vis_enabled: bool,
+    pf: PfArena,
     max_seq: u32,
     pos: u32,
     rope_delta: i32,
@@ -103,6 +107,8 @@ pub struct MiniCpmOEngine {
     g_bf16: GraphSlice,
     g_layers: GraphSlice,
     g_head: GraphSlice,
+    g_pf_body: GraphSlice,
+    g_pf_last_to_res: GraphSlice,
     vit_body: GraphSlice,
     graph_ready: bool,
     recorded_qmds: usize,
@@ -152,6 +158,7 @@ impl MiniCpmOEngine {
             vis_weights_va: 0,
             vis_scratch_va: 0,
             vis_enabled: false,
+            pf: PfArena::default(),
             max_seq: MAX_SLOT_TOKENS,
             pos: 0,
             rope_delta: 0,
@@ -167,6 +174,8 @@ impl MiniCpmOEngine {
             g_bf16: GraphSlice::default(),
             g_layers: GraphSlice::default(),
             g_head: GraphSlice::default(),
+            g_pf_body: GraphSlice::default(),
+            g_pf_last_to_res: GraphSlice::default(),
             vit_body: GraphSlice::default(),
             graph_ready: false,
             recorded_qmds: 0,
@@ -195,13 +204,14 @@ impl MiniCpmOEngine {
         } else {
             0
         };
+        let pf_cap = if self.graph_ready { self.pf.cap } else { 0 };
         (
             slots,
             self.max_seq,
             (10 * KV_HEADS * HEAD_DIM * 2 * 2) as u32,
-            self.pos,
+            self.max_seq,
             active,
-            0,
+            pf_cap,
             0,
         )
     }
@@ -213,6 +223,17 @@ impl MiniCpmOEngine {
         block: [u16; 3],
         params: &T,
     ) -> Result<(), ExecError> {
+        self.push_k_w(id, grid, block, params, true)
+    }
+
+    pub(super) fn push_k_w<T: Copy>(
+        &mut self,
+        id: McKernelId,
+        grid: [u32; 3],
+        block: [u16; 3],
+        params: &T,
+        wait_after: bool,
+    ) -> Result<(), ExecError> {
         let idx = id as usize;
         let meta = self.kernels_meta[idx];
         let slot = self.rt.push_kernel(
@@ -223,7 +244,7 @@ impl MiniCpmOEngine {
             meta.smem_bytes,
             meta.barriers,
             param_bytes(params),
-            true,
+            wait_after,
         )?;
         self.rt
             .set_slot_program_prefetch(slot, self.kernel_vas[idx], meta.code_size);
@@ -309,6 +330,11 @@ impl MiniCpmOEngine {
                 self.vis_scratch_va = vs_va;
                 self.vis_enabled = true;
             }
+            let pf_bytes = PfArena::required_bytes(PF_CAP);
+            let (_, pf_va) = self
+                .rt
+                .alloc_vram_mapped_deferred(bar0, pf_bytes, 2 * 1024 * 1024)?;
+            self.pf = PfArena::layout(PF_CAP, pf_va);
             let mut allocated = 0usize;
             for ps in 0..NUM_PREFIX_SLOTS {
                 let slot_need = s_bytes + conv_bytes + kv_bytes * 2 + (8 * 1024 * 1024);
@@ -420,11 +446,12 @@ impl MiniCpmOEngine {
             self.va(find_desc(image, -1, KIND_LM_HEAD).ok_or(ExecError::MissingStaticInfo)?);
         self.graph_ready = false;
         kprintln!(
-            "[mc]   ModelInit CHMC0NV4 v1 weights={} MiB max_seq={} vision={} prefix_slots={}",
+            "[mc]   ModelInit CHMC0NV4 v1 weights={} MiB max_seq={} vision={} prefix_slots={} pf_cap={}",
             self.weights_bytes / (1024 * 1024),
             self.max_seq,
             self.vis_enabled,
             self.num_prefix_slots,
+            self.pf.cap,
         );
         Ok(())
     }
@@ -883,6 +910,13 @@ impl MiniCpmOEngine {
         self.record_head()?;
         self.g_head = self.rt.end_chained_graph_slice(start)?;
 
+        if self.pf.cap > 0 {
+            self.rt
+                .memset_vram_dma(bar0, bar1, self.pf.base_va, self.pf.total_bytes, 0)?;
+            self.g_pf_body = self.record_pf_body()?;
+            self.g_pf_last_to_res = self.record_pf_last_to_res()?;
+        }
+
         if self.vis_enabled {
             self.vit_body = self.record_vit_body()?;
         }
@@ -891,9 +925,10 @@ impl MiniCpmOEngine {
         self.graph_ready = true;
         self.reset_state(bar0, bar1)?;
         kprintln!(
-            "[mc]   finalize_graph OK: {} QMDs (vision={})",
+            "[mc]   finalize_graph OK: {} QMDs (vision={}, pf_cap={})",
             self.recorded_qmds,
-            self.vis_enabled
+            self.vis_enabled,
+            self.pf.cap,
         );
         Ok(self.recorded_qmds)
     }
@@ -1249,7 +1284,7 @@ impl MiniCpmOEngine {
         top_id[0]
     }
 
-    fn finish_step(
+    pub(super) fn finish_step(
         &mut self,
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
@@ -1377,6 +1412,9 @@ impl MiniCpmOEngine {
         }
         if self.pos.saturating_add(token_count) > self.max_seq {
             return Err(ExecError::InvalidArgument);
+        }
+        if token_count > 1 && self.pf.cap > 0 {
+            return self.step_tokens_batched(bar0, bar1, pairs_bytes, token_count, want_sample);
         }
         let mut last = 0u32;
         let mut ns = 0u64;
