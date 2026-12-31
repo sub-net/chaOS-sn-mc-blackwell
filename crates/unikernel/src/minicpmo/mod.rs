@@ -20,6 +20,8 @@ const GDN_QKV: u32 = ((GDN_K_HEADS + GDN_K_HEADS + GDN_V_HEADS) * GDN_HEAD_DIM) 
 const GDN_VDIM: u32 = (GDN_V_HEADS * GDN_HEAD_DIM) as u32;
 const NUM_PREFIX_SLOTS: usize = 4;
 const MAX_MROPE_TOKENS: usize = 4096;
+// Flip to `false` to keep QSA `q/k/v/o` on the exact INT8 decode path.
+const QSA_NVFP4: bool = true;
 
 #[repr(C, align(8))]
 struct ImageBuf([u8; PAYLOAD_OFF]);
@@ -66,6 +68,16 @@ struct LayerW {
     sh_up: u64,
     sh_down: u64,
     sh_scalar: u64,
+    gdn_qkv_fp4: u64,
+    gdn_z_fp4: u64,
+    gdn_out_fp4: u64,
+    q_w_fp4: u64,
+    k_w_fp4: u64,
+    v_w_fp4: u64,
+    o_w_fp4: u64,
+    sh_gate_fp4: u64,
+    sh_up_fp4: u64,
+    sh_down_fp4: u64,
 }
 
 pub struct MiniCpmOStep {
@@ -112,6 +124,9 @@ pub struct MiniCpmOEngine {
     lm_q2_wq_va: u64,
     lm_q2_sc_va: u64,
     lm_q2_built: bool,
+    dense_nvfp4_va: u64,
+    dense_nvfp4_built: bool,
+    qsa_nvfp4: bool,
     g_decode: GraphSlice,
     g_hidden: GraphSlice,
     g_layers: GraphSlice,
@@ -188,6 +203,9 @@ impl MiniCpmOEngine {
             lm_q2_wq_va: 0,
             lm_q2_sc_va: 0,
             lm_q2_built: false,
+            dense_nvfp4_va: 0,
+            dense_nvfp4_built: false,
+            qsa_nvfp4: QSA_NVFP4,
             g_decode: GraphSlice::default(),
             g_hidden: GraphSlice::default(),
             g_layers: GraphSlice::default(),
@@ -361,6 +379,11 @@ impl MiniCpmOEngine {
                 page(Q2_TILES * 16 * 32 * 4),
                 2 * 1024 * 1024,
             )?;
+            (_, self.dense_nvfp4_va) = self.rt.alloc_vram_mapped_deferred(
+                bar0,
+                page(dense_nvfp4_total_bytes()),
+                2 * 1024 * 1024,
+            )?;
             let (_, s_va) = self
                 .rt
                 .alloc_vram_mapped_deferred(bar0, s_bytes, 2 * 1024 * 1024)?;
@@ -519,7 +542,9 @@ impl MiniCpmOEngine {
         self.lm_head =
             self.va(find_desc(image, -1, KIND_LM_HEAD).ok_or(ExecError::MissingStaticInfo)?);
         self.lm_q2_built = false;
+        self.dense_nvfp4_built = false;
         self.graph_ready = false;
+        self.bind_dense_nvfp4_layers();
         kprintln!(
             "[mc]   ModelInit CHMC0NV4 v1 weights={} MiB max_seq={} vision={} audio={} prefix_slots={} pf_cap={}",
             self.weights_bytes / (1024 * 1024),
@@ -545,6 +570,7 @@ impl MiniCpmOEngine {
         }
         self.graph_ready = false;
         self.lm_q2_built = false;
+        self.dense_nvfp4_built = false;
         self.rt
             .upload_vram_dma(bar0, bar1, self.weights_va + vram_off, bytes)
     }
@@ -563,6 +589,7 @@ impl MiniCpmOEngine {
         }
         self.graph_ready = false;
         self.lm_q2_built = false;
+        self.dense_nvfp4_built = false;
         let _ = self.rt.submit_upload_vram_dma_async(
             bar0,
             bar1,
@@ -578,31 +605,40 @@ impl MiniCpmOEngine {
         let mut qsa_i = 0;
         for li in 0..NUM_LAYERS {
             let w = self.layers[li];
-            self.record_rmsnorm(w)?;
+            let qsa_i8 = is_qsa_layer(li) && !self.qsa_nvfp4;
+            self.record_rmsnorm(w, qsa_i8)?;
             if is_qsa_layer(li) {
-                self.record_qsa_qkv(w)?;
+                if self.qsa_nvfp4 {
+                    self.record_qsa_qkv(w)?;
+                } else {
+                    self.record_qsa_qkv_i8(w)?;
+                }
                 self.record_qsa_rope(w, qsa_i)?;
-                self.record_qsa_gqa(qsa_i)?;
-                self.record_qsa_o(w)?;
+                self.record_qsa_gqa(qsa_i, self.qsa_nvfp4)?;
+                if self.qsa_nvfp4 {
+                    self.record_qsa_o(w)?;
+                } else {
+                    self.record_qsa_o_i8(w)?;
+                }
                 qsa_i += 1;
             } else {
                 self.record_gdn_in_proj(w)?;
                 self.record_gdn_conv(w, gdn_i)?;
                 self.record_gdn_delta(w, gdn_i)?;
-                self.record_gdn_normq(w)?;
+                self.record_gdn_normq(w, true)?;
                 self.record_gdn_out(w)?;
                 gdn_i += 1;
             }
-            self.record_post_norm(w)?;
+            self.record_post_norm(w, false)?;
             self.record_sh_gate_up(w)?;
-            self.record_moe_router()?;
+            self.record_moe_router(false)?;
             self.record_moe_gate_up(w)?;
             self.record_moe_down_shared(w)?;
         }
         Ok(())
     }
 
-    fn record_rmsnorm(&mut self, w: LayerW) -> Result<(), ExecError> {
+    fn record_rmsnorm(&mut self, w: LayerW, quant_i8: bool) -> Result<(), ExecError> {
         let sb = self.scratch_va;
         self.push_k(
             McKernelId::RmsNormI8,
@@ -610,8 +646,8 @@ impl MiniCpmOEngine {
             [256, 1, 1],
             &PRmsNormI8 {
                 out_f32: sb + scratch::NORM,
-                out_i8: sb + scratch::XI8,
-                out_sc: sb + scratch::XSC,
+                out_i8: if quant_i8 { sb + scratch::XI8 } else { 0 },
+                out_sc: if quant_i8 { sb + scratch::XSC } else { 0 },
                 x: sb + scratch::RES,
                 delta: 0,
                 w_bf16: w.input_norm,
@@ -622,6 +658,28 @@ impl MiniCpmOEngine {
     }
 
     fn record_qsa_qkv(&mut self, w: LayerW) -> Result<(), ExecError> {
+        let sb = self.scratch_va;
+        self.push_k(
+            McKernelId::QsaQkvNvfp4,
+            [(16 * 512 + 512 + 512) / 4, 1, 1],
+            [128, 1, 1],
+            &PQsaQkvNvfp4 {
+                out_q: sb + scratch::QGATE,
+                out_k: sb + scratch::KRAW,
+                out_v: sb + scratch::VRAW,
+                w_q: w.q_w_fp4,
+                w_k: w.k_w_fp4,
+                w_v: w.v_w_fp4,
+                x_f32: sb + scratch::NORM,
+                hidden: H,
+                q_rows: 16 * 512,
+                kv_rows: 512,
+                _pad: 0,
+            },
+        )
+    }
+
+    fn record_qsa_qkv_i8(&mut self, w: LayerW) -> Result<(), ExecError> {
         let sb = self.scratch_va;
         self.push_k(
             McKernelId::QsaQkv,
@@ -670,7 +728,7 @@ impl MiniCpmOEngine {
         )
     }
 
-    fn record_qsa_gqa(&mut self, qsa_i: u64) -> Result<(), ExecError> {
+    fn record_qsa_gqa(&mut self, qsa_i: u64, fp32_out: bool) -> Result<(), ExecError> {
         let sb = self.scratch_va;
         let kv_stride = (KV_HEADS as u64) * (self.max_seq as u64) * (HEAD_DIM as u64) * 2;
         self.push_k(
@@ -692,16 +750,33 @@ impl MiniCpmOEngine {
             [16, 1, 1],
             [256, 1, 1],
             &PQsaGqaReduce {
-                dst_i8: sb + scratch::ATTN_I8,
-                dst_sc: sb + scratch::ATTN_SC,
+                dst_i8: if fp32_out { 0 } else { sb + scratch::ATTN_I8 },
+                dst_sc: if fp32_out { 0 } else { sb + scratch::ATTN_SC },
                 partial: sb + scratch::QSA_SPLITK_PARTIAL,
                 gate: sb + scratch::GATE,
                 pos_ptr: sb + scratch::POS,
+                dst_f32: if fp32_out { sb + scratch::ATTN_OUT } else { 0 },
             },
         )
     }
 
     fn record_qsa_o(&mut self, w: LayerW) -> Result<(), ExecError> {
+        let sb = self.scratch_va;
+        self.push_k(
+            McKernelId::Nvfp4Matvec,
+            [(H + 3) / 4, 1, 1],
+            [128, 1, 1],
+            &PNvfp4Matvec {
+                out: sb + scratch::PROJ,
+                w: w.o_w_fp4,
+                x_f32: sb + scratch::ATTN_OUT,
+                m: H,
+                k: 4096,
+            },
+        )
+    }
+
+    fn record_qsa_o_i8(&mut self, w: LayerW) -> Result<(), ExecError> {
         let sb = self.scratch_va;
         self.push_k(
             McKernelId::I8Matvec,
@@ -719,6 +794,30 @@ impl MiniCpmOEngine {
     }
 
     fn record_gdn_in_proj(&mut self, w: LayerW) -> Result<(), ExecError> {
+        let sb = self.scratch_va;
+        self.push_k(
+            McKernelId::GdnInProjNvfp4,
+            [(GDN_QKV + GDN_VDIM + 32 + 32) / 4, 1, 1],
+            [128, 1, 1],
+            &PGdnInProjNvfp4 {
+                out_qkv: sb + scratch::QKV,
+                out_z: sb + scratch::Z,
+                out_a: sb + scratch::AA,
+                out_b: sb + scratch::BB,
+                w_qkv: w.gdn_qkv_fp4,
+                w_z: w.gdn_z_fp4,
+                w_a: w.gdn_a,
+                w_b: w.gdn_b,
+                x_f32: sb + scratch::NORM,
+                hidden: H,
+                qkv: GDN_QKV,
+                vdim: GDN_VDIM,
+                vheads: 32,
+            },
+        )
+    }
+
+    fn record_gdn_in_proj_i8(&mut self, w: LayerW) -> Result<(), ExecError> {
         let sb = self.scratch_va;
         self.push_k(
             McKernelId::GdnInProj,
@@ -782,23 +881,40 @@ impl MiniCpmOEngine {
         )
     }
 
-    fn record_gdn_normq(&mut self, w: LayerW) -> Result<(), ExecError> {
+    fn record_gdn_normq(&mut self, w: LayerW, fp32_out: bool) -> Result<(), ExecError> {
         let sb = self.scratch_va;
         self.push_k(
             McKernelId::GdnNormQuant,
             [32, 1, 1],
             [128, 1, 1],
             &PGdnNormQuant {
-                dst_i8: sb + scratch::GDN_I8,
-                dst_sc: sb + scratch::GDN_SC,
+                dst_i8: if fp32_out { 0 } else { sb + scratch::GDN_I8 },
+                dst_sc: if fp32_out { 0 } else { sb + scratch::GDN_SC },
                 src: sb + scratch::ATTN_OUT,
                 z: sb + scratch::Z,
                 norm_w: w.gdn_norm,
+                dst_f32: if fp32_out { sb + scratch::ATTN_OUT } else { 0 },
             },
         )
     }
 
     fn record_gdn_out(&mut self, w: LayerW) -> Result<(), ExecError> {
+        let sb = self.scratch_va;
+        self.push_k(
+            McKernelId::Nvfp4Matvec,
+            [(H + 3) / 4, 1, 1],
+            [128, 1, 1],
+            &PNvfp4Matvec {
+                out: sb + scratch::PROJ,
+                w: w.gdn_out_fp4,
+                x_f32: sb + scratch::ATTN_OUT,
+                m: H,
+                k: GDN_VDIM,
+            },
+        )
+    }
+
+    fn record_gdn_out_i8(&mut self, w: LayerW) -> Result<(), ExecError> {
         let sb = self.scratch_va;
         self.push_k(
             McKernelId::I8Matvec,
@@ -815,7 +931,7 @@ impl MiniCpmOEngine {
         )
     }
 
-    fn record_post_norm(&mut self, w: LayerW) -> Result<(), ExecError> {
+    fn record_post_norm(&mut self, w: LayerW, quant_i8: bool) -> Result<(), ExecError> {
         let sb = self.scratch_va;
         self.push_k(
             McKernelId::RmsNormI8,
@@ -823,8 +939,8 @@ impl MiniCpmOEngine {
             [256, 1, 1],
             &PRmsNormI8 {
                 out_f32: sb + scratch::NORM,
-                out_i8: sb + scratch::XI8,
-                out_sc: sb + scratch::XSC,
+                out_i8: if quant_i8 { sb + scratch::XI8 } else { 0 },
+                out_sc: if quant_i8 { sb + scratch::XSC } else { 0 },
                 x: sb + scratch::RES,
                 delta: sb + scratch::PROJ,
                 w_bf16: w.post_norm,
@@ -835,6 +951,27 @@ impl MiniCpmOEngine {
     }
 
     fn record_sh_gate_up(&mut self, w: LayerW) -> Result<(), ExecError> {
+        let sb = self.scratch_va;
+        self.push_k(
+            McKernelId::SharedGateUpNvfp4,
+            [(512 + 256 + 1u32).div_ceil(4), 1, 1],
+            [128, 1, 1],
+            &PSharedGateUpNvfp4 {
+                out_mid: sb + scratch::SH_MID,
+                out_scalar: sb + scratch::SH_SCALAR,
+                w_gate: w.sh_gate_fp4,
+                w_up: w.sh_up_fp4,
+                w_scalar: w.sh_scalar,
+                x: sb + scratch::NORM,
+                w_router: w.moe_gate,
+                logits: sb + scratch::ROUTER,
+                hidden: H,
+                inter: 512,
+            },
+        )
+    }
+
+    fn record_sh_gate_up_i8(&mut self, w: LayerW) -> Result<(), ExecError> {
         let sb = self.scratch_va;
         self.push_k(
             McKernelId::SharedGateUp,
@@ -857,19 +994,19 @@ impl MiniCpmOEngine {
         )
     }
 
-    fn record_moe_router(&mut self) -> Result<(), ExecError> {
+    fn record_moe_router(&mut self, quant_mid: bool) -> Result<(), ExecError> {
         let sb = self.scratch_va;
         self.push_k(
             McKernelId::MoeRouter,
-            [1 + 512 / 32, 1, 1],
+            [if quant_mid { 1 + 512 / 32 } else { 1 }, 1, 1],
             [32, 1, 1],
             &PMoeRouter {
                 top_ids: sb + scratch::TOP_IDS,
                 top_w: sb + scratch::TOP_W,
                 logits: sb + scratch::ROUTER,
                 mid: sb + scratch::SH_MID,
-                mid_i8: sb + scratch::SH_I8,
-                mid_sc: sb + scratch::SH_SC,
+                mid_i8: if quant_mid { sb + scratch::SH_I8 } else { 0 },
+                mid_sc: if quant_mid { sb + scratch::SH_SC } else { 0 },
             },
         )
     }
@@ -895,6 +1032,25 @@ impl MiniCpmOEngine {
     }
 
     fn record_moe_down_shared(&mut self, w: LayerW) -> Result<(), ExecError> {
+        let sb = self.scratch_va;
+        self.push_k(
+            McKernelId::MoeDownSharedResNvfp4,
+            [H / 4, 1, 1],
+            [128, 1, 1],
+            &PMoeDownSharedResNvfp4 {
+                residual: sb + scratch::RES,
+                w_down: w.sh_down_fp4,
+                sh_mid: sb + scratch::SH_MID,
+                scalar: sb + scratch::SH_SCALAR,
+                down_base: w.exp_down,
+                act: sb + scratch::MOE_ACT,
+                top_ids: sb + scratch::TOP_IDS,
+                top_w: sb + scratch::TOP_W,
+            },
+        )
+    }
+
+    fn record_moe_down_shared_i8(&mut self, w: LayerW) -> Result<(), ExecError> {
         let sb = self.scratch_va;
         self.push_k(
             McKernelId::MoeDownSharedRes,
@@ -1063,6 +1219,95 @@ impl MiniCpmOEngine {
         Ok(())
     }
 
+    fn bind_dense_nvfp4_layers(&mut self) {
+        let mut off = 0u64;
+        let base = self.dense_nvfp4_va;
+        for li in 0..NUM_LAYERS {
+            let w = &mut self.layers[li];
+            if is_qsa_layer(li) {
+                w.q_w_fp4 = base + off;
+                off += nvfp4_dense_bytes(8192, 2048);
+                w.k_w_fp4 = base + off;
+                off += nvfp4_dense_bytes(512, 2048);
+                w.v_w_fp4 = base + off;
+                off += nvfp4_dense_bytes(512, 2048);
+                w.o_w_fp4 = base + off;
+                off += nvfp4_dense_bytes(2048, 4096);
+            } else {
+                w.gdn_qkv_fp4 = base + off;
+                off += nvfp4_dense_bytes(8192, 2048);
+                w.gdn_z_fp4 = base + off;
+                off += nvfp4_dense_bytes(4096, 2048);
+                w.gdn_out_fp4 = base + off;
+                off += nvfp4_dense_bytes(2048, 4096);
+            }
+            w.sh_gate_fp4 = base + off;
+            off += nvfp4_dense_bytes(512, 2048);
+            w.sh_up_fp4 = base + off;
+            off += nvfp4_dense_bytes(512, 2048);
+            w.sh_down_fp4 = base + off;
+            off += nvfp4_dense_bytes(2048, 512);
+        }
+    }
+
+    fn pack_dense_nvfp4_one(
+        &mut self,
+        dst: u64,
+        src: u64,
+        m: u32,
+        k: u32,
+    ) -> Result<(), ExecError> {
+        self.push_k(
+            McKernelId::QuantI8ToNvfp4,
+            [m, 1, 1],
+            [256, 1, 1],
+            &PQuantI8ToNvfp4 { dst, src, m, k },
+        )
+    }
+
+    fn init_dense_nvfp4(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+    ) -> Result<(), ExecError> {
+        if self.dense_nvfp4_built {
+            return Ok(());
+        }
+        if self.dense_nvfp4_va == 0 {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        self.begin_recording();
+        let start = self.rt.begin_chained_graph_slice();
+        for li in 0..NUM_LAYERS {
+            let w = self.layers[li];
+            if is_qsa_layer(li) {
+                self.pack_dense_nvfp4_one(w.q_w_fp4, w.q_w, 8192, 2048)?;
+                self.pack_dense_nvfp4_one(w.k_w_fp4, w.k_w, 512, 2048)?;
+                self.pack_dense_nvfp4_one(w.v_w_fp4, w.v_w, 512, 2048)?;
+                self.pack_dense_nvfp4_one(w.o_w_fp4, w.o_w, 2048, 4096)?;
+            } else {
+                self.pack_dense_nvfp4_one(w.gdn_qkv_fp4, w.gdn_qkv, 8192, 2048)?;
+                self.pack_dense_nvfp4_one(w.gdn_z_fp4, w.gdn_z, 4096, 2048)?;
+                self.pack_dense_nvfp4_one(w.gdn_out_fp4, w.gdn_out, 2048, 4096)?;
+            }
+            self.pack_dense_nvfp4_one(w.sh_gate_fp4, w.sh_gate, 512, 2048)?;
+            self.pack_dense_nvfp4_one(w.sh_up_fp4, w.sh_up, 512, 2048)?;
+            self.pack_dense_nvfp4_one(w.sh_down_fp4, w.sh_down, 2048, 512)?;
+        }
+        let pack = self.rt.end_chained_graph_slice(start)?;
+        self.rt.sync_graphs_to_vram(bar0, bar1)?;
+        let ns = self
+            .rt
+            .submit_slices_and_wait(bar0, bar1, &[pack], 4_000_000_000)?;
+        self.dense_nvfp4_built = true;
+        kprintln!(
+            "[mc]   dense_nvfp4 pack={}us bytes={} MiB",
+            ns / 1000,
+            dense_nvfp4_total_bytes() / (1024 * 1024)
+        );
+        Ok(())
+    }
+
     // Unlike a normal session reset, the profiler reads holes in the KV cache.
     fn clear_profile_state(
         &mut self,
@@ -1126,47 +1371,122 @@ impl MiniCpmOEngine {
         let gdn = self.layers[0];
         let qsa = self.layers[3];
         let embed = slice!(self.record_embed());
+        let rms_i8 = slice!(self.record_rmsnorm(gdn, true));
+        let rms_fp4 = slice!(self.record_rmsnorm(gdn, false));
+        let gdn_in_i8 = slice!(self.record_gdn_in_proj_i8(gdn));
+        let gdn_in_fp4 = slice!(self.record_gdn_in_proj(gdn));
         let recurrent = [
-            ("rmsnorm", slice!(self.record_rmsnorm(gdn))),
-            ("gdn_in_proj", slice!(self.record_gdn_in_proj(gdn))),
             ("gdn_conv", slice!(self.record_gdn_conv(gdn, 0))),
             ("gdn_delta", slice!(self.record_gdn_delta(gdn, 0))),
-            ("gdn_normq", slice!(self.record_gdn_normq(gdn))),
-            ("gdn_out", slice!(self.record_gdn_out(gdn))),
         ];
-        let post = slice!(self.record_post_norm(gdn));
-        let experts = [
-            ("sh_gate_up", slice!(self.record_sh_gate_up(gdn))),
-            ("moe_router", slice!(self.record_moe_router())),
-            ("moe_gate_up", slice!(self.record_moe_gate_up(gdn))),
-            ("moe_down_shared", slice!(self.record_moe_down_shared(gdn))),
-        ];
-        let qnorm = slice!(self.record_rmsnorm(qsa));
-        let qkv = slice!(self.record_qsa_qkv(qsa));
+        let gdn_normq_i8 = slice!(self.record_gdn_normq(gdn, false));
+        let gdn_normq_fp4 = slice!(self.record_gdn_normq(gdn, true));
+        let gdn_out_i8 = slice!(self.record_gdn_out_i8(gdn));
+        let gdn_out_fp4 = slice!(self.record_gdn_out(gdn));
+        let post_i8 = slice!(self.record_post_norm(gdn, true));
+        let post_fp4 = slice!(self.record_post_norm(gdn, false));
+        let sh_i8 = slice!(self.record_sh_gate_up_i8(gdn));
+        let sh_fp4 = slice!(self.record_sh_gate_up(gdn));
+        let router_i8 = slice!(self.record_moe_router(true));
+        let router_fp4 = slice!(self.record_moe_router(false));
+        let moe_gate_up = slice!(self.record_moe_gate_up(gdn));
+        let down_i8 = slice!(self.record_moe_down_shared_i8(gdn));
+        let down_fp4 = slice!(self.record_moe_down_shared(gdn));
+        let qnorm_i8 = slice!(self.record_rmsnorm(qsa, true));
+        let qkv_i8 = slice!(self.record_qsa_qkv_i8(qsa));
+        let qkv_fp4 = slice!(self.record_qsa_qkv(qsa));
         let rope = slice!(self.record_qsa_rope(qsa, 0));
-        let gqa = slice!(self.record_qsa_gqa(0));
-        let proj = slice!(self.record_qsa_o(qsa));
+        let gqa_i8 = slice!(self.record_qsa_gqa(0, false));
+        let gqa_fp4 = slice!(self.record_qsa_gqa(0, true));
+        let proj_i8 = slice!(self.record_qsa_o_i8(qsa));
+        let proj_fp4 = slice!(self.record_qsa_o(qsa));
         let config = self.scratch_va + scratch::SAMPLE_CFG;
         let dense = slice!(self.record_i8_head(config));
         let screened = slice!(self.record_head(config));
         self.rt.sync_graphs_to_vram(bar0, bar1)?;
         self.clear_profile_state(bar0, bar1)?;
         self.profile_scalars(bar0, bar1, 128, 0)?;
-        for (setup, stages) in [(embed, &recurrent[..]), (post, &experts[..])] {
-            self.rt
-                .submit_slices_and_wait(bar0, bar1, &[setup], 4_000_000_000)?;
-            for &(name, stage) in stages {
-                let ns = self.warm_ns(bar0, bar1, stage)?;
-                kprintln!("[mc]   stage-profile {}={}ns", name, ns);
-            }
-        }
         self.rt
-            .submit_slices_and_wait(bar0, bar1, &[qnorm], 4_000_000_000)?;
-        let qkv_ns = self.warm_ns(bar0, bar1, qkv)?;
+            .submit_slices_and_wait(bar0, bar1, &[embed], 4_000_000_000)?;
+        let rms_ns = self.warm_ns(bar0, bar1, rms_fp4)?;
+        kprintln!("[mc]   stage-profile rmsnorm={}ns", rms_ns);
+        self.rt
+            .submit_slices_and_wait(bar0, bar1, &[rms_i8], 4_000_000_000)?;
+        let gdn_in_i8_ns = self.warm_ns(bar0, bar1, gdn_in_i8)?;
+        let gdn_in_fp4_ns = self.warm_ns(bar0, bar1, gdn_in_fp4)?;
+        kprintln!(
+            "[mc]   stage-profile gdn_in_proj i8={}ns fp4={}ns",
+            gdn_in_i8_ns,
+            gdn_in_fp4_ns
+        );
+        self.rt
+            .submit_slices_and_wait(bar0, bar1, &[gdn_in_fp4], 4_000_000_000)?;
+        for &(name, stage) in &recurrent {
+            let ns = self.warm_ns(bar0, bar1, stage)?;
+            kprintln!("[mc]   stage-profile {}={}ns", name, ns);
+        }
+        // Run non-mutating INT8 norm first, then single in-place FP4 norm so both
+        // output projections see the same pre-norm ATTN_OUT activation.
+        self.rt
+            .submit_slices_and_wait(bar0, bar1, &[gdn_normq_i8], 4_000_000_000)?;
+        let gdn_out_i8_ns = self.warm_ns(bar0, bar1, gdn_out_i8)?;
+        self.rt
+            .submit_slices_and_wait(bar0, bar1, &[gdn_normq_fp4], 4_000_000_000)?;
+        let gdn_out_fp4_ns = self.warm_ns(bar0, bar1, gdn_out_fp4)?;
+        let gdn_normq_ns = self.warm_ns(bar0, bar1, gdn_normq_fp4)?;
+        kprintln!("[mc]   stage-profile gdn_normq={}ns", gdn_normq_ns);
+        kprintln!(
+            "[mc]   stage-profile gdn_out i8={}ns fp4={}ns",
+            gdn_out_i8_ns,
+            gdn_out_fp4_ns
+        );
+        self.rt
+            .submit_slices_and_wait(bar0, bar1, &[gdn_out_fp4], 4_000_000_000)?;
+        self.rt
+            .submit_slices_and_wait(bar0, bar1, &[embed], 4_000_000_000)?;
+        let post_ns = self.warm_ns(bar0, bar1, post_fp4)?;
+        kprintln!("[mc]   stage-profile post_norm={}ns", post_ns);
+        self.rt
+            .submit_slices_and_wait(bar0, bar1, &[embed], 4_000_000_000)?;
+        self.rt
+            .submit_slices_and_wait(bar0, bar1, &[post_i8], 4_000_000_000)?;
+        let sh_i8_ns = self.warm_ns(bar0, bar1, sh_i8)?;
+        let sh_fp4_ns = self.warm_ns(bar0, bar1, sh_fp4)?;
+        kprintln!(
+            "[mc]   stage-profile sh_gate_up i8={}ns fp4={}ns",
+            sh_i8_ns,
+            sh_fp4_ns
+        );
+        self.rt
+            .submit_slices_and_wait(bar0, bar1, &[sh_fp4], 4_000_000_000)?;
+        let router_ns = self.warm_ns(bar0, bar1, router_fp4)?;
+        kprintln!("[mc]   stage-profile moe_router={}ns", router_ns);
+        self.rt
+            .submit_slices_and_wait(bar0, bar1, &[router_i8], 4_000_000_000)?;
+        let moe_ns = self.warm_ns(bar0, bar1, moe_gate_up)?;
+        kprintln!("[mc]   stage-profile moe_gate_up={}ns", moe_ns);
+        self.rt
+            .submit_slices_and_wait(bar0, bar1, &[embed], 4_000_000_000)?;
+        let down_i8_ns = self.warm_ns(bar0, bar1, down_i8)?;
+        self.rt
+            .submit_slices_and_wait(bar0, bar1, &[embed], 4_000_000_000)?;
+        let down_fp4_ns = self.warm_ns(bar0, bar1, down_fp4)?;
+        kprintln!(
+            "[mc]   stage-profile moe_down_shared i8={}ns fp4={}ns",
+            down_i8_ns,
+            down_fp4_ns
+        );
+        self.rt
+            .submit_slices_and_wait(bar0, bar1, &[embed], 4_000_000_000)?;
+        self.rt
+            .submit_slices_and_wait(bar0, bar1, &[qnorm_i8], 4_000_000_000)?;
+        let qkv_i8_ns = self.warm_ns(bar0, bar1, qkv_i8)?;
+        let qkv_fp4_ns = self.warm_ns(bar0, bar1, qkv_fp4)?;
         let rope_ns = self.warm_ns(bar0, bar1, rope)?;
         kprintln!(
-            "[mc]   stage-profile qsa_qkv={}ns qsa_rope={}ns",
-            qkv_ns,
+            "[mc]   stage-profile qsa_qkv i8={}ns fp4={}ns qsa_rope={}ns",
+            qkv_i8_ns,
+            qkv_fp4_ns,
             rope_ns
         );
         for pos in [128, 512, 2048] {
@@ -1175,11 +1495,20 @@ impl MiniCpmOEngine {
                 continue;
             }
             self.profile_scalars(bar0, bar1, pos, 0)?;
-            let ns = self.warm_ns(bar0, bar1, gqa)?;
+            let ns = self.warm_ns(bar0, bar1, gqa_fp4)?;
             kprintln!("[mc]   stage-profile qsa_gqa pos={} {}ns", pos, ns);
         }
-        let ns = self.warm_ns(bar0, bar1, proj)?;
-        kprintln!("[mc]   stage-profile qsa_o={}ns", ns);
+        self.rt
+            .submit_slices_and_wait(bar0, bar1, &[gqa_i8], 4_000_000_000)?;
+        let proj_i8_ns = self.warm_ns(bar0, bar1, proj_i8)?;
+        self.rt
+            .submit_slices_and_wait(bar0, bar1, &[gqa_fp4], 4_000_000_000)?;
+        let proj_fp4_ns = self.warm_ns(bar0, bar1, proj_fp4)?;
+        kprintln!(
+            "[mc]   stage-profile qsa_o i8={}ns fp4={}ns",
+            proj_i8_ns,
+            proj_fp4_ns
+        );
         for k in [0, 64] {
             self.profile_scalars(bar0, bar1, 128, k)?;
             let mut reference = [0u8; 8 + SAMPLE_CAP * 8];
@@ -1255,6 +1584,7 @@ impl MiniCpmOEngine {
         self.graph_ready = false;
         self.rt.flush_ce()?;
         self.init_lm_head_q2(bar0, bar1)?;
+        self.init_dense_nvfp4(bar0, bar1)?;
         self.profile_stages(bar0, bar1)?;
         // Rewind both rings. No pack or profiling QMD survives into the permanent batch.
         self.begin_recording();

@@ -418,6 +418,12 @@ MINICPMO_KERNEL_NAMES = [
     "k_mc_quant_i8_to_q2",
     "k_mc_lm_head_screen1_q2",
     "k_mc_lm_head_rescore_i8",
+    "k_mc_quant_i8_to_nvfp4",
+    "k_mc_gdn_in_proj_nvfp4",
+    "k_mc_qsa_qkv_nvfp4",
+    "k_mc_nvfp4_matvec",
+    "k_mc_shared_gate_up_nvfp4",
+    "k_mc_moe_down_shared_res_nvfp4",
 ]
 
 KERNEL_NAMES = QWEN4_KERNEL_NAMES
@@ -443,7 +449,7 @@ TARGETS = {
     },
     "minicpmo": {
         "magic": b"CHMCKERN",
-        "version": 6,
+        "version": 7,
         "kernels": MINICPMO_KERNEL_NAMES,
         "cubin": "minicpmo.cubin",
     },

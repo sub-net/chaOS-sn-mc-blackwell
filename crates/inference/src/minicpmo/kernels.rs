@@ -5,8 +5,27 @@ use core::mem::size_of;
 pub use crate::bundle::KernelMeta;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHMCKERN";
-pub const KERNEL_VERSION: u32 = 6;
-pub const NUM_KERNELS: usize = 49;
+pub const KERNEL_VERSION: u32 = 7;
+pub const NUM_KERNELS: usize = 55;
+
+/// Packed NVFP4 decode matrix bytes: `[M, K/2] e2m1x2 | [M, K/16] ue4m3 | [M] f32`, 256 B aligned.
+#[inline]
+pub const fn nvfp4_dense_bytes(m: u64, k: u64) -> u64 {
+    ((m * (k / 2 + k / 16) + m * 4) + 255) & !255
+}
+
+/// Contiguous boot-time NVFP4 pack of every dense INT8 decode matrix.
+pub const fn dense_nvfp4_total_bytes() -> u64 {
+    let gdn = nvfp4_dense_bytes(8192, 2048)
+        + nvfp4_dense_bytes(4096, 2048)
+        + nvfp4_dense_bytes(2048, 4096);
+    let qsa = nvfp4_dense_bytes(8192, 2048)
+        + nvfp4_dense_bytes(512, 2048)
+        + nvfp4_dense_bytes(512, 2048)
+        + nvfp4_dense_bytes(2048, 4096);
+    let sh = nvfp4_dense_bytes(512, 2048) + nvfp4_dense_bytes(512, 2048) + nvfp4_dense_bytes(2048, 512);
+    30 * gdn + 10 * qsa + 40 * sh
+}
 
 #[repr(usize)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +79,12 @@ pub enum McKernelId {
     QuantI8ToQ2 = 46,
     LmHeadScreen1Q2 = 47,
     LmHeadRescoreI8 = 48,
+    QuantI8ToNvfp4 = 49,
+    GdnInProjNvfp4 = 50,
+    QsaQkvNvfp4 = 51,
+    Nvfp4Matvec = 52,
+    SharedGateUpNvfp4 = 53,
+    MoeDownSharedResNvfp4 = 54,
 }
 
 pub type KernelBundle<'a> = crate::bundle::KernelBundle<'a, NUM_KERNELS>;
@@ -304,6 +329,7 @@ pub struct PGdnNormQuant {
     pub src: u64,
     pub z: u64,
     pub norm_w: u64,
+    pub dst_f32: u64,
 }
 
 #[repr(C)]
@@ -437,6 +463,7 @@ pub struct PQsaGqaReduce {
     pub partial: u64,
     pub gate: u64,
     pub pos_ptr: u64,
+    pub dst_f32: u64,
 }
 
 #[repr(C)]
@@ -905,13 +932,102 @@ pub struct PMcApmAvgPool5Bf16 {
     pub _pad: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PQuantI8ToNvfp4 {
+    pub dst: u64,
+    pub src: u64,
+    pub m: u32,
+    pub k: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PGdnInProjNvfp4 {
+    pub out_qkv: u64,
+    pub out_z: u64,
+    pub out_a: u64,
+    pub out_b: u64,
+    pub w_qkv: u64,
+    pub w_z: u64,
+    pub w_a: u64,
+    pub w_b: u64,
+    pub x_f32: u64,
+    pub hidden: u32,
+    pub qkv: u32,
+    pub vdim: u32,
+    pub vheads: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PQsaQkvNvfp4 {
+    pub out_q: u64,
+    pub out_k: u64,
+    pub out_v: u64,
+    pub w_q: u64,
+    pub w_k: u64,
+    pub w_v: u64,
+    pub x_f32: u64,
+    pub hidden: u32,
+    pub q_rows: u32,
+    pub kv_rows: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PNvfp4Matvec {
+    pub out: u64,
+    pub w: u64,
+    pub x_f32: u64,
+    pub m: u32,
+    pub k: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PSharedGateUpNvfp4 {
+    pub out_mid: u64,
+    pub out_scalar: u64,
+    pub w_gate: u64,
+    pub w_up: u64,
+    pub w_scalar: u64,
+    pub x: u64,
+    pub w_router: u64,
+    pub logits: u64,
+    pub hidden: u32,
+    pub inter: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PMoeDownSharedResNvfp4 {
+    pub residual: u64,
+    pub w_down: u64,
+    pub sh_mid: u64,
+    pub scalar: u64,
+    pub down_base: u64,
+    pub act: u64,
+    pub top_ids: u64,
+    pub top_w: u64,
+}
+
 const _: () = {
     assert!(size_of::<PGdnInProj>() <= 128);
+    assert!(size_of::<PGdnNormQuant>() <= 128);
     assert!(size_of::<PQsaRope>() <= 128);
     assert!(size_of::<PQsaGqaSplitK>() <= 128);
     assert!(size_of::<PQsaGqaReduce>() <= 128);
     assert!(size_of::<PMoeDownSharedRes>() <= 128);
     assert!(size_of::<PSharedGateUp>() <= 128);
+    assert!(size_of::<PQuantI8ToNvfp4>() <= 128);
+    assert!(size_of::<PGdnInProjNvfp4>() <= 128);
+    assert!(size_of::<PQsaQkvNvfp4>() <= 128);
+    assert!(size_of::<PNvfp4Matvec>() <= 128);
+    assert!(size_of::<PSharedGateUpNvfp4>() <= 128);
+    assert!(size_of::<PMoeDownSharedResNvfp4>() <= 128);
+    assert!(dense_nvfp4_total_bytes() == 793_026_560);
     assert!(size_of::<PQuantI8ToQ2>() <= 128);
     assert!(size_of::<PLmHeadScreen1Q2>() <= 128);
     assert!(size_of::<PLmHeadRescoreI8>() <= 128);
