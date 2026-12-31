@@ -20,7 +20,7 @@ impl Scheduler {
         let outcome = {
             let aj = &mut self.active[0];
             let SlotPhase::Decode { last_tok } = aj.phase else { unreachable!() };
-            let rem = (aj.job.max_tokens.saturating_sub(aj.comp_tokens)) as usize;
+            let rem = aj.job.speculative_room(aj.comp_tokens, aj.slot_max_seq);
             let eos_id = aj.job.eos_id;
 
             let max_spec_batch = self.spec_draft_len.saturating_add(1);
@@ -463,11 +463,10 @@ impl Scheduler {
             } else {
                 match self.client.decode_one(&self.model, aj.prev2, aj.prev1, last_tok, eos_id) {
                     Ok((next_tok, dt_ns, np2, np1)) => {
-                        if self.nc_driftguard_cfg.is_enabled() {
-                            aj.dg_span
-                                .observe_token(next_tok, self.tokenizer.token_bytes(next_tok));
-                        }
-                        aj.apply_single_token(last_tok, next_tok, np2, np1, dt_ns, self.host_draft_enabled)
+                        aj.apply_single_token(
+                            last_tok, next_tok, np2, np1, dt_ns, self.host_draft_enabled,
+                            self.nc_driftguard_cfg.is_enabled().then_some(&self.tokenizer),
+                        )
                     }
                     Err(e) => {
                         let _ = aj.job.tx.send(JobEvent::Error(e));
@@ -602,8 +601,8 @@ impl Scheduler {
                         };
                         if is_last {
                             finished_fast_tail = end.saturating_sub(next_idx) <= B0_FAST_TAIL_REM_TOK;
-                            if emit_prefill_first_token(
-                                &aj.job, aj.slot_max_seq, sampled, total_gpu_ns, cached_tokens, restore_ns,
+                            if let Some(sampled) = emit_prefill_first_token(
+                                &mut aj.job, aj.slot_max_seq, sampled, total_gpu_ns, cached_tokens, restore_ns,
                             ) {
                                 aj.comp_tokens = 1;
                                 if self.nc_driftguard_cfg.is_enabled() {
@@ -707,7 +706,7 @@ impl Scheduler {
             && self.model.engine_kind() == inference::ipc::EngineKind::Qwen4
             && selected.iter().all(|&idx| {
                 let aj = &self.active[idx];
-                let rem = aj.job.max_tokens.saturating_sub(aj.comp_tokens) as usize;
+                let rem = aj.job.speculative_room(aj.comp_tokens, aj.slot_max_seq);
                 let cur_len = aj.job.prompt_tokens.len() + (aj.comp_tokens as usize);
                 let head = aj.slot_max_seq.saturating_sub(cur_len + 1);
                 max_k_allowed = max_k_allowed.min(rem).min(head);
@@ -769,7 +768,7 @@ impl Scheduler {
             && (1..=4).contains(&selected.len())
             && selected.iter().all(|&idx| {
                 let aj = &self.active[idx];
-                let rem = aj.job.max_tokens.saturating_sub(aj.comp_tokens) as usize;
+                let rem = aj.job.speculative_room(aj.comp_tokens, aj.slot_max_seq);
                 let cur_len = aj.job.prompt_tokens.len() + (aj.comp_tokens as usize);
                 let head = aj.slot_max_seq.saturating_sub(cur_len + 1);
                 aj.slot_id < 4 && rem >= 1 && head >= 16
@@ -802,7 +801,7 @@ impl Scheduler {
                 .iter()
                 .map(|&idx| {
                     let aj = &self.active[idx];
-                    let rem = aj.job.max_tokens.saturating_sub(aj.comp_tokens) as usize;
+                    let rem = aj.job.speculative_room(aj.comp_tokens, aj.slot_max_seq);
                     let cur_len = aj.job.prompt_tokens.len() + (aj.comp_tokens as usize);
                     let head = aj.slot_max_seq.saturating_sub(cur_len + 1);
                     rem.min(head)
@@ -868,12 +867,9 @@ impl Scheduler {
                     } else {
                         (aj.prev1, cur_tok)
                     };
-                    if self.nc_driftguard_cfg.is_enabled() {
-                        aj.dg_span
-                            .observe_token(out_toks[bi], self.tokenizer.token_bytes(out_toks[bi]));
-                    }
                     outcomes[idx] = aj.apply_single_token(
                         cur_tok, out_toks[bi], np2, np1, per_lane_ns, self.host_draft_enabled,
+                        self.nc_driftguard_cfg.is_enabled().then_some(&self.tokenizer),
                     );
                 }
                 self.finish_and_retain(&outcomes);

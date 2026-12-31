@@ -306,10 +306,10 @@ use crate::tokenizer::TEKKEN_TOOL_CALLS;
         assert_eq!(tr.zero_streak, 0);
     }
 
-    #[test]
-    fn apply_spec_tokens_ignores_empty_slice_without_corrupting_committed_tokens() {
-        let (tx, _rx) = mpsc::channel();
+    fn mock_job() -> (ActiveJob, mpsc::Receiver<JobEvent>) {
+        let (tx, rx) = mpsc::channel();
         let job = ChatJob {
+            thinking_budget: None,
             prompt_tokens: vec![1, 2, 3, 4],
             vision: None,
             split_points: Vec::new(),
@@ -324,7 +324,7 @@ use crate::tokenizer::TEKKEN_TOOL_CALLS;
             cancelled: Arc::new(AtomicBool::new(false)),
             tx,
         };
-        let mut aj = ActiveJob {
+        let aj = ActiveJob {
             slot_id: 0,
             slot_max_seq: 128,
             job,
@@ -344,9 +344,99 @@ use crate::tokenizer::TEKKEN_TOOL_CALLS;
             committed_tokens: vec![1, 2, 3, 4],
             drafter: SuffixDrafter::new(3, 64, 64, None),
         };
+        (aj, rx)
+    }
+
+    #[test]
+    fn apply_spec_tokens_ignores_empty_slice_without_corrupting_committed_tokens() {
+        let (mut aj, _rx) = mock_job();
         let fin = aj.apply_spec_tokens(42, &[], 4, 42, 1000, false);
         assert!(fin.is_none());
         assert_eq!(aj.committed_tokens, vec![1, 2, 3, 4]);
         assert_eq!(aj.comp_tokens, 1);
         assert_eq!((aj.prev2, aj.prev1), (3, 4));
+    }
+
+    /// The mock model only answers after consuming the native Tekken close token.
+    pub(crate) fn reasoning_trace(
+        tokenizer: &Tokenizer,
+        reserve: u32,
+    ) -> (ChatJob, mpsc::Receiver<JobEvent>) {
+        use crate::tokenizer::{TEKKEN_THINK_END, TEKKEN_THINK_START};
+
+        let (mut aj, rx) = mock_job();
+        aj.job.thinking_budget = ThinkingBudget::new(tokenizer, true, 3, reserve);
+        let first = emit_prefill_first_token(
+            &mut aj.job, aj.slot_max_seq, TEKKEN_THINK_START, 0, 0, 0,
+        ).unwrap();
+        assert_eq!(first, TEKKEN_THINK_START);
+        if reserve > 0 {
+            assert_eq!(aj.job.speculative_room(1, aj.slot_max_seq), 2);
+        }
+        assert!(aj.apply_spec_tokens(first, &[1000, 1000], 4, 1000, 0, false).is_none());
+        loop {
+            let SlotPhase::Decode { last_tok } = aj.phase else { unreachable!() };
+            let sampled = match last_tok {
+                TEKKEN_THINK_END => 1001,
+                1001 => aj.job.eos_id,
+                _ => 1000,
+            };
+            if let Some(done) = aj.apply_single_token(last_tok, sampled, 0, 0, 0, false, None) {
+                aj.job.tx.send(JobEvent::Done { finish_reason: done.reason }).unwrap();
+                break;
+            }
+        }
+        if reserve > 0 {
+            assert!(aj.committed_tokens.ends_with(&[1000, TEKKEN_THINK_END, 1001]));
+        }
+        (aj.job, rx)
+    }
+
+    #[test]
+    fn answer_reserve_is_bounded_by_request_and_slot_including_the_close() {
+        let (mut aj, _rx) = mock_job();
+        let job = &mut aj.job;
+        for (limit, slot, expected) in [(12_289, 20_000, 8192), (12_288, 20_000, 8191), (12_289, 4103, 2)] {
+            job.max_tokens = limit;
+            job.thinking_budget = Some(ThinkingBudget {
+                start: 10, end: 11, in_think: true, remaining: 8192, reserve: 4096,
+            });
+            assert_eq!(job.speculative_room(0, slot), expected);
+            assert_eq!(job.select_token(1000, expected as u32, slot), 11);
+        }
+        job.max_tokens = 2;
+        job.thinking_budget.as_mut().unwrap().in_think = true;
+        assert_eq!(emit_prefill_first_token(job, 128, 1000, 0, 0, 0), Some(11));
+        assert_eq!(job.select_token(1001, 1, 128), 1001);
+    }
+
+    #[test]
+    fn short_tekken_request_keeps_the_opener_and_charges_the_delimiter() {
+        use crate::tokenizer::{TEKKEN_THINK_END, TEKKEN_THINK_START, TekkenTokenizer};
+
+        let tok = Tokenizer::Tekken(TekkenTokenizer::for_decode_test(&[]));
+        let (mut aj, rx) = mock_job();
+        aj.job.max_tokens = 3;
+        aj.job.thinking_budget = ThinkingBudget::new(&tok, true, 8192, 4096);
+        let start = emit_prefill_first_token(&mut aj.job, 128, TEKKEN_THINK_START, 0, 0, 0).unwrap();
+        assert_eq!(start, TEKKEN_THINK_START);
+        assert!(aj.apply_single_token(start, 1000, 0, 0, 0, false, None).is_none());
+        let SlotPhase::Decode { last_tok } = aj.phase else { unreachable!() };
+        assert_eq!(last_tok, TEKKEN_THINK_END);
+        let done = aj.apply_single_token(last_tok, 1001, 0, 0, 0, false, None).unwrap();
+        assert_eq!(done.reason, "length");
+        assert!(matches!(rx.try_iter().last(), Some(JobEvent::Token { tok: 1001, .. })));
+    }
+
+    #[test]
+    fn natural_close_in_speculative_round_preserves_answer_and_stop() {
+        let (mut aj, _rx) = mock_job();
+        aj.job.thinking_budget = Some(ThinkingBudget {
+            start: 10, end: 11, in_think: true, remaining: 3, reserve: 4,
+        });
+        assert!(aj.apply_spec_tokens(42, &[1000, 11, 1001], 1000, 11, 0, false).is_none());
+        assert_eq!(aj.job.speculative_room(4, 128), 2);
+        let done = aj.apply_single_token(1001, 2, 11, 1001, 0, false, None).unwrap();
+        assert_eq!(done.reason, "stop");
+        assert_eq!(aj.comp_tokens, 4);
     }

@@ -12,7 +12,7 @@ use inference::ipc::SamplingParams;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::scheduler::{ChatJob, JobEvent, PendingVision};
+use crate::scheduler::{ChatJob, JobEvent, PendingVision, ThinkingBudget};
 use crate::server::{
     ActiveRequestGuard, ServerState, peer_disconnected, unix_ts, write_error, write_json_response,
 };
@@ -729,6 +729,12 @@ fn prepare_chat_job(
         include_usage,
     };
     let job = ChatJob {
+        thinking_budget: ThinkingBudget::new(
+            &state.tokenizer,
+            enable_thinking,
+            state.max_thinking_tokens,
+            state.answer_reserve_tokens,
+        ),
         prompt_tokens,
         vision: vision_payload,
         split_points,
@@ -908,9 +914,34 @@ fn drain_glimmer_tool_block(
     (clean, parsed)
 }
 
+struct CompletionContext<'a> {
+    tokenizer: &'a Tokenizer,
+    metrics: &'a crate::server::ProxyMetrics,
+    loop_guard_enabled: bool,
+    hard_thinking_cap: u32,
+}
+
+impl<'a> CompletionContext<'a> {
+    fn new(
+        tokenizer: &'a Tokenizer,
+        metrics: &'a crate::server::ProxyMetrics,
+        loop_guard_enabled: bool,
+        max_thinking_tokens: u32,
+        job: &ChatJob,
+    ) -> Self {
+        Self {
+            tokenizer,
+            metrics,
+            loop_guard_enabled,
+            // The scheduler needs one more step to feed the closing delimiter.
+            hard_thinking_cap: if job.thinking_budget.is_some() { 0 } else { max_thinking_tokens },
+        }
+    }
+}
+
 fn run_completion_stream(
     stream: &mut TcpStream,
-    state: &ServerState,
+    state: &CompletionContext<'_>,
     prep: &ChatMeta,
     ev_rx: mpsc::Receiver<JobEvent>,
     cancelled: &AtomicBool,
@@ -1171,8 +1202,8 @@ fn run_completion_stream(
                         content_guard.clear();
                     }
                     think_tokens += 1;
-                    let hit_budget = state.max_thinking_tokens > 0
-                        && think_tokens >= state.max_thinking_tokens;
+                    let hit_budget = state.hard_thinking_cap > 0
+                        && think_tokens >= state.hard_thinking_cap;
                     let hit_loop =
                         state.loop_guard_enabled && think_guard.push_and_check(cur_tok);
                     if hit_budget || hit_loop {
@@ -1292,14 +1323,14 @@ fn make_tool_call_id(req_id: &str, idx: usize) -> String {
 
 fn finalize_completion_response(
     stream: &mut TcpStream,
-    state: &ServerState,
+    state: &CompletionContext<'_>,
     prep: &ChatMeta,
     out: CompletionOutcome,
 ) {
     let decode_sec = out.decode_t0.elapsed().as_secs_f64().max(1e-6);
     let decode_tps = (out.comp_tokens as f64) / decode_sec;
     let total_tokens = prep.prompt_len + (out.comp_tokens as usize);
-    let pm = &state.metrics;
+    let pm = state.metrics;
     pm.prompt_tokens_total.fetch_add(prep.prompt_len as u64, Ordering::Relaxed);
     pm.completion_tokens_total.fetch_add(out.comp_tokens as u64, Ordering::Relaxed);
     if out.cached_tokens > 0 {
@@ -1423,14 +1454,17 @@ pub(crate) fn handle_chat_completions(stream: &mut TcpStream, state: &ServerStat
 
     let _active_guard = ActiveRequestGuard::enter(&state.metrics.requests_active);
     state.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
+    let context = CompletionContext::new(
+        &state.tokenizer, &state.metrics, state.loop_guard_enabled, state.max_thinking_tokens, &job,
+    );
     if state.job_tx.send(crate::scheduler::SchedulerCmd::Chat(job)).is_err() {
         state.metrics.requests_errors_total.fetch_add(1, Ordering::Relaxed);
         write_error(stream, "503 Service Unavailable", "GPU scheduler unavailable");
         return;
     }
 
-    if let Some(outcome) = run_completion_stream(stream, state, &meta, ev_rx, &cancelled) {
-        finalize_completion_response(stream, state, &meta, outcome);
+    if let Some(outcome) = run_completion_stream(stream, &context, &meta, ev_rx, &cancelled) {
+        finalize_completion_response(stream, &context, &meta, outcome);
     }
 }
 
@@ -1815,6 +1849,54 @@ fn extract_xml_attr(attrs: &str, name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thinking_cutoff_changes_empty_length_to_answer_in_json_and_sse() {
+        use crate::scheduler::tests::reasoning_trace;
+        use crate::tokenizer::TekkenTokenizer;
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let tok = Tokenizer::Tekken(TekkenTokenizer::for_decode_test(&["x", "42"]));
+        let metrics = crate::server::ProxyMetrics::default();
+        for (reserve, is_stream) in [(0, false), (4, false), (4, true)] {
+            let (job, rx) = reasoning_trace(&tok, reserve);
+            let ctx = CompletionContext::new(&tok, &metrics, true, 3, &job);
+            let meta = ChatMeta {
+                req_id: "mock".into(),
+                created: 0,
+                model_id: "mock".into(),
+                prompt_len: job.prompt_tokens.len(),
+                enable_thinking: true,
+                has_tools: false,
+                is_stream,
+                include_usage: true,
+            };
+            let listener = TcpListener::bind("[::1]:0").unwrap();
+            let mut reader = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut writer, _) = listener.accept().unwrap();
+            let out = run_completion_stream(&mut writer, &ctx, &meta, rx, &job.cancelled).unwrap();
+            assert_eq!(job.cancelled.load(Ordering::Relaxed), reserve == 0);
+            finalize_completion_response(&mut writer, &ctx, &meta, out);
+            drop(writer);
+            let mut response = String::new();
+            reader.read_to_string(&mut response).unwrap();
+            let (_, body) = response.split_once("\r\n\r\n").unwrap();
+            if is_stream {
+                assert!(body.contains(r#""delta":{"content":"42"}"#));
+                assert!(body.contains(r#""finish_reason":"stop""#));
+                assert!(body.ends_with("data: [DONE]\n\n"));
+            } else {
+                let json: Value = serde_json::from_str(body).unwrap();
+                let choice = &json["choices"][0];
+                assert_eq!(choice["message"]["reasoning_content"], "xx");
+                let (answer, finish, count) = if reserve == 0 { ("", "length", 3) } else { ("42", "stop", 5) };
+                assert_eq!(choice["message"]["content"], answer);
+                assert_eq!(choice["finish_reason"], finish);
+                assert_eq!(json["usage"]["completion_tokens"], count);
+            }
+        }
+    }
 
     #[test]
     fn parse_glimmer_atem_tool_calls_exact() {

@@ -80,6 +80,7 @@ pub struct ServerState {
     pub default_max_tokens: u32,
     pub max_gen_tokens: u32,
     pub max_thinking_tokens: u32,
+    pub answer_reserve_tokens: u32,
     pub loop_guard_enabled: bool,
     pub vram_mib: u64,
     pub prefix_slots: usize,

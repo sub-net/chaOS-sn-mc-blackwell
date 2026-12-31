@@ -373,6 +373,19 @@ pub struct TekkenTokenizer {
 }
 
 impl TekkenTokenizer {
+    #[cfg(test)]
+    pub(crate) fn for_decode_test(pieces: &[&str]) -> Self {
+        Self {
+            num_special: 1000,
+            encoder: HashMap::new(),
+            decoder: (0..1000)
+                .map(|_| Vec::new())
+                .chain(pieces.iter().map(|s| s.as_bytes().to_vec()))
+                .collect(),
+            special_dec: HashMap::new(),
+        }
+    }
+
     pub fn from_tekken_json(path: &Path) -> Result<Self, String> {
         let raw = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
         let root: serde_json::Value =

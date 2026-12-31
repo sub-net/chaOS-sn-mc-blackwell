@@ -7,7 +7,7 @@
 mod policies;
 mod step;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,7 +49,44 @@ pub enum JobEvent {
     Error(String),
 }
 
+/// Only tokenizers with explicit reasoning delimiters support forced closure.
+/// Count generated openers just like the HTTP reasoning guard does.
+pub struct ThinkingBudget {
+    start: u32,
+    end: u32,
+    in_think: bool,
+    remaining: u32,
+    reserve: u32,
+}
+
+impl ThinkingBudget {
+    pub fn new(tokenizer: &Tokenizer, enabled: bool, cap: u32, reserve: u32) -> Option<Self> {
+        if !enabled || cap == 0 || reserve == 0 {
+            return None;
+        }
+        Some(Self {
+            start: tokenizer.think_start_token_id()?,
+            end: tokenizer.think_end_token_id()?,
+            in_think: tokenizer.starts_in_think(enabled),
+            remaining: cap,
+            reserve,
+        })
+    }
+
+    fn observe(&mut self, tok: u32) {
+        if tok == self.end {
+            self.in_think = false;
+        } else if tok == self.start {
+            self.in_think = true;
+        }
+        if self.in_think {
+            self.remaining = self.remaining.saturating_sub(1);
+        }
+    }
+}
+
 pub struct ChatJob {
+    pub thinking_budget: Option<ThinkingBudget>,
     pub prompt_tokens: Vec<u32>,
     pub vision: Option<PendingVision>,
     pub split_points: Vec<usize>,
@@ -63,6 +100,40 @@ pub struct ChatJob {
     pub created_at: Instant,
     pub cancelled: Arc<AtomicBool>,
     pub tx: mpsc::Sender<JobEvent>,
+}
+
+impl ChatJob {
+    // A speculative round commits all but its last output to KV. Bound the round
+    // before dispatch, even outside a block where a new opener might be sampled.
+    fn speculative_room(&self, emitted: u32, slot_max_seq: usize) -> usize {
+        let left = self.max_tokens.saturating_sub(emitted) as usize;
+        let Some(budget) = &self.thinking_budget else {
+            return left;
+        };
+        let head = slot_max_seq.saturating_sub(self.prompt_tokens.len() + emitted as usize);
+        left.min(head)
+            .saturating_sub(budget.reserve as usize + 1) // charge the delimiter
+            .min(budget.remaining as usize)
+    }
+
+    // Only the pending token can be replaced. The next decode must consume
+    // exactly the same token we send to the HTTP reader.
+    fn select_token(&mut self, tok: u32, emitted: u32, slot_max_seq: usize) -> u32 {
+        let at_limit = self.speculative_room(emitted, slot_max_seq) == 0;
+        let Some(budget) = &mut self.thinking_budget else {
+            return tok;
+        };
+        // Tekken samples its opener. Even a short request needs the pair in
+        // order, so shrink an oversized reserve before dropping that opener.
+        let reopening = emitted != 0 && tok == budget.start;
+        let selected = if at_limit && (budget.in_think || reopening) {
+            budget.end
+        } else {
+            tok
+        };
+        budget.observe(selected);
+        selected
+    }
 }
 
 pub struct TeacherDumpJob {
@@ -163,6 +234,12 @@ impl ActiveJob {
         if n_toks == 0 {
             return None;
         }
+        if self.job.thinking_budget.is_some()
+            && n_toks > self.job.speculative_room(self.comp_tokens, self.slot_max_seq)
+        {
+            let _ = self.job.tx.send(JobEvent::Error("speculation exceeded thinking budget".into()));
+            return Some(FinishOutcome::new("error", false));
+        }
         self.prev2 = np2;
         self.prev1 = np1;
         self.committed_tokens.push(anchor_tok);
@@ -176,6 +253,9 @@ impl ActiveJob {
         for (ti, &t) in toks.iter().enumerate() {
             if self.job.stop_tokens.contains(&t) {
                 return Some(FinishOutcome::new("stop", ti + 1 == n_toks));
+            }
+            if let Some(budget) = &mut self.job.thinking_budget {
+                budget.observe(t);
             }
             self.comp_tokens += 1;
             let send_res = self.job.tx.send(JobEvent::Token {
@@ -199,6 +279,7 @@ impl ActiveJob {
 
     /// Commit one single-token decode step, emit `JobEvent::Token`, and return a finish outcome
     /// if the job stopped, hit `max_tokens`/`slot_max_seq`, or aborted.
+    #[allow(clippy::too_many_arguments)]
     fn apply_single_token(
         &mut self,
         cur_tok: u32,
@@ -207,7 +288,12 @@ impl ActiveJob {
         np1: u32,
         gpu_ns: u64,
         host_draft_enabled: bool,
+        drift_tokenizer: Option<&Tokenizer>,
     ) -> Option<FinishOutcome> {
+        let next_tok = self.job.select_token(next_tok, self.comp_tokens, self.slot_max_seq);
+        if let Some(tokenizer) = drift_tokenizer {
+            self.dg_span.observe_token(next_tok, tokenizer.token_bytes(next_tok));
+        }
         self.prev2 = np2;
         self.prev1 = np1;
         self.committed_tokens.push(cur_tok);
@@ -267,19 +353,16 @@ fn make_job_drafter(
     drafter
 }
 
-/// Cost-aware arbitration between zero-draft host PLD (`step_nc_pld` / `verify_draft_tokens`)
-/// and NemoChonk's adaptive on-GPU MTP ladder (`spec3/4/6/8`). 100% lossless.
-
-/// Emit `PrefillDone` + the first sampled token and report whether the job should enter
-/// `Decode` (`true`) or has already finished/aborted (`false`).
+/// Return the pending decode input only if the job is still active.
 fn emit_prefill_first_token(
-    job: &ChatJob,
+    job: &mut ChatJob,
     slot_max_seq: usize,
     first_tok: u32,
     prefill_gpu_ns: u64,
     cached_tokens: usize,
     restore_ns: u64,
-) -> bool {
+) -> Option<u32> {
+    let first_tok = job.select_token(first_tok, 0, slot_max_seq);
     let ttft_ms = job.created_at.elapsed().as_secs_f64() * 1e3;
     let _ = job.tx.send(JobEvent::PrefillDone {
         ttft_ms,
@@ -289,7 +372,7 @@ fn emit_prefill_first_token(
     });
     if job.stop_tokens.contains(&first_tok) {
         let _ = job.tx.send(JobEvent::Done { finish_reason: "stop" });
-        return false;
+        return None;
     }
     let send_res = job.tx.send(JobEvent::Token {
         tok: first_tok,
@@ -298,13 +381,13 @@ fn emit_prefill_first_token(
         spec_acc_inc: 0,
     });
     if send_res.is_err() {
-        return false;
+        return None;
     }
     if job.max_tokens <= 1 || job.prompt_tokens.len() + 1 >= slot_max_seq {
         let _ = job.tx.send(JobEvent::Done { finish_reason: "length" });
-        return false;
+        return None;
     }
-    true
+    Some(first_tok)
 }
 
 
@@ -713,13 +796,13 @@ impl Scheduler {
         match pf_res {
             Ok(pf) => {
                 self.sync_host_cache_metrics();
-                if !emit_prefill_first_token(
-                    &job, slot_max_seq, pf.first_tok, pf.prefill_gpu_ns,
+                let Some(first_tok) = emit_prefill_first_token(
+                    &mut job, slot_max_seq, pf.first_tok, pf.prefill_gpu_ns,
                     pf.cached_tokens, pf.restore_ns,
-                ) {
+                ) else {
                     self.release_slot(0);
                     return;
-                }
+                };
                 let committed = job.prompt_tokens.clone();
                 let drafter = make_job_drafter(
                     &job.prompt_tokens,
@@ -733,7 +816,7 @@ impl Scheduler {
                     slot_id: 0,
                     slot_max_seq,
                     job,
-                    phase: SlotPhase::Decode { last_tok: pf.first_tok },
+                    phase: SlotPhase::Decode { last_tok: first_tok },
                     prev2: pf.prev2,
                     prev1: pf.prev1,
                     comp_tokens: 1,
@@ -745,7 +828,7 @@ impl Scheduler {
                     dg_span: {
                         let mut tr = DriftGuardSpanTracker::default();
                         if self.nc_driftguard_cfg.is_enabled() {
-                            tr.observe_token(pf.first_tok, self.tokenizer.token_bytes(pf.first_tok));
+                            tr.observe_token(first_tok, self.tokenizer.token_bytes(first_tok));
                         }
                         tr
                     },

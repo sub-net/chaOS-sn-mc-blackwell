@@ -756,12 +756,13 @@ fn main() -> ExitCode {
                 let max_gen_tokens = env_u32("CHAOS_MAX_GEN_TOKENS", 65_536).clamp(1, 131_072);
                 let default_max_tokens = env_u32("CHAOS_DEFAULT_MAX_TOKENS", 16_384).clamp(1, max_gen_tokens);
                 let max_thinking_tokens = env_u32("CHAOS_MAX_THINKING_TOKENS", 8_192);
+                let answer_reserve_tokens = env_u32("CHAOS_ANSWER_RESERVE_TOKENS", 0);
                 let loop_guard_enabled = std::env::var("CHAOS_LOOP_GUARD")
                     .ok()
                     .map(|s| !matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
                     .unwrap_or(true);
                 eprintln!(
-                    "[http] defaults: temp={:.2} top_p={:.2} top_k={} min_p={:.3} pres={:.2} freq={:.2} def_max={} max_gen={} max_think={} loop_guard={}",
+                    "[http] defaults: temp={:.2} top_p={:.2} top_k={} min_p={:.3} pres={:.2} freq={:.2} def_max={} max_gen={} max_think={} answer_reserve={} loop_guard={}",
                     default_sampling.temperature,
                     default_sampling.top_p,
                     default_sampling.top_k,
@@ -771,6 +772,7 @@ fn main() -> ExitCode {
                     default_max_tokens,
                     max_gen_tokens,
                     max_thinking_tokens,
+                    answer_reserve_tokens,
                     loop_guard_enabled,
                 );
                 let state = Arc::new(ServerState {
@@ -780,6 +782,7 @@ fn main() -> ExitCode {
                     default_max_tokens,
                     max_gen_tokens,
                     max_thinking_tokens,
+                    answer_reserve_tokens,
                     loop_guard_enabled,
                     vram_mib,
                     prefix_slots,
