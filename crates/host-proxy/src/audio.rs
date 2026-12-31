@@ -513,12 +513,17 @@ fn decode_via_ffmpeg(bytes: &[u8]) -> Result<Vec<f32>, String> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("non-WAV audio requires ffmpeg on PATH: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(bytes);
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("ffmpeg wait failed: {e}"))?;
+    let stdin = child.stdin.take();
+    let output = std::thread::scope(|s| {
+        if let Some(mut stdin) = stdin {
+            s.spawn(move || {
+                let _ = stdin.write_all(bytes);
+                drop(stdin);
+            });
+        }
+        child.wait_with_output()
+    })
+    .map_err(|e| format!("ffmpeg wait failed: {e}"))?;
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
         return Err(format!("ffmpeg decode failed: {}", err.trim()));
