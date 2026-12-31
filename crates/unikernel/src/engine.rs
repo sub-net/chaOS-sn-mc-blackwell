@@ -331,7 +331,9 @@ impl ActiveEngine {
             Self::Glimmer(e) => {
                 e.save_prefix_slot_from_active(bar0, bar1, slot_id, active_slot_id)
             }
-            Self::MiniCpmO(_) => Err(ExecError::MissingStaticInfo),
+            Self::MiniCpmO(e) => {
+                e.save_prefix_slot_from_active(bar0, bar1, slot_id, active_slot_id)
+            }
         }
     }
 
@@ -352,7 +354,9 @@ impl ActiveEngine {
             Self::Glimmer(e) => {
                 e.restore_prefix_slot(bar0, bar1, slot_id, sampling, seed, req_loop_depth)
             }
-            Self::MiniCpmO(_) => Err(ExecError::MissingStaticInfo),
+            Self::MiniCpmO(e) => {
+                e.restore_prefix_slot(bar0, bar1, slot_id, sampling, seed, req_loop_depth)
+            }
         }
     }
 
@@ -426,7 +430,7 @@ impl ActiveEngine {
             Self::Qwen4(e) => e.evict_prefix_slot(slot_id),
             Self::NemoChonk(e) => e.evict_prefix_slot(slot_id),
             Self::Glimmer(e) => e.evict_prefix_slot(slot_id),
-            Self::MiniCpmO(_) => Err(ExecError::MissingStaticInfo),
+            Self::MiniCpmO(e) => e.evict_prefix_slot(slot_id),
         }
     }
 
@@ -522,7 +526,15 @@ impl ActiveEngine {
                 seed,
                 req_loop_depth,
             ),
-            Self::MiniCpmO(_) => Err(ExecError::MissingStaticInfo),
+            Self::MiniCpmO(e) => e.restore_prefix_to_slot(
+                bar0,
+                bar1,
+                active_slot_id,
+                cache_slot_id,
+                sampling,
+                seed,
+                req_loop_depth,
+            ),
         }
     }
 
@@ -561,7 +573,9 @@ impl ActiveEngine {
             Self::Glimmer(e) => {
                 e.step_slot_prefill(bar0, bar1, slot_id, pairs_bytes, token_count, want_sample)
             }
-            Self::MiniCpmO(e) => e.step_tokens(bar0, bar1, pairs_bytes, token_count, want_sample),
+            Self::MiniCpmO(e) => {
+                e.step_slot_prefill(bar0, bar1, slot_id, pairs_bytes, token_count, want_sample)
+            }
         }
     }
 
@@ -666,7 +680,8 @@ impl ActiveEngine {
     ) -> Result<(), ExecError> {
         match self {
             Self::Qwen4(e) => e.set_mrope(bar0, bar1, slot_id, rope_delta, pos_thw_bytes),
-            Self::NemoChonk(_) | Self::Glimmer(_) | Self::MiniCpmO(_) => Err(ExecError::MissingStaticInfo),
+            Self::MiniCpmO(e) => e.set_mrope(bar0, bar1, slot_id, rope_delta, pos_thw_bytes),
+            Self::NemoChonk(_) | Self::Glimmer(_) => Err(ExecError::MissingStaticInfo),
         }
     }
 
@@ -681,7 +696,7 @@ impl ActiveEngine {
             Self::Qwen4(e) => e.upload_vis_weight_chunk(bar0, bar1, vram_off, data),
             Self::NemoChonk(e) => e.upload_vis_weight_chunk(bar0, bar1, vram_off, data),
             Self::Glimmer(e) => e.upload_vis_weight_chunk(bar0, bar1, vram_off, data),
-            Self::MiniCpmO(_) => Err(ExecError::MissingStaticInfo),
+            Self::MiniCpmO(e) => e.upload_vis_weight_chunk(bar0, bar1, vram_off, data),
         }
     }
 
@@ -879,7 +894,7 @@ impl ActiveEngine {
             Self::Qwen4(e) => e.stage_vis_patches(bar0, bar1, byte_off, data),
             Self::NemoChonk(e) => e.stage_vis_patches(bar0, bar1, byte_off, data),
             Self::Glimmer(e) => e.stage_vis_patches(bar0, bar1, byte_off, data),
-            Self::MiniCpmO(_) => Err(ExecError::MissingStaticInfo),
+            Self::MiniCpmO(e) => e.stage_vis_patches(bar0, bar1, byte_off, data),
         }
     }
 
@@ -895,7 +910,7 @@ impl ActiveEngine {
             Self::Qwen4(e) => e.exec_vis_encode(bar0, bar1, grid_h, grid_w, out_buf),
             Self::NemoChonk(e) => e.exec_vis_encode(bar0, bar1, grid_h, grid_w, out_buf),
             Self::Glimmer(e) => e.exec_vis_encode(bar0, bar1, grid_h, grid_w, out_buf),
-            Self::MiniCpmO(_) => Err(ExecError::MissingStaticInfo),
+            Self::MiniCpmO(e) => e.exec_vis_encode(bar0, bar1, grid_h, grid_w, out_buf),
         }
     }
 

@@ -390,6 +390,15 @@ MINICPMO_KERNEL_NAMES = [
     "k_mc_argmax",
     "k_mc_listen_speak",
     "k_mc_bf16_to_f32",
+    "k_mc_vit_bf16_to_f32",
+    "k_mc_vit_pos_add",
+    "k_mc_vit_layernorm",
+    "k_mc_vit_tc_gemm",
+    "k_mc_vit_flash_attn",
+    "k_mc_vit_gather2x2",
+    "k_mc_vit_win4_attn",
+    "k_mc_vit_mean4",
+    "k_mc_vit_f32_to_bf16",
 ]
 
 KERNEL_NAMES = QWEN4_KERNEL_NAMES
@@ -415,7 +424,7 @@ TARGETS = {
     },
     "minicpmo": {
         "magic": b"CHMCKERN",
-        "version": 1,
+        "version": 2,
         "kernels": MINICPMO_KERNEL_NAMES,
         "cubin": "minicpmo.cubin",
     },

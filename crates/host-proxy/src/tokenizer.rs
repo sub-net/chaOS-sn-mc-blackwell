@@ -15,8 +15,14 @@ pub const TOK_VISION_END: u32 = 248_054;
 pub const TOK_IMAGE_PAD: u32 = 248_056;
 pub const TOK_TOOL_CALL_START: u32 = 248_058;
 pub const TOK_TOOL_CALL_END: u32 = 248_059;
+pub const TOK_TOOL_RESP_START: u32 = 248_066;
+pub const TOK_TOOL_RESP_END: u32 = 248_067;
 pub const TOK_THINK_START: u32 = 248_068;
 pub const TOK_THINK_END: u32 = 248_069;
+pub const TOK_MC_IMAGE_START: u32 = 248_078;
+pub const TOK_MC_IMAGE_END: u32 = 248_079;
+pub const TOK_MC_IMAGE_ID_START: u32 = 248_090;
+pub const TOK_MC_IMAGE_ID_END: u32 = 248_091;
 
 const SPECIAL_TOKENS: &[(&str, u32)] = &[
     ("<|endoftext|>", 248_044),
@@ -687,10 +693,19 @@ pub struct GlimmerTokenizer {
     merges: HashMap<(u32, u32), (u32, u32)>, // (a, b) -> (rank, merged_id)
     decoder: Vec<Vec<u8>>,
     special_dec: HashMap<u32, String>,
+    use_qwen_pretokenizer: bool,
 }
 
 impl GlimmerTokenizer {
     pub fn from_tokenizer_json(path: &Path) -> Result<Self, String> {
+        Self::from_tokenizer_json_with_mode(path, false)
+    }
+
+    pub fn from_minicpmo_tokenizer_json(path: &Path) -> Result<Self, String> {
+        Self::from_tokenizer_json_with_mode(path, true)
+    }
+
+    fn from_tokenizer_json_with_mode(path: &Path, use_qwen_pretokenizer: bool) -> Result<Self, String> {
         let raw = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
         let root: serde_json::Value =
             serde_json::from_slice(&raw).map_err(|e| format!("parse {}: {e}", path.display()))?;
@@ -743,7 +758,13 @@ impl GlimmerTokenizer {
                     continue;
                 };
                 let id = id_u64 as u32;
-                special_dec.insert(id, content.to_string());
+                let is_special = item
+                    .get("special")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                if is_special {
+                    special_dec.insert(id, content.to_string());
+                }
                 if (id as usize) < decoder.len() && decoder[id as usize].is_empty() {
                     decoder[id as usize] = content.as_bytes().to_vec();
                 }
@@ -785,11 +806,17 @@ impl GlimmerTokenizer {
             merges,
             decoder,
             special_dec,
+            use_qwen_pretokenizer,
         })
     }
 
     pub fn encode_ordinary(&self, text: &str, out: &mut Vec<u32>) {
-        for chunk in pretokenize_glimmer_chunks(text) {
+        let chunks = if self.use_qwen_pretokenizer {
+            pretokenize_chunks(text)
+        } else {
+            pretokenize_glimmer_chunks(text)
+        };
+        for chunk in chunks {
             if let Some(&id) = self.piece_to_id.get(chunk.as_bytes()) {
                 out.push(id);
             } else {
@@ -1304,8 +1331,10 @@ impl Tokenizer {
             EngineKind::Qwen4 => Ok(Self::Qwen4(Qwen4Tokenizer::from_tiktoken_file(path)?)),
             EngineKind::NemoChonk => Ok(Self::Tekken(TekkenTokenizer::from_tekken_json(path)?)),
             EngineKind::Glimmer => Ok(Self::Glimmer(GlimmerTokenizer::from_tokenizer_json(path)?)),
-            // MiniCPM-o is ByteLevel BPE in tokenizer.json. Chat uses the checkpoint ChatML template.
-            EngineKind::MiniCpmO => Ok(Self::MiniCpmO(GlimmerTokenizer::from_tokenizer_json(path)?)),
+            // MiniCPM-o is ByteLevel BPE with Qwen single-digit pretokenizer (`\p{N}`).
+            EngineKind::MiniCpmO => Ok(Self::MiniCpmO(
+                GlimmerTokenizer::from_minicpmo_tokenizer_json(path)?,
+            )),
         }
     }
 
@@ -1431,7 +1460,13 @@ impl Tokenizer {
     }
 }
 
-fn minicpmo_render_parts(tok: &GlimmerTokenizer, parts: &[ChatPart], out: &mut Vec<u32>) {
+fn minicpmo_render_parts(
+    tok: &GlimmerTokenizer,
+    parts: &[ChatPart],
+    out: &mut Vec<u32>,
+    image_starts: &mut Vec<usize>,
+    image_idx: &mut usize,
+) {
     let text_only = parts.iter().all(|p| {
         matches!(
             p,
@@ -1463,18 +1498,34 @@ fn minicpmo_render_parts(tok: &GlimmerTokenizer, parts: &[ChatPart], out: &mut V
             }
             ChatPart::Special(id) => out.push(*id),
             ChatPart::ToolName(_) => {}
-            ChatPart::ImageTokens { .. } => tok.encode_ordinary("(<image>./</image>)", out),
+            ChatPart::ImageTokens { llm_h, llm_w } => {
+                out.push(TOK_MC_IMAGE_ID_START);
+                tok.encode_ordinary(&image_idx.to_string(), out);
+                out.push(TOK_MC_IMAGE_ID_END);
+                *image_idx += 1;
+                out.push(TOK_MC_IMAGE_START);
+                image_starts.push(out.len());
+                out.resize(out.len() + (*llm_h) * (*llm_w), TOK_IMAGE_PAD);
+                out.push(TOK_MC_IMAGE_END);
+            }
         }
     }
 }
 
-fn minicpmo_push_turn(tok: &GlimmerTokenizer, role: &str, parts: &[ChatPart], out: &mut Vec<u32>) {
+fn minicpmo_push_turn(
+    tok: &GlimmerTokenizer,
+    role: &str,
+    parts: &[ChatPart],
+    out: &mut Vec<u32>,
+    image_starts: &mut Vec<usize>,
+    image_idx: &mut usize,
+) {
     out.push(TOK_IM_START);
     let mut header = String::with_capacity(role.len() + 1);
     header.push_str(role);
     header.push('\n');
     tok.encode_ordinary(&header, out);
-    minicpmo_render_parts(tok, parts, out);
+    minicpmo_render_parts(tok, parts, out, image_starts, image_idx);
     out.push(TOK_IM_END);
     tok.encode_ordinary("\n", out);
 }
@@ -1486,8 +1537,8 @@ fn minicpmo_push_closed_think(tok: &GlimmerTokenizer, out: &mut Vec<u32>) {
     tok.encode_ordinary("\n\n", out);
 }
 
-/// MiniCPM-o 5.5 `chat_template.jinja` for text turns. Specials are inserted by id so
-/// message text cannot inject `<|im_start|>` or think tags.
+/// MiniCPM-o 5.5 `chat_template.jinja` for text and multimodal turns. Specials are inserted
+/// by id so message text cannot inject `<|im_start|>` or think tags.
 fn encode_minicpmo_chat(
     tok: &GlimmerTokenizer,
     messages: &[(String, Vec<ChatPart>)],
@@ -1495,6 +1546,8 @@ fn encode_minicpmo_chat(
     tools_json: &[String],
 ) -> (Vec<u32>, Vec<usize>) {
     let mut tokens = Vec::with_capacity(256);
+    let mut image_starts = Vec::new();
+    let mut image_idx = 0usize;
     let mut start = 0usize;
     let first_is_system = messages
         .first()
@@ -1511,7 +1564,23 @@ fn encode_minicpmo_chat(
             tok.encode_ordinary(tool, &mut tokens);
         }
         tok.encode_ordinary(
-            "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>",
+            "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n",
+            &mut tokens,
+        );
+        tokens.push(TOK_TOOL_CALL_START);
+        tok.encode_ordinary(
+            "\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n",
+            &mut tokens,
+        );
+        tokens.push(TOK_TOOL_CALL_END);
+        tok.encode_ordinary(
+            "\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within ",
+            &mut tokens,
+        );
+        tokens.push(TOK_TOOL_CALL_START);
+        tokens.push(TOK_TOOL_CALL_END);
+        tok.encode_ordinary(
+            " XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>",
             &mut tokens,
         );
         if first_is_system {
@@ -1536,7 +1605,7 @@ fn encode_minicpmo_chat(
         if let Some((_, parts)) = messages.first() {
             tokens.push(TOK_IM_START);
             tok.encode_ordinary("system\n", &mut tokens);
-            minicpmo_render_parts(tok, parts, &mut tokens);
+            minicpmo_render_parts(tok, parts, &mut tokens, &mut image_starts, &mut image_idx);
             tokens.push(TOK_IM_END);
             tok.encode_ordinary("\n", &mut tokens);
         }
@@ -1547,12 +1616,12 @@ fn encode_minicpmo_chat(
     for (i, (role, parts)) in rest.iter().enumerate() {
         match role.as_str() {
             "system" | "developer" => {}
-            "user" => minicpmo_push_turn(tok, "user", parts, &mut tokens),
+            "user" => minicpmo_push_turn(tok, "user", parts, &mut tokens, &mut image_starts, &mut image_idx),
             "assistant" => {
                 tokens.push(TOK_IM_START);
                 tok.encode_ordinary("assistant\n", &mut tokens);
                 minicpmo_push_closed_think(tok, &mut tokens);
-                minicpmo_render_parts(tok, parts, &mut tokens);
+                minicpmo_render_parts(tok, parts, &mut tokens, &mut image_starts, &mut image_idx);
                 tokens.push(TOK_IM_END);
                 tok.encode_ordinary("\n", &mut tokens);
             }
@@ -1562,16 +1631,19 @@ fn encode_minicpmo_chat(
                     tokens.push(TOK_IM_START);
                     tok.encode_ordinary("user", &mut tokens);
                 }
-                tok.encode_ordinary("\n<tool_response>\n", &mut tokens);
-                minicpmo_render_parts(tok, parts, &mut tokens);
-                tok.encode_ordinary("\n</tool_response>", &mut tokens);
+                tok.encode_ordinary("\n", &mut tokens);
+                tokens.push(TOK_TOOL_RESP_START);
+                tok.encode_ordinary("\n", &mut tokens);
+                minicpmo_render_parts(tok, parts, &mut tokens, &mut image_starts, &mut image_idx);
+                tok.encode_ordinary("\n", &mut tokens);
+                tokens.push(TOK_TOOL_RESP_END);
                 let next_is_tool = rest.get(i + 1).is_some_and(|(r, _)| r == "tool");
                 if !next_is_tool {
                     tokens.push(TOK_IM_END);
                     tok.encode_ordinary("\n", &mut tokens);
                 }
             }
-            other => minicpmo_push_turn(tok, other, parts, &mut tokens),
+            other => minicpmo_push_turn(tok, other, parts, &mut tokens, &mut image_starts, &mut image_idx),
         }
     }
 
@@ -1583,7 +1655,7 @@ fn encode_minicpmo_chat(
     } else {
         minicpmo_push_closed_think(tok, &mut tokens);
     }
-    (tokens, Vec::new())
+    (tokens, image_starts)
 }
 
 pub fn esc_glimmer_header(s: &str) -> String {
@@ -2005,8 +2077,16 @@ mod tekken_tests {
                 {"id": 248045, "content": "<|im_start|>", "special": true},
                 {"id": 248046, "content": "<|im_end|>", "special": true},
                 {"id": 248044, "content": "<|endoftext|>", "special": true},
-                {"id": 248068, "content": "<think>", "special": true},
-                {"id": 248069, "content": "</think>", "special": true}
+                {"id": 248058, "content": "<tool_call>", "special": false},
+                {"id": 248059, "content": "</tool_call>", "special": false},
+                {"id": 248066, "content": "<tool_response>", "special": false},
+                {"id": 248067, "content": "</tool_response>", "special": false},
+                {"id": 248068, "content": "<think>", "special": false},
+                {"id": 248069, "content": "</think>", "special": false},
+                {"id": 248078, "content": "<image>", "special": true},
+                {"id": 248079, "content": "</image>", "special": true},
+                {"id": 248090, "content": "<image_id>", "special": true},
+                {"id": 248091, "content": "</image_id>", "special": true}
             ]
         });
         std::fs::write(path, serde_json::to_vec(&doc).unwrap()).unwrap();
@@ -2063,6 +2143,31 @@ mod tekken_tests {
         );
         assert_eq!(think_ids.iter().filter(|&&id| id == TOK_THINK_END).count(), 0);
         assert_eq!(think_ids.iter().rev().nth(1).copied(), Some(TOK_THINK_START));
+
+        // Non-special added tokens (`<tool_call>`, `</tool_call>`) MUST decode to their text bytes.
+        assert_eq!(tok.token_bytes(TOK_TOOL_CALL_START), b"<tool_call>");
+        assert_eq!(tok.token_bytes(TOK_TOOL_CALL_END), b"</tool_call>");
+        assert_eq!(tok.token_bytes(TOK_IM_END), b"");
+
+        // Multimodal image placeholder emits `<image_id>0</image_id><image>...<|image_pad|>...</image>`.
+        let (vis_ids, vis_starts) = tok.encode_chat(
+            &[(
+                "user".to_string(),
+                vec![
+                    ChatPart::ImageTokens { llm_h: 2, llm_w: 3 },
+                    ChatPart::Text("Hello".to_string()),
+                ],
+            )],
+            false,
+            None,
+            None,
+            &[],
+        );
+        assert_eq!(vis_starts.len(), 1);
+        let s = vis_starts[0];
+        assert_eq!(vis_ids[s - 1], TOK_MC_IMAGE_START);
+        assert_eq!(&vis_ids[s..s + 6], &[TOK_IMAGE_PAD; 6]);
+        assert_eq!(vis_ids[s + 6], TOK_MC_IMAGE_END);
 
         if let Ok(real) = std::env::var("MINICPMO_TOK_PATH") {
             let real_tok =

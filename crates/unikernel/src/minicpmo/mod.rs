@@ -1,4 +1,6 @@
-//! Ring-0 MiniCPM-o 5.5 engine: CHMC0NV4 loader, 1-stream residual, SiLU GDN.
+//! Ring-0 MiniCPM-o 5.5 engine: CHMC0NV4 loader, 1-stream residual, SiLU GDN, Ring-0 ViT.
+
+mod vit;
 
 use chaos::dma::DmaAllocator;
 use chaos::gb202::exec::ExecError;
@@ -12,11 +14,24 @@ use inference::minicpmo::kernels::*;
 const H: u32 = HIDDEN as u32;
 const GDN_QKV: u32 = ((GDN_K_HEADS + GDN_K_HEADS + GDN_V_HEADS) * GDN_HEAD_DIM) as u32;
 const GDN_VDIM: u32 = (GDN_V_HEADS * GDN_HEAD_DIM) as u32;
+const NUM_PREFIX_SLOTS: usize = 4;
+const MAX_MROPE_TOKENS: usize = 4096;
 
 #[repr(C, align(8))]
 struct ImageBuf([u8; PAYLOAD_OFF]);
 static mut IMAGE_BUF: ImageBuf = ImageBuf([0u8; PAYLOAD_OFF]);
 static mut LOGITS_BUF: [u8; VOCAB * 4] = [0u8; VOCAB * 4];
+static mut MROPE_BUF: [[u32; 3]; MAX_MROPE_TOKENS] = [[0u32; 3]; MAX_MROPE_TOKENS];
+
+#[derive(Clone, Copy, Default)]
+struct PrefixSlot {
+    gdn_s_va: u64,
+    gdn_conv_va: u64,
+    kv_k_va: u64,
+    kv_v_va: u64,
+    saved_pos: u32,
+    valid: bool,
+}
 
 #[derive(Clone, Copy, Default)]
 struct LayerW {
@@ -68,15 +83,27 @@ pub struct MiniCpmOEngine {
     gdn_conv_va: u64,
     kv_k_va: u64,
     kv_v_va: u64,
+    prefix_slots: [PrefixSlot; NUM_PREFIX_SLOTS],
+    num_prefix_slots: usize,
+    vis_weights_va: u64,
+    vis_scratch_va: u64,
+    vis_enabled: bool,
     max_seq: u32,
     pos: u32,
     rope_delta: i32,
+    mrope_active: bool,
+    mrope_len: usize,
+    mrope_cursor: usize,
+    sampling: SamplingParams,
+    rng_state: u64,
     layers: [LayerW; NUM_LAYERS],
     final_norm: u64,
     lm_head: u64,
     g_embed: GraphSlice,
     g_bf16: GraphSlice,
-    g_body: GraphSlice,
+    g_layers: GraphSlice,
+    g_head: GraphSlice,
+    vit_body: GraphSlice,
     graph_ready: bool,
     recorded_qmds: usize,
     listen_id: u32,
@@ -120,15 +147,27 @@ impl MiniCpmOEngine {
             gdn_conv_va: 0,
             kv_k_va: 0,
             kv_v_va: 0,
+            prefix_slots: [PrefixSlot::default(); NUM_PREFIX_SLOTS],
+            num_prefix_slots: 0,
+            vis_weights_va: 0,
+            vis_scratch_va: 0,
+            vis_enabled: false,
             max_seq: MAX_SLOT_TOKENS,
             pos: 0,
             rope_delta: 0,
+            mrope_active: false,
+            mrope_len: 0,
+            mrope_cursor: 0,
+            sampling: SamplingParams::decode(0.0, &[]),
+            rng_state: 1,
             layers: [LayerW::default(); NUM_LAYERS],
             final_norm: 0,
             lm_head: 0,
             g_embed: GraphSlice::default(),
             g_bf16: GraphSlice::default(),
-            g_body: GraphSlice::default(),
+            g_layers: GraphSlice::default(),
+            g_head: GraphSlice::default(),
+            vit_body: GraphSlice::default(),
             graph_ready: false,
             recorded_qmds: 0,
             listen_id: 248_102,
@@ -143,16 +182,25 @@ impl MiniCpmOEngine {
         HIDDEN * 2
     }
     pub fn vis_out_hidden(&self) -> usize {
-        0
+        if self.vis_enabled {
+            mc_vis::OUT_HIDDEN
+        } else {
+            0
+        }
     }
     pub fn cache_info(&self) -> (u32, u32, u32, u32, u32, u32, u32) {
-        let loaded = if self.graph_ready { 1 } else { 0 };
+        let active = if self.graph_ready { 1 } else { 0 };
+        let slots = if self.graph_ready {
+            self.num_prefix_slots as u32
+        } else {
+            0
+        };
         (
-            loaded,
+            slots,
             self.max_seq,
-            (HIDDEN * 2) as u32,
+            (10 * KV_HEADS * HEAD_DIM * 2 * 2) as u32,
             self.pos,
-            loaded,
+            active,
             0,
             0,
         )
@@ -199,7 +247,7 @@ impl MiniCpmOEngine {
         hdr_bytes: &[u8],
         requested_max_seq: u32,
         _loop_depth: u32,
-        _want_vision: bool,
+        want_vision: bool,
     ) -> Result<(), ExecError> {
         if hdr_bytes.len() < PAYLOAD_OFF {
             return Err(ExecError::MissingStaticInfo);
@@ -218,6 +266,10 @@ impl MiniCpmOEngine {
         } else {
             requested_max_seq.clamp(256, MAX_SLOT_TOKENS)
         };
+        let gdn_layers = 30u64;
+        let s_bytes = gdn_layers * (GDN_V_HEADS as u64) * 128 * 128 * 4;
+        let conv_bytes = gdn_layers * (GDN_QKV as u64) * 3 * 4;
+        let kv_bytes = 10u64 * (KV_HEADS as u64) * (self.max_seq as u64) * (HEAD_DIM as u64) * 2;
         if self.weights_va == 0 {
             let total = hdr.total_payload_bytes;
             let (_, weights_va) =
@@ -226,19 +278,14 @@ impl MiniCpmOEngine {
             self.weights_va = weights_va;
             self.weights_bytes = total;
             self.embed_va = weights_va + hdr.vram_payload_bytes;
-            let gdn_layers = 30u64;
-            let s_bytes = gdn_layers * (GDN_V_HEADS as u64) * 128 * 128 * 4;
             let (_, s_va) = self
                 .rt
                 .alloc_vram_mapped_deferred(bar0, s_bytes, 2 * 1024 * 1024)?;
             self.gdn_s_va = s_va;
-            let conv_bytes = gdn_layers * (GDN_QKV as u64) * 3 * 4;
             let (_, c_va) = self
                 .rt
                 .alloc_vram_mapped_deferred(bar0, conv_bytes, 0x1000)?;
             self.gdn_conv_va = c_va;
-            let kv_bytes =
-                10u64 * (KV_HEADS as u64) * (self.max_seq as u64) * (HEAD_DIM as u64) * 2;
             let (_, k_va) = self
                 .rt
                 .alloc_vram_mapped_deferred(bar0, kv_bytes, 2 * 1024 * 1024)?;
@@ -247,6 +294,60 @@ impl MiniCpmOEngine {
                 .alloc_vram_mapped_deferred(bar0, kv_bytes, 2 * 1024 * 1024)?;
             self.kv_k_va = k_va;
             self.kv_v_va = v_va;
+            if want_vision {
+                let (_, vw_va) = self.rt.alloc_vram_mapped_deferred(
+                    bar0,
+                    mc_vis::WEIGHTS_TOTAL_BYTES,
+                    2 * 1024 * 1024,
+                )?;
+                let (_, vs_va) = self.rt.alloc_vram_mapped_deferred(
+                    bar0,
+                    mc_vis::SCRATCH_BYTES,
+                    2 * 1024 * 1024,
+                )?;
+                self.vis_weights_va = vw_va;
+                self.vis_scratch_va = vs_va;
+                self.vis_enabled = true;
+            }
+            let mut allocated = 0usize;
+            for ps in 0..NUM_PREFIX_SLOTS {
+                let slot_need = s_bytes + conv_bytes + kv_bytes * 2 + (8 * 1024 * 1024);
+                if self.rt.free_vram_bytes() < slot_need {
+                    break;
+                }
+                let Ok((_, ps_s)) =
+                    self.rt
+                        .alloc_vram_mapped_deferred(bar0, s_bytes, 2 * 1024 * 1024)
+                else {
+                    break;
+                };
+                let Ok((_, ps_c)) = self.rt.alloc_vram_mapped_deferred(bar0, conv_bytes, 0x1000)
+                else {
+                    break;
+                };
+                let Ok((_, ps_k)) =
+                    self.rt
+                        .alloc_vram_mapped_deferred(bar0, kv_bytes, 2 * 1024 * 1024)
+                else {
+                    break;
+                };
+                let Ok((_, ps_v)) =
+                    self.rt
+                        .alloc_vram_mapped_deferred(bar0, kv_bytes, 2 * 1024 * 1024)
+                else {
+                    break;
+                };
+                self.prefix_slots[ps] = PrefixSlot {
+                    gdn_s_va: ps_s,
+                    gdn_conv_va: ps_c,
+                    kv_k_va: ps_k,
+                    kv_v_va: ps_v,
+                    saved_pos: 0,
+                    valid: false,
+                };
+                allocated += 1;
+            }
+            self.num_prefix_slots = allocated;
             self.rt.flush_mmu(bar0)?;
         }
         let mut gdn_i = 0usize;
@@ -319,9 +420,11 @@ impl MiniCpmOEngine {
             self.va(find_desc(image, -1, KIND_LM_HEAD).ok_or(ExecError::MissingStaticInfo)?);
         self.graph_ready = false;
         kprintln!(
-            "[mc]   ModelInit CHMC0NV4 v1 weights={} MiB max_seq={}",
+            "[mc]   ModelInit CHMC0NV4 v1 weights={} MiB max_seq={} vision={} prefix_slots={}",
             self.weights_bytes / (1024 * 1024),
-            self.max_seq
+            self.max_seq,
+            self.vis_enabled,
+            self.num_prefix_slots,
         );
         Ok(())
     }
@@ -430,7 +533,7 @@ impl MiniCpmOEngine {
                     [16, 1, 1],
                     [256, 1, 1],
                     &PQsaGqa {
-                        out_f32: sb + scratch::PROJ,
+                        out_f32: sb + scratch::ATTN_OUT,
                         q: sb + scratch::Q,
                         gate: sb + scratch::GATE,
                         k_cache: self.kv_k_va + qsa_i * kv_stride,
@@ -447,7 +550,7 @@ impl MiniCpmOEngine {
                     &PQuantI8 {
                         dst_i8: sb + scratch::ATTN_I8,
                         dst_sc: sb + scratch::ATTN_SC,
-                        src: sb + scratch::PROJ,
+                        src: sb + scratch::ATTN_OUT,
                         n: 16 * 256,
                         _pad: 0,
                     },
@@ -508,7 +611,7 @@ impl MiniCpmOEngine {
                     [32, 1, 1],
                     [128, 1, 1],
                     &PGdnDeltaSilu {
-                        out_f32: sb + scratch::PROJ,
+                        out_f32: sb + scratch::ATTN_OUT,
                         qkv: sb + scratch::QKV,
                         z: sb + scratch::Z,
                         a_in: sb + scratch::AA,
@@ -528,7 +631,7 @@ impl MiniCpmOEngine {
                     &PQuantI8 {
                         dst_i8: sb + scratch::GDN_I8,
                         dst_sc: sb + scratch::GDN_SC,
-                        src: sb + scratch::PROJ,
+                        src: sb + scratch::ATTN_OUT,
                         n: GDN_VDIM,
                         _pad: 0,
                     },
@@ -685,6 +788,11 @@ impl MiniCpmOEngine {
                 },
             )?;
         }
+        Ok(())
+    }
+
+    fn record_head(&mut self) -> Result<(), ExecError> {
+        let sb = self.scratch_va;
         self.push_k(
             McKernelId::RmsNormI8,
             [1, 1, 1],
@@ -769,12 +877,24 @@ impl MiniCpmOEngine {
 
         let start = self.rt.begin_chained_graph_slice();
         self.record_body()?;
-        self.g_body = self.rt.end_chained_graph_slice(start)?;
+        self.g_layers = self.rt.end_chained_graph_slice(start)?;
+
+        let start = self.rt.begin_chained_graph_slice();
+        self.record_head()?;
+        self.g_head = self.rt.end_chained_graph_slice(start)?;
+
+        if self.vis_enabled {
+            self.vit_body = self.record_vit_body()?;
+        }
 
         self.rt.sync_graphs_to_vram(bar0, bar1)?;
         self.graph_ready = true;
         self.reset_state(bar0, bar1)?;
-        kprintln!("[mc]   finalize_graph OK: {} QMDs", self.recorded_qmds);
+        kprintln!(
+            "[mc]   finalize_graph OK: {} QMDs (vision={})",
+            self.recorded_qmds,
+            self.vis_enabled
+        );
         Ok(self.recorded_qmds)
     }
 
@@ -784,6 +904,10 @@ impl MiniCpmOEngine {
         bar1: Option<&MmioRegion>,
     ) -> Result<(), ExecError> {
         self.pos = 0;
+        self.rope_delta = 0;
+        self.mrope_active = false;
+        self.mrope_len = 0;
+        self.mrope_cursor = 0;
         if self.gdn_s_va == 0 {
             return Ok(());
         }
@@ -800,10 +924,12 @@ impl MiniCpmOEngine {
         &mut self,
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
-        _sampling: SamplingParams,
-        _seed: u64,
+        sampling: SamplingParams,
+        seed: u64,
         _loop_depth: u32,
     ) -> Result<(), ExecError> {
+        self.sampling = sampling;
+        self.rng_state = seed.max(1);
         self.reset_state(bar0, bar1)
     }
 
@@ -820,6 +946,166 @@ impl MiniCpmOEngine {
         self.rope_delta = rope_delta;
     }
 
+    pub fn set_mrope(
+        &mut self,
+        _bar0: &MmioRegion,
+        _bar1: Option<&MmioRegion>,
+        slot_id: u32,
+        rope_delta: i32,
+        pos_thw_bytes: &[u8],
+    ) -> Result<(), ExecError> {
+        if !self.graph_ready || slot_id != 0 {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let count = pos_thw_bytes.len() / 12;
+        if count > MAX_MROPE_TOKENS || pos_thw_bytes.len() % 12 != 0 {
+            return Err(ExecError::InvalidArgument);
+        }
+        if count > 0 {
+            unsafe {
+                let dst = core::ptr::addr_of_mut!(MROPE_BUF) as *mut [u32; 3];
+                for i in 0..count {
+                    let o = i * 12;
+                    let t = u32::from_le_bytes(pos_thw_bytes[o..o + 4].try_into().unwrap());
+                    let h = u32::from_le_bytes(pos_thw_bytes[o + 4..o + 8].try_into().unwrap());
+                    let w = u32::from_le_bytes(pos_thw_bytes[o + 8..o + 12].try_into().unwrap());
+                    *dst.add(i) = [t, h, w];
+                }
+            }
+            self.mrope_active = true;
+            self.mrope_len = count;
+            self.mrope_cursor = 0;
+        } else {
+            self.mrope_active = false;
+            self.mrope_len = 0;
+            self.mrope_cursor = 0;
+        }
+        self.rope_delta = rope_delta;
+        Ok(())
+    }
+
+    pub fn save_prefix_slot_from_active(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot_id: u32,
+        active_slot_id: u32,
+    ) -> Result<(u32, u64), ExecError> {
+        let ps = slot_id as usize;
+        if !self.graph_ready || ps >= self.num_prefix_slots || active_slot_id != 0 {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let pos = self.pos;
+        if pos == 0 || pos > self.max_seq {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let slot = self.prefix_slots[ps];
+        let s_bytes = 30u64 * (GDN_V_HEADS as u64) * 128 * 128 * 4;
+        let conv_bytes = 30u64 * (GDN_QKV as u64) * 3 * 4;
+        let head_stride = (self.max_seq as u64) * (HEAD_DIM as u64) * 2;
+        let used_head_bytes = (pos as u64) * (HEAD_DIM as u64) * 2;
+
+        let t0 = chaos::time::now_ns();
+        let mut ops = [(0u64, 0u64, 0u64); 44];
+        let mut n = 0usize;
+        ops[n] = (slot.gdn_s_va, self.gdn_s_va, s_bytes);
+        n += 1;
+        ops[n] = (slot.gdn_conv_va, self.gdn_conv_va, conv_bytes);
+        n += 1;
+        for h in 0..(10 * KV_HEADS) {
+            let off = (h as u64) * head_stride;
+            ops[n] = (slot.kv_k_va + off, self.kv_k_va + off, used_head_bytes);
+            n += 1;
+            ops[n] = (slot.kv_v_va + off, self.kv_v_va + off, used_head_bytes);
+            n += 1;
+        }
+        self.rt.copy_vram_dma_batch(bar0, bar1, &ops[..n])?;
+        self.prefix_slots[ps].saved_pos = pos;
+        self.prefix_slots[ps].valid = true;
+        Ok((pos, chaos::time::now_ns().saturating_sub(t0)))
+    }
+
+    pub fn restore_prefix_slot(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot_id: u32,
+        sampling: SamplingParams,
+        seed: u64,
+        req_loop_depth: u32,
+    ) -> Result<(u32, u64), ExecError> {
+        self.restore_prefix_to_slot(bar0, bar1, 0, slot_id, sampling, seed, req_loop_depth)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore_prefix_to_slot(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        active_slot_id: u32,
+        slot_id: u32,
+        sampling: SamplingParams,
+        seed: u64,
+        _req_loop_depth: u32,
+    ) -> Result<(u32, u64), ExecError> {
+        let ps = slot_id as usize;
+        if !self.graph_ready
+            || active_slot_id != 0
+            || ps >= self.num_prefix_slots
+            || !self.prefix_slots[ps].valid
+        {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let slot = self.prefix_slots[ps];
+        let pos = slot.saved_pos;
+        if pos == 0 || pos > self.max_seq {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        let s_bytes = 30u64 * (GDN_V_HEADS as u64) * 128 * 128 * 4;
+        let conv_bytes = 30u64 * (GDN_QKV as u64) * 3 * 4;
+        let head_stride = (self.max_seq as u64) * (HEAD_DIM as u64) * 2;
+        let used_head_bytes = (pos as u64) * (HEAD_DIM as u64) * 2;
+
+        let t0 = chaos::time::now_ns();
+        let mut ops = [(0u64, 0u64, 0u64); 44];
+        let mut n = 0usize;
+        ops[n] = (self.gdn_s_va, slot.gdn_s_va, s_bytes);
+        n += 1;
+        ops[n] = (self.gdn_conv_va, slot.gdn_conv_va, conv_bytes);
+        n += 1;
+        for h in 0..(10 * KV_HEADS) {
+            let off = (h as u64) * head_stride;
+            ops[n] = (self.kv_k_va + off, slot.kv_k_va + off, used_head_bytes);
+            n += 1;
+            ops[n] = (self.kv_v_va + off, slot.kv_v_va + off, used_head_bytes);
+            n += 1;
+        }
+        self.rt.copy_vram_dma_batch(bar0, bar1, &ops[..n])?;
+        self.pos = pos;
+        self.rope_delta = 0;
+        self.mrope_active = false;
+        self.mrope_len = 0;
+        self.mrope_cursor = 0;
+        self.sampling = sampling;
+        self.rng_state = seed.max(1);
+        Ok((pos, chaos::time::now_ns().saturating_sub(t0)))
+    }
+
+    pub fn evict_prefix_slot(&mut self, slot_id: u32) -> Result<u32, ExecError> {
+        let ps = slot_id as usize;
+        if ps >= self.num_prefix_slots {
+            return Err(ExecError::InvalidArgument);
+        }
+        let prev = if self.prefix_slots[ps].valid {
+            self.prefix_slots[ps].saved_pos
+        } else {
+            0
+        };
+        self.prefix_slots[ps].valid = false;
+        self.prefix_slots[ps].saved_pos = 0;
+        Ok(prev)
+    }
+
     fn upload_step_scalars(
         &mut self,
         bar0: &MmioRegion,
@@ -830,10 +1116,137 @@ impl MiniCpmOEngine {
         let mut scalars = [0u8; 48];
         scalars[0..4].copy_from_slice(&self.pos.to_le_bytes());
         scalars[4..8].copy_from_slice(&self.rope_delta.to_le_bytes());
+        if self.mrope_active && self.mrope_cursor < self.mrope_len {
+            let [mt, mh, mw] = unsafe {
+                let ptr = core::ptr::addr_of!(MROPE_BUF) as *const [u32; 3];
+                *ptr.add(self.mrope_cursor)
+            };
+            self.mrope_cursor += 1;
+            scalars[16..20].copy_from_slice(&mt.to_le_bytes());
+            scalars[20..24].copy_from_slice(&mh.to_le_bytes());
+            scalars[24..28].copy_from_slice(&mw.to_le_bytes());
+            scalars[28..32].copy_from_slice(&1u32.to_le_bytes());
+        }
         scalars[32..36].copy_from_slice(&tok.to_le_bytes());
-        // POS is 0x0012_1020; TOK_ID is 0x0012_1040. Upload the 48-byte window from POS.
+        // POS is 0x0012_1020; MROPE is 0x0012_1030; TOK_ID is 0x0012_1040.
         self.rt
             .upload_vram_dma(bar0, bar1, sb + scratch::POS, &scalars)
+    }
+
+    fn next_rand_f32(&mut self) -> f32 {
+        let mut x = self.rng_state.max(1);
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng_state = x;
+        let r = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        ((r >> 40) as f32) * (1.0 / 16_777_216.0)
+    }
+
+    fn sample_logits(&mut self, logits: &[u8], mask_controls: bool) -> u32 {
+        let temp = self.sampling.temperature;
+        if !(temp > 1e-5) {
+            let mut best = 0u32;
+            let mut bv = f32::NEG_INFINITY;
+            for i in 0..VOCAB {
+                let mut v = read_f32(logits, i);
+                if mask_controls && (i as u32 == self.listen_id || i as u32 == self.speak_id) {
+                    v = f32::NEG_INFINITY;
+                }
+                if v > bv {
+                    bv = v;
+                    best = i as u32;
+                }
+            }
+            return best;
+        }
+        // Top-K (capped at 64) + min_p + top_p sampling in no_std
+        const CAP: usize = 64;
+        let k_limit = if self.sampling.top_k > 0 {
+            (self.sampling.top_k as usize).clamp(1, CAP)
+        } else {
+            CAP
+        };
+        let mut top_v = [f32::NEG_INFINITY; CAP];
+        let mut top_id = [0u32; CAP];
+        let mut min_in_top = f32::NEG_INFINITY;
+        let mut min_idx = 0usize;
+        for i in 0..VOCAB {
+            let mut v = read_f32(logits, i);
+            if mask_controls && (i as u32 == self.listen_id || i as u32 == self.speak_id) {
+                v = f32::NEG_INFINITY;
+            }
+            if v > min_in_top {
+                top_v[min_idx] = v;
+                top_id[min_idx] = i as u32;
+                min_in_top = top_v[0];
+                min_idx = 0;
+                for j in 1..k_limit {
+                    if top_v[j] < min_in_top {
+                        min_in_top = top_v[j];
+                        min_idx = j;
+                    }
+                }
+            }
+        }
+        // Insertion sort descending
+        for i in 1..k_limit {
+            let kv = top_v[i];
+            let ki = top_id[i];
+            let mut j = i;
+            while j > 0 && top_v[j - 1] < kv {
+                top_v[j] = top_v[j - 1];
+                top_id[j] = top_id[j - 1];
+                j -= 1;
+            }
+            top_v[j] = kv;
+            top_id[j] = ki;
+        }
+        let inv_t = 1.0 / temp;
+        let max_v = top_v[0];
+        if !max_v.is_finite() {
+            return top_id[0];
+        }
+        let mut probs = [0.0f32; CAP];
+        let mut sum = 0.0f32;
+        for i in 0..k_limit {
+            if !top_v[i].is_finite() {
+                break;
+            }
+            let p = fast_exp_nonpos((top_v[i] - max_v) * inv_t);
+            probs[i] = p;
+            sum += p;
+        }
+        if !(sum > 0.0) {
+            return top_id[0];
+        }
+        let min_p_cut = self.sampling.min_p.clamp(0.0, 1.0) * probs[0];
+        let top_p = self.sampling.top_p.clamp(0.01, 1.0);
+        let mut kept = 0usize;
+        let mut cum = 0.0f32;
+        let inv_sum = 1.0 / sum;
+        for i in 0..k_limit {
+            if probs[i] <= 0.0 || (i > 0 && probs[i] < min_p_cut) {
+                break;
+            }
+            kept = i + 1;
+            cum += probs[i] * inv_sum;
+            if cum >= top_p {
+                break;
+            }
+        }
+        let mut kept_sum = 0.0f32;
+        for i in 0..kept {
+            kept_sum += probs[i];
+        }
+        let mut target = self.next_rand_f32() * kept_sum;
+        for i in 0..kept {
+            target -= probs[i];
+            if target <= 0.0 {
+                return top_id[i];
+            }
+        }
+        top_id[0]
     }
 
     fn finish_step(
@@ -856,18 +1269,7 @@ impl MiniCpmOEngine {
         };
         let listen = read_f32(logits, self.listen_id as usize);
         let speak = read_f32(logits, self.speak_id as usize);
-        let mut best = 0u32;
-        let mut bv = f32::NEG_INFINITY;
-        for i in 0..VOCAB {
-            let mut v = read_f32(logits, i);
-            if mask_controls && (i as u32 == self.listen_id || i as u32 == self.speak_id) {
-                v = f32::NEG_INFINITY;
-            }
-            if v > bv {
-                bv = v;
-                best = i as u32;
-            }
-        }
+        let best = self.sample_logits(logits, mask_controls);
         self.pos = self.pos.saturating_add(1);
         Ok(MiniCpmOStep {
             sampled: best,
@@ -894,13 +1296,13 @@ impl MiniCpmOEngine {
             return Err(ExecError::InvalidArgument);
         }
         self.upload_step_scalars(bar0, bar1, tok)?;
-        let ns0 = self
-            .rt
-            .submit_slices_and_wait(bar0, bar1, &[self.g_embed], 2_000_000_000)?;
-        let ns1 = self
-            .rt
-            .submit_slices_and_wait(bar0, bar1, &[self.g_body], 4_000_000_000)?;
-        self.finish_step(bar0, bar1, mask_controls, ns0.saturating_add(ns1))
+        let ns = self.rt.submit_slices_and_wait(
+            bar0,
+            bar1,
+            &[self.g_embed, self.g_layers, self.g_head],
+            4_000_000_000,
+        )?;
+        self.finish_step(bar0, bar1, mask_controls, ns)
     }
 
     fn step_embed(
@@ -923,13 +1325,42 @@ impl MiniCpmOEngine {
             self.scratch_va + scratch::EMBED_BF16,
             &embed_bf16[..HIDDEN * 2],
         )?;
-        let ns0 = self
-            .rt
-            .submit_slices_and_wait(bar0, bar1, &[self.g_bf16], 2_000_000_000)?;
-        let ns1 = self
-            .rt
-            .submit_slices_and_wait(bar0, bar1, &[self.g_body], 4_000_000_000)?;
-        self.finish_step(bar0, bar1, mask_controls, ns0.saturating_add(ns1))
+        let ns = self.rt.submit_slices_and_wait(
+            bar0,
+            bar1,
+            &[self.g_bf16, self.g_layers, self.g_head],
+            4_000_000_000,
+        )?;
+        self.finish_step(bar0, bar1, mask_controls, ns)
+    }
+
+    fn step_embed_layers_only(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        embed_bf16: &[u8],
+    ) -> Result<u64, ExecError> {
+        if !self.graph_ready || embed_bf16.len() < HIDDEN * 2 {
+            return Err(ExecError::MissingStaticInfo);
+        }
+        if self.pos >= self.max_seq {
+            return Err(ExecError::InvalidArgument);
+        }
+        self.upload_step_scalars(bar0, bar1, 0)?;
+        self.rt.upload_vram_dma(
+            bar0,
+            bar1,
+            self.scratch_va + scratch::EMBED_BF16,
+            &embed_bf16[..HIDDEN * 2],
+        )?;
+        let ns = self.rt.submit_slices_and_wait(
+            bar0,
+            bar1,
+            &[self.g_bf16, self.g_layers],
+            4_000_000_000,
+        )?;
+        self.pos = self.pos.saturating_add(1);
+        Ok(ns)
     }
 
     pub fn step_tokens(
@@ -949,15 +1380,34 @@ impl MiniCpmOEngine {
         }
         let mut last = 0u32;
         let mut ns = 0u64;
-        for i in 0..token_count as usize {
-            let step = self.step_embed(bar0, bar1, &pairs_bytes[i * pb..(i + 1) * pb], false)?;
-            last = step.sampled;
-            ns = ns.saturating_add(step.gpu_ns);
-        }
-        if !want_sample {
-            last = 0;
+        let count = token_count as usize;
+        for i in 0..count {
+            let slice = &pairs_bytes[i * pb..(i + 1) * pb];
+            if want_sample && i + 1 == count {
+                let step = self.step_embed(bar0, bar1, slice, false)?;
+                last = step.sampled;
+                ns = ns.saturating_add(step.gpu_ns);
+            } else {
+                let dt = self.step_embed_layers_only(bar0, bar1, slice)?;
+                ns = ns.saturating_add(dt);
+            }
         }
         Ok((last, ns))
+    }
+
+    pub fn step_slot_prefill(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        slot_id: u32,
+        pairs_bytes: &[u8],
+        token_count: u32,
+        want_sample: bool,
+    ) -> Result<(u32, u64), ExecError> {
+        if slot_id != 0 {
+            return Err(ExecError::InvalidArgument);
+        }
+        self.step_tokens(bar0, bar1, pairs_bytes, token_count, want_sample)
     }
 
     pub fn shutdown(self, bar0: &MmioRegion, session: &mut chaos::gb202::gsp::GspSession) {
@@ -968,4 +1418,19 @@ impl MiniCpmOEngine {
 fn read_f32(logits: &[u8], i: usize) -> f32 {
     let o = i * 4;
     f32::from_le_bytes([logits[o], logits[o + 1], logits[o + 2], logits[o + 3]])
+}
+
+/// Fast `exp(x)` for `x <= 0.0` in `no_std` (range-reduced 2^k * exp(r), <1e-6 error).
+fn fast_exp_nonpos(x: f32) -> f32 {
+    if x <= -88.0 {
+        return 0.0;
+    }
+    const LOG2E: f32 = 1.442_695_040_888_963_4;
+    const LN2: f32 = 0.693_147_180_559_945_3;
+    let kf = (x * LOG2E) - 0.5;
+    let k = kf as i32;
+    let r = x - (k as f32) * LN2;
+    let poly = 1.0 + r * (1.0 + r * (0.5 + r * (0.166_666_67 + r * (0.041_666_668 + r * 0.008_333_334))));
+    let exp_bits = ((k + 127).clamp(0, 255) as u32) << 23;
+    poly * f32::from_bits(exp_bits)
 }

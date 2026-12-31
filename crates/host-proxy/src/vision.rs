@@ -18,6 +18,7 @@ use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageReader, RgbImage};
 use inference::glimmer::gl_vis;
 use inference::ipc::EngineKind;
+use inference::minicpmo::kernels::mc_vis;
 use inference::nemochonk::nc_vis;
 use inference::qwen4::format::f32_to_bf16;
 use inference::qwen4::kernels::vis;
@@ -38,6 +39,7 @@ pub enum VisionBackend {
     Qwen4Vl,
     Pixtral1540,
     Glimmer,
+    MiniCpmO,
 }
 
 impl VisionBackend {
@@ -47,15 +49,23 @@ impl VisionBackend {
             EngineKind::Qwen4 => Some(Self::Qwen4Vl),
             EngineKind::NemoChonk => Some(Self::Pixtral1540),
             EngineKind::Glimmer => Some(Self::Glimmer),
-            EngineKind::MiniCpmO => None,
+            EngineKind::MiniCpmO => Some(Self::MiniCpmO),
         }
     }
 
     #[inline]
     pub const fn uses_mrope(self) -> bool {
         match self {
-            Self::Qwen4Vl => true,
+            Self::Qwen4Vl | Self::MiniCpmO => true,
             Self::Pixtral1540 | Self::Glimmer => false,
+        }
+    }
+
+    #[inline]
+    pub const fn spatial_downsample(self) -> u32 {
+        match self {
+            Self::MiniCpmO => 4,
+            Self::Qwen4Vl | Self::Pixtral1540 | Self::Glimmer => 2,
         }
     }
 
@@ -68,6 +78,7 @@ impl VisionBackend {
             Self::Qwen4Vl => preprocess_image_url(url, max_pixels),
             Self::Pixtral1540 => preprocess_pixtral_image_url(url, max_pixels),
             Self::Glimmer => preprocess_glimmer_image_url(url, max_pixels),
+            Self::MiniCpmO => preprocess_minicpmo_image_url(url, max_pixels),
         }
     }
 
@@ -76,6 +87,7 @@ impl VisionBackend {
             Self::Qwen4Vl => pack_vision_weights_bf16(path, out_hidden),
             Self::Pixtral1540 => pack_pixtral_weights_bf16(path),
             Self::Glimmer => pack_glimmer_vision_weights(path),
+            Self::MiniCpmO => pack_minicpmo_vision_weights(path),
         }
     }
 }
@@ -209,6 +221,376 @@ impl SafetensorsFile {
             .map_err(|e| format!("read {name}: {e}"))?;
         Ok(())
     }
+}
+
+fn resolve_minicpmo_safetensors_path(path: &Path) -> Result<PathBuf, String> {
+    const KEY: &str = "vpm.embeddings.patch_embedding.weight";
+    if path.is_file() {
+        return Ok(path.to_path_buf());
+    }
+    if path.is_dir() {
+        let idx_path = path.join("model.safetensors.index.json");
+        if idx_path.is_file()
+            && let Ok(txt) = std::fs::read_to_string(&idx_path)
+            && let Ok(val) = serde_json::from_str::<Value>(&txt)
+            && let Some(shard) = val
+                .get("weight_map")
+                .and_then(|wm| wm.get(KEY))
+                .and_then(|s| s.as_str())
+        {
+            return Ok(path.join(shard));
+        }
+        if let Ok(rd) = std::fs::read_dir(path) {
+            let mut shards: Vec<PathBuf> = rd
+                .filter_map(|e| e.ok().map(|x| x.path()))
+                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("safetensors"))
+                .collect();
+            shards.sort();
+            for sp in shards {
+                if let Ok(st) = SafetensorsFile::open(&sp)
+                    && st.tensors.contains_key(KEY)
+                {
+                    return Ok(sp);
+                }
+            }
+        }
+    }
+    Err(format!(
+        "cannot locate MiniCPM-o vision safetensors ({KEY}) from {}",
+        path.display()
+    ))
+}
+
+/// Pack all 459 MiniCPM-o 5.5 BF16 vision tensors (`vpm.*` + `vpm.vit_merger.*` + `resampler.mlp.0.*`)
+/// into the 256-byte-aligned GDDR7 layout defined by `inference::minicpmo::kernels::mc_vis`.
+pub fn pack_minicpmo_vision_weights(path: &Path) -> Result<Vec<u8>, String> {
+    let t0 = Instant::now();
+    let shard_path = resolve_minicpmo_safetensors_path(path)?;
+    let mut st = SafetensorsFile::open(&shard_path)?;
+    let mut buf = vec![0u8; mc_vis::WEIGHTS_TOTAL_BYTES as usize];
+
+    // Pad patch_embedding [1152, 3, 14, 14] (= [1152, 588]) -> [1152, 640] BF16 for k_mc_vit_tc_gemm
+    let mut patch_raw = vec![0u8; mc_vis::HIDDEN * mc_vis::PATCH_DIM * 2];
+    st.load_bf16_raw_into(
+        "vpm.embeddings.patch_embedding.weight",
+        mc_vis::HIDDEN * mc_vis::PATCH_DIM,
+        &mut patch_raw,
+    )?;
+    for r in 0..mc_vis::HIDDEN {
+        let src_o = r * mc_vis::PATCH_DIM * 2;
+        let dst_o = (mc_vis::W_PATCH_W as usize) + r * mc_vis::PATCH_DIM_PAD * 2;
+        buf[dst_o..dst_o + mc_vis::PATCH_DIM * 2]
+            .copy_from_slice(&patch_raw[src_o..src_o + mc_vis::PATCH_DIM * 2]);
+    }
+    drop(patch_raw);
+
+    let h2 = mc_vis::HIDDEN * 2;
+    let hh2 = mc_vis::HIDDEN * mc_vis::HIDDEN * 2;
+    let ih2 = mc_vis::INTER * mc_vis::HIDDEN * 2;
+    let i2 = mc_vis::INTER * 2;
+
+    st.load_bf16_raw_into(
+        "vpm.embeddings.patch_embedding.bias",
+        mc_vis::HIDDEN,
+        &mut buf[mc_vis::W_PATCH_B as usize..mc_vis::W_PATCH_B as usize + h2],
+    )?;
+    st.load_bf16_raw_into(
+        "vpm.embeddings.position_embedding.weight",
+        mc_vis::POS_LEN * mc_vis::HIDDEN,
+        &mut buf[mc_vis::W_POS_EMBED as usize
+            ..mc_vis::W_POS_EMBED as usize + mc_vis::POS_LEN * mc_vis::HIDDEN * 2],
+    )?;
+
+    for i in 0..mc_vis::DEPTH {
+        let p = format!("vpm.encoder.layers.{i}");
+        let bb = (mc_vis::W_BLOCKS_BASE + (i as u64) * mc_vis::BLK_STRIDE) as usize;
+        st.load_bf16_raw_into(
+            &format!("{p}.layer_norm1.weight"),
+            mc_vis::HIDDEN,
+            &mut buf[bb + mc_vis::BLK_NORM1_W as usize..bb + mc_vis::BLK_NORM1_W as usize + h2],
+        )?;
+        st.load_bf16_raw_into(
+            &format!("{p}.layer_norm1.bias"),
+            mc_vis::HIDDEN,
+            &mut buf[bb + mc_vis::BLK_NORM1_B as usize..bb + mc_vis::BLK_NORM1_B as usize + h2],
+        )?;
+        let qkv_w = bb + mc_vis::BLK_QKV_W as usize;
+        let qkv_b = bb + mc_vis::BLK_QKV_B as usize;
+        for (idx, sub) in ["q_proj", "k_proj", "v_proj"].iter().enumerate() {
+            st.load_bf16_raw_into(
+                &format!("{p}.self_attn.{sub}.weight"),
+                mc_vis::HIDDEN * mc_vis::HIDDEN,
+                &mut buf[qkv_w + idx * hh2..qkv_w + (idx + 1) * hh2],
+            )?;
+            st.load_bf16_raw_into(
+                &format!("{p}.self_attn.{sub}.bias"),
+                mc_vis::HIDDEN,
+                &mut buf[qkv_b + idx * h2..qkv_b + (idx + 1) * h2],
+            )?;
+        }
+        st.load_bf16_raw_into(
+            &format!("{p}.self_attn.out_proj.weight"),
+            mc_vis::HIDDEN * mc_vis::HIDDEN,
+            &mut buf[bb + mc_vis::BLK_PROJ_W as usize..bb + mc_vis::BLK_PROJ_W as usize + hh2],
+        )?;
+        st.load_bf16_raw_into(
+            &format!("{p}.self_attn.out_proj.bias"),
+            mc_vis::HIDDEN,
+            &mut buf[bb + mc_vis::BLK_PROJ_B as usize..bb + mc_vis::BLK_PROJ_B as usize + h2],
+        )?;
+        st.load_bf16_raw_into(
+            &format!("{p}.layer_norm2.weight"),
+            mc_vis::HIDDEN,
+            &mut buf[bb + mc_vis::BLK_NORM2_W as usize..bb + mc_vis::BLK_NORM2_W as usize + h2],
+        )?;
+        st.load_bf16_raw_into(
+            &format!("{p}.layer_norm2.bias"),
+            mc_vis::HIDDEN,
+            &mut buf[bb + mc_vis::BLK_NORM2_B as usize..bb + mc_vis::BLK_NORM2_B as usize + h2],
+        )?;
+        st.load_bf16_raw_into(
+            &format!("{p}.mlp.fc1.weight"),
+            mc_vis::INTER * mc_vis::HIDDEN,
+            &mut buf[bb + mc_vis::BLK_FC1_W as usize..bb + mc_vis::BLK_FC1_W as usize + ih2],
+        )?;
+        st.load_bf16_raw_into(
+            &format!("{p}.mlp.fc1.bias"),
+            mc_vis::INTER,
+            &mut buf[bb + mc_vis::BLK_FC1_B as usize..bb + mc_vis::BLK_FC1_B as usize + i2],
+        )?;
+        st.load_bf16_raw_into(
+            &format!("{p}.mlp.fc2.weight"),
+            mc_vis::HIDDEN * mc_vis::INTER,
+            &mut buf[bb + mc_vis::BLK_FC2_W as usize..bb + mc_vis::BLK_FC2_W as usize + ih2],
+        )?;
+        st.load_bf16_raw_into(
+            &format!("{p}.mlp.fc2.bias"),
+            mc_vis::HIDDEN,
+            &mut buf[bb + mc_vis::BLK_FC2_B as usize..bb + mc_vis::BLK_FC2_B as usize + h2],
+        )?;
+    }
+
+    // vpm.vit_merger
+    st.load_bf16_raw_into(
+        "vpm.vit_merger.layer_norm1.weight",
+        mc_vis::HIDDEN,
+        &mut buf[mc_vis::W_VM_NORM1_W as usize..mc_vis::W_VM_NORM1_W as usize + h2],
+    )?;
+    st.load_bf16_raw_into(
+        "vpm.vit_merger.layer_norm1.bias",
+        mc_vis::HIDDEN,
+        &mut buf[mc_vis::W_VM_NORM1_B as usize..mc_vis::W_VM_NORM1_B as usize + h2],
+    )?;
+    for (idx, sub) in ["q_proj", "k_proj", "v_proj"].iter().enumerate() {
+        st.load_bf16_raw_into(
+            &format!("vpm.vit_merger.self_attn.{sub}.weight"),
+            mc_vis::HIDDEN * mc_vis::HIDDEN,
+            &mut buf[mc_vis::W_VM_QKV_W as usize + idx * hh2
+                ..mc_vis::W_VM_QKV_W as usize + (idx + 1) * hh2],
+        )?;
+        st.load_bf16_raw_into(
+            &format!("vpm.vit_merger.self_attn.{sub}.bias"),
+            mc_vis::HIDDEN,
+            &mut buf[mc_vis::W_VM_QKV_B as usize + idx * h2
+                ..mc_vis::W_VM_QKV_B as usize + (idx + 1) * h2],
+        )?;
+    }
+    st.load_bf16_raw_into(
+        "vpm.vit_merger.self_attn.out_proj.weight",
+        mc_vis::HIDDEN * mc_vis::HIDDEN,
+        &mut buf[mc_vis::W_VM_PROJ_W as usize..mc_vis::W_VM_PROJ_W as usize + hh2],
+    )?;
+    st.load_bf16_raw_into(
+        "vpm.vit_merger.self_attn.out_proj.bias",
+        mc_vis::HIDDEN,
+        &mut buf[mc_vis::W_VM_PROJ_B as usize..mc_vis::W_VM_PROJ_B as usize + h2],
+    )?;
+    let wh2 = mc_vis::WIN_HIDDEN * 2;
+    let wi2 = mc_vis::WIN_INTER * 2;
+    st.load_bf16_raw_into(
+        "vpm.vit_merger.pre_norm.weight",
+        mc_vis::WIN_HIDDEN,
+        &mut buf[mc_vis::W_VM_PRENORM_W as usize..mc_vis::W_VM_PRENORM_W as usize + wh2],
+    )?;
+    st.load_bf16_raw_into(
+        "vpm.vit_merger.pre_norm.bias",
+        mc_vis::WIN_HIDDEN,
+        &mut buf[mc_vis::W_VM_PRENORM_B as usize..mc_vis::W_VM_PRENORM_B as usize + wh2],
+    )?;
+    st.load_bf16_raw_into(
+        "vpm.vit_merger.linear_1.weight",
+        mc_vis::WIN_INTER * mc_vis::WIN_HIDDEN,
+        &mut buf[mc_vis::W_VM_LIN1_W as usize
+            ..mc_vis::W_VM_LIN1_W as usize + mc_vis::WIN_INTER * mc_vis::WIN_HIDDEN * 2],
+    )?;
+    st.load_bf16_raw_into(
+        "vpm.vit_merger.linear_1.bias",
+        mc_vis::WIN_INTER,
+        &mut buf[mc_vis::W_VM_LIN1_B as usize..mc_vis::W_VM_LIN1_B as usize + wi2],
+    )?;
+    st.load_bf16_raw_into(
+        "vpm.vit_merger.linear_2.weight",
+        mc_vis::HIDDEN * mc_vis::WIN_INTER,
+        &mut buf[mc_vis::W_VM_LIN2_W as usize
+            ..mc_vis::W_VM_LIN2_W as usize + mc_vis::HIDDEN * mc_vis::WIN_INTER * 2],
+    )?;
+    st.load_bf16_raw_into(
+        "vpm.vit_merger.linear_2.bias",
+        mc_vis::HIDDEN,
+        &mut buf[mc_vis::W_VM_LIN2_B as usize..mc_vis::W_VM_LIN2_B as usize + h2],
+    )?;
+
+    // vpm.post_layernorm + resampler.mlp.0
+    st.load_bf16_raw_into(
+        "vpm.post_layernorm.weight",
+        mc_vis::HIDDEN,
+        &mut buf[mc_vis::W_POST_LN_W as usize..mc_vis::W_POST_LN_W as usize + h2],
+    )?;
+    st.load_bf16_raw_into(
+        "vpm.post_layernorm.bias",
+        mc_vis::HIDDEN,
+        &mut buf[mc_vis::W_POST_LN_B as usize..mc_vis::W_POST_LN_B as usize + h2],
+    )?;
+    st.load_bf16_raw_into(
+        "resampler.mlp.0.pre_norm.weight",
+        mc_vis::WIN_HIDDEN,
+        &mut buf[mc_vis::W_RES_PRENORM_W as usize..mc_vis::W_RES_PRENORM_W as usize + wh2],
+    )?;
+    st.load_bf16_raw_into(
+        "resampler.mlp.0.pre_norm.bias",
+        mc_vis::WIN_HIDDEN,
+        &mut buf[mc_vis::W_RES_PRENORM_B as usize..mc_vis::W_RES_PRENORM_B as usize + wh2],
+    )?;
+    st.load_bf16_raw_into(
+        "resampler.mlp.0.linear_1.weight",
+        mc_vis::WIN_HIDDEN * mc_vis::WIN_HIDDEN,
+        &mut buf[mc_vis::W_RES_LIN1_W as usize
+            ..mc_vis::W_RES_LIN1_W as usize + mc_vis::WIN_HIDDEN * mc_vis::WIN_HIDDEN * 2],
+    )?;
+    st.load_bf16_raw_into(
+        "resampler.mlp.0.linear_1.bias",
+        mc_vis::WIN_HIDDEN,
+        &mut buf[mc_vis::W_RES_LIN1_B as usize..mc_vis::W_RES_LIN1_B as usize + wh2],
+    )?;
+    st.load_bf16_raw_into(
+        "resampler.mlp.0.linear_2.weight",
+        mc_vis::OUT_HIDDEN * mc_vis::WIN_HIDDEN,
+        &mut buf[mc_vis::W_RES_LIN2_W as usize
+            ..mc_vis::W_RES_LIN2_W as usize + mc_vis::OUT_HIDDEN * mc_vis::WIN_HIDDEN * 2],
+    )?;
+    st.load_bf16_raw_into(
+        "resampler.mlp.0.linear_2.bias",
+        mc_vis::OUT_HIDDEN,
+        &mut buf[mc_vis::W_RES_LIN2_B as usize
+            ..mc_vis::W_RES_LIN2_B as usize + mc_vis::OUT_HIDDEN * 2],
+    )?;
+
+    eprintln!(
+        "[vis]  packed {:.1} MiB MiniCPM-o 5.5 27L SigLIP + vit_merger + resampler weights from {} in {:.2}s",
+        (buf.len() as f64) / (1024.0 * 1024.0),
+        shard_path.display(),
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(buf)
+}
+
+pub fn preprocess_minicpmo_image_url(
+    url: &str,
+    max_pixels: usize,
+) -> Result<PreprocessedImage, String> {
+    let bytes = decode_image_url_bytes(url)?;
+    preprocess_minicpmo_image_bytes(&bytes, max_pixels)
+}
+
+pub fn preprocess_minicpmo_image_bytes(
+    bytes: &[u8],
+    max_pixels: usize,
+) -> Result<PreprocessedImage, String> {
+    let cap_pixels =
+        max_pixels.min((mc_vis::MAX_PATCHES as usize) * mc_vis::PATCH_SIZE * mc_vis::PATCH_SIZE);
+    let mut decoder = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("guess image format failed: {e}"))?
+        .into_decoder()
+        .map_err(|e| format!("decode image header failed: {e}"))?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut dyn_img = DynamicImage::from_decoder(decoder)
+        .map_err(|e| format!("decode image failed: {e}"))?;
+    dyn_img.apply_orientation(orientation);
+
+    let rgb_src: RgbImage = if dyn_img.color().has_alpha() {
+        let rgba = dyn_img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        let mut out = RgbImage::new(w, h);
+        for (dst, src) in out.chunks_exact_mut(3).zip(rgba.chunks_exact(4)) {
+            let a = src[3] as u32;
+            let inv_a = 255 - a;
+            dst[0] = ((src[0] as u32 * a + 255 * inv_a + 127) / 255) as u8;
+            dst[1] = ((src[1] as u32 * a + 255 * inv_a + 127) / 255) as u8;
+            dst[2] = ((src[2] as u32 * a + 255 * inv_a + 127) / 255) as u8;
+        }
+        out
+    } else {
+        dyn_img.to_rgb8()
+    };
+
+    let factor = mc_vis::PATCH_SIZE * 4; // 56 (two 2x2 merges: vit_merger + resampler)
+    let orig_w = rgb_src.width() as usize;
+    let orig_h = rgb_src.height() as usize;
+    let min_pixels = (factor * factor * 4).min(cap_pixels);
+    let (rh, rw) = smart_resize(orig_h, orig_w, factor, min_pixels, cap_pixels)?;
+    let rgb = if orig_h == rh && orig_w == rw {
+        rgb_src
+    } else {
+        image::imageops::resize(&rgb_src, rw as u32, rh as u32, FilterType::CatmullRom)
+    };
+    let raw_rgb = rgb.as_raw();
+
+    let grid_h = rh / mc_vis::PATCH_SIZE;
+    let grid_w = rw / mc_vis::PATCH_SIZE;
+    let n_patches = grid_h * grid_w;
+    if n_patches > mc_vis::MAX_PATCHES as usize {
+        return Err(format!(
+            "image patch count {n_patches} exceeds Ring-0 MiniCPM-o ViT cap {}",
+            mc_vis::MAX_PATCHES
+        ));
+    }
+
+    // MiniCPM-o normalization: mean=[0.5,0.5,0.5], std=[0.5,0.5,0.5] -> (px / 255)*2 - 1.
+    // Patch layout: [N, 3, 14, 14] = 588 elems zero-padded to PATCH_DIM_PAD=640 BF16.
+    let ch_elems = mc_vis::PATCH_SIZE * mc_vis::PATCH_SIZE; // 196
+    let mut patches_bf16 = vec![0u8; n_patches * mc_vis::PATCH_DIM_PAD * 2];
+    for row in 0..grid_h {
+        let y0 = row * mc_vis::PATCH_SIZE;
+        for col in 0..grid_w {
+            let x0 = col * mc_vis::PATCH_SIZE;
+            let p_idx = row * grid_w + col;
+            let dst = &mut patches_bf16
+                [p_idx * mc_vis::PATCH_DIM_PAD * 2..(p_idx + 1) * mc_vis::PATCH_DIM_PAD * 2];
+            for py in 0..mc_vis::PATCH_SIZE {
+                let y = y0 + py;
+                for px in 0..mc_vis::PATCH_SIZE {
+                    let x = x0 + px;
+                    let rgb_off = (y * rw + x) * 3;
+                    let pxy = py * mc_vis::PATCH_SIZE + px;
+                    for c in 0..3 {
+                        let v = (raw_rgb[rgb_off + c] as f32) * (2.0 / 255.0) - 1.0;
+                        let b = f32_to_bf16(v).to_le_bytes();
+                        let elem = c * ch_elems + pxy;
+                        dst[elem * 2] = b[0];
+                        dst[elem * 2 + 1] = b[1];
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(PreprocessedImage {
+        grid_h: grid_h as u32,
+        grid_w: grid_w as u32,
+        num_tokens: n_patches / 16,
+        patches_bf16,
+    })
 }
 
 fn resolve_glimmer_safetensors_path(path: &Path) -> Result<PathBuf, String> {

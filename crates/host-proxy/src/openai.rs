@@ -296,6 +296,55 @@ fn extract_content_parts(
     Ok(parts)
 }
 
+/// Build MiniCPM-o 5.5 Canvas 3D mRoPE positions `[pos_t, pos_h, pos_w]` and `rope_delta`
+/// matching `mrope_canvas.py` single-image halo + 2D visual grid.
+fn build_minicpmo_canvas_mrope_positions(
+    prompt_len: usize,
+    image_grids: &[(usize, u32, u32)], // (start_idx, llm_h, llm_w)
+) -> (Vec<[u32; 3]>, i32) {
+    let mut pos_thw = vec![[0u32; 3]; prompt_len];
+    let mut cur_pos: u32 = 0;
+    let mut i = 0usize;
+    let mut img_i = 0usize;
+    while i < prompt_len {
+        if img_i < image_grids.len()
+            && image_grids[img_i].0 > 0
+            && i == image_grids[img_i].0 - 1
+        {
+            let (start_idx, llm_h, llm_w) = image_grids[img_i];
+            let n = (llm_h as usize) * (llm_w as usize);
+            let base = cur_pos;
+            let halo_lo = base.saturating_sub(1);
+            // `<image>` halo
+            pos_thw[i] = [base, halo_lo, halo_lo];
+            // 2D visual grid
+            let mut k = 0usize;
+            for r in 0..llm_h {
+                for c in 0..llm_w {
+                    if start_idx + k < prompt_len {
+                        pos_thw[start_idx + k] = [base, base + r, base + c];
+                    }
+                    k += 1;
+                }
+            }
+            let im_end = start_idx + n;
+            if im_end < prompt_len {
+                // `</image>` halo
+                pos_thw[im_end] = [base, base + llm_h, base + llm_w];
+            }
+            cur_pos = base + llm_h.max(llm_w).max(1) + 1;
+            i = (im_end + 1).min(prompt_len);
+            img_i += 1;
+        } else {
+            pos_thw[i] = [cur_pos, cur_pos, cur_pos];
+            cur_pos += 1;
+            i += 1;
+        }
+    }
+    let rope_delta = (cur_pos as i32) - (prompt_len as i32);
+    (pos_thw, rope_delta)
+}
+
 /// Build Qwen3-VL/Qwen4 exact 3D mRoPE positions `[pos_t, pos_h, pos_w]` and `rope_delta`.
 fn build_mrope_positions(
     prompt_len: usize,
@@ -502,8 +551,9 @@ fn prepare_chat_job(
                     let prep = backend.preprocess_image_url(&url, cap).map_err(|e| {
                         ("400 Bad Request", format!("image preprocess failed: {e}"))
                     })?;
-                    let llm_h = (prep.grid_h / 2) as usize;
-                    let llm_w = (prep.grid_w / 2) as usize;
+                    let ds = backend.spatial_downsample();
+                    let llm_h = (prep.grid_h / ds) as usize;
+                    let llm_w = (prep.grid_w / ds) as usize;
                     prep_imgs.push(prep);
                     out_parts.push(ChatPart::ImageTokens { llm_h, llm_w });
                 }
@@ -527,18 +577,24 @@ fn prepare_chat_job(
     let vision_payload = if prep_imgs.is_empty() {
         None
     } else {
+        let ds = state
+            .vision_backend
+            .map(|b| b.spatial_downsample())
+            .unwrap_or(2);
         let mut images = Vec::with_capacity(prep_imgs.len());
         let mut grids = Vec::with_capacity(prep_imgs.len());
         for (prep, start_idx) in prep_imgs.into_iter().zip(starts.into_iter()) {
-            let llm_h = prep.grid_h / 2;
-            let llm_w = prep.grid_w / 2;
+            let llm_h = prep.grid_h / ds;
+            let llm_w = prep.grid_w / ds;
             grids.push((start_idx, llm_h, llm_w));
             images.push((start_idx, prep));
         }
-        let (pos_thw, rope_delta) = if state.vision_backend.is_some_and(|b| b.uses_mrope()) {
-            build_mrope_positions(prompt_tokens.len(), &grids)
-        } else {
-            (Vec::new(), 0)
+        let (pos_thw, rope_delta) = match state.vision_backend {
+            Some(crate::vision::VisionBackend::MiniCpmO) => {
+                build_minicpmo_canvas_mrope_positions(prompt_tokens.len(), &grids)
+            }
+            Some(b) if b.uses_mrope() => build_mrope_positions(prompt_tokens.len(), &grids),
+            _ => (Vec::new(), 0),
         };
         Some(PendingVision {
             images,
@@ -1899,6 +1955,24 @@ mod tests {
             extract_content_parts(ChatDialect::MuseGlimmer, &tool_msg, GLIMMER_EOT, &id_map)
                 .unwrap();
         assert!(matches!(&tparts[0], RawPart::ToolName(n) if n == "read_file"));
+    }
+
+    #[test]
+    fn minicpmo_canvas_mrope_matches_halo_and_grid() {
+        // Text [0,1,2], `<image>` at 3, 2x3 visual tokens at 4..10, `</image>` at 10, text at 11..13
+        let (pos, delta) = build_minicpmo_canvas_mrope_positions(13, &[(4, 2, 3)]);
+        assert_eq!(pos[0], [0, 0, 0]);
+        assert_eq!(pos[2], [2, 2, 2]);
+        assert_eq!(pos[3], [3, 2, 2]); // <image> halo
+        assert_eq!(pos[4], [3, 3, 3]); // (0,0)
+        assert_eq!(pos[5], [3, 3, 4]); // (0,1)
+        assert_eq!(pos[6], [3, 3, 5]); // (0,2)
+        assert_eq!(pos[7], [3, 4, 3]); // (1,0)
+        assert_eq!(pos[9], [3, 4, 5]); // (1,2)
+        assert_eq!(pos[10], [3, 5, 6]); // </image> halo (base+2, base+3)
+        assert_eq!(pos[11], [7, 7, 7]); // next text = base + max(2,3) + 1 = 7
+        assert_eq!(pos[12], [8, 8, 8]);
+        assert_eq!(delta, 9 - 13);
     }
 
     #[test]
