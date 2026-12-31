@@ -24,7 +24,7 @@ const MAX_MROPE_TOKENS: usize = 4096;
 #[repr(C, align(8))]
 struct ImageBuf([u8; PAYLOAD_OFF]);
 static mut IMAGE_BUF: ImageBuf = ImageBuf([0u8; PAYLOAD_OFF]);
-static mut LOGITS_BUF: [u8; VOCAB * 4] = [0u8; VOCAB * 4];
+const SAMPLE_CAP: usize = 64;
 static mut MROPE_BUF: [[u32; 3]; MAX_MROPE_TOKENS] = [[0u32; 3]; MAX_MROPE_TOKENS];
 
 #[derive(Clone, Copy, Default)]
@@ -106,8 +106,8 @@ pub struct MiniCpmOEngine {
     layers: [LayerW; NUM_LAYERS],
     final_norm: u64,
     lm_head: u64,
-    g_embed: GraphSlice,
-    g_bf16: GraphSlice,
+    g_decode: GraphSlice,
+    g_hidden: GraphSlice,
     g_layers: GraphSlice,
     g_head: GraphSlice,
     g_pf_body: GraphSlice,
@@ -116,6 +116,8 @@ pub struct MiniCpmOEngine {
     apm_body: GraphSlice,
     graph_ready: bool,
     recorded_qmds: usize,
+    pdl_active: bool,
+    pdl_prev: Option<usize>,
     listen_id: u32,
     speak_id: u32,
 }
@@ -176,8 +178,8 @@ impl MiniCpmOEngine {
             layers: [LayerW::default(); NUM_LAYERS],
             final_norm: 0,
             lm_head: 0,
-            g_embed: GraphSlice::default(),
-            g_bf16: GraphSlice::default(),
+            g_decode: GraphSlice::default(),
+            g_hidden: GraphSlice::default(),
             g_layers: GraphSlice::default(),
             g_head: GraphSlice::default(),
             g_pf_body: GraphSlice::default(),
@@ -186,6 +188,8 @@ impl MiniCpmOEngine {
             apm_body: GraphSlice::default(),
             graph_ready: false,
             recorded_qmds: 0,
+            pdl_active: false,
+            pdl_prev: None,
             listen_id: 248_102,
             speak_id: 248_103,
         })
@@ -263,6 +267,14 @@ impl MiniCpmOEngine {
         self.rt
             .set_slot_program_prefetch(slot, self.kernel_vas[idx], meta.code_size);
         self.recorded_qmds += 1;
+        if self.pdl_active {
+            // Decode is one serial SKED chain. Never carry a latch across
+            // the WAIT_FOR_IDLE at a slice boundary or into prefill waves.
+            debug_assert!(wait_after);
+            if let Some(prev) = self.pdl_prev.replace(slot) {
+                self.rt.set_pdl_edge(prev, slot, self.recorded_qmds as u32, true);
+            }
+        }
         Ok(())
     }
 
@@ -270,8 +282,16 @@ impl MiniCpmOEngine {
         self.weights_va + d.data_off
     }
 
-    fn quant_grid(n: u32) -> u32 {
-        (n / 16).div_ceil(256)
+    fn begin_decode_chain(&mut self) -> usize {
+        self.pdl_prev = None;
+        self.pdl_active = true;
+        self.rt.begin_chained_graph_slice()
+    }
+
+    fn end_decode_chain(&mut self, start: usize) -> Result<GraphSlice, ExecError> {
+        self.pdl_active = false;
+        self.pdl_prev = None;
+        self.rt.end_chained_graph_slice(start)
     }
 
     pub fn init_model(
@@ -535,6 +555,7 @@ impl MiniCpmOEngine {
                     out_i8: sb + scratch::XI8,
                     out_sc: sb + scratch::XSC,
                     x: sb + scratch::RES,
+                    delta: 0,
                     w_bf16: w.input_norm,
                     n: H,
                     eps: 1e-6,
@@ -587,7 +608,8 @@ impl MiniCpmOEngine {
                     [16, 1, 1],
                     [256, 1, 1],
                     &PQsaGqa {
-                        out_f32: sb + scratch::ATTN_OUT,
+                        dst_i8: sb + scratch::ATTN_I8,
+                        dst_sc: sb + scratch::ATTN_SC,
                         q: sb + scratch::Q,
                         gate: sb + scratch::GATE,
                         k_cache: self.kv_k_va + qsa_i * kv_stride,
@@ -595,18 +617,6 @@ impl MiniCpmOEngine {
                         pos_ptr: sb + scratch::POS,
                         max_seq: self.max_seq,
                         q_heads: 16,
-                    },
-                )?;
-                self.push_k(
-                    McKernelId::QuantI8,
-                    [Self::quant_grid(16 * 256), 1, 1],
-                    [256, 1, 1],
-                    &PQuantI8 {
-                        dst_i8: sb + scratch::ATTN_I8,
-                        dst_sc: sb + scratch::ATTN_SC,
-                        src: sb + scratch::ATTN_OUT,
-                        n: 16 * 256,
-                        _pad: 0,
                     },
                 )?;
                 self.push_k(
@@ -662,32 +672,30 @@ impl MiniCpmOEngine {
                 let s_stride = (GDN_V_HEADS as u64) * 128 * 128 * 4;
                 self.push_k(
                     McKernelId::GdnDeltaRuleSilu,
-                    [32, 1, 1],
+                    [32, 4, 1],
                     [128, 1, 1],
                     &PGdnDeltaSilu {
                         out_f32: sb + scratch::ATTN_OUT,
                         qkv: sb + scratch::QKV,
-                        z: sb + scratch::Z,
                         a_in: sb + scratch::AA,
                         b_in: sb + scratch::BB,
                         a_log: w.gdn_alog,
                         dt_bias: w.gdn_dt,
-                        norm_w: w.gdn_norm,
                         state_s: self.gdn_s_va + gdn_i * s_stride,
                         k_heads: 16,
                         v_heads: 32,
                     },
                 )?;
                 self.push_k(
-                    McKernelId::QuantI8,
-                    [Self::quant_grid(GDN_VDIM), 1, 1],
-                    [256, 1, 1],
-                    &PQuantI8 {
+                    McKernelId::GdnNormQuant,
+                    [32, 1, 1],
+                    [128, 1, 1],
+                    &PGdnNormQuant {
                         dst_i8: sb + scratch::GDN_I8,
                         dst_sc: sb + scratch::GDN_SC,
                         src: sb + scratch::ATTN_OUT,
-                        n: GDN_VDIM,
-                        _pad: 0,
+                        z: sb + scratch::Z,
+                        norm_w: w.gdn_norm,
                     },
                 )?;
                 self.push_k(
@@ -706,17 +714,6 @@ impl MiniCpmOEngine {
                 gdn_i += 1;
             }
             self.push_k(
-                McKernelId::ResidualAddBf16,
-                [H.div_ceil(256), 1, 1],
-                [256, 1, 1],
-                &PResidualAdd {
-                    res: sb + scratch::RES,
-                    delta: sb + scratch::PROJ,
-                    n: H,
-                    _pad: 0,
-                },
-            )?;
-            self.push_k(
                 McKernelId::RmsNormI8,
                 [1, 1, 1],
                 [256, 1, 1],
@@ -725,39 +722,16 @@ impl MiniCpmOEngine {
                     out_i8: sb + scratch::XI8,
                     out_sc: sb + scratch::XSC,
                     x: sb + scratch::RES,
+                    delta: sb + scratch::PROJ,
                     w_bf16: w.post_norm,
                     n: H,
                     eps: 1e-6,
                 },
             )?;
             self.push_k(
-                McKernelId::Bf16Matvec,
-                [(256 + 3) / 4, 1, 1],
-                [128, 1, 1],
-                &PBf16Matvec {
-                    out: sb + scratch::ROUTER,
-                    w: w.moe_gate,
-                    x: sb + scratch::NORM,
-                    m: 256,
-                    k: H,
-                },
-            )?;
-            self.push_k(
-                McKernelId::MoeRouter,
-                [1, 1, 1],
-                [256, 1, 1],
-                &PMoeRouter {
-                    top_ids: sb + scratch::TOP_IDS,
-                    top_w: sb + scratch::TOP_W,
-                    logits: sb + scratch::ROUTER,
-                    num_experts: 256,
-                    top_k: 8,
-                },
-            )?;
-            self.push_k(
                 McKernelId::SharedGateUp,
-                [(512 / 8) + 1, 1, 1],
-                [256, 1, 1],
+                [(512 + 256 + 1u32).div_ceil(2), 1, 1],
+                [64, 1, 1],
                 &PSharedGateUp {
                     out_mid: sb + scratch::SH_MID,
                     out_scalar: sb + scratch::SH_SCALAR,
@@ -767,39 +741,29 @@ impl MiniCpmOEngine {
                     x: sb + scratch::NORM,
                     x_i8: sb + scratch::XI8,
                     x_sc: sb + scratch::XSC,
+                    w_router: w.moe_gate,
+                    logits: sb + scratch::ROUTER,
                     hidden: H,
                     inter: 512,
                 },
             )?;
             self.push_k(
-                McKernelId::QuantI8,
-                [Self::quant_grid(512), 1, 1],
-                [256, 1, 1],
-                &PQuantI8 {
-                    dst_i8: sb + scratch::SH_I8,
-                    dst_sc: sb + scratch::SH_SC,
-                    src: sb + scratch::SH_MID,
-                    n: 512,
-                    _pad: 0,
-                },
-            )?;
-            self.push_k(
-                McKernelId::I8Matvec,
-                [(H + 3) / 4, 1, 1],
-                [128, 1, 1],
-                &PI8Matvec {
-                    out: sb + scratch::SH_OUT,
-                    w: w.sh_down,
-                    x_i8: sb + scratch::SH_I8,
-                    x_sc: sb + scratch::SH_SC,
-                    m: H,
-                    k: 512,
+                McKernelId::MoeRouter,
+                [1 + 512 / 32, 1, 1],
+                [32, 1, 1],
+                &PMoeRouter {
+                    top_ids: sb + scratch::TOP_IDS,
+                    top_w: sb + scratch::TOP_W,
+                    logits: sb + scratch::ROUTER,
+                    mid: sb + scratch::SH_MID,
+                    mid_i8: sb + scratch::SH_I8,
+                    mid_sc: sb + scratch::SH_SC,
                 },
             )?;
             self.push_k(
                 McKernelId::MoeGateUp,
-                [512 / 8, 8, 1],
-                [256, 1, 1],
+                [512 / 4, 8, 1],
+                [128, 1, 1],
                 &PMoeGateUp {
                     act_out: sb + scratch::MOE_ACT,
                     gate_base: w.exp_gate,
@@ -814,38 +778,40 @@ impl MiniCpmOEngine {
             )?;
             self.push_k(
                 McKernelId::MoeDownRes,
-                [H / 4, 1, 1],
-                [128, 1, 1],
+                [H / 8, 8, 1],
+                [256, 1, 1],
                 &PMoeDownRes {
-                    out: sb + scratch::PROJ,
+                    out: sb + scratch::MOE_PARTIALS,
                     down_base: w.exp_down,
                     act: sb + scratch::MOE_ACT,
                     top_ids: sb + scratch::TOP_IDS,
-                    top_w: sb + scratch::TOP_W,
-                    shared: sb + scratch::SH_OUT,
-                    shared_scalar: sb + scratch::SH_SCALAR,
                     hidden: H,
                     inter: 512,
                     experts: 256,
-                    top_k: 8,
+                    _pad: 0,
                 },
             )?;
             self.push_k(
-                McKernelId::ResidualAddBf16,
-                [H.div_ceil(256), 1, 1],
-                [256, 1, 1],
-                &PResidualAdd {
-                    res: sb + scratch::RES,
-                    delta: sb + scratch::PROJ,
-                    n: H,
-                    _pad: 0,
+                McKernelId::SharedDownRes,
+                [H / 4, 1, 1],
+                [128, 1, 1],
+                &PSharedDownRes {
+                    residual: sb + scratch::RES,
+                    w_down: w.sh_down,
+                    x_i8: sb + scratch::SH_I8,
+                    x_sc: sb + scratch::SH_SC,
+                    scalar: sb + scratch::SH_SCALAR,
+                    partials: sb + scratch::MOE_PARTIALS,
+                    top_w: sb + scratch::TOP_W,
+                    hidden: H,
+                    inter: 512,
                 },
             )?;
         }
         Ok(())
     }
 
-    fn record_head(&mut self) -> Result<(), ExecError> {
+    fn record_head(&mut self, config: u64) -> Result<(), ExecError> {
         let sb = self.scratch_va;
         self.push_k(
             McKernelId::RmsNormI8,
@@ -856,26 +822,16 @@ impl MiniCpmOEngine {
                 out_i8: sb + scratch::XI8,
                 out_sc: sb + scratch::XSC,
                 x: sb + scratch::RES,
+                delta: 0,
                 w_bf16: self.final_norm,
                 n: H,
                 eps: 1e-6,
             },
         )?;
         self.push_k(
-            McKernelId::HiddenBf16,
-            [H.div_ceil(256), 1, 1],
-            [256, 1, 1],
-            &PHiddenBf16 {
-                out_bf16: sb + scratch::HIDDEN,
-                x: sb + scratch::NORM,
-                n: H,
-                _pad: 0,
-            },
-        )?;
-        self.push_k(
             McKernelId::I8Matvec,
-            [((VOCAB as u32) + 3) / 4, 1, 1],
-            [128, 1, 1],
+            [(VOCAB as u32).div_ceil(8), 1, 1],
+            [256, 1, 1],
             &PI8Matvec {
                 out: sb + scratch::LOGITS,
                 w: self.lm_head,
@@ -883,6 +839,31 @@ impl MiniCpmOEngine {
                 x_sc: sb + scratch::XSC,
                 m: VOCAB as u32,
                 k: H,
+            },
+        )?;
+        self.push_k(
+            McKernelId::SampleTiles,
+            [(VOCAB as u32).div_ceil(256), 1, 1],
+            [256, 1, 1],
+            &PSampleTiles {
+                tiles: sb + scratch::SAMPLE_TILES,
+                logits: sb + scratch::LOGITS,
+                config,
+                vocab: VOCAB as u32,
+                _pad: 0,
+            },
+        )?;
+        self.push_k(
+            McKernelId::SampleFinish,
+            [1, 1, 1],
+            [256, 1, 1],
+            &PSampleFinish {
+                result: sb + scratch::SAMPLE_RESULT,
+                tiles: sb + scratch::SAMPLE_TILES,
+                logits: sb + scratch::LOGITS,
+                config,
+                vocab: VOCAB as u32,
+                _pad: 0,
             },
         )?;
         Ok(())
@@ -900,7 +881,9 @@ impl MiniCpmOEngine {
         self.recorded_qmds = 0;
         let sb = self.scratch_va;
 
-        let start = self.rt.begin_chained_graph_slice();
+        // A sentinel token selects the uploaded embedding. Both input
+        // modes can therefore replay one uninterrupted decode chain.
+        let start = self.begin_decode_chain();
         self.push_k(
             McKernelId::EmbedLookup,
             [8, 1, 1],
@@ -909,13 +892,32 @@ impl MiniCpmOEngine {
                 out_f32: sb + scratch::RES,
                 table_bf16: self.embed_va,
                 tok_ptr: sb + scratch::TOK_ID,
+                embed: sb + scratch::EMBED_BF16,
                 hidden: H,
                 vocab: VOCAB as u32,
             },
         )?;
-        self.g_embed = self.rt.end_chained_graph_slice(start)?;
+        self.record_body()?;
+        self.record_head(sb + scratch::SAMPLE_CFG)?;
+        self.g_decode = self.end_decode_chain(start)?;
 
         let start = self.rt.begin_chained_graph_slice();
+        self.push_k(
+            McKernelId::HiddenBf16,
+            [H.div_ceil(256), 1, 1],
+            [256, 1, 1],
+            &PHiddenBf16 {
+                out_bf16: sb + scratch::HIDDEN,
+                x: sb + scratch::NORM,
+                n: H,
+                _pad: 0,
+            },
+        )?;
+        self.g_hidden = self.rt.end_chained_graph_slice(start)?;
+
+        // The runtime hard-wires the successor in each QMD. Record a
+        // second body for unsampled input so it can stop before the head.
+        let start = self.begin_decode_chain();
         self.push_k(
             McKernelId::Bf16ToF32,
             [H.div_ceil(256), 1, 1],
@@ -927,17 +929,13 @@ impl MiniCpmOEngine {
                 _pad: 0,
             },
         )?;
-        self.g_bf16 = self.rt.end_chained_graph_slice(start)?;
-
-        let start = self.rt.begin_chained_graph_slice();
         self.record_body()?;
-        self.g_layers = self.rt.end_chained_graph_slice(start)?;
-
-        let start = self.rt.begin_chained_graph_slice();
-        self.record_head()?;
-        self.g_head = self.rt.end_chained_graph_slice(start)?;
+        self.g_layers = self.end_decode_chain(start)?;
 
         if self.pf.cap > 0 {
+            let start = self.begin_decode_chain();
+            self.record_head(self.pf.scalars + 16)?;
+            self.g_head = self.end_decode_chain(start)?;
             self.rt
                 .memset_vram_dma(bar0, bar1, self.pf.base_va, self.pf.total_bytes, 0)?;
             self.g_pf_body = self.record_pf_body()?;
@@ -1172,14 +1170,34 @@ impl MiniCpmOEngine {
         Ok(prev)
     }
 
+    fn sample_k(&self) -> usize {
+        if self.sampling.temperature > 1e-5 {
+            match self.sampling.top_k {
+                0 => SAMPLE_CAP,
+                k => (k as usize).min(SAMPLE_CAP),
+            }
+        } else {
+            0
+        }
+    }
+
+    fn write_sample_cfg(&self, dst: &mut [u8], mask_controls: bool) {
+        let flags = (self.sample_k() as u32) << 1 | u32::from(mask_controls);
+        dst[..4].copy_from_slice(&self.listen_id.to_le_bytes());
+        dst[4..8].copy_from_slice(&self.speak_id.to_le_bytes());
+        dst[8..12].copy_from_slice(&flags.to_le_bytes());
+    }
+
     fn upload_step_scalars(
         &mut self,
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
         tok: u32,
+        mask_controls: bool,
+        embed: Option<&[u8]>,
     ) -> Result<(), ExecError> {
         let sb = self.scratch_va;
-        let mut scalars = [0u8; 48];
+        let mut scalars = [0u8; 48 + HIDDEN * 2];
         scalars[0..4].copy_from_slice(&self.pos.to_le_bytes());
         scalars[4..8].copy_from_slice(&self.rope_delta.to_le_bytes());
         if self.mrope_active && self.mrope_cursor < self.mrope_len {
@@ -1194,9 +1212,15 @@ impl MiniCpmOEngine {
             scalars[28..32].copy_from_slice(&1u32.to_le_bytes());
         }
         scalars[32..36].copy_from_slice(&tok.to_le_bytes());
-        // POS is 0x0012_1020; MROPE is 0x0012_1030; TOK_ID is 0x0012_1040.
+        self.write_sample_cfg(&mut scalars[36..48], mask_controls);
+        let len = if let Some(bytes) = embed {
+            scalars[48..].copy_from_slice(&bytes[..HIDDEN * 2]);
+            scalars.len()
+        } else {
+            48
+        };
         self.rt
-            .upload_vram_dma(bar0, bar1, sb + scratch::POS, &scalars)
+            .upload_vram_dma(bar0, bar1, sb + scratch::POS, &scalars[..len])
     }
 
     fn next_rand_f32(&mut self) -> f32 {
@@ -1209,51 +1233,13 @@ impl MiniCpmOEngine {
         ((r >> 40) as f32) * (1.0 / 16_777_216.0)
     }
 
-    fn sample_logits(&mut self, logits: &[u8], mask_controls: bool) -> u32 {
+    fn sample_candidates(&mut self, pairs: &[u8], k_limit: usize) -> u32 {
         let temp = self.sampling.temperature;
-        if !(temp > 1e-5) {
-            let mut best = 0u32;
-            let mut bv = f32::NEG_INFINITY;
-            for i in 0..VOCAB {
-                let mut v = read_f32(logits, i);
-                if mask_controls && (i as u32 == self.listen_id || i as u32 == self.speak_id) {
-                    v = f32::NEG_INFINITY;
-                }
-                if v > bv {
-                    bv = v;
-                    best = i as u32;
-                }
-            }
-            return best;
-        }
-        // Top-K (capped at 64) + min_p + top_p sampling in no_std
-        const CAP: usize = 64;
-        let k_limit = if self.sampling.top_k > 0 {
-            (self.sampling.top_k as usize).clamp(1, CAP)
-        } else {
-            CAP
-        };
-        let mut top_v = [f32::NEG_INFINITY; CAP];
-        let mut top_id = [0u32; CAP];
-        let mut min_in_top = f32::NEG_INFINITY;
-        let mut min_idx = 0usize;
-        for i in 0..VOCAB {
-            let mut v = read_f32(logits, i);
-            if mask_controls && (i as u32 == self.listen_id || i as u32 == self.speak_id) {
-                v = f32::NEG_INFINITY;
-            }
-            if v > min_in_top {
-                top_v[min_idx] = v;
-                top_id[min_idx] = i as u32;
-                min_in_top = top_v[0];
-                min_idx = 0;
-                for j in 1..k_limit {
-                    if top_v[j] < min_in_top {
-                        min_in_top = top_v[j];
-                        min_idx = j;
-                    }
-                }
-            }
+        let mut top_v = [f32::NEG_INFINITY; SAMPLE_CAP];
+        let mut top_id = [0u32; SAMPLE_CAP];
+        for i in 0..k_limit {
+            top_v[i] = read_f32(pairs, 2 * i);
+            top_id[i] = read_u32(pairs, 2 * i + 1);
         }
         // Insertion sort descending
         for i in 1..k_limit {
@@ -1273,7 +1259,7 @@ impl MiniCpmOEngine {
         if !max_v.is_finite() {
             return top_id[0];
         }
-        let mut probs = [0.0f32; CAP];
+        let mut probs = [0.0f32; SAMPLE_CAP];
         let mut sum = 0.0f32;
         for i in 0..k_limit {
             if !top_v[i].is_finite() {
@@ -1319,23 +1305,27 @@ impl MiniCpmOEngine {
         &mut self,
         bar0: &MmioRegion,
         bar1: Option<&MmioRegion>,
-        mask_controls: bool,
+        want_hidden: bool,
         gpu_ns: u64,
     ) -> Result<MiniCpmOStep, ExecError> {
         let sb = self.scratch_va;
         let mut hidden = [0u8; HIDDEN * 2];
-        self.rt
-            .download_vram_dma(bar0, bar1, sb + scratch::HIDDEN, &mut hidden)?;
-        let logits = unsafe {
-            let dst = core::ptr::addr_of_mut!(LOGITS_BUF) as *mut u8;
-            let buf = core::slice::from_raw_parts_mut(dst, VOCAB * 4);
+        if want_hidden {
             self.rt
-                .download_vram_dma(bar0, bar1, sb + scratch::LOGITS, buf)?;
-            core::slice::from_raw_parts(dst as *const u8, VOCAB * 4)
+                .download_vram_dma(bar0, bar1, sb + scratch::HIDDEN, &mut hidden)?;
+        }
+        let k = self.sample_k();
+        let mut result = [0u8; 8 + SAMPLE_CAP * 8];
+        let len = 8 + k.max(1) * 8;
+        self.rt
+            .download_vram_dma(bar0, bar1, sb + scratch::SAMPLE_RESULT, &mut result[..len])?;
+        let listen = read_f32(&result, 0);
+        let speak = read_f32(&result, 1);
+        let best = if k == 0 {
+            read_u32(&result, 3)
+        } else {
+            self.sample_candidates(&result[8..len], k)
         };
-        let listen = read_f32(logits, self.listen_id as usize);
-        let speak = read_f32(logits, self.speak_id as usize);
-        let best = self.sample_logits(logits, mask_controls);
         self.pos = self.pos.saturating_add(1);
         Ok(MiniCpmOStep {
             sampled: best,
@@ -1361,14 +1351,16 @@ impl MiniCpmOEngine {
         if self.pos >= self.max_seq {
             return Err(ExecError::InvalidArgument);
         }
-        self.upload_step_scalars(bar0, bar1, tok)?;
+        // The duplex token API can export the hidden vector to the IPC ring.
+        // Ordinary host-proxy sampling takes step_embed and needs no export.
+        self.upload_step_scalars(bar0, bar1, tok, mask_controls, None)?;
         let ns = self.rt.submit_slices_and_wait(
             bar0,
             bar1,
-            &[self.g_embed, self.g_layers, self.g_head],
+            &[self.g_decode, self.g_hidden],
             4_000_000_000,
         )?;
-        self.finish_step(bar0, bar1, mask_controls, ns)
+        self.finish_step(bar0, bar1, true, ns)
     }
 
     fn step_embed(
@@ -1384,20 +1376,9 @@ impl MiniCpmOEngine {
         if self.pos >= self.max_seq {
             return Err(ExecError::InvalidArgument);
         }
-        self.upload_step_scalars(bar0, bar1, 0)?;
-        self.rt.upload_vram_dma(
-            bar0,
-            bar1,
-            self.scratch_va + scratch::EMBED_BF16,
-            &embed_bf16[..HIDDEN * 2],
-        )?;
-        let ns = self.rt.submit_slices_and_wait(
-            bar0,
-            bar1,
-            &[self.g_bf16, self.g_layers, self.g_head],
-            4_000_000_000,
-        )?;
-        self.finish_step(bar0, bar1, mask_controls, ns)
+        self.upload_step_scalars(bar0, bar1, u32::MAX, mask_controls, Some(embed_bf16))?;
+        let ns = self.rt.submit_slices_and_wait(bar0, bar1, &[self.g_decode], 4_000_000_000)?;
+        self.finish_step(bar0, bar1, false, ns)
     }
 
     fn step_embed_layers_only(
@@ -1412,19 +1393,8 @@ impl MiniCpmOEngine {
         if self.pos >= self.max_seq {
             return Err(ExecError::InvalidArgument);
         }
-        self.upload_step_scalars(bar0, bar1, 0)?;
-        self.rt.upload_vram_dma(
-            bar0,
-            bar1,
-            self.scratch_va + scratch::EMBED_BF16,
-            &embed_bf16[..HIDDEN * 2],
-        )?;
-        let ns = self.rt.submit_slices_and_wait(
-            bar0,
-            bar1,
-            &[self.g_bf16, self.g_layers],
-            4_000_000_000,
-        )?;
+        self.upload_step_scalars(bar0, bar1, u32::MAX, false, Some(embed_bf16))?;
+        let ns = self.rt.submit_slices_and_wait(bar0, bar1, &[self.g_layers], 4_000_000_000)?;
         self.pos = self.pos.saturating_add(1);
         Ok(ns)
     }
@@ -1484,9 +1454,14 @@ impl MiniCpmOEngine {
     }
 }
 
-fn read_f32(logits: &[u8], i: usize) -> f32 {
+fn read_u32(bytes: &[u8], i: usize) -> u32 {
     let o = i * 4;
-    f32::from_le_bytes([logits[o], logits[o + 1], logits[o + 2], logits[o + 3]])
+    u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]])
+}
+
+#[inline]
+fn read_f32(bytes: &[u8], i: usize) -> f32 {
+    f32::from_bits(read_u32(bytes, i))
 }
 
 /// Fast `exp(x)` for `x <= 0.0` in `no_std` (range-reduced 2^k * exp(r), <1e-6 error).

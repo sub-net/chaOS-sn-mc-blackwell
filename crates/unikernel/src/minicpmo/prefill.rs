@@ -15,7 +15,7 @@ pub(super) struct PfArena {
     pub(super) cap: u32,
     pub(super) total_bytes: u64,
     pub(super) base_va: u64,
-    pub(super) scalars: u64,      // u32[4]: batch, pos0, rope_delta_bits, mrope_count
+    pub(super) scalars: u64,      // u32[4]: batch, pos0, rope_delta_bits, mrope_count, then McSampleCfg
     pub(super) pairs_bf16: u64,   // bf16[B, 2048]
     pub(super) res: u64,          // f32[B, 2048]
     pub(super) norm_f32: u64,     // f32[B, 2048]
@@ -531,11 +531,12 @@ impl MiniCpmOEngine {
                 mrope_cnt = avail as u32;
             }
         }
-        let mut pkt = [0u8; 16];
+        let mut pkt = [0u8; 28];
         pkt[0..4].copy_from_slice(&tok_count.to_le_bytes());
         pkt[4..8].copy_from_slice(&self.pos.to_le_bytes());
         pkt[8..12].copy_from_slice(&(self.rope_delta as u32).to_le_bytes());
         pkt[12..16].copy_from_slice(&mrope_cnt.to_le_bytes());
+        self.write_sample_cfg(&mut pkt[16..], false);
         self.rt
             .upload_vram_dma(bar0, bar1, self.pf.scalars, &pkt)
     }

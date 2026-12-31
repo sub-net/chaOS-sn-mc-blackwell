@@ -5,60 +5,58 @@ use core::mem::size_of;
 pub use crate::bundle::KernelMeta;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHMCKERN";
-pub const KERNEL_VERSION: u32 = 4;
-pub const NUM_KERNELS: usize = 48;
+pub const KERNEL_VERSION: u32 = 5;
+pub const NUM_KERNELS: usize = 46;
 
 #[repr(usize)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McKernelId {
     RmsNormI8 = 0,
-    ResidualAddBf16 = 1,
+    GdnNormQuant = 1,
     I8Matvec = 2,
-    Bf16Matvec = 3,
-    GdnInProj = 4,
-    GdnConvSilu = 5,
-    GdnDeltaRuleSilu = 6,
-    QuantI8 = 7,
-    QsaQkv = 8,
-    QsaRopeCache = 9,
-    QsaGqa = 10,
-    MoeRouter = 11,
-    MoeGateUp = 12,
-    MoeDownRes = 13,
-    SharedGateUp = 14,
-    SharedDownRes = 15,
-    EmbedLookup = 16,
-    HiddenBf16 = 17,
-    Argmax = 18,
-    ListenSpeak = 19,
-    Bf16ToF32 = 20,
-    VitBf16ToF32 = 21,
-    VitPosAdd = 22,
-    VitLayerNorm = 23,
-    VitTcGemm = 24,
-    VitFlashAttn = 25,
-    VitGather2x2 = 26,
-    VitWin4Attn = 27,
-    VitMean4 = 28,
-    VitF32ToBf16 = 29,
-    PfRmsNormQuant = 30,
-    TcI8Gemm = 31,
-    PfGdnConvNorm = 32,
-    PfGdnDeltaSilu = 33,
-    PfGdnNormGateQuant = 34,
-    PfQsaRopeCache = 35,
-    PfQsaGqa = 36,
-    PfMoeRouter = 37,
-    PfMoeGroupCsr = 38,
-    PfMoeGateUp = 39,
-    PfMoeDownAcc = 40,
-    PfSwigluQuant = 41,
-    PfMoeAddRes = 42,
-    PfCopyLast = 43,
-    ApmIm2Col1d = 44,
-    ApmPosAdd = 45,
-    ApmFlashAttn = 46,
-    ApmAvgPool5Bf16 = 47,
+    GdnInProj = 3,
+    GdnConvSilu = 4,
+    GdnDeltaRuleSilu = 5,
+    QsaQkv = 6,
+    QsaRopeCache = 7,
+    QsaGqa = 8,
+    MoeRouter = 9,
+    MoeGateUp = 10,
+    MoeDownRes = 11,
+    SharedGateUp = 12,
+    SharedDownRes = 13,
+    EmbedLookup = 14,
+    HiddenBf16 = 15,
+    SampleTiles = 16,
+    SampleFinish = 17,
+    Bf16ToF32 = 18,
+    VitBf16ToF32 = 19,
+    VitPosAdd = 20,
+    VitLayerNorm = 21,
+    VitTcGemm = 22,
+    VitFlashAttn = 23,
+    VitGather2x2 = 24,
+    VitWin4Attn = 25,
+    VitMean4 = 26,
+    VitF32ToBf16 = 27,
+    PfRmsNormQuant = 28,
+    TcI8Gemm = 29,
+    PfGdnConvNorm = 30,
+    PfGdnDeltaSilu = 31,
+    PfGdnNormGateQuant = 32,
+    PfQsaRopeCache = 33,
+    PfQsaGqa = 34,
+    PfMoeRouter = 35,
+    PfMoeGroupCsr = 36,
+    PfMoeGateUp = 37,
+    PfMoeDownAcc = 38,
+    PfSwigluQuant = 39,
+    PfMoeAddRes = 40,
+    PfCopyLast = 41,
+    ApmIm2Col1d = 42,
+    ApmPosAdd = 43,
+    ApmFlashAttn = 44,
+    ApmAvgPool5Bf16 = 45,
 }
 
 pub type KernelBundle<'a> = crate::bundle::KernelBundle<'a, NUM_KERNELS>;
@@ -84,7 +82,7 @@ pub mod scratch {
     pub const AA: u64 = 0x0001_1000; // f32[32]
     pub const BB: u64 = 0x0001_1080; // f32[32]
     pub const GDN_I8: u64 = 0x0001_1100; // i8[4096]
-    pub const GDN_SC: u64 = 0x0012_2000; // f32[256] block-16 scales for 4096-d GDN out
+    pub const GDN_SC: u64 = 0x0012_2C00; // f32[256] block-16 scales for 4096-d GDN out
     pub const QGATE: u64 = 0x0001_2200; // f32[8192]
     pub const KRAW: u64 = 0x0001_A200; // f32[512]
     pub const VRAW: u64 = 0x0001_AA00; // f32[512]
@@ -100,18 +98,19 @@ pub mod scratch {
     pub const SH_I8: u64 = 0x0002_A740; // i8[512]
     pub const SH_SC: u64 = 0x0002_A940; // f32[32]
     pub const SH_SCALAR: u64 = 0x0002_A9C0; // f32
-    pub const SH_OUT: u64 = 0x0002_A9D0; // f32[2048]
     pub const SH_MID: u64 = 0x0002_C9D0; // f32[512]
     pub const LOGITS: u64 = 0x0002_D1D0; // f32[248168]
     pub const HIDDEN: u64 = 0x0012_0000; // bf16[2048]
-    pub const TOKEN: u64 = 0x0012_1000; // u32
-    pub const LS: u64 = 0x0012_1010; // f32 listen, f32 speak
     pub const POS: u64 = 0x0012_1020; // u32
     pub const ROPE_DELTA: u64 = 0x0012_1024; // i32
     pub const MROPE: u64 = 0x0012_1030; // u32[4] T,H,W,active (active!=0 enables 3D mRoPE)
     pub const TOK_ID: u64 = 0x0012_1040; // u32 consumed token
-    pub const EMBED_BF16: u64 = 0x0012_1100; // bf16[2048] host-supplied embedding
-    pub const ATTN_OUT: u64 = 0x0012_4000; // f32[4096] 16 KiB QSA/GDN attention output before o_proj
+    pub const SAMPLE_CFG: u64 = TOK_ID + 4; // u32[3] listen, speak, (k << 1) | mask
+    pub const EMBED_BF16: u64 = POS + 48; // bf16[2048] host-supplied embedding
+    pub const SAMPLE_RESULT: u64 = 0x0012_2800; // f32[2] + up to 64 (f32, u32)
+    pub const SAMPLE_TILES: u64 = 0x0013_0000; // 7760 padded warp maxima (f32, u32)
+    pub const MOE_PARTIALS: u64 = 0x0014_0000; // f32[8][2048]
+    pub const ATTN_OUT: u64 = 0x0012_4000; // f32[4096] 16 KiB GDN output before norm and gating
 }
 
 /// Ring-0 MiniCPM-o 5.5 Vision Tower (`MiniCPMV4_7VisionModel` + `vit_merger` + `resampler.mlp.0`)
@@ -284,6 +283,7 @@ pub struct PRmsNormI8 {
     pub out_i8: u64,
     pub out_sc: u64,
     pub x: u64,
+    pub delta: u64,
     pub w_bf16: u64,
     pub n: u32,
     pub eps: f32,
@@ -291,11 +291,12 @@ pub struct PRmsNormI8 {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct PResidualAdd {
-    pub res: u64,
-    pub delta: u64,
-    pub n: u32,
-    pub _pad: u32,
+pub struct PGdnNormQuant {
+    pub dst_i8: u64,
+    pub dst_sc: u64,
+    pub src: u64,
+    pub z: u64,
+    pub norm_w: u64,
 }
 
 #[repr(C)]
@@ -354,12 +355,10 @@ pub struct PGdnConv {
 pub struct PGdnDeltaSilu {
     pub out_f32: u64,
     pub qkv: u64,
-    pub z: u64,
     pub a_in: u64,
     pub b_in: u64,
     pub a_log: u64,
     pub dt_bias: u64,
-    pub norm_w: u64,
     pub state_s: u64,
     pub k_heads: u32,
     pub v_heads: u32,
@@ -414,7 +413,8 @@ pub struct PQsaRope {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct PQsaGqa {
-    pub out_f32: u64,
+    pub dst_i8: u64,
+    pub dst_sc: u64,
     pub q: u64,
     pub gate: u64,
     pub k_cache: u64,
@@ -430,8 +430,9 @@ pub struct PMoeRouter {
     pub top_ids: u64,
     pub top_w: u64,
     pub logits: u64,
-    pub num_experts: u32,
-    pub top_k: u32,
+    pub mid: u64,
+    pub mid_i8: u64,
+    pub mid_sc: u64,
 }
 
 #[repr(C)]
@@ -455,13 +456,10 @@ pub struct PMoeDownRes {
     pub down_base: u64,
     pub act: u64,
     pub top_ids: u64,
-    pub top_w: u64,
-    pub shared: u64,
-    pub shared_scalar: u64,
     pub hidden: u32,
     pub inter: u32,
     pub experts: u32,
-    pub top_k: u32,
+    pub _pad: u32,
 }
 
 #[repr(C)]
@@ -475,6 +473,8 @@ pub struct PSharedGateUp {
     pub x: u64,
     pub x_i8: u64,
     pub x_sc: u64,
+    pub w_router: u64,
+    pub logits: u64,
     pub hidden: u32,
     pub inter: u32,
 }
@@ -487,6 +487,8 @@ pub struct PSharedDownRes {
     pub x_i8: u64,
     pub x_sc: u64,
     pub scalar: u64,
+    pub partials: u64,
+    pub top_w: u64,
     pub hidden: u32,
     pub inter: u32,
 }
@@ -497,6 +499,7 @@ pub struct PEmbedLookup {
     pub out_f32: u64,
     pub table_bf16: u64,
     pub tok_ptr: u64,
+    pub embed: u64,
     pub hidden: u32,
     pub vocab: u32,
 }
@@ -512,22 +515,23 @@ pub struct PHiddenBf16 {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct PArgmax {
-    pub out_tok: u64,
+pub struct PSampleTiles {
+    pub tiles: u64,
     pub logits: u64,
+    pub config: u64,
     pub vocab: u32,
-    pub mask_controls: u32,
-    pub listen_id: u32,
-    pub speak_id: u32,
+    pub _pad: u32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct PListenSpeak {
-    pub out_ls: u64,
+pub struct PSampleFinish {
+    pub result: u64,
+    pub tiles: u64,
     pub logits: u64,
-    pub listen_id: u32,
-    pub speak_id: u32,
+    pub config: u64,
+    pub vocab: u32,
+    pub _pad: u32,
 }
 
 #[repr(C)]
