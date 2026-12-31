@@ -19,6 +19,9 @@ pub const TOK_TOOL_RESP_START: u32 = 248_066;
 pub const TOK_TOOL_RESP_END: u32 = 248_067;
 pub const TOK_THINK_START: u32 = 248_068;
 pub const TOK_THINK_END: u32 = 248_069;
+pub const TOK_MC_AUDIO_START: u32 = 248_070;
+pub const TOK_MC_AUDIO_END: u32 = 248_071;
+pub const TOK_MC_AUDIO_UNK: u32 = 248_077;
 pub const TOK_MC_IMAGE_START: u32 = 248_078;
 pub const TOK_MC_IMAGE_END: u32 = 248_079;
 pub const TOK_MC_IMAGE_ID_START: u32 = 248_090;
@@ -302,7 +305,7 @@ impl Qwen4Tokenizer {
                         }
                     }
                     ChatPart::Special(id) => tokens.push(*id),
-                    ChatPart::ToolName(_) => {}
+                    ChatPart::ToolName(_) | ChatPart::AudioTokens { .. } => {}
                     ChatPart::ImageTokens { llm_h, llm_w } => {
                         tokens.push(TOK_VISION_START);
                         image_starts.push(tokens.len());
@@ -1066,7 +1069,7 @@ impl GlimmerTokenizer {
                                 tokens.resize(tokens.len() + llm_h * llm_w, GLIMMER_PATCH);
                                 tokens.push(GLIMMER_IMAGE_END);
                             }
-                            ChatPart::ToolName(_) => {}
+                            ChatPart::ToolName(_) | ChatPart::AudioTokens { .. } => {}
                         }
                     }
                     tokens.push(GLIMMER_EOT);
@@ -1105,7 +1108,9 @@ impl GlimmerTokenizer {
                                 ChatPart::Special(id) => tokens.push(*id),
                                 ChatPart::Text(t) => self.encode_ordinary(t, &mut tokens),
                                 ChatPart::EscapedText(t) => self.push_escaped_text(t, &mut tokens),
-                                ChatPart::ImageTokens { .. } | ChatPart::ToolName(_) => {}
+                                ChatPart::ImageTokens { .. }
+                                | ChatPart::AudioTokens { .. }
+                                | ChatPart::ToolName(_) => {}
                             }
                         }
                         if !matches!(tokens.last().copied(), Some(GLIMMER_EOT | GLIMMER_EOM)) {
@@ -1480,7 +1485,8 @@ fn minicpmo_render_parts(
                 ChatPart::Text(t) | ChatPart::EscapedText(t) => text.push_str(t),
                 ChatPart::ToolName(_)
                 | ChatPart::Special(_)
-                | ChatPart::ImageTokens { .. } => {}
+                | ChatPart::ImageTokens { .. }
+                | ChatPart::AudioTokens { .. } => {}
             }
         }
         let text = text.trim();
@@ -1507,6 +1513,12 @@ fn minicpmo_render_parts(
                 image_starts.push(out.len());
                 out.resize(out.len() + (*llm_h) * (*llm_w), TOK_IMAGE_PAD);
                 out.push(TOK_MC_IMAGE_END);
+            }
+            ChatPart::AudioTokens { num_tokens } => {
+                out.push(TOK_MC_AUDIO_START);
+                image_starts.push(out.len());
+                out.resize(out.len() + *num_tokens, TOK_MC_AUDIO_UNK);
+                out.push(TOK_MC_AUDIO_END);
             }
         }
     }
@@ -1677,6 +1689,7 @@ pub enum ChatPart {
     Special(u32),
     ToolName(String),
     ImageTokens { llm_h: usize, llm_w: usize },
+    AudioTokens { num_tokens: usize },
 }
 
 /// Streaming UTF-8 decoder that buffers incomplete multi-byte sequences across tokens.
@@ -2168,6 +2181,32 @@ mod tekken_tests {
         assert_eq!(vis_ids[s - 1], TOK_MC_IMAGE_START);
         assert_eq!(&vis_ids[s..s + 6], &[TOK_IMAGE_PAD; 6]);
         assert_eq!(vis_ids[s + 6], TOK_MC_IMAGE_END);
+
+        // Multimodal audio + mixed image/audio emits `<|audio_start|><unk>...</unk><|audio_end|>`
+        // with ordered media start offsets.
+        let (aud_ids, aud_starts) = tok.encode_chat(
+            &[(
+                "user".to_string(),
+                vec![
+                    ChatPart::ImageTokens { llm_h: 1, llm_w: 2 },
+                    ChatPart::AudioTokens { num_tokens: 4 },
+                    ChatPart::Text("Hello".to_string()),
+                ],
+            )],
+            false,
+            None,
+            None,
+            &[],
+        );
+        assert_eq!(aud_starts.len(), 2);
+        let s_img = aud_starts[0];
+        assert_eq!(aud_ids[s_img - 1], TOK_MC_IMAGE_START);
+        assert_eq!(&aud_ids[s_img..s_img + 2], &[TOK_IMAGE_PAD; 2]);
+        assert_eq!(aud_ids[s_img + 2], TOK_MC_IMAGE_END);
+        let s_aud = aud_starts[1];
+        assert_eq!(aud_ids[s_aud - 1], TOK_MC_AUDIO_START);
+        assert_eq!(&aud_ids[s_aud..s_aud + 4], &[TOK_MC_AUDIO_UNK; 4]);
+        assert_eq!(aud_ids[s_aud + 4], TOK_MC_AUDIO_END);
 
         if let Ok(real) = std::env::var("MINICPMO_TOK_PATH") {
             let real_tok =

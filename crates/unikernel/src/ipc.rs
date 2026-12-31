@@ -159,14 +159,17 @@ pub(crate) fn ipc_poll_loop(
                     } else {
                         0
                     };
-                    let want_vision = p.len() >= 16
-                        && u32::from_le_bytes(p[12..16].try_into().unwrap()) != 0;
+                    let want_flags = if p.len() >= 16 {
+                        u32::from_le_bytes(p[12..16].try_into().unwrap())
+                    } else {
+                        0
+                    };
                     if let (Some(eng), Some((_, bar0, bar1)), Some(bulk)) = (
                         active_engine.as_mut(),
                         active_gsp.as_ref(),
                         shm_bulk_slice(shm, hdr_len),
                     ) {
-                        match eng.init_model(bar0, bar1.as_ref(), dma, bulk, max_seq, loop_depth, want_vision) {
+                        match eng.init_model(bar0, bar1.as_ref(), dma, bulk, max_seq, loop_depth, want_flags) {
                             Ok(()) => {
                                 push_reply(shm, Message::new(MsgType::ModelAck, msg.seq, &[]));
                             }
@@ -2119,6 +2122,106 @@ pub(crate) fn ipc_poll_loop(
                                     }
                                 } else {
                                     send_error(shm, msg.seq, 62);
+                                }
+                            }
+                            inference::ipc::STEP_MODE_AUD_UPLOAD => {
+                                let len = arg0 as usize;
+                                let vram_off = if p.len() >= 16 {
+                                    u64::from_le_bytes(p[8..16].try_into().unwrap())
+                                } else {
+                                    0
+                                };
+                                if let Some(bulk) = shm_bulk_slice(shm, len) {
+                                    match eng.upload_aud_weight_chunk(
+                                        bar0,
+                                        bar1.as_ref(),
+                                        vram_off,
+                                        bulk,
+                                    ) {
+                                        Ok(()) => {
+                                            push_reply(
+                                                shm,
+                                                Message::new(MsgType::ModelAck, msg.seq, &[]),
+                                            );
+                                        }
+                                        Err(err) => {
+                                            kprintln!(
+                                                "[mc]   AudUpload@{:#x} failed: {:?}",
+                                                vram_off, err
+                                            );
+                                            send_error(shm, msg.seq, 63);
+                                        }
+                                    }
+                                } else {
+                                    send_error(shm, msg.seq, 64);
+                                }
+                            }
+                            inference::ipc::STEP_MODE_AUD_STAGE => {
+                                let len = arg0 as usize;
+                                let byte_off = if p.len() >= 12 {
+                                    u32::from_le_bytes(p[8..12].try_into().unwrap())
+                                } else {
+                                    0
+                                };
+                                if let Some(bulk) = shm_bulk_slice(shm, len) {
+                                    match eng.stage_aud_mel(
+                                        bar0,
+                                        bar1.as_ref(),
+                                        byte_off,
+                                        bulk,
+                                    ) {
+                                        Ok(()) => {
+                                            push_reply(
+                                                shm,
+                                                Message::new(MsgType::ModelAck, msg.seq, &[]),
+                                            );
+                                        }
+                                        Err(err) => {
+                                            kprintln!(
+                                                "[mc]   AudStage@{:#x} failed: {:?}",
+                                                byte_off, err
+                                            );
+                                            send_error(shm, msg.seq, 65);
+                                        }
+                                    }
+                                } else {
+                                    send_error(shm, msg.seq, 66);
+                                }
+                            }
+                            inference::ipc::STEP_MODE_AUD_EXEC => {
+                                let t_mel = arg0;
+                                let t_cnn = if t_mel >= 1 { (t_mel - 1) / 2 + 1 } else { 0 };
+                                let t_out = if t_cnn >= 5 { (t_cnn - 5) / 5 + 1 } else { 0 };
+                                let out_bytes =
+                                    (t_out as usize).saturating_mul(eng.aud_out_hidden() * 2);
+                                if out_bytes > 0
+                                    && let Some(obulk) = shm_bulk_slice_mut(shm, out_bytes)
+                                {
+                                    match eng.exec_aud_encode(
+                                        bar0,
+                                        bar1.as_ref(),
+                                        t_mel,
+                                        obulk,
+                                    ) {
+                                        Ok((nt, gpu_ns)) => {
+                                            let mut out = [0u8; 12];
+                                            out[0..4].copy_from_slice(&nt.to_le_bytes());
+                                            out[4..12].copy_from_slice(&gpu_ns.to_le_bytes());
+                                            push_reply(
+                                                shm,
+                                                Message::new(MsgType::ModelAck, msg.seq, &out),
+                                            );
+                                        }
+                                        Err(err) => {
+                                            kprintln!(
+                                                "[mc]   AudExec t_mel={} failed: {:?}",
+                                                t_mel, err
+                                            );
+                                            send_error(shm, msg.seq, 67);
+                                        }
+                                    }
+                                } else {
+                                    send_error(shm, msg.seq, 68);
                                 }
                             }
                             inference::ipc::STEP_MODE_VIS_STAGE => {

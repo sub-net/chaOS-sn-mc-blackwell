@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use chaos_ipc::{BULK_CHUNK_MAX, BULK_OFFSET, MsgType};
 use inference::ipc::{
-    MAX_BATCH_SLOTS, STEP_MODE_CACHE_EVICT, STEP_MODE_CACHE_EXPORT_CHUNK,
+    EngineKind, MAX_BATCH_SLOTS, STEP_MODE_CACHE_EVICT, STEP_MODE_CACHE_EXPORT_CHUNK,
     STEP_MODE_CACHE_EXPORT_META, STEP_MODE_CACHE_IMPORT_BEGIN, STEP_MODE_CACHE_IMPORT_CHUNK,
     STEP_MODE_CACHE_RESTORE, STEP_MODE_CACHE_SAVE, SamplingParams,
 };
@@ -369,6 +369,15 @@ impl ShmClient {
             is_system_prefix,
             is_post_decode,
         ) {
+            if evict_vram {
+                let _ = self.evict_vram_slot_rpc(slot_idx);
+                self.prefix_slots[slot_idx] = None;
+                return true;
+            }
+            return false;
+        }
+
+        if self.guest_engine == Some(EngineKind::MiniCpmO) {
             if evict_vram {
                 let _ = self.evict_vram_slot_rpc(slot_idx);
                 self.prefix_slots[slot_idx] = None;

@@ -794,20 +794,22 @@ extern "C" __global__ void k_mc_bf16_to_f32(
 // ---------------------------------------------------------------------------
 
 __device__ __forceinline__ float mc_vit_apply_act(float v, uint32_t act_mode) {
+    if (act_mode == 0u) return v;
+    if ((act_mode & 4u) != 0u) {
+        // ReLU (audio_projection_layer.linear1)
+        return (v > 0.0f) ? v : 0.0f;
+    }
     if (act_mode == 1u) {
         // gelu_pytorch_tanh (SigLIP blocks + vit_merger)
         float inner = 0.7978845608028654f * (v + 0.044715f * v * v * v);
         return 0.5f * v * (1.0f + tanhf(inner));
     }
     if (act_mode == 2u) {
-        // exact erf GELU (resampler.mlp.0.linear_1)
+        // exact erf GELU (resampler.mlp.0.linear_1, Whisper APM conv + FFN)
         return 0.5f * v * (1.0f + erff(v * 0.7071067811865475f));
     }
-    if (act_mode == 3u) {
-        // sigmoid (shared expert scalar gate)
-        return sigmoid_f32(v);
-    }
-    return v;
+    // act_mode == 3u: sigmoid (shared expert scalar gate)
+    return sigmoid_f32(v);
 }
 
 extern "C" __global__ void k_mc_vit_bf16_to_f32(
@@ -853,7 +855,8 @@ extern "C" __global__ void k_mc_vit_layernorm(
     const uint16_t *__restrict__ w,
     const uint16_t *__restrict__ b,
     const uint32_t *__restrict__ n_rows_ptr,
-    uint32_t dim
+    uint32_t dim,
+    float eps
 ) {
     uint32_t p = blockIdx.x;
     if (p >= *n_rows_ptr) return;
@@ -893,7 +896,7 @@ extern "C" __global__ void k_mc_vit_layernorm(
         float tot = 0.0f;
         #pragma unroll
         for (int i = 0; i < 8; ++i) tot += s_red[i];
-        s_inv_std = rsqrtf(tot / static_cast<float>(dim) + 1e-6f);
+        s_inv_std = rsqrtf(tot / static_cast<float>(dim) + eps);
     }
     __syncthreads();
 
@@ -3220,4 +3223,294 @@ extern "C" __global__ void k_mc_pf_copy_last(
     uint32_t row = blockIdx.x * 256u + threadIdx.x;
     if (row >= H) return;
     dst_res[row] = pf_res[static_cast<uint64_t>(B - 1u) * H + row];
+}
+
+// ---------------------------------------------------------------------------
+// MiniCPM-o 5.5 Ring-0 Audio Encoder (`apm` Whisper-medium + `audio_projection_layer`)
+// Kernels 44..47
+// ---------------------------------------------------------------------------
+
+// 44. 1D im2col for Conv1d(k=3, pad=1, stride=stride_t) matching PyTorch [oc, ic, k] weight order.
+//     Grid: (max_t_out, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void k_mc_apm_im2col1d(
+    float *__restrict__ out,
+    const float *__restrict__ src,
+    const uint32_t *__restrict__ t_in_ptr,
+    const uint32_t *__restrict__ t_out_ptr,
+    uint32_t in_ch,
+    uint32_t out_dim,
+    uint32_t stride_t
+) {
+    uint32_t t_out = blockIdx.x;
+    uint32_t T_out = *t_out_ptr;
+    if (t_out >= T_out) return;
+
+    int32_t T_in = static_cast<int32_t>(*t_in_ptr);
+    uint32_t valid_cols = in_ch * 3u;
+    uint64_t obase = static_cast<uint64_t>(t_out) * out_dim;
+    int32_t t_base = static_cast<int32_t>(t_out * stride_t) - 1;
+
+    for (uint32_t col = threadIdx.x; col < out_dim; col += 256u) {
+        float v = 0.0f;
+        if (col < valid_cols) {
+            uint32_t ic = col / 3u;
+            int32_t dt = static_cast<int32_t>(col - ic * 3u);
+            int32_t ti = t_base + dt;
+            if (ti >= 0 && ti < T_in) {
+                v = src[static_cast<uint64_t>(ti) * in_ch + ic];
+            }
+        }
+        out[obase + col] = v;
+    }
+}
+
+// 45. 1D Whisper positional embedding add (`x[t, d] += bf16(pos_embed[t, d])`).
+//     Grid: (MAX_CNN, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void k_mc_apm_pos_add(
+    float *__restrict__ x,
+    const uint16_t *__restrict__ pos_embed,
+    const uint32_t *__restrict__ t_cnn_ptr,
+    uint32_t dim
+) {
+    uint32_t t = blockIdx.x;
+    if (t >= *t_cnn_ptr) return;
+    uint64_t base = static_cast<uint64_t>(t) * dim;
+    for (uint32_t d = threadIdx.x; d < dim; d += 256u) {
+        x[base + d] += bf16_to_f32(__ldg(pos_embed + base + d));
+    }
+}
+
+// 46. Whisper-medium BF16 Tensor Core FlashAttention with 50-frame (1 s) block-causal chunk mask.
+//     16 heads x head_dim=64, hidden=1024, qkv_stride=3072, scale=0.125f.
+//     Grid: (MAX_CNN.div_ceil(64), 16, 1), Block: (128, 1, 1) — 23.5 KiB SMEM.
+extern "C" __global__ void k_mc_apm_flash_attn(
+    float *__restrict__ out,
+    const float *__restrict__ qkv,
+    const uint32_t *__restrict__ t_cnn_ptr,
+    uint32_t chunk_size
+) {
+    uint32_t N = *t_cnn_ptr;
+    uint32_t q_base = blockIdx.x * 64u;
+    if (q_base >= N) return;
+
+    uint32_t h = blockIdx.y; // 0..15
+    uint32_t tid = threadIdx.x;
+    uint32_t w = tid >> 5;   // 0..3
+    uint32_t lane = tid & 31u;
+    uint32_t grp = lane >> 2;
+    uint32_t t4 = lane & 3u;
+    uint32_t h_off = h * 64u;
+
+    __shared__ uint16_t s_Q[64][72];   //  9,216 B
+    __shared__ uint16_t s_K[32][72];   //  4,608 B
+    __shared__ uint16_t s_Vt[64][40];  //  5,120 B
+    __shared__ uint16_t s_P[64][40];   //  5,120 B -> 24,064 B (23.5 KiB)
+
+    for (uint32_t idx = tid; idx < 64u * 64u; idx += 128u) {
+        uint32_t qw = idx >> 6;
+        uint32_t d = idx & 63u;
+        uint32_t qi = q_base + qw;
+        s_Q[qw][d] = (qi < N) ? f32_to_bf16(qkv[static_cast<uint64_t>(qi) * 3072u + h_off + d]) : 0u;
+    }
+    __syncthreads();
+
+    uint32_t wr0 = w * 16u + grp;
+    uint32_t wr1 = wr0 + 8u;
+    uint32_t qr0 = q_base + wr0;
+    uint32_t qr1 = q_base + wr1;
+
+    uint32_t q_last = (q_base + 63u < N) ? (q_base + 63u) : (N - 1u);
+    uint32_t tile_k_end = N;
+    uint32_t lim0 = (qr0 < N) ? N : 0u;
+    uint32_t lim1 = (qr1 < N) ? N : 0u;
+    if (chunk_size > 0u) {
+        uint32_t te = ((q_last / chunk_size) + 1u) * chunk_size;
+        if (te < tile_k_end) tile_k_end = te;
+        if (qr0 < N) {
+            uint32_t l = ((qr0 / chunk_size) + 1u) * chunk_size;
+            if (l < lim0) lim0 = l;
+        }
+        if (qr1 < N) {
+            uint32_t l = ((qr1 / chunk_size) + 1u) * chunk_size;
+            if (l < lim1) lim1 = l;
+        }
+    }
+
+    float m0 = -1e30f;
+    float m1 = -1e30f;
+    float l0 = 0.0f;
+    float l1 = 0.0f;
+    float o_acc[8][4];
+    #pragma unroll
+    for (int di = 0; di < 8; ++di) {
+        o_acc[di][0] = 0.0f; o_acc[di][1] = 0.0f;
+        o_acc[di][2] = 0.0f; o_acc[di][3] = 0.0f;
+    }
+
+    #pragma unroll 1
+    for (uint32_t k_tile = 0u; k_tile < tile_k_end; k_tile += 32u) {
+        uint32_t tile_len = ((tile_k_end - k_tile) < 32u) ? (tile_k_end - k_tile) : 32u;
+
+        for (uint32_t idx = tid; idx < 32u * 64u; idx += 128u) {
+            uint32_t tk = idx >> 6;
+            uint32_t d = idx & 63u;
+            if (tk < tile_len) {
+                uint32_t ki = k_tile + tk;
+                uint64_t kbase = static_cast<uint64_t>(ki) * 3072u + h_off + d;
+                s_K[tk][d] = f32_to_bf16(qkv[kbase + 1024u]);
+                s_Vt[d][tk] = f32_to_bf16(qkv[kbase + 2048u]);
+            } else {
+                s_K[tk][d] = 0u;
+                s_Vt[d][tk] = 0u;
+            }
+        }
+        __syncthreads();
+
+        float s_acc[4][4];
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            s_acc[ni][0] = 0.0f; s_acc[ni][1] = 0.0f;
+            s_acc[ni][2] = 0.0f; s_acc[ni][3] = 0.0f;
+        }
+        #pragma unroll
+        for (uint32_t ks = 0u; ks < 64u; ks += 16u) {
+            uint32_t a0 = *reinterpret_cast<const uint32_t *>(&s_Q[wr0][ks + t4 * 2u]);
+            uint32_t a1 = *reinterpret_cast<const uint32_t *>(&s_Q[wr1][ks + t4 * 2u]);
+            uint32_t a2 = *reinterpret_cast<const uint32_t *>(&s_Q[wr0][ks + 8u + t4 * 2u]);
+            uint32_t a3 = *reinterpret_cast<const uint32_t *>(&s_Q[wr1][ks + 8u + t4 * 2u]);
+            #pragma unroll
+            for (uint32_t ni = 0u; ni < 4u; ++ni) {
+                uint32_t nr = ni * 8u + grp;
+                uint32_t b0 = *reinterpret_cast<const uint32_t *>(&s_K[nr][ks + t4 * 2u]);
+                uint32_t b1 = *reinterpret_cast<const uint32_t *>(&s_K[nr][ks + 8u + t4 * 2u]);
+                sm120_mma_m16n8k16_bf16(s_acc[ni][0], s_acc[ni][1], s_acc[ni][2], s_acc[ni][3], a0, a1, a2, a3, b0, b1);
+            }
+        }
+
+        float rmax0 = -1e30f;
+        float rmax1 = -1e30f;
+        #pragma unroll
+        for (uint32_t ni = 0u; ni < 4u; ++ni) {
+            uint32_t c0 = ni * 8u + t4 * 2u;
+            uint32_t c1 = c0 + 1u;
+            uint32_t k0 = k_tile + c0;
+            uint32_t k1 = k_tile + c1;
+            s_acc[ni][0] = (k0 < lim0) ? (s_acc[ni][0] * 0.125f) : -1e30f;
+            s_acc[ni][1] = (k1 < lim0) ? (s_acc[ni][1] * 0.125f) : -1e30f;
+            s_acc[ni][2] = (k0 < lim1) ? (s_acc[ni][2] * 0.125f) : -1e30f;
+            s_acc[ni][3] = (k1 < lim1) ? (s_acc[ni][3] * 0.125f) : -1e30f;
+            rmax0 = fmaxf(rmax0, fmaxf(s_acc[ni][0], s_acc[ni][1]));
+            rmax1 = fmaxf(rmax1, fmaxf(s_acc[ni][2], s_acc[ni][3]));
+        }
+        rmax0 = fmaxf(rmax0, __shfl_xor_sync(0xFFFFFFFFu, rmax0, 1));
+        rmax0 = fmaxf(rmax0, __shfl_xor_sync(0xFFFFFFFFu, rmax0, 2));
+        rmax1 = fmaxf(rmax1, __shfl_xor_sync(0xFFFFFFFFu, rmax1, 1));
+        rmax1 = fmaxf(rmax1, __shfl_xor_sync(0xFFFFFFFFu, rmax1, 2));
+
+        float m0_new = fmaxf(m0, rmax0);
+        float m1_new = fmaxf(m1, rmax1);
+        if (m0 > -1e29f && m0_new > m0) {
+            float alpha0 = __expf(m0 - m0_new);
+            l0 *= alpha0;
+            #pragma unroll
+            for (int di = 0; di < 8; ++di) {
+                o_acc[di][0] *= alpha0;
+                o_acc[di][1] *= alpha0;
+            }
+        }
+        if (m1 > -1e29f && m1_new > m1) {
+            float alpha1 = __expf(m1 - m1_new);
+            l1 *= alpha1;
+            #pragma unroll
+            for (int di = 0; di < 8; ++di) {
+                o_acc[di][2] *= alpha1;
+                o_acc[di][3] *= alpha1;
+            }
+        }
+
+        float sm0 = (m0_new > -1e29f) ? m0_new : 1e30f;
+        float sm1 = (m1_new > -1e29f) ? m1_new : 1e30f;
+        float lsum0 = 0.0f;
+        float lsum1 = 0.0f;
+        #pragma unroll
+        for (uint32_t ni = 0u; ni < 4u; ++ni) {
+            uint32_t c0 = ni * 8u + t4 * 2u;
+            uint32_t c1 = c0 + 1u;
+            uint32_t k0 = k_tile + c0;
+            uint32_t k1 = k_tile + c1;
+            float p00 = (k0 < lim0) ? __expf(s_acc[ni][0] - sm0) : 0.0f;
+            float p01 = (k1 < lim0) ? __expf(s_acc[ni][1] - sm0) : 0.0f;
+            float p10 = (k0 < lim1) ? __expf(s_acc[ni][2] - sm1) : 0.0f;
+            float p11 = (k1 < lim1) ? __expf(s_acc[ni][3] - sm1) : 0.0f;
+            lsum0 += p00 + p01;
+            lsum1 += p10 + p11;
+            *reinterpret_cast<uint32_t *>(&s_P[wr0][c0]) = mc_pack_f32x2_bf16(p00, p01);
+            *reinterpret_cast<uint32_t *>(&s_P[wr1][c0]) = mc_pack_f32x2_bf16(p10, p11);
+        }
+        lsum0 += __shfl_xor_sync(0xFFFFFFFFu, lsum0, 1);
+        lsum0 += __shfl_xor_sync(0xFFFFFFFFu, lsum0, 2);
+        lsum1 += __shfl_xor_sync(0xFFFFFFFFu, lsum1, 1);
+        lsum1 += __shfl_xor_sync(0xFFFFFFFFu, lsum1, 2);
+        l0 += lsum0;
+        l1 += lsum1;
+        m0 = m0_new;
+        m1 = m1_new;
+        __syncwarp();
+
+        #pragma unroll
+        for (uint32_t ks = 0u; ks < 32u; ks += 16u) {
+            uint32_t a0 = *reinterpret_cast<const uint32_t *>(&s_P[wr0][ks + t4 * 2u]);
+            uint32_t a1 = *reinterpret_cast<const uint32_t *>(&s_P[wr1][ks + t4 * 2u]);
+            uint32_t a2 = *reinterpret_cast<const uint32_t *>(&s_P[wr0][ks + 8u + t4 * 2u]);
+            uint32_t a3 = *reinterpret_cast<const uint32_t *>(&s_P[wr1][ks + 8u + t4 * 2u]);
+            #pragma unroll
+            for (uint32_t di = 0u; di < 8u; ++di) {
+                uint32_t dr = di * 8u + grp;
+                uint32_t b0 = *reinterpret_cast<const uint32_t *>(&s_Vt[dr][ks + t4 * 2u]);
+                uint32_t b1 = *reinterpret_cast<const uint32_t *>(&s_Vt[dr][ks + 8u + t4 * 2u]);
+                sm120_mma_m16n8k16_bf16(o_acc[di][0], o_acc[di][1], o_acc[di][2], o_acc[di][3], a0, a1, a2, a3, b0, b1);
+            }
+        }
+        __syncthreads();
+    }
+
+    float inv_l0 = 1.0f / fmaxf(l0, 1e-12f);
+    float inv_l1 = 1.0f / fmaxf(l1, 1e-12f);
+    #pragma unroll
+    for (uint32_t di = 0u; di < 8u; ++di) {
+        uint32_t d0 = di * 8u + t4 * 2u;
+        uint32_t d1 = d0 + 1u;
+        if (qr0 < N) {
+            uint64_t ob0 = static_cast<uint64_t>(qr0) * 1024u + h_off;
+            out[ob0 + d0] = o_acc[di][0] * inv_l0;
+            out[ob0 + d1] = o_acc[di][1] * inv_l0;
+        }
+        if (qr1 < N) {
+            uint64_t ob1 = static_cast<uint64_t>(qr1) * 1024u + h_off;
+            out[ob1 + d0] = o_acc[di][2] * inv_l1;
+            out[ob1 + d1] = o_acc[di][3] * inv_l1;
+        }
+    }
+}
+
+// 47. Fused AvgPool1d(kernel=5, stride=5) + F32 -> BF16 pack for projected audio tokens.
+//     Grid: (MAX_OUT, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void k_mc_apm_avgpool5_bf16(
+    uint16_t *__restrict__ out_bf16,
+    const float *__restrict__ in_f32,
+    const uint32_t *__restrict__ t_out_ptr,
+    uint32_t dim
+) {
+    uint32_t o = blockIdx.x;
+    if (o >= *t_out_ptr) return;
+    uint64_t base0 = static_cast<uint64_t>(o * 5u) * dim;
+    uint64_t ob = static_cast<uint64_t>(o) * dim;
+    for (uint32_t d = threadIdx.x; d < dim; d += 256u) {
+        float s = in_f32[base0 + 0u * dim + d]
+                + in_f32[base0 + 1u * dim + d]
+                + in_f32[base0 + 2u * dim + d]
+                + in_f32[base0 + 3u * dim + d]
+                + in_f32[base0 + 4u * dim + d];
+        out_bf16[ob + d] = f32_to_bf16(s * 0.2f);
+    }
 }

@@ -51,6 +51,10 @@ pub const STEP_MODE_NC_TEACHER_READ: u32 = 42;
 pub const STEP_MODE_MINICPMO_PREFILL_MIXED: u32 = 43;
 /// MiniCPM-o one-token decode with optional hidden-state and listen/speak logits.
 pub const STEP_MODE_MINICPMO_DECODE: u32 = 44;
+/// Ring-0 Audio Encoder (Whisper-medium APM) weight upload / mel stage / execute.
+pub const STEP_MODE_AUD_UPLOAD: u32 = 45;
+pub const STEP_MODE_AUD_STAGE: u32 = 46;
+pub const STEP_MODE_AUD_EXEC: u32 = 47;
 
 /// Hidden-ring record written at bulk `MINICPMO_HIDDEN_RING_OFF`.
 pub const MINICPMO_HIDDEN_MAGIC: u32 = 0x4D43_4853;

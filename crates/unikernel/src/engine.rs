@@ -119,6 +119,14 @@ impl ActiveEngine {
     }
 
     #[inline]
+    pub fn aud_out_hidden(&self) -> usize {
+        match self {
+            Self::MiniCpmO(e) => e.aud_out_hidden(),
+            Self::Qwen4(_) | Self::NemoChonk(_) | Self::Glimmer(_) => 0,
+        }
+    }
+
+    #[inline]
     pub fn hidraft_page_bytes(&self) -> usize {
         match self {
             Self::Qwen4(e) => e.hidraft_page_bytes(),
@@ -144,8 +152,10 @@ impl ActiveEngine {
         hdr_bytes: &[u8],
         requested_max_seq: u32,
         requested_loop_depth: u32,
-        want_vision: bool,
+        want_flags: u32,
     ) -> Result<(), ExecError> {
+        let want_vision = (want_flags & 1) != 0;
+        let want_audio = (want_flags & 2) != 0;
         match self {
             Self::Qwen4(e) => e.init_model(
                 bar0,
@@ -182,6 +192,7 @@ impl ActiveEngine {
                 requested_max_seq,
                 requested_loop_depth,
                 want_vision,
+                want_audio,
             ),
         }
     }
@@ -698,6 +709,45 @@ impl ActiveEngine {
             Self::NemoChonk(e) => e.upload_vis_weight_chunk(bar0, bar1, vram_off, data),
             Self::Glimmer(e) => e.upload_vis_weight_chunk(bar0, bar1, vram_off, data),
             Self::MiniCpmO(e) => e.upload_vis_weight_chunk(bar0, bar1, vram_off, data),
+        }
+    }
+
+    pub fn upload_aud_weight_chunk(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        vram_off: u64,
+        data: &[u8],
+    ) -> Result<(), ExecError> {
+        match self {
+            Self::MiniCpmO(e) => e.upload_aud_weight_chunk(bar0, bar1, vram_off, data),
+            Self::Qwen4(_) | Self::NemoChonk(_) | Self::Glimmer(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
+    pub fn stage_aud_mel(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        byte_off: u32,
+        data: &[u8],
+    ) -> Result<(), ExecError> {
+        match self {
+            Self::MiniCpmO(e) => e.stage_aud_mel(bar0, bar1, byte_off, data),
+            Self::Qwen4(_) | Self::NemoChonk(_) | Self::Glimmer(_) => Err(ExecError::MissingStaticInfo),
+        }
+    }
+
+    pub fn exec_aud_encode(
+        &mut self,
+        bar0: &MmioRegion,
+        bar1: Option<&MmioRegion>,
+        t_mel: u32,
+        out_buf: &mut [u8],
+    ) -> Result<(u32, u64), ExecError> {
+        match self {
+            Self::MiniCpmO(e) => e.exec_aud_encode(bar0, bar1, t_mel, out_buf),
+            Self::Qwen4(_) | Self::NemoChonk(_) | Self::Glimmer(_) => Err(ExecError::MissingStaticInfo),
         }
     }
 

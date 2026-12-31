@@ -6,10 +6,12 @@ use std::time::{Duration, Instant};
 
 use chaos_ipc::{BULK_CHUNK_MAX, BULK_OFFSET, MsgType};
 use inference::ipc::{
-    EngineKind, STEP_MODE_DF_MASK_INIT, STEP_MODE_EMBED_UPLOAD, STEP_MODE_SET_MROPE,
-    STEP_MODE_VIS_EXEC, STEP_MODE_VIS_STAGE, STEP_MODE_VIS_UPLOAD, SamplingParams,
+    EngineKind, STEP_MODE_AUD_EXEC, STEP_MODE_AUD_STAGE, STEP_MODE_AUD_UPLOAD,
+    STEP_MODE_DF_MASK_INIT, STEP_MODE_EMBED_UPLOAD, STEP_MODE_SET_MROPE, STEP_MODE_VIS_EXEC,
+    STEP_MODE_VIS_STAGE, STEP_MODE_VIS_UPLOAD, SamplingParams,
 };
 
+use crate::audio::{PreprocessedAudio, pack_minicpmo_audio_weights};
 use crate::vision::{PreprocessedImage, VisionBackend};
 use super::{MappedModel, PayloadWriter, ReplySlice, ShmClient};
 
@@ -23,6 +25,7 @@ impl ShmClient {
         loop_depth: u32,
         weights_already_loaded: bool,
         vision_safetensors: Option<&Path>,
+        audio_safetensors: Option<&Path>,
     ) -> Result<u32, String> {
         let t0 = Instant::now();
         if let Ok((cache_slots, eff_max_seq, kv_tok_bytes)) = self.query_cache_info() {
@@ -57,7 +60,8 @@ impl ShmClient {
         if hdr_len == 0 {
             return Err("invalid model header".into());
         }
-        let want_vision: u32 = if vision_safetensors.is_some() { 1 } else { 0 };
+        let want_flags: u32 = u32::from(vision_safetensors.is_some())
+            | (u32::from(audio_safetensors.is_some()) << 1);
 
         // 1. ModelInit
         self.bulk_mut(hdr_len).copy_from_slice(&bytes[0..hdr_len]);
@@ -66,7 +70,7 @@ impl ShmClient {
             .u32(hdr_len as u32)
             .u32(max_seq_len)
             .u32(loop_depth)
-            .u32(want_vision);
+            .u32(want_flags);
         let _ = self.rpc(MsgType::ModelInit, init_p.as_slice(), Duration::from_secs(30))?;
 
         // 2. Stream Region A via 2-slot ping-pong async ivshmem + CE DMA (2 x 7 MiB inside 16 MiB shm)
@@ -177,6 +181,36 @@ impl ShmClient {
                     (vtotal as f64) / (1024.0 * 1024.0 * 1024.0) / vdt,
                 );
             }
+
+            // 2c. Optional Ring-0 APM (Whisper-medium) BF16 audio weights, streamed and freed immediately.
+            if let Some(apath) = audio_safetensors {
+                if model.engine_kind() != EngineKind::MiniCpmO {
+                    return Err(format!(
+                        "Ring-0 audio encoder not supported for {}",
+                        model.engine_kind().as_str()
+                    ));
+                }
+                let ablob = pack_minicpmo_audio_weights(apath)?;
+                let ta = Instant::now();
+                let atotal = ablob.len();
+                let mut aoff = 0usize;
+                while aoff < atotal {
+                    let chunk = (atotal - aoff).min(BULK_CHUNK_MAX);
+                    self.bulk_mut(chunk).copy_from_slice(&ablob[aoff..aoff + chunk]);
+                    let mut ap = PayloadWriter::new();
+                    ap.u32(chunk as u32)
+                        .u32(STEP_MODE_AUD_UPLOAD)
+                        .u64(aoff as u64);
+                    let _ = self.rpc(MsgType::TokenStep, ap.as_slice(), Duration::from_secs(30))?;
+                    aoff += chunk;
+                }
+                let adt = ta.elapsed().as_secs_f64().max(1e-6);
+                eprintln!(
+                    "[load] {:.2} MiB Ring-0 APM audio weights streamed to GB202 GDDR7 ({:.2} GiB/s)",
+                    (atotal as f64) / (1024.0 * 1024.0),
+                    (atotal as f64) / (1024.0 * 1024.0 * 1024.0) / adt,
+                );
+            }
         }
 
         // 3. Finalize pre-recorded QMD compute graph
@@ -267,6 +301,50 @@ impl ShmClient {
         if BULK_OFFSET.saturating_add(out_bytes) > self.len {
             return Err(format!(
                 "vision output {out_bytes}B exceeds ivshmem bulk capacity {}",
+                self.len.saturating_sub(BULK_OFFSET)
+            ));
+        }
+        let embeds_bf16 = self.bulk_slice(out_bytes).to_vec();
+        Ok((embeds_bf16, gpu_ns))
+    }
+
+    /// Encode one preprocessed audio log-mel chunk (`mel_bf16`, `t_mel`) on the Ring-0
+    /// Blackwell Tensor Core APM (Whisper-medium + projection + AvgPool1d(5)) and return
+    /// `(embeds_bf16, gpu_ns)`.
+    pub fn encode_audio_gpu(
+        &mut self,
+        aud: &PreprocessedAudio,
+        out_hidden: usize,
+    ) -> Result<(Vec<u8>, u64), String> {
+        let total = aud.mel_bf16.len();
+        let mut off = 0usize;
+        while off < total {
+            let chunk = (total - off).min(BULK_CHUNK_MAX);
+            self.bulk_mut(chunk)
+                .copy_from_slice(&aud.mel_bf16[off..off + chunk]);
+            let mut sp = PayloadWriter::new();
+            sp.u32(chunk as u32)
+                .u32(STEP_MODE_AUD_STAGE)
+                .u32(off as u32);
+            let _ = self.rpc(MsgType::TokenStep, sp.as_slice(), Duration::from_secs(30))?;
+            off += chunk;
+        }
+        let mut ep = PayloadWriter::new();
+        ep.u32(aud.t_mel).u32(STEP_MODE_AUD_EXEC);
+        let resp = self.rpc(MsgType::TokenStep, ep.as_slice(), Duration::from_secs(30))?;
+        let rp = ReplySlice(resp.payload_slice());
+        if rp.len() < 12 {
+            return Err("truncated AudExec reply".into());
+        }
+        let n_out = rp.u32_at(0) as usize;
+        let gpu_ns = rp.u64_at(4);
+        let out_bytes = n_out
+            .checked_mul(out_hidden)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| "audio output byte size overflow".to_string())?;
+        if BULK_OFFSET.saturating_add(out_bytes) > self.len {
+            return Err(format!(
+                "audio output {out_bytes}B exceeds ivshmem bulk capacity {}",
                 self.len.saturating_sub(BULK_OFFSET)
             ));
         }

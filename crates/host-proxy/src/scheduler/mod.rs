@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use inference::ipc::{EngineKind, MAX_BATCH_SLOTS, SamplingParams};
 
+use crate::audio::PreprocessedAudio;
 use crate::model_store::{MappedModel, ShmClient, VisionPayload, VisionSpan};
 use crate::server::ProxyMetrics;
 use crate::suffix_drafter::SuffixDrafter;
@@ -26,6 +27,7 @@ use policies::{AcceptMoETracker, AdaptiveSpecTracker, CurveKTracker, DF2_STEP_CO
 
 pub struct PendingVision {
     pub images: Vec<(usize, PreprocessedImage)>,
+    pub audios: Vec<(usize, PreprocessedAudio)>,
     pub pos_thw: Vec<[u32; 3]>,
     pub rope_delta: i32,
 }
@@ -644,8 +646,8 @@ impl Scheduler {
 
     fn admit_solo(&mut self, mut job: ChatJob, slot_max_seq: usize) {
         let pf_res = if let Some(ref pend) = job.vision {
-            let mut spans = Vec::with_capacity(pend.images.len());
-            let mut vis_err: Option<String> = None;
+            let mut spans = Vec::with_capacity(pend.images.len() + pend.audios.len());
+            let mut media_err: Option<String> = None;
             let vis_out_hidden = self.model.hidden_size();
             let is_pixtral = self.model.engine_kind() == inference::ipc::EngineKind::NemoChonk;
             let patch_px = if is_pixtral
@@ -686,13 +688,36 @@ impl Scheduler {
                         }
                     }
                     Err(e) => {
-                        vis_err = Some(e);
+                        media_err = Some(format!("Ring-0 GPU ViT failed: {e}"));
                         break;
                     }
                 }
             }
-            if let Some(e) = vis_err {
-                Err(format!("Ring-0 GPU ViT failed: {e}"))
+            if media_err.is_none() {
+                for (start_idx, aud) in &pend.audios {
+                    match self.client.encode_audio_gpu(aud, vis_out_hidden) {
+                        Ok((embeds_bf16, a_ns)) => {
+                            eprintln!(
+                                "[aud]  Ring-0 GPU APM T_mel={} -> {} tok in {:.2}ms",
+                                aud.t_mel,
+                                aud.num_tokens,
+                                (a_ns as f64) * 1e-6,
+                            );
+                            spans.push(VisionSpan {
+                                start_idx: *start_idx,
+                                num_tokens: aud.num_tokens,
+                                embeds_bf16,
+                            });
+                        }
+                        Err(e) => {
+                            media_err = Some(format!("Ring-0 GPU APM failed: {e}"));
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(e) = media_err {
+                Err(e)
             } else {
                 let vis_payload = VisionPayload {
                     spans,

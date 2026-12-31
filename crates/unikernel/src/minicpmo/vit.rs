@@ -34,7 +34,7 @@ impl MiniCpmOEngine {
                 b: b_va,
                 n_rows_ptr,
                 dim,
-                _pad: 0,
+                eps: 1e-6,
             },
         )
     }

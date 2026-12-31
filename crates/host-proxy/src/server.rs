@@ -89,6 +89,7 @@ pub struct ServerState {
     pub vision_enabled: bool,
     pub vision_backend: Option<VisionBackend>,
     pub vision_max_pixels: usize,
+    pub audio_enabled: bool,
     pub tokenizer: Arc<Tokenizer>,
     pub job_tx: mpsc::Sender<SchedulerCmd>,
     pub shm: Arc<MappedShm>,
@@ -534,6 +535,8 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     "max_seq_len": state.max_seq_len,
                     "vision": state.vision_enabled,
                     "vision_backend": if state.vision_enabled { "chaOS-Ring0-GB202-ViT" } else { "none" },
+                    "audio": state.audio_enabled,
+                    "audio_backend": if state.audio_enabled { "chaOS-Ring0-GB202-APM" } else { "none" },
                 }),
             );
         }

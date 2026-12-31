@@ -413,6 +413,10 @@ MINICPMO_KERNEL_NAMES = [
     "k_mc_pf_swiglu_quant",
     "k_mc_pf_moe_add_res",
     "k_mc_pf_copy_last",
+    "k_mc_apm_im2col1d",
+    "k_mc_apm_pos_add",
+    "k_mc_apm_flash_attn",
+    "k_mc_apm_avgpool5_bf16",
 ]
 
 KERNEL_NAMES = QWEN4_KERNEL_NAMES
@@ -438,7 +442,7 @@ TARGETS = {
     },
     "minicpmo": {
         "magic": b"CHMCKERN",
-        "version": 3,
+        "version": 4,
         "kernels": MINICPMO_KERNEL_NAMES,
         "cubin": "minicpmo.cubin",
     },

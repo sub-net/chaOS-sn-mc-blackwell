@@ -100,14 +100,14 @@ pub struct PreprocessedImage {
     pub patches_bf16: Vec<u8>,
 }
 
-struct SafetensorsFile {
+pub(crate) struct SafetensorsFile {
     file: File,
     data_start: u64,
-    tensors: HashMap<String, (String, u64, u64)>,
+    pub(crate) tensors: HashMap<String, (String, u64, u64)>,
 }
 
 impl SafetensorsFile {
-    fn open(path: &Path) -> Result<Self, String> {
+    pub(crate) fn open(path: &Path) -> Result<Self, String> {
         let mut file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
         let mut len_buf = [0u8; 8];
         file.read_exact(&mut len_buf)
@@ -152,7 +152,7 @@ impl SafetensorsFile {
         })
     }
 
-    fn load_bf16_raw_into(
+    pub(crate) fn load_bf16_raw_into(
         &mut self,
         name: &str,
         expected_elems: usize,

@@ -1,6 +1,7 @@
 //! Host shared-memory IPC client, `.chaosbin` zero-pin loader, Qwen4 tokenizer,
 //! and OpenAI-compatible HTTP/SSE server for `chaOS-sn-mc-blackwell`.
 
+mod audio;
 mod model_store;
 mod openai;
 mod scheduler;
@@ -255,7 +256,7 @@ fn usage() {
     eprintln!("  host-proxy ping     [--shm PATH] [--count N] [--timeout-ms MS]");
     eprintln!("  host-proxy shutdown [--shm PATH] [--timeout-ms MS]");
     eprintln!(
-        "  host-proxy serve    --model-bin PATH --tokenizer PATH [--shm PATH] [--listen ADDR] [--model NAME] [--max-seq N] [--loop-depth 0|1|2|3] [--vision-safetensors PATH] [--vision-max-pixels N] [--skip-load] [--regraph]"
+        "  host-proxy serve    --model-bin PATH --tokenizer PATH [--shm PATH] [--listen ADDR] [--model NAME] [--max-seq N] [--loop-depth 0|1|2|3] [--vision-safetensors PATH] [--audio-safetensors PATH] [--vision-max-pixels N] [--skip-load] [--regraph]"
     );
     eprintln!(
         "  host-proxy generate --model-bin PATH --tokenizer PATH --prompt TEXT [--shm PATH] [--max-tokens N] [--temp F] [--no-think] [--loop-depth 0|1|2|3] [--skip-load] [--regraph]"
@@ -280,6 +281,7 @@ struct CliArgs {
     temp: f32,
     enable_thinking: bool,
     vision_safetensors: Option<PathBuf>,
+    audio_safetensors: Option<PathBuf>,
     vision_max_pixels: usize,
 }
 
@@ -309,6 +311,7 @@ impl CliArgs {
             temp: 0.0,
             enable_thinking: true,
             vision_safetensors: None,
+            audio_safetensors: None,
             vision_max_pixels: DEFAULT_VISION_MAX_PIXELS,
         };
 
@@ -379,6 +382,10 @@ impl CliArgs {
                 "--vision-safetensors" => {
                     i += 1;
                     cfg.vision_safetensors = args.get(i).map(PathBuf::from);
+                }
+                "--audio-safetensors" => {
+                    i += 1;
+                    cfg.audio_safetensors = args.get(i).map(PathBuf::from);
                 }
                 "--vision-max-pixels" => {
                     i += 1;
@@ -649,6 +656,21 @@ fn main() -> ExitCode {
                 t_tok.elapsed().as_secs_f64()
             );
 
+            let audio_safetensors: Option<PathBuf> =
+                if model.engine_kind() == inference::ipc::EngineKind::MiniCpmO {
+                    if let Some(ref p) = cfg.audio_safetensors {
+                        Some(p.clone())
+                    } else if let Some(ref p) = cfg.vision_safetensors
+                        && audio::has_minicpmo_audio_weights(p)
+                    {
+                        Some(p.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
             let mut client = match ShmClient::new(mapped.ptr, mapped.len) {
                 Ok(c) => c,
                 Err(e) => {
@@ -663,6 +685,7 @@ fn main() -> ExitCode {
                     cfg.loop_depth,
                     cfg.regraph,
                     cfg.vision_safetensors.as_deref(),
+                    audio_safetensors.as_deref(),
                 ) {
                     eprintln!("model load failed: {e}");
                     return ExitCode::FAILURE;
@@ -738,6 +761,7 @@ fn main() -> ExitCode {
             if cfg.cmd == "serve" {
                 let vision_backend = VisionBackend::from_engine(model.engine_kind());
                 let vision_enabled = cfg.vision_safetensors.is_some() && vision_backend.is_some();
+                let audio_enabled = audio_safetensors.is_some();
                 let prefix_slots = client.prefix_slot_count();
                 let max_seq_len = client.max_seq_len();
                 let batch_slots = client.active_slot_count();
@@ -789,6 +813,7 @@ fn main() -> ExitCode {
                     vision_enabled,
                     vision_backend,
                     vision_max_pixels: cfg.vision_max_pixels,
+                    audio_enabled,
                     tokenizer,
                     job_tx,
                     shm: Arc::clone(&mapped),

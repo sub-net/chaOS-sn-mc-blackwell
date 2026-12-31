@@ -1,5 +1,6 @@
 //! Ring-0 MiniCPM-o 5.5 engine: CHMC0NV4 loader, 1-stream residual, SiLU GDN, Ring-0 ViT.
 
+mod apm;
 mod prefill;
 mod vit;
 
@@ -91,6 +92,8 @@ pub struct MiniCpmOEngine {
     vis_weights_va: u64,
     vis_scratch_va: u64,
     vis_enabled: bool,
+    aud_weights_va: u64,
+    aud_enabled: bool,
     pf: PfArena,
     max_seq: u32,
     pos: u32,
@@ -110,6 +113,7 @@ pub struct MiniCpmOEngine {
     g_pf_body: GraphSlice,
     g_pf_last_to_res: GraphSlice,
     vit_body: GraphSlice,
+    apm_body: GraphSlice,
     graph_ready: bool,
     recorded_qmds: usize,
     listen_id: u32,
@@ -158,6 +162,8 @@ impl MiniCpmOEngine {
             vis_weights_va: 0,
             vis_scratch_va: 0,
             vis_enabled: false,
+            aud_weights_va: 0,
+            aud_enabled: false,
             pf: PfArena::default(),
             max_seq: MAX_SLOT_TOKENS,
             pos: 0,
@@ -177,6 +183,7 @@ impl MiniCpmOEngine {
             g_pf_body: GraphSlice::default(),
             g_pf_last_to_res: GraphSlice::default(),
             vit_body: GraphSlice::default(),
+            apm_body: GraphSlice::default(),
             graph_ready: false,
             recorded_qmds: 0,
             listen_id: 248_102,
@@ -193,6 +200,13 @@ impl MiniCpmOEngine {
     pub fn vis_out_hidden(&self) -> usize {
         if self.vis_enabled {
             mc_vis::OUT_HIDDEN
+        } else {
+            0
+        }
+    }
+    pub fn aud_out_hidden(&self) -> usize {
+        if self.aud_enabled {
+            mc_aud::OUT_HIDDEN
         } else {
             0
         }
@@ -269,6 +283,7 @@ impl MiniCpmOEngine {
         requested_max_seq: u32,
         _loop_depth: u32,
         want_vision: bool,
+        want_audio: bool,
     ) -> Result<(), ExecError> {
         if hdr_bytes.len() < PAYLOAD_OFF {
             return Err(ExecError::MissingStaticInfo);
@@ -321,14 +336,25 @@ impl MiniCpmOEngine {
                     mc_vis::WEIGHTS_TOTAL_BYTES,
                     2 * 1024 * 1024,
                 )?;
+                self.vis_weights_va = vw_va;
+                self.vis_enabled = true;
+            }
+            if want_audio {
+                let (_, aw_va) = self.rt.alloc_vram_mapped_deferred(
+                    bar0,
+                    mc_aud::WEIGHTS_TOTAL_BYTES,
+                    2 * 1024 * 1024,
+                )?;
+                self.aud_weights_va = aw_va;
+                self.aud_enabled = true;
+            }
+            if want_vision || want_audio {
                 let (_, vs_va) = self.rt.alloc_vram_mapped_deferred(
                     bar0,
                     mc_vis::SCRATCH_BYTES,
                     2 * 1024 * 1024,
                 )?;
-                self.vis_weights_va = vw_va;
                 self.vis_scratch_va = vs_va;
-                self.vis_enabled = true;
             }
             let pf_bytes = PfArena::required_bytes(PF_CAP);
             let (_, pf_va) = self
@@ -446,10 +472,11 @@ impl MiniCpmOEngine {
             self.va(find_desc(image, -1, KIND_LM_HEAD).ok_or(ExecError::MissingStaticInfo)?);
         self.graph_ready = false;
         kprintln!(
-            "[mc]   ModelInit CHMC0NV4 v1 weights={} MiB max_seq={} vision={} prefix_slots={} pf_cap={}",
+            "[mc]   ModelInit CHMC0NV4 v1 weights={} MiB max_seq={} vision={} audio={} prefix_slots={} pf_cap={}",
             self.weights_bytes / (1024 * 1024),
             self.max_seq,
             self.vis_enabled,
+            self.aud_enabled,
             self.num_prefix_slots,
             self.pf.cap,
         );
@@ -920,14 +947,18 @@ impl MiniCpmOEngine {
         if self.vis_enabled {
             self.vit_body = self.record_vit_body()?;
         }
+        if self.aud_enabled {
+            self.apm_body = self.record_apm_body()?;
+        }
 
         self.rt.sync_graphs_to_vram(bar0, bar1)?;
         self.graph_ready = true;
         self.reset_state(bar0, bar1)?;
         kprintln!(
-            "[mc]   finalize_graph OK: {} QMDs (vision={}, pf_cap={})",
+            "[mc]   finalize_graph OK: {} QMDs (vision={}, audio={}, pf_cap={})",
             self.recorded_qmds,
             self.vis_enabled,
+            self.aud_enabled,
             self.pf.cap,
         );
         Ok(self.recorded_qmds)

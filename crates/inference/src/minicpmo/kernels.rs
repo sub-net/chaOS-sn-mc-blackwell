@@ -5,8 +5,8 @@ use core::mem::size_of;
 pub use crate::bundle::KernelMeta;
 
 pub const KERNEL_MAGIC: [u8; 8] = *b"CHMCKERN";
-pub const KERNEL_VERSION: u32 = 3;
-pub const NUM_KERNELS: usize = 44;
+pub const KERNEL_VERSION: u32 = 4;
+pub const NUM_KERNELS: usize = 48;
 
 #[repr(usize)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +55,10 @@ pub enum McKernelId {
     PfSwigluQuant = 41,
     PfMoeAddRes = 42,
     PfCopyLast = 43,
+    ApmIm2Col1d = 44,
+    ApmPosAdd = 45,
+    ApmFlashAttn = 46,
+    ApmAvgPool5Bf16 = 47,
 }
 
 pub type KernelBundle<'a> = crate::bundle::KernelBundle<'a, NUM_KERNELS>;
@@ -199,6 +203,78 @@ pub mod mc_vis {
     pub const NORM: u64 = 0x02C0_0000; // 18 MiB [<=4096, 1152] / [<=1024, 4608] F32
     pub const ATTN_OUT: u64 = 0x03E0_0000; // 18 MiB [<=4096, 1152] / [<=256, 2048] F32
     pub const BIG: u64 = 0x0500_0000; // 67.25 MiB [<=4096, 4304] or [<=1024, 17216] F32
+}
+
+/// Ring-0 MiniCPM-o 5.5 Audio Encoder (`apm` Whisper-medium + `audio_projection_layer`)
+/// BF16 GDDR7 weight layout (~598.18 MiB) and aliased 160 MiB scratch arena offsets.
+pub mod mc_aud {
+    pub const N_MELS: usize = 80;
+    pub const CONV1_K: usize = N_MELS * 3; // 240
+    pub const CONV1_K_PAD: usize = 256; // multiple of 32 for k_mc_vit_tc_gemm
+    pub const HIDDEN: usize = 1024;
+    pub const HEADS: usize = 16;
+    pub const HEAD_DIM: usize = 64;
+    pub const INTER: usize = 4096;
+    pub const DEPTH: usize = 24;
+    pub const CONV2_K: usize = HIDDEN * 3; // 3072 (multiple of 64)
+    pub const MAX_MEL: u32 = 3000; // 30 s @ 100 fps
+    pub const MAX_CNN: u32 = 1500; // 30 s @ 50 fps
+    pub const POOL_STEP: u32 = 5;
+    pub const MAX_OUT: u32 = MAX_CNN / POOL_STEP; // 300 (30 s @ 10 Hz)
+    pub const CHUNK_FRAMES: u32 = 50; // 1.0 s block-causal chunk mask
+    pub const OUT_HIDDEN: usize = 2048;
+
+    const fn a256(x: u64) -> u64 {
+        (x + 255) & !255
+    }
+
+    // --- Weight Buffer Offsets (all BF16, 256-byte aligned) ---
+    pub const W_CONV1_W: u64 = 0; // [1024, 256] BF16 (240 valid + 16 zero pad)
+    pub const W_CONV1_B: u64 = a256(W_CONV1_W + (HIDDEN * CONV1_K_PAD * 2) as u64);
+    pub const W_CONV2_W: u64 = a256(W_CONV1_B + (HIDDEN * 2) as u64); // [1024, 3072] BF16
+    pub const W_CONV2_B: u64 = a256(W_CONV2_W + (HIDDEN * CONV2_K * 2) as u64);
+    pub const W_POS_EMBED: u64 = a256(W_CONV2_B + (HIDDEN * 2) as u64); // [1500, 1024] BF16
+    pub const W_BLOCKS_BASE: u64 = a256(W_POS_EMBED + ((MAX_CNN as usize) * HIDDEN * 2) as u64);
+
+    // Per-block layout (24 Whisper-medium encoder layers; k_proj.bias zero-filled in fused QKV bias)
+    pub const BLK_NORM1_W: u64 = 0;
+    pub const BLK_NORM1_B: u64 = a256(BLK_NORM1_W + (HIDDEN * 2) as u64);
+    pub const BLK_QKV_W: u64 = a256(BLK_NORM1_B + (HIDDEN * 2) as u64); // [3072, 1024]
+    pub const BLK_QKV_B: u64 = a256(BLK_QKV_W + (HIDDEN * 3 * HIDDEN * 2) as u64); // [3072]
+    pub const BLK_PROJ_W: u64 = a256(BLK_QKV_B + (HIDDEN * 3 * 2) as u64); // [1024, 1024]
+    pub const BLK_PROJ_B: u64 = a256(BLK_PROJ_W + (HIDDEN * HIDDEN * 2) as u64);
+    pub const BLK_NORM2_W: u64 = a256(BLK_PROJ_B + (HIDDEN * 2) as u64);
+    pub const BLK_NORM2_B: u64 = a256(BLK_NORM2_W + (HIDDEN * 2) as u64);
+    pub const BLK_FC1_W: u64 = a256(BLK_NORM2_B + (HIDDEN * 2) as u64); // [4096, 1024]
+    pub const BLK_FC1_B: u64 = a256(BLK_FC1_W + (INTER * HIDDEN * 2) as u64);
+    pub const BLK_FC2_W: u64 = a256(BLK_FC1_B + (INTER * 2) as u64); // [1024, 4096]
+    pub const BLK_FC2_B: u64 = a256(BLK_FC2_W + (HIDDEN * INTER * 2) as u64);
+    pub const BLK_STRIDE: u64 = a256(BLK_FC2_B + (HIDDEN * 2) as u64);
+
+    // apm.layer_norm + audio_projection_layer (linear1 -> ReLU -> linear2)
+    pub const W_FINAL_LN_W: u64 = W_BLOCKS_BASE + (DEPTH as u64) * BLK_STRIDE;
+    pub const W_FINAL_LN_B: u64 = a256(W_FINAL_LN_W + (HIDDEN * 2) as u64);
+    pub const W_PROJ1_W: u64 = a256(W_FINAL_LN_B + (HIDDEN * 2) as u64); // [2048, 1024]
+    pub const W_PROJ1_B: u64 = a256(W_PROJ1_W + (OUT_HIDDEN * HIDDEN * 2) as u64);
+    pub const W_PROJ2_W: u64 = a256(W_PROJ1_B + (OUT_HIDDEN * 2) as u64); // [2048, 2048]
+    pub const W_PROJ2_B: u64 = a256(W_PROJ2_W + (OUT_HIDDEN * OUT_HIDDEN * 2) as u64);
+    pub const WEIGHTS_TOTAL_BYTES: u64 = a256(W_PROJ2_B + (OUT_HIDDEN * 2) as u64);
+
+    // --- Aliased Scratch Arena Offsets (reuses 160 MiB vis_scratch_va, 0 MiB extra VRAM) ---
+    pub const SCALARS: u64 = 0x0000_0000; // u32[4]: t_mel, t_cnn, t_out, 0
+    pub const SCALAR_TMEL: u64 = SCALARS;
+    pub const SCALAR_TCNN: u64 = SCALARS + 4;
+    pub const SCALAR_TOUT: u64 = SCALARS + 8;
+    pub const MEL_BF16: u64 = 0x0000_1000; // 480 KiB [<=3000, 80] BF16
+    pub const OUT_BF16: u64 = 0x0010_0000; // 1.2 MiB [<=300, 2048] BF16
+    pub const MEL_F32: u64 = 0x0030_0000; // 960 KiB [<=3000, 80] F32
+    pub const IM2COL1: u64 = 0x0050_0000; // 3.07 MiB [<=3000, 256] F32
+    pub const CONV1_OUT: u64 = 0x0090_0000; // 12.29 MiB [<=3000, 1024] F32
+    pub const IM2COL2: u64 = 0x0190_0000; // 18.43 MiB [<=1500, 3072] F32
+    pub const X: u64 = 0x02D0_0000; // 6.14 MiB [<=1500, 1024] F32
+    pub const NORM: u64 = 0x0350_0000; // 6.14 MiB [<=1500, 1024] F32
+    pub const ATTN_OUT: u64 = 0x03D0_0000; // 6.14 MiB [<=1500, 1024] F32
+    pub const BIG: u64 = 0x0450_0000; // 24.58 MiB [<=1500, 4096] F32 (ends @ 93 MiB <= 160 MiB)
 }
 
 #[repr(C)]
@@ -490,7 +566,7 @@ pub struct PMcVitLayerNorm {
     pub b: u64,
     pub n_rows_ptr: u64,
     pub dim: u32,
-    pub _pad: u32,
+    pub eps: f32,
 }
 
 #[repr(C)]
@@ -747,6 +823,49 @@ pub struct PMcPfCopyLast {
     pub _pad: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PMcApmIm2Col1d {
+    pub out: u64,
+    pub src: u64,
+    pub t_in_ptr: u64,
+    pub t_out_ptr: u64,
+    pub in_ch: u32,
+    pub out_dim: u32,
+    pub stride_t: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PMcApmPosAdd {
+    pub x: u64,
+    pub pos_embed: u64,
+    pub t_cnn_ptr: u64,
+    pub dim: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PMcApmFlashAttn {
+    pub out: u64,
+    pub qkv: u64,
+    pub t_cnn_ptr: u64,
+    pub chunk_size: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PMcApmAvgPool5Bf16 {
+    pub out_bf16: u64,
+    pub in_f32: u64,
+    pub t_out_ptr: u64,
+    pub dim: u32,
+    pub _pad: u32,
+}
+
 const _: () = {
     assert!(size_of::<PGdnInProj>() <= 128);
     assert!(size_of::<PQsaRope>() <= 128);
@@ -767,6 +886,11 @@ const _: () = {
     assert!(size_of::<PMcPfSwigluQuant>() <= 128);
     assert!(size_of::<PMcPfMoeAddRes>() <= 128);
     assert!(size_of::<PMcPfCopyLast>() <= 128);
+    assert!(size_of::<PMcApmIm2Col1d>() <= 128);
+    assert!(size_of::<PMcApmPosAdd>() <= 128);
+    assert!(size_of::<PMcApmFlashAttn>() <= 128);
+    assert!(size_of::<PMcApmAvgPool5Bf16>() <= 128);
     assert!(mc_vis::BIG + (mc_vis::MAX_PATCHES as u64) * (mc_vis::INTER as u64) * 4 <= mc_vis::SCRATCH_BYTES);
     assert!(mc_vis::BIG + (mc_vis::MAX_MERGED1 as u64) * (mc_vis::WIN_INTER as u64) * 4 <= mc_vis::SCRATCH_BYTES);
+    assert!(mc_aud::BIG + (mc_aud::MAX_CNN as u64) * (mc_aud::INTER as u64) * 4 <= mc_vis::SCRATCH_BYTES);
 };

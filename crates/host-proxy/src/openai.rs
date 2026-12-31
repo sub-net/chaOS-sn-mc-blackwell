@@ -88,6 +88,7 @@ enum RawPart {
     Special(u32),
     ToolName(String),
     ImageUrl { url: String, low_detail: bool },
+    AudioInput { data: String, format: Option<String> },
 }
 
 fn append_assistant_tool_calls(
@@ -211,6 +212,31 @@ fn extract_content_parts(
                         });
                     } else {
                         return Err(format!("image content part (type={kind}) missing url"));
+                    }
+                } else if kind == "input_audio" || kind == "audio_url" || kind == "audio" {
+                    let aud_obj = item
+                        .get("input_audio")
+                        .or_else(|| item.get("audio_url"))
+                        .or_else(|| item.get("audio"));
+                    let data_opt = aud_obj
+                        .and_then(|a| {
+                            a.as_str()
+                                .or_else(|| a.get("data").and_then(|s| s.as_str()))
+                                .or_else(|| a.get("url").and_then(|s| s.as_str()))
+                        })
+                        .or_else(|| item.get("data").and_then(|s| s.as_str()))
+                        .or_else(|| item.get("url").and_then(|s| s.as_str()));
+                    let format_opt = aud_obj
+                        .and_then(|a| a.get("format").and_then(|s| s.as_str()))
+                        .or_else(|| item.get("format").and_then(|s| s.as_str()))
+                        .map(str::to_string);
+                    if let Some(d) = data_opt {
+                        ps.push(RawPart::AudioInput {
+                            data: d.to_string(),
+                            format: format_opt,
+                        });
+                    } else {
+                        return Err(format!("audio content part (type={kind}) missing data/url"));
                     }
                 } else if let Some(t) = item.get("text").and_then(|x| x.as_str()) {
                     ps.push(RawPart::Text(t.to_string()));
@@ -521,6 +547,9 @@ fn prepare_chat_job(
     let has_images = raw_msgs
         .iter()
         .any(|(_, parts)| parts.iter().any(|p| matches!(p, RawPart::ImageUrl { .. })));
+    let has_audio = raw_msgs
+        .iter()
+        .any(|(_, parts)| parts.iter().any(|p| matches!(p, RawPart::AudioInput { .. })));
 
     if has_images && (!state.vision_enabled || state.vision_backend.is_none()) {
         return Err((
@@ -528,8 +557,19 @@ fn prepare_chat_job(
             "vision encoder is not enabled on this endpoint".into(),
         ));
     }
+    if has_audio && !state.audio_enabled {
+        return Err((
+            "400 Bad Request",
+            "audio encoder is not enabled on this endpoint".into(),
+        ));
+    }
 
-    let mut prep_imgs = Vec::new();
+    enum PrepMedia {
+        Image(crate::vision::PreprocessedImage),
+        Audio(crate::audio::PreprocessedAudio),
+    }
+
+    let mut prep_media: Vec<PrepMedia> = Vec::new();
     let mut chat_msgs: Vec<(String, Vec<ChatPart>)> = Vec::with_capacity(raw_msgs.len());
     for (role, parts) in raw_msgs {
         let mut out_parts = Vec::with_capacity(parts.len());
@@ -554,8 +594,19 @@ fn prepare_chat_job(
                     let ds = backend.spatial_downsample();
                     let llm_h = (prep.grid_h / ds) as usize;
                     let llm_w = (prep.grid_w / ds) as usize;
-                    prep_imgs.push(prep);
+                    prep_media.push(PrepMedia::Image(prep));
                     out_parts.push(ChatPart::ImageTokens { llm_h, llm_w });
+                }
+                RawPart::AudioInput { data, format } => {
+                    let chunks = crate::audio::preprocess_audio_input(&data, format.as_deref())
+                        .map_err(|e| {
+                            ("400 Bad Request", format!("audio preprocess failed: {e}"))
+                        })?;
+                    for chunk in chunks {
+                        let num_tokens = chunk.num_tokens;
+                        prep_media.push(PrepMedia::Audio(chunk));
+                        out_parts.push(ChatPart::AudioTokens { num_tokens });
+                    }
                 }
             }
         }
@@ -574,30 +625,43 @@ fn prepare_chat_job(
         current_date,
         &tools_json,
     );
-    let vision_payload = if prep_imgs.is_empty() {
+    let vision_payload = if prep_media.is_empty() {
         None
     } else {
         let ds = state
             .vision_backend
             .map(|b| b.spatial_downsample())
             .unwrap_or(2);
-        let mut images = Vec::with_capacity(prep_imgs.len());
-        let mut grids = Vec::with_capacity(prep_imgs.len());
-        for (prep, start_idx) in prep_imgs.into_iter().zip(starts.into_iter()) {
-            let llm_h = prep.grid_h / ds;
-            let llm_w = prep.grid_w / ds;
-            grids.push((start_idx, llm_h, llm_w));
-            images.push((start_idx, prep));
-        }
-        let (pos_thw, rope_delta) = match state.vision_backend {
-            Some(crate::vision::VisionBackend::MiniCpmO) => {
-                build_minicpmo_canvas_mrope_positions(prompt_tokens.len(), &grids)
+        let mut images = Vec::new();
+        let mut grids = Vec::new();
+        let mut audios = Vec::new();
+        for (media, start_idx) in prep_media.into_iter().zip(starts.into_iter()) {
+            match media {
+                PrepMedia::Image(prep) => {
+                    let llm_h = prep.grid_h / ds;
+                    let llm_w = prep.grid_w / ds;
+                    grids.push((start_idx, llm_h, llm_w));
+                    images.push((start_idx, prep));
+                }
+                PrepMedia::Audio(aud) => {
+                    audios.push((start_idx, aud));
+                }
             }
-            Some(b) if b.uses_mrope() => build_mrope_positions(prompt_tokens.len(), &grids),
-            _ => (Vec::new(), 0),
+        }
+        let (pos_thw, rope_delta) = if grids.is_empty() {
+            (Vec::new(), 0)
+        } else {
+            match state.vision_backend {
+                Some(crate::vision::VisionBackend::MiniCpmO) => {
+                    build_minicpmo_canvas_mrope_positions(prompt_tokens.len(), &grids)
+                }
+                Some(b) if b.uses_mrope() => build_mrope_positions(prompt_tokens.len(), &grids),
+                _ => (Vec::new(), 0),
+            }
         };
         Some(PendingVision {
             images,
+            audios,
             pos_thw,
             rope_delta,
         })
