@@ -32,7 +32,7 @@ pub const DENSE_ROW_INT8: u32 = 1;
 pub const RMS_FOLDED: u32 = 1;
 pub const FLAG_RMS_FOLDED: u8 = 1;
 pub const FLAG_HOST_REGION: u8 = 2;
-pub const MAX_SLOT_TOKENS: u32 = 32_768;
+pub const MAX_SLOT_TOKENS: u32 = 65_536;
 pub const ERR_CONTEXT_EXHAUSTED: u32 = 4;
 
 pub const KIND_EMBED: u16 = 0;
