@@ -19,7 +19,9 @@ Source repository: [git.exil.es/chaos/chaOS-sn-mc-blackwell](https://git.exil.es
 
 - **Host proxy (`crates/host-proxy`):** Pure Rust OpenAI HTTP/SSE server with continuous multi-slot scheduler (`bs=1..8`), COW LRU prefix-cache index, tokenizer frontends, Ring-0 ViT image preprocessing, `<think>` separation, OpenAI `tool_calls` parsing, and lock-free `ivshmem-plain` SPSC rings plus the `8 MiB` bulk transfer window.
 - **Ring-0 unikernel (`crates/unikernel`):** `no_std` PVH ELF (`~60 ms` cold boot, `1 GiB` huge pages). Drives `chaos-drv-gb202` for VFIO BAR0/BAR1 mapping, FSP Chain-of-Trust -> GSP-RM R620 MSGQ, `450 W` PMGR cap, Async Copy Engine (`0xCAB5`), and Compute Channel (`0xCEC0`, `16,384`-slot QMD v5.0 pool with hardware PDL latches, task chasing, `c[0x0]` prefetch, and `PROGRAM_PREFETCH`).
-- **Kernels (`kernels/`):** Zero-spill `sm_120a` CUDA C++ / inline PTX (`130` Qwen4, `138` NemoChonk, `60` Muse-Glimmer, `21` MiniCPM-o), audited with `--strict-pdl --strict-uniform` via `tools/build_kernels.py`.
+- **Kernels (`kernels/`):** Zero-spill `sm_120a` CUDA C++ / inline PTX (`131` Qwen4, `138` NemoChonk, `60` Muse-Glimmer, `55` MiniCPM-o), audited with `--strict-pdl --strict-uniform` via `tools/build_kernels.py`.
+
+For offline kernel build flags, `CHQ4NVF4` v7 / `CHNC4MX4` v2-v3 / `CHGL4NV4` v1 packing, and the `host-proxy` CLI, see [Blackwell Kernel Build, Packing, and Serving](/chaos/blackwell-packing-and-serving).
 
 ## Measured Performance (`v0.40.0`)
 
