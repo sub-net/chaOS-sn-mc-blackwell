@@ -1,6 +1,6 @@
 # Blackwell `sm_120a` Compute Kernels (`qwen4_sm120a.cu`)
 
-This directory contains 66 clean-room MIT CUDA C++ / inline PTX compute kernels for NVIDIA Blackwell (`sm_120a`), compiled ahead of time with `nvcc` and packed into a Ring-0 `CHQ4KERN` bundle (`qwen4_kernels.bin`) by [`tools/build_kernels.py`](../tools/build_kernels.py).
+This directory contains 66 clean-room MITNC-1.1 CUDA C++ / inline PTX compute kernels for NVIDIA Blackwell (`sm_120a`), compiled ahead of time with `nvcc` and packed into a Ring-0 `CHQ4KERN` bundle (`qwen4_kernels.bin`) by [`tools/build_kernels.py`](../tools/build_kernels.py).
 
 ## Highlights
 

@@ -1,4 +1,4 @@
-// Clean-room MIT Blackwell (sm_120a) inference kernels for Qwen4-35B-A3B-NVFP4.
+// Clean-room MITNC-1.1 Blackwell (sm_120a) inference kernels for Qwen4-35B-A3B-NVFP4.
 //
 // Features:
 // - Native Blackwell PTX (`cvt.rn.f16x2.e2m1x2`, `cvt.rn.f16x2.e4m3x2`) + half2 HFMA2

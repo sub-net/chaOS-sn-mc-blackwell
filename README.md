@@ -102,7 +102,7 @@ Every kernel, scratch buffer, and host/unikernel table is header-driven (`CHQ4NV
 - [`crates/unikernel/`](crates/unikernel/): `chaOS` Ring-0 module (`BOOTX64` PVH ELF / `BOOTX64.EFI`) with `main.rs`, `ipc.rs`, `engine.rs`, and modular per-model trees (`qwen4/`, `nemochonk/`, `glimmer/`, and `minicpmo/`) for GB202 boot, parameterized graph recording, prefix caching, speculative decoding, and Ring-0 ViT.
 - [`crates/inference/`](crates/inference/): `no_std` `CHQ4NVF4` v6, `CHNC4MX4` v2, `CHGLNVF4` v1, and `CHMC0NV4` v1 binary formats and `CHQ4KERN` (`130`) / `CHNCKERN` (`138`) / `CHGLKERN` (`60`) / `CHMCKERN` (`21`) descriptor ABIs split into `qwen4/`, `nemochonk/`, `glimmer/`, and `minicpmo/` modules plus `bundle.rs` and `ipc.rs`.
 - [`crates/host-proxy/`](crates/host-proxy/): Linux host `ivshmem` client with modular `model_store/` and `scheduler/` trees, Qwen4 `tiktoken`, Mistral Tekken v15, Muse-Glimmer `o200k` BPE, and MiniCPM-o `tokenizer.json` loaders, Qwen4-VL, Pixtral-1540, and Muse-Glimmer vision frontends, and OpenAI-compatible HTTP/SSE server (`serve`, `generate`, `status`, `ping`, `shutdown`).
-- [`kernels/`](kernels/): clean-room MIT `sm_120a` CUDA C++ / inline PTX sources (`sm120a_common.cuh`, `qwen4_sm120a.cu`, `nemochonk_sm120a.cu`, `glimmer_sm120a.cu`, `minicpmo_sm120a.cu`).
+- [`kernels/`](kernels/): clean-room MITNC-1.1 `sm_120a` CUDA C++ / inline PTX sources (`sm120a_common.cuh`, `qwen4_sm120a.cu`, `nemochonk_sm120a.cu`, `glimmer_sm120a.cu`, `minicpmo_sm120a.cu`).
 - [`tools/`](tools/): `build_kernels.py` (`--target qwen4|nemochonk|glimmer|minicpmo`, strict zero-spill + 48 KiB static smem gate + `--strict-pdl --strict-uniform` SASS auditor), `pack_qwen4_nvfp4.py`, `pack_nemochonk_mxfp4.py`, and `pack_glimmer_nvfp4.py`.
 - [`infra/`](infra/): sanitized example OpenTofu and Ansible snippets for VFIO + `ivshmem-plain` hosts.
 - [`scripts/`](scripts/): local QEMU + OVMF / PVH smoke tests and rootless UEFI ESP image builder.
@@ -239,7 +239,7 @@ host-proxy shutdown
 
 ## Credits and Licensing
 
-- **Clean-room MIT source code only.** Do not commit NVIDIA firmware (`gsp_*.bin`, `fmc.bin`), compiled `.cubin`/`qwen4_kernels.bin` blobs, or model weights.
+- **Clean-room MITNC-1.1 source code only.** Do not commit NVIDIA firmware (`gsp_*.bin`, `fmc.bin`), compiled `.cubin`/`qwen4_kernels.bin` blobs, or model weights.
 - Built by [Sub-Net](https://sub-net.at) on [chaOS](https://git.exil.es/chaos/chaOS). Supports `Qwen4-35B-A3B-NVFP4`, `Qwen3.8-Flash-Next-NVFP4`, `Mistral 5 NemoChonk-Nano-95B-A7B-Preview`, `Meta Muse-Glimmer-1.5-30B-NVFP4`, `DFlash-2` block speculative drafting, and [Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) (MIT, Jason Titus / `loopedqwen-next`).
 
 > **Contributing:** Development happens on [git.exil.es](https://git.exil.es) (GitHub is a mirror). If you want to contribute to this project, email **florian.berthold@sub-net.at** to request a `git.exil.es` account.
